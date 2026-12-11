@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef } from "preact/hooks";
 import { startCrawl, stopCrawl, getCrawlStatus, listDiscoveredUrls } from "@/api/crawler/calls";
 import { DiscoveredSection } from "@/components/dashboard/DiscoveredSection";
+import { useCrawlPolicy } from "@/hooks/useCrawlPolicy";
 import type { CrawlJob, CrawlStartRequest } from "@/api/crawler/types";
 
 const STATUS_COLORS: Record<string, string> = {
@@ -35,6 +36,9 @@ export function CrawlerPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const pollRef = useRef<number | null>(null);
+  // Target policy: server-owned verdict; when blocked the Start button is
+  // disabled and the reason is shown inline (never derived client-side).
+  const policy = useCrawlPolicy();
 
   useEffect(() => {
     pollStatus();
@@ -186,7 +190,8 @@ export function CrawlerPage() {
 
         <div class="mt-4 flex items-center gap-3">
           {!loading ? (
-            <button onClick={handleStart}
+            <button onClick={handleStart} disabled={!policy.allowed}
+              title={policy.reason ?? undefined}
               class="rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400">
               Start Crawl
             </button>
@@ -195,6 +200,9 @@ export function CrawlerPage() {
               class="rounded-md border border-danger-800 bg-danger-900/20 px-4 py-2 text-sm font-medium text-danger-400 transition-colors hover:bg-danger-900/40">
               Stop
             </button>
+          )}
+          {!loading && !policy.allowed && policy.reason && (
+            <p class="text-xs text-yellow-500" role="status">{policy.reason}</p>
           )}
           {activeJob && (
             <div class="flex items-center gap-2 text-xs text-neutral-500">
