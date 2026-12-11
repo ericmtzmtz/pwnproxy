@@ -104,6 +104,7 @@ class RoomDispatcher:
         "crawl.progress",
         "crawl.completed",
         "crawl.failed",
+        "crawl.blocked",
         "bruteforce.started",
         "bruteforce.progress",
         "bruteforce.completed",
@@ -165,7 +166,7 @@ class RoomDispatcher:
         return session_id, job_id
 
     def _room_for(self, channel: str, session_id: str | None, job_id: str | None) -> str | None:
-        if job_id and channel in ("crawl.started", "crawl.progress", "crawl.completed", "crawl.failed", "bruteforce.started", "bruteforce.progress", "bruteforce.completed", "bruteforce.failed", "scan.started", "scan.completed", "autoscan.started", "autoscan.completed"):
+        if job_id and channel in ("crawl.started", "crawl.progress", "crawl.completed", "crawl.failed", "crawl.blocked", "bruteforce.started", "bruteforce.progress", "bruteforce.completed", "bruteforce.failed", "scan.started", "scan.completed", "autoscan.started", "autoscan.completed"):
             return f"job:{job_id}"
         prefix = self._ROOM_PREFIX.get(channel)
         if prefix and session_id:
@@ -334,6 +335,7 @@ async def ws_events(ws: WebSocket):
     crawl_progress_queue = hook_bus.register("crawl.progress")
     crawl_completed_queue = hook_bus.register("crawl.completed")
     crawl_failed_queue = hook_bus.register("crawl.failed")
+    crawl_blocked_queue = hook_bus.register("crawl.blocked")
     bruteforce_started_queue = hook_bus.register("bruteforce.started")
     bruteforce_progress_queue = hook_bus.register("bruteforce.progress")
     bruteforce_completed_queue = hook_bus.register("bruteforce.completed")
@@ -358,6 +360,7 @@ async def ws_events(ws: WebSocket):
             crawl_progress_task = asyncio.create_task(crawl_progress_queue.get())
             crawl_completed_task = asyncio.create_task(crawl_completed_queue.get())
             crawl_failed_task = asyncio.create_task(crawl_failed_queue.get())
+            crawl_blocked_task = asyncio.create_task(crawl_blocked_queue.get())
             bruteforce_started_task = asyncio.create_task(bruteforce_started_queue.get())
             bruteforce_progress_task = asyncio.create_task(bruteforce_progress_queue.get())
             bruteforce_completed_task = asyncio.create_task(bruteforce_completed_queue.get())
@@ -368,7 +371,7 @@ async def ws_events(ws: WebSocket):
                 [flow_task, finding_task, started_task, completed_task,
                  autoscan_started_task, autoscan_completed_task, triage_task,
                  crawler_task, crawl_started_task, crawl_progress_task,
-                 crawl_completed_task, crawl_failed_task,
+                 crawl_completed_task, crawl_failed_task, crawl_blocked_task,
                  bruteforce_started_task, bruteforce_progress_task,
                  bruteforce_completed_task, bruteforce_failed_task,
                  config_changed_task],
@@ -427,6 +430,13 @@ async def ws_events(ws: WebSocket):
                     elif task is crawl_failed_task:
                         if isinstance(result, dict):
                             payload = json.dumps({"type": "crawl.failed", **result}, default=str)
+                    elif task is crawl_blocked_task:
+                        # Target-policy rejection (API gate, worker gate or a
+                        # live scope change). The payload already carries
+                        # {job_type, reason, message, urls}; clients show
+                        # ``message`` verbatim and never map ``reason``.
+                        if isinstance(result, dict):
+                            payload = json.dumps({"type": "crawl.blocked", **result}, default=str)
                     elif task is bruteforce_started_task:
                         if isinstance(result, dict):
                             payload = json.dumps({"type": "bruteforce.started", **result}, default=str)

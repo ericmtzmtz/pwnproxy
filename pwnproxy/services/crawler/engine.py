@@ -82,6 +82,12 @@ class CrawlEngine:
 
     def __post_init__(self) -> None:
         for seed in self.config.seeds:
+            # Target policy (10-dic-2026): last line of defence — never fetch a
+            # seed outside the scope even if an upper layer let it through
+            # (API/worker gate first, engine here). Skipped silently: the
+            # rejection already travelled as crawl.blocked upstream.
+            if not self.scope.target_allowed(seed):
+                continue
             self._visited.add(seed)
             self._visited_paths.add(self._path_key(seed))
             self._queue.put_nowait(_QueueEntry(url=seed, depth=0))
@@ -102,7 +108,9 @@ class CrawlEngine:
         """Try to enqueue *url*. Returns True if it was actually added."""
         if url in self._visited:
             return False
-        if not self.scope.is_in_scope(url):
+        # Target policy, not plain is_in_scope: a scope that switched off (or
+        # lost its rules) mid-crawl also closes the gate here.
+        if not self.scope.target_allowed(url):
             return False
         path_key = self._path_key(url)
         if path_key in self._visited_paths:
@@ -148,6 +156,12 @@ class CrawlEngine:
                     entry = self._queue.get_nowait()
                     if entry is None:
                         break
+                    # Scope may have changed since the URL was enqueued: URLs
+                    # that left scope are skipped without an error (the
+                    # candidate filter already applied target_allowed, this
+                    # re-check covers live scope updates).
+                    if not self.scope.target_allowed(entry.url):
+                        continue
                     batch.append(entry)
                 except asyncio.QueueEmpty:
                     break
@@ -178,7 +192,10 @@ class CrawlEngine:
                     if candidate_url in seen_in_page:
                         continue
                     seen_in_page.add(candidate_url)
-                    if not self.scope.is_in_scope(candidate_url):
+                    # Target policy (gate + per-URL): includes redirect
+                    # Locations extracted from headers — they are enqueued
+                    # through the same filter and never followed blindly.
+                    if not self.scope.target_allowed(candidate_url):
                         continue
                     path_key = self._path_key(candidate_url)
                     if path_key in self._visited_paths:

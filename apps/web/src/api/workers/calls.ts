@@ -24,6 +24,14 @@ export interface WorkersResponse {
    */
   active_scan_allowed: boolean;
   active_scan_blocked_reason: string | null;
+  /**
+   * Target policy for crawl/bruteforce starts: `false` disables the «Start»
+   * buttons on those pages and `crawl_blocked_reason` carries the server's
+   * sentence (verbatim). Per-URL verdicts still arrive per-request as a
+   * structured `detail` on 409/422.
+   */
+  crawl_allowed: boolean;
+  crawl_blocked_reason: string | null;
 }
 
 export async function getWorkers(): Promise<WorkersResponse> {

@@ -41,7 +41,15 @@ async def extract_and_persist(
 
     Shared by both the passive feed handler and the active crawl's
     ``_publish_discovered``.
+
+    Target policy (Eric, 10-dic-2026): the **global gate** applies here too —
+    with the scope off or without include rules nothing is extracted,
+    persisted or published (this partially reverses the 24-nov decision that
+    passive discovery saw all traffic). Capture/history are untouched; they
+    never come through here. Per-URL matching stays ``is_in_scope``.
     """
+    if scope.target_gate_code() is not None:
+        return
     base_url = flow_dict.get("url") or ""
     method = flow_dict.get("method") or "GET"
     if not base_url or not scope.is_in_scope(base_url):

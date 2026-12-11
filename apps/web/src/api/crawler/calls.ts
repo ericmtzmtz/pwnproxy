@@ -2,6 +2,20 @@ import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
 import type { PaginatedDiscoveredUrls, CrawlStartRequest, CrawlStatus } from "./types";
 
+/**
+ * Start-refusal wording: the server owns it. The target policy answers with a
+ * structured `detail` (`{reason, message, urls}` — see TargetBlockedDetail);
+ * show `message` verbatim instead of mapping `reason` codes here or rendering
+ * "[object Object]". Plain-text details (busy slot, validation) still work.
+ */
+function startErrorMessage(detail: unknown, fallback: string): string {
+  if (typeof detail === "string") return detail || fallback;
+  if (detail && typeof detail === "object" && typeof (detail as { message?: unknown }).message === "string") {
+    return (detail as { message: string }).message;
+  }
+  return fallback;
+}
+
 export async function listDiscoveredUrls(
   page = 1,
   perPage = 50,
@@ -22,7 +36,7 @@ export async function startCrawl(req: CrawlStartRequest): Promise<{ job_id: numb
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || "Failed to start crawl");
+    throw new Error(startErrorMessage(err.detail, "Failed to start crawl"));
   }
   return res.json();
 }

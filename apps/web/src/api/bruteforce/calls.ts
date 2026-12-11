@@ -2,6 +2,18 @@ import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
 import type { BruteforceStartRequest, CrawlStatus, WordlistInfo } from "./types";
 
+/**
+ * Start-refusal wording: the server owns it. The target policy answers with a
+ * structured `detail` (`{reason, message, urls}`); show `message` verbatim.
+ */
+function startErrorMessage(detail: unknown, fallback: string): string {
+  if (typeof detail === "string") return detail || fallback;
+  if (detail && typeof detail === "object" && typeof (detail as { message?: unknown }).message === "string") {
+    return (detail as { message: string }).message;
+  }
+  return fallback;
+}
+
 export async function startBruteforce(req: BruteforceStartRequest): Promise<{ job_id: number; status: string; total_estimated: number }> {
   const res = await apiFetch(`${API_BASE}/bruteforce/start`, {
     method: "POST",
@@ -10,7 +22,7 @@ export async function startBruteforce(req: BruteforceStartRequest): Promise<{ jo
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || "Failed to start bruteforce");
+    throw new Error(startErrorMessage(err.detail, "Failed to start bruteforce"));
   }
   return res.json();
 }
