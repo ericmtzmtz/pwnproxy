@@ -40,11 +40,12 @@ class FlowFilter:
     def allow_active_scan(self, url: str) -> bool:
         """Whether ``url`` may be handed to the active scanners.
 
-        Two questions in one place: the scope must be *on* with at least one
-        include rule (:meth:`ScopeConfig.active_scan_allowed`) **and** the URL
-        must be inside it. Capture and history keep using :meth:`allow`, which
-        is unchanged — with the scope off everything is still captured and
-        stored, it just never reaches a plugin.
+        Delegates to the single target-policy rule
+        (:meth:`ScopeConfig.target_allowed`): the scope must be *on* with at
+        least one include rule **and** the URL must be inside it. Capture and
+        history keep using :meth:`allow`, which is unchanged — with the scope
+        off everything is still captured and stored, it just never reaches a
+        plugin.
 
         Args:
             url: Absolute URL of the captured flow.
@@ -53,8 +54,7 @@ class FlowFilter:
             ``True`` when the flow may be published on the ``flow``/``done``
             channels the plugins consume.
         """
-        scope = self._current_scope()
-        return scope.active_scan_allowed() and scope.is_in_scope(url)
+        return self._current_scope().target_allowed(url)
 
     def active_scan_blocked_reason(self) -> str | None:
         """Why active scanning is blocked, in words, or ``None`` (see above)."""

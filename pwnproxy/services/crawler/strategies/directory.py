@@ -84,7 +84,9 @@ async def run_bruteforce(
                 async with sem:
                     if state["stop_requested"]:
                         return url, None, "stopped"
-                    if not scope.is_in_scope(url):
+                    # Target policy (10-dic-2026): not plain is_in_scope — a
+                    # scope that switched off mid-run stops every probe here.
+                    if not scope.target_allowed(url):
                         return url, None, "out_of_scope"
                     try:
                         result = await fetcher.probe(url)
@@ -185,4 +187,5 @@ async def run_bruteforce(
     finally:
         state["active_task"] = None
         state["active_job_id"] = None
+        state["active_job_type"] = None
         state["stop_requested"] = False

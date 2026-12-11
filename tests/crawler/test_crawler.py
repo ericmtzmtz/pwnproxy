@@ -321,7 +321,7 @@ class TestWorkerE2E:
             cp = CrawlerProcess()
             events: list[tuple[str, dict]] = []
             cp.set_event_callback(lambda topic, data: events.append((topic, data)))
-            await cp.start(db_path=db_path, scope_json=json.dumps({"enabled": False}))
+            await cp.start(db_path=db_path, scope_json=json.dumps({"enabled": True, "in_scope": ["*://target.com/*"]}))
 
             # No artificial sleep: publish immediately after start() returns.
             assert cp.relay_flow(_make_flow(body='<a href="/race">race</a>')) is True
@@ -345,7 +345,7 @@ class TestWorkerE2E:
         """Spawn crawler worker, feed a response with links, verify row persisted."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             db_path = str(Path(tmp) / "crawler.db")
-            scope_json = json.dumps({"enabled": False})
+            scope_json = json.dumps({"enabled": True, "in_scope": ["*://target.com/*"]})
             # We need a feed port. Start a TcpBridgeServer to act as the main process feed.
             from pwnproxy.shared.bus.transports.tcp_bridge import TcpBridgeServer
             feed_server = TcpBridgeServer()

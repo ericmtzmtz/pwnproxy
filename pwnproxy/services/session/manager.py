@@ -3,7 +3,7 @@ import contextlib
 import json
 import logging
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
 
@@ -11,6 +11,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from pwnproxy.services.session.storage import TokenStorage
 from pwnproxy.services.session.store import TaskStore
+from pwnproxy.services.session.target_policy import (
+    TARGET_OUT_OF_SCOPE,
+    TARGET_SCOPE_NO_RULES,
+    TARGET_SCOPE_OFF,
+)
 from pwnproxy.shared.ports import DEFAULT_PROXY_PORT
 from pwnproxy.shared.task_model import create_task_engine, init_task_db
 
@@ -93,14 +98,18 @@ class ScopeConfig:
         Capture and history are deliberately not part of it: with the scope off
         traffic keeps being captured, stored and shown in the UI.
 
+        The gate conditions live in :meth:`target_gate_code` — the same ones the
+        target policy uses — so the two vocabularies cannot drift apart.
+
         Returns:
             ``ACTIVE_SCAN_BLOCKED_SCOPE_OFF`` when the scope is disabled,
             ``ACTIVE_SCAN_BLOCKED_NO_RULES`` when it is enabled with no include
             rule (nothing would ever match), otherwise ``None``.
         """
-        if not self.enabled:
+        code = self.target_gate_code()
+        if code == TARGET_SCOPE_OFF:
             return ACTIVE_SCAN_BLOCKED_SCOPE_OFF
-        if not self.in_scope:
+        if code == TARGET_SCOPE_NO_RULES:
             return ACTIVE_SCAN_BLOCKED_NO_RULES
         return None
 
@@ -111,6 +120,88 @@ class ScopeConfig:
         only need the verdict cannot disagree with the ones that need the words.
         """
         return self.active_scan_blocked_reason() is None
+
+    def target_gate_code(self) -> str | None:
+        """Global gate for anything that generates traffic on its own.
+
+        The scope must be **on** with **at least one include rule**: with the
+        scope off everything matches (``is_in_scope`` returns ``True``), and
+        enabled-without-rules would silently let every URL through — both are
+        exactly the states the target policy must refuse (audit 10-dic-2026).
+
+        Returns:
+            ``TARGET_SCOPE_OFF`` / ``TARGET_SCOPE_NO_RULES``, or ``None`` when
+            the gate is open (per-URL checks still apply on top of it).
+        """
+        if not self.enabled:
+            return TARGET_SCOPE_OFF
+        if not self.in_scope:
+            return TARGET_SCOPE_NO_RULES
+        return None
+
+    def target_blocked_reason(self, url: str) -> str | None:
+        """Why *url* may not be a target of self-generated traffic, or ``None``.
+
+        **The** single rule for "may the crawler / bruteforce / passive
+        discovery touch *url*": the global gate (:meth:`target_gate_code`) plus
+        the per-URL match (:meth:`is_in_scope`). Every layer asks here — the
+        REST API before creating a job, the crawler worker on ``crawl.start`` /
+        ``bruteforce.start`` and on live scope updates, the engine before
+        fetching a seed or a candidate — and no layer copies the rule.
+
+        Capture, history and intercept keep using :meth:`is_in_scope` directly
+        and are deliberately **not** part of this policy.
+
+        Args:
+            url: Absolute URL about to be touched.
+
+        Returns:
+            ``TARGET_SCOPE_OFF`` / ``TARGET_SCOPE_NO_RULES`` when the whole
+            gate is closed, ``TARGET_OUT_OF_SCOPE`` when the gate is open but
+            *url* does not match it, otherwise ``None``.
+        """
+        code = self.target_gate_code()
+        if code is not None:
+            return code
+        if not self.is_in_scope(url):
+            return TARGET_OUT_OF_SCOPE
+        return None
+
+    def target_allowed(self, url: str) -> bool:
+        """Whether *url* may be a target of self-generated traffic.
+
+        Shorthand of ``target_blocked_reason(url) is None`` so verdict-only
+        callers cannot disagree with the ones that need the reason code.
+        """
+        return self.target_blocked_reason(url) is None
+
+    def targets_blocked(self, urls: Iterable[str]) -> tuple[str | None, list[str]]:
+        """Aggregate verdict for a start request (seeds / base URLs).
+
+        Same rule as :meth:`target_blocked_reason`, reduced over a list: a
+        closed global gate wins (there is nothing to list when the whole gate
+        is shut), otherwise the offending URLs are collected in order, deduped.
+        Every per-URL decision goes through :meth:`target_blocked_reason` —
+        this method adds no rule of its own.
+
+        Returns:
+            ``(reason, urls)`` — ``(None, [])`` when everything may proceed;
+            ``urls`` is empty except for ``TARGET_OUT_OF_SCOPE``.
+        """
+        # Checked once up front so an empty list still reports a closed gate.
+        gate = self.target_gate_code()
+        if gate is not None:
+            return gate, []
+        offending: list[str] = []
+        for url in urls:
+            if (
+                self.target_blocked_reason(url) == TARGET_OUT_OF_SCOPE
+                and url not in offending
+            ):
+                offending.append(url)
+        if offending:
+            return TARGET_OUT_OF_SCOPE, offending
+        return None, []
 
 
 class ProxyConfig:

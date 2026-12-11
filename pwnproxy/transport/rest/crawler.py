@@ -7,10 +7,40 @@ from pydantic import BaseModel, ConfigDict, Field
 from pwnproxy.services.crawler.storage import JobStorage
 from pwnproxy.services.crawler.wordlist import builtin_sizes, resolve_wordlist
 from pwnproxy.services.jobs.lifecycle import JobLifecycle
+from pwnproxy.services.session.manager import ScopeConfig
+from pwnproxy.services.session.target_policy import (
+    TARGET_JOB_LABELS,
+    TARGET_OUT_OF_SCOPE,
+    TARGET_SCOPE_OFF,
+    build_target_blocked_message,
+)
+from pwnproxy.shared.bus.topics import CRAWL_BLOCKED
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["crawler"])
+
+
+class TargetBlockedDetail(BaseModel):
+    """Structured ``detail`` of a target-policy rejection (``409``/``422``).
+
+    Published by ``POST /crawler/start`` and ``POST /bruteforce/start`` and
+    mirrored by the ``crawl.blocked`` bus event, so every client shows the
+    same sentence and no client maps ``reason`` codes to words itself.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    reason: str = Field(
+        description="Machine code: 'scope_off', 'scope_no_rules' or 'out_of_scope'.",
+    )
+    message: str = Field(
+        description="Display-ready sentence; clients show it verbatim.",
+    )
+    urls: list[str] = Field(
+        default_factory=list,
+        description="Offending URLs (only with 'out_of_scope'); empty otherwise.",
+    )
 
 
 class CrawlerUrlsResponse(BaseModel):
@@ -80,6 +110,96 @@ async def _get_discovered_storage(request: Request):
     return DiscoveredURLStorage(engine)
 
 
+def _target_policy_scope(request: Request) -> ScopeConfig | None:
+    """The live session scope, or ``None`` when it cannot be read.
+
+    ``isinstance`` on purpose: a stand-in without a real ``ScopeConfig`` must
+    not be asked for a verdict (its attributes would answer truthy to
+    everything), so the caller fails closed instead of guessing.
+    """
+    sm = getattr(request.app.state, "session_manager", None)
+    scope = getattr(sm, "scope", None) if sm is not None else None
+    return scope if isinstance(scope, ScopeConfig) else None
+
+
+def _publish_blocked_event(
+    request: Request,
+    job_type: str,
+    reason: str,
+    message: str,
+    urls: list[str],
+) -> None:
+    """Publish ``crawl.blocked`` so every consumer hears the refusal.
+
+    The same topic the crawler worker publishes for its own rejections; the
+    Web UI turns it into a warning toast on ``/ws/events`` no matter which
+    channel (Web UI, CLI, MCP) originated the request. A notification failure
+    must never turn the rejection itself into a 500 — transport edge, logged.
+    """
+    hook_bus = getattr(request.app.state, "hook_bus", None)
+    if hook_bus is None:
+        return
+    payload: dict[str, Any] = {
+        "job_type": job_type,
+        "reason": reason,
+        "message": message,
+        "urls": urls,
+    }
+    sm = getattr(request.app.state, "session_manager", None)
+    sid = getattr(sm, "active_name", None) if sm is not None else None
+    if isinstance(sid, str) and sid:
+        payload["session_id"] = sid
+    try:
+        hook_bus.publish(CRAWL_BLOCKED, payload)
+    except Exception:
+        logger.warning("could not publish crawl.blocked event", exc_info=True)
+
+
+def _enforce_target_policy(request: Request, urls: list[str], job_type: str) -> None:
+    """Refuse a start whose targets violate the scope policy, or return.
+
+    **The** API-side gate of the target policy (Eric, 10-dic-2026): nothing
+    that generates traffic on its own starts without the scope on and at
+    least one include rule, and every URL must be in scope. Runs *before* the
+    busy-slot check and before the job row exists, so a rejection leaves no
+    trace in the jobs table. The worker re-checks with its own scope copy and
+    the engine re-checks per seed: this is the first of three layers, not the
+    only one.
+
+    Args:
+        request: FastAPI request (reads ``session_manager`` / ``hook_bus``).
+        urls: Seeds (crawl) or base URLs (bruteforce) about to be touched.
+        job_type: ``"crawl"`` or ``"bruteforce"`` — picks the display label.
+
+    Raises:
+        HTTPException: ``409`` with the structured detail when the global gate
+            is closed (scope off / no rules), ``422`` when some URLs are out
+            of scope (the detail lists exactly those URLs).
+    """
+    scope = _target_policy_scope(request)
+    if scope is None:
+        # Fail closed: an app whose scope cannot be read must not start
+        # self-generated traffic. Production always carries a real
+        # ScopeConfig; this is the defensive edge.
+        logger.warning("start refused: session scope unavailable")
+        reason, blocked = TARGET_SCOPE_OFF, []
+    else:
+        reason, blocked = scope.targets_blocked(urls)
+    if reason is None:
+        return
+    message = build_target_blocked_message(
+        reason, job=TARGET_JOB_LABELS[job_type], urls=blocked
+    )
+    _publish_blocked_event(request, job_type, reason, message, blocked)
+    status_code = 422 if reason == TARGET_OUT_OF_SCOPE else 409
+    raise HTTPException(
+        status_code=status_code,
+        detail=TargetBlockedDetail(
+            reason=reason, message=message, urls=blocked
+        ).model_dump(),
+    )
+
+
 # ── Discovered URLs ──────────────────────────────────────────────────────
 
 
@@ -118,10 +238,20 @@ class CrawlStartRequest(BaseModel):
 
 @router.post("/crawler/start", response_model=CrawlStartResponse)
 async def start_crawl(request: Request, body: CrawlStartRequest):
-    """Create a crawl job and start the worker."""
+    """Create a crawl job and start the worker.
+
+    Refuses with ``409`` (scope off / no include rules) or ``422`` (some seed
+    out of scope, listed in ``detail.urls``) before creating any job row; each
+    refusal publishes ``crawl.blocked`` on the event bus. See
+    :class:`TargetBlockedDetail`.
+    """
     job_storage = await _get_job_storage(request)
     if job_storage is None:
         raise HTTPException(status_code=503, detail="Crawler storage unavailable")
+
+    # Target policy first: a refusal must not leave a job row behind, and
+    # "nothing starts without scope" outranks the busy-slot check.
+    _enforce_target_policy(request, body.seeds, "crawl")
 
     # Only one active job at a time.
     active = await job_storage.list_active()
@@ -202,9 +332,19 @@ class BruteforceStartRequest(BaseModel):
 
 @router.post("/bruteforce/start", response_model=BruteforceStartResponse)
 async def start_bruteforce(request: Request, body: BruteforceStartRequest):
+    """Probe base URLs against wordlists to find hidden paths.
+
+    Refuses with ``409`` (scope off / no include rules) or ``422`` (some base
+    URL out of scope, listed in ``detail.urls``) before creating any job row;
+    each refusal publishes ``crawl.blocked`` on the event bus. See
+    :class:`TargetBlockedDetail`.
+    """
     job_storage = await _get_job_storage(request)
     if job_storage is None:
         raise HTTPException(status_code=503, detail="Crawler storage unavailable")
+
+    # Target policy first (same rule and contract as the crawl start).
+    _enforce_target_policy(request, body.base_urls, "bruteforce")
 
     # Only one active job at a time (shared slot with crawl)
     active = await job_storage.list_active()
@@ -219,14 +359,6 @@ async def start_bruteforce(request: Request, body: BruteforceStartRequest):
 
     if len(resolved_words) < 1:
         raise HTTPException(status_code=422, detail="Wordlist resolved to 0 entries")
-
-    # Validate base_urls are in scope
-    sm = getattr(request.app.state, "session_manager", None)
-    scope = sm.scope if sm and hasattr(sm, "scope") else None
-    if scope and scope.enabled:
-        for url in body.base_urls:
-            if not scope.is_in_scope(url):
-                raise HTTPException(status_code=422, detail=f"Base URL out of scope: {url}")
 
     config = {
         "base_urls": body.base_urls,

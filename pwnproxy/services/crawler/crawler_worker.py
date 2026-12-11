@@ -39,6 +39,11 @@ from pwnproxy.services.crawler.strategies.passive import (
 )
 from pwnproxy.services.jobs.lifecycle import JobLifecycle
 from pwnproxy.services.session.manager import ScopeConfig
+from pwnproxy.services.session.target_policy import (
+    TARGET_JOB_LABELS,
+    TARGET_OUT_OF_SCOPE,
+    build_target_blocked_message,
+)
 from pwnproxy.shared.bus.transports.tcp_bridge import TcpBridgeClient, TcpBridgeServer
 
 # Backward-compatible re-exports for tests that import from this module.
@@ -78,6 +83,7 @@ class CrawlerWorker:
         self._state: dict = {
             "active_task": None,
             "active_job_id": None,
+            "active_job_type": None,  # "crawl" | "bruteforce" | None
             "stop_requested": False,
         }
         self._events: EventPublisher | None = None
@@ -132,6 +138,13 @@ class CrawlerWorker:
                 self._scope = new_scope
             logger.info("Scope updated live: in=%d out=%d enabled=%s",
                         len(self._scope.in_scope), len(self._scope.out_of_scope), self._scope.enabled)
+            # Target policy (10-dic-2026): if the update closed the global
+            # gate while a job was running, stop it with the policy's reason.
+            # URLs that merely left scope are skipped by the engine/strategies
+            # on their own — only the closed gate kills the whole job here.
+            task = self._state["active_task"]
+            if task and not task.done() and self._scope.target_gate_code() is not None:
+                asyncio.create_task(self._block_active_job())
             return
         if topic == "crawl.start" and isinstance(data, dict):
             asyncio.create_task(self._handle_crawl_start(data))
@@ -175,7 +188,14 @@ class CrawlerWorker:
             include_discovered=config_raw.get("include_discovered", False),
             scan_while_crawl=config_raw.get("scan_while_crawl", False),
         )
+        # Target policy re-check (defence in depth): the API gate ran against
+        # the scope at request time; by now the live scope may have changed.
+        reason, blocked = self._scope.targets_blocked(config.seeds)
+        if reason is not None:
+            await self._refuse_start(job_id, "crawl", reason, blocked)
+            return
         self._state["active_job_id"] = job_id
+        self._state["active_job_type"] = "crawl"
         if self._events:
             await self._events.crawl_started(job_id)
         if self._lifecycle and job_id:
@@ -215,7 +235,13 @@ class CrawlerWorker:
             max_requests=config_raw.get("max_requests", 100_000),
             detect_soft404=config_raw.get("detect_soft404", True),
         )
+        # Target policy re-check (defence in depth, same as crawl.start).
+        reason, blocked = self._scope.targets_blocked(config.base_urls)
+        if reason is not None:
+            await self._refuse_start(job_id, "bruteforce", reason, blocked)
+            return
         self._state["active_job_id"] = job_id
+        self._state["active_job_type"] = "bruteforce"
         if self._events:
             await self._events.bruteforce_started(job_id)
         if self._lifecycle and job_id:
@@ -223,6 +249,67 @@ class CrawlerWorker:
         self._state["active_task"] = asyncio.create_task(
             self._run_bruteforce(job_id, config)
         )
+
+    async def _refuse_start(
+        self, job_id: int | None, job_type: str, reason: str, urls: list[str]
+    ) -> None:
+        """Refuse a start the target policy rejects: fail the job row + notify.
+
+        Runs instead of any ``*.started`` event: consumers hear exactly one
+        terminal story — ``crawl.blocked`` with the policy sentence, and the
+        job (which the API already created after its own gate passed) ends up
+        ``failed`` with that sentence as error. Never raises.
+
+        The row is failed through ``JobStorage.update_status`` — the same
+        primitive the REST API uses when the crawler process is unreachable —
+        because the JobState machine has no ``created → failed`` edge and this
+        job never left ``queued``. Mid-job blocks (:meth:`_block_active_job`)
+        go through ``JobLifecycle.safe_fail`` instead: ``running → failed`` is
+        legal there.
+        """
+        label = TARGET_JOB_LABELS.get(job_type, job_type)
+        message = build_target_blocked_message(reason, job=label, urls=urls)
+        logger.warning("Job %s refused by target policy (%s): %s", job_id, reason, message)
+        if self._job_storage and job_id:
+            job = await self._job_storage.get(job_id)
+            if job is not None and job.get("status") not in (
+                "completed", "failed", "cancelled", "stopped",
+            ):
+                await self._job_storage.update_status(job_id, "failed", error=message)
+        if self._events:
+            try:
+                await self._events.crawl_blocked(job_type, reason, message, urls, job_id=job_id)
+            except Exception:
+                logger.exception("could not publish crawl.blocked for refused job")
+
+    async def _block_active_job(self) -> None:
+        """Stop the running job when a live scope update closed the gate.
+
+        Order matters: ``safe_fail`` **before** ``task.cancel()`` — cancelling
+        first lets the strategy's CancelledError path call ``safe_cancel`` and
+        win the race, persisting `cancelled` instead of the policy reason.
+        ``stop_requested`` then suppresses the generic "cancelled"
+        ``crawl.failed``, so every consumer hears the single ``crawl.blocked``
+        story. Never raises.
+        """
+        job_id = self._state["active_job_id"]
+        job_type = self._state.get("active_job_type") or "crawl"
+        code = self._scope.target_gate_code()
+        message = build_target_blocked_message(
+            code or TARGET_OUT_OF_SCOPE, job=TARGET_JOB_LABELS.get(job_type, job_type)
+        )
+        logger.warning("Stopping job %s: %s", job_id, message)
+        self._state["stop_requested"] = True
+        if self._lifecycle and job_id:
+            await self._lifecycle.safe_fail(job_id, message)
+        task = self._state["active_task"]
+        if task and not task.done():
+            task.cancel()
+        if self._events:
+            try:
+                await self._events.crawl_blocked(job_type, code or TARGET_OUT_OF_SCOPE, message, [], job_id=job_id)
+            except Exception:
+                logger.exception("could not publish crawl.blocked for stopped job")
 
     def _handle_bruteforce_stop(self, msg: dict) -> None:
         job_id = msg.get("job_id")
