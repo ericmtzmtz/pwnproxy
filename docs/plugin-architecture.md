@@ -541,6 +541,32 @@ Normative requirements:
   proxy, or one `send_clean()` per injection point reused for every payload when the flow has no
   captured body. No baseline ⇒ no finding (fail closed).
 
+  Baseline fetch has ONE implementation: `pwnproxy/shared/scan/baseline.py` →
+  `fetch_response_baseline(replayer, flow, point)` (captured body when complete, otherwise one
+  clean request per point). Do not add a second baseline mechanism; new text-evidence stages call
+  it and pass the result to their injected detector (`baseline=` keyword) plus keep a stage-level
+  drop when the evidence is literally part of the baseline.
+
+  Compliant stages (the rule was generalized from command injection in PR #50 to lfi/sqli):
+
+  - `CommandInjectionStage` — detector `has_command_output(body, baseline="")`.
+  - LFI `SimpleStage` / `PHPWrapperStage` (`shared/scan/stages/lfi_stages.py`) — the injected
+    matcher is called as `match(body, baseline=...)`; `plugins/scanners/lfi/signatures.py`
+    confirms by *groups* of co-occurring real file structures (`root:` passwd line **plus**
+    another user line, both hosts loops, win.ini header **plus** a real section), never by weak
+    standalone tokens (`/bin/bash`, `/bin/sh`, bare `[fonts]` — documentation-page prose). The
+    PHP group decodes `php://filter` base64 blobs and requires decoded PHP source (`<?php`/`<?=`)
+    absent from the baseline (encoded or decoded form).
+  - `ErrorBasedStage` (sqli) — keeps its own `send_clean()` baseline comparison (a pre-existing
+    DBMS error skips the point) and applies the content-type gate: a captured binary flow skips
+    the whole stage without requests; a binary answer to a payload is never compared.
+
+  Wiring requirement: the captured response only reaches the stage if the plugin passes it.
+  Scanners that rebuild a synthetic per-point `Flow` (`_scan_point(point, source=None)` in the
+  command-injection and sqli scanners) MUST accept and copy the source flow's `status_code`,
+  `response_headers`, `response_body` and `response_body_truncated`; LFI passes the captured flow
+  through `LFIScanner.scan(flow, points)` directly.
+
 ```python
 @dataclass
 class StageResult:

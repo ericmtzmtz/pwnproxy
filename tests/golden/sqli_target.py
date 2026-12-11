@@ -9,6 +9,11 @@ Endpoints
 - ``/sqli/safe``    — negative control: fixed page, never evaluates input.
 - ``/sqli/noisy``   — negative control: emits a random CSRF token + timestamp
   on every response but is NOT injectable (identical bodies for any input).
+- ``/sqli/pdf``     — negative control: answers a PDF document whatever the
+  payload is (binary must never be compared as text; a captured flow of this
+  endpoint must not even be replayed).
+- ``/sqli/preexisting`` — negative control: *always* prints a MySQL error
+  without any payload, so the baseline check attributes nothing to the param.
 
 Run standalone::
 
@@ -30,6 +35,17 @@ TRUE_BODY = "<html><body><h1>Results</h1><p>5 rows returned.</p></body></html>"
 FALSE_BODY = "<html><body><h1>Results</h1><p>No rows found.</p></body></html>"
 NORMAL_BODY = "<html><body><h1>Results</h1><p>1 row returned.</p></body></html>"
 SAFE_BODY = "<html><body><h1>Static page</h1><p>No dynamic SQL here.</p></body></html>"
+MYSQL_ERROR_BODY = (
+    "<html><body>You have an error in your SQL syntax; "
+    "check the manual near '1'' at line 1</body></html>"
+)
+# Minimal PDF: ASCII only, served with a binary content type whatever the
+# payload is (the §7 content-type gate negative control).
+PDF_BODY = (
+    b"%PDF-1.4\n"
+    b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+    b"stream\nendstream\ntrailer\n<< /Root 1 0 R >>\nstartxref\n0\n%%EOF\n"
+)
 
 
 def _noisy_body(value: str) -> str:
@@ -50,6 +66,7 @@ class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
+        self.server.hits += 1  # type: ignore[attr-defined]
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
         value = (params.get("id") or [""])[0]
@@ -72,6 +89,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, SAFE_BODY)
         elif parsed.path == "/sqli/noisy":
             self._send(200, _noisy_body(value))
+        elif parsed.path == "/sqli/pdf":
+            self._send_bytes(200, PDF_BODY, "application/pdf")
+        elif parsed.path == "/sqli/preexisting":
+            self._send(200, MYSQL_ERROR_BODY)
         else:
             self._send(404, "not found")
 
@@ -79,9 +100,11 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, status: int, text: str):
-        data = text.encode("utf-8")
+        self._send_bytes(status, text.encode("utf-8"), "text/html; charset=utf-8")
+
+    def _send_bytes(self, status: int, data: bytes, content_type: str):
         self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -92,11 +115,22 @@ class SqliTargetServer:
 
     def __init__(self):
         self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._httpd.hits = 0
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
 
     @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self._httpd.server_address[1]}"
+
+    @property
+    def request_count(self) -> int:
+        """Number of HTTP requests the fixture has answered so far."""
+        return self._httpd.hits
+
+    @property
+    def pdf_body(self) -> bytes:
+        """The PDF document served by ``/sqli/pdf``."""
+        return PDF_BODY
 
     def start(self):
         self._thread.start()
