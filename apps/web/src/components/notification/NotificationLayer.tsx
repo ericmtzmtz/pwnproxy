@@ -70,6 +70,21 @@ export function NotificationLayer() {
         });
         return;
       }
+      if (msg.type === "crawl.blocked") {
+        // Target-policy refusal (start rejected or running job stopped).
+        // ``message`` is the server's sentence — shown verbatim, never
+        // remapped from ``reason``. Warning, not error: nothing broke, the
+        // scope rule said no.
+        addToast({
+          id: generateId(),
+          icon: "🚫",
+          title: msg.job_type === "bruteforce" ? "Bruteforce blocked" : "Crawl blocked",
+          message: (msg.message as string) ?? "Blocked by the target policy",
+          navTo: msg.job_type === "bruteforce" ? "/bruteforce" : "/crawler",
+          severity: "warning",
+        });
+        return;
+      }
       if (msg.type === "bruteforce.completed") {
         addToast({
           id: generateId(),

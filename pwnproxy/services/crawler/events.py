@@ -14,6 +14,7 @@ from pwnproxy.shared.bus.topics import (
     BRUTEFORCE_FAILED,
     BRUTEFORCE_PROGRESS,
     BRUTEFORCE_STARTED,
+    CRAWL_BLOCKED,
     CRAWL_COMPLETED,
     CRAWL_FAILED,
     CRAWL_PROGRESS,
@@ -55,6 +56,29 @@ class EventPublisher:
 
     async def crawl_failed(self, job_id: int | None, error: str) -> None:
         await self._bridge.publish(CRAWL_FAILED, {"job_id": job_id, "error": error, **self._sid()})
+
+    async def crawl_blocked(
+        self,
+        job_type: str,
+        reason: str,
+        message: str,
+        urls: list[str],
+        job_id: int | None = None,
+    ) -> None:
+        """Publish a target-policy refusal (``crawl.blocked``).
+
+        Payload contract (shared with the REST API publisher):
+        ``{job_type, reason, message, urls, job_id?, session_id?}``. Clients
+        display ``message`` verbatim and never map ``reason`` codes.
+        """
+        await self._bridge.publish(CRAWL_BLOCKED, {
+            "job_type": job_type,
+            "reason": reason,
+            "message": message,
+            "urls": urls,
+            "job_id": job_id,
+            **self._sid(),
+        })
 
     async def crawl_flow(self, flow_dict: dict) -> None:
         # Tag flow with session if not already present

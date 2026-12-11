@@ -124,4 +124,5 @@ async def run_crawl(
     finally:
         state["active_task"] = None
         state["active_job_id"] = None
+        state["active_job_type"] = None
         state["stop_requested"] = False

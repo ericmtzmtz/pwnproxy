@@ -10,6 +10,12 @@ from typing import Any
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from pwnproxy.services.session.manager import ScopeConfig
+from pwnproxy.services.session.target_policy import (
+    TARGET_SCOPE_OFF,
+    build_target_blocked_message,
+)
+
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1", tags=["workers"])
@@ -80,6 +86,21 @@ class WorkersResponse(BaseModel):
         default=None,
         description="Why the auto-scan is paused, ready to display; null when allowed.",
     )
+    #: Target policy for anything that generates traffic on its own (crawler,
+    #: bruteforce). Same gate the two start endpoints enforce before creating
+    #: a job; the Web UI disables «Start» and shows ``crawl_blocked_reason``.
+    crawl_allowed: bool = Field(
+        default=True,
+        description=(
+            "Whether crawl/bruteforce jobs may start at all: the scope must "
+            "be on with at least one include rule. Per-URL checks still "
+            "happen at request time (422 lists the offending URLs)."
+        ),
+    )
+    crawl_blocked_reason: str | None = Field(
+        default=None,
+        description="Why crawl/bruteforce cannot start, ready to display; null when allowed.",
+    )
 
 
 def _active_scan_status(session_manager) -> tuple[bool, str | None]:
@@ -90,13 +111,41 @@ def _active_scan_status(session_manager) -> tuple[bool, str | None]:
     scope cannot be read, nothing is claimed to be blocked.
     """
     scope = getattr(session_manager, "scope", None)
-    if scope is None:
+    if not isinstance(scope, ScopeConfig):
+        # No manager, no scope, or a stand-in: claim nothing rather than ship
+        # mock values through Pydantic (that used to 500 this endpoint).
         return True, None
     try:
         return bool(scope.active_scan_allowed()), scope.active_scan_blocked_reason()
     except (AttributeError, TypeError) as exc:
         logger.warning("workers: could not read the scope: %s", exc)
         return True, None
+
+
+def _crawl_policy_status(session_manager) -> tuple[bool, str | None]:
+    """Return ``(allowed, reason)`` for starting crawl/bruteforce jobs.
+
+    The global gate of the target policy (:meth:`ScopeConfig.target_gate_code`)
+    plus its generic sentence; per-URL verdicts belong to the request itself
+    (the start endpoints answer 422 with the offending URLs).
+
+    Fail-closed where the gate is: no session manager at all claims nothing
+    is blocked (same defensive edge as :func:`_active_scan_status`; the start
+    endpoints fail earlier on storage), but a scope present yet not a real
+    ``ScopeConfig`` cannot be asked for a verdict — the start endpoints
+    refuse those with ``409``, so the status refuses too instead of showing
+    an enabled «Start» that always errors.
+    """
+    scope = getattr(session_manager, "scope", None)
+    if session_manager is None or scope is None:
+        return True, None
+    if not isinstance(scope, ScopeConfig):
+        logger.warning("workers: scope is not a ScopeConfig; refusing crawl")
+        return False, build_target_blocked_message(TARGET_SCOPE_OFF)
+    code = scope.target_gate_code()
+    if code is None:
+        return True, None
+    return False, build_target_blocked_message(code)
 
 
 @router.get("/workers", response_model=WorkersResponse)
@@ -154,6 +203,7 @@ async def workers_status(request: Request):
             )
 
     active_scan_allowed, active_scan_blocked_reason = _active_scan_status(sm)
+    crawl_allowed, crawl_blocked_reason = _crawl_policy_status(sm)
 
     return WorkersResponse(
         tasks=tasks,
@@ -162,4 +212,6 @@ async def workers_status(request: Request):
         proxy=proxy,
         active_scan_allowed=active_scan_allowed,
         active_scan_blocked_reason=active_scan_blocked_reason,
+        crawl_allowed=crawl_allowed,
+        crawl_blocked_reason=crawl_blocked_reason,
     )

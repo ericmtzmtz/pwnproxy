@@ -262,7 +262,7 @@ class TestWorkerCrawlE2E:
             await feed_server.start()
 
             db_path = str(Path(tmp) / "crawler.db")
-            scope_json = json.dumps({"enabled": False})
+            scope_json = json.dumps({"enabled": True, "in_scope": ["*://127.0.0.1*", "*://localhost*"]})
             import sys
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "pwnproxy.services.crawler.crawler_worker",
@@ -386,7 +386,7 @@ class TestWorkerCrawlE2E:
             job_id = await js_pre.create(job_type="active", config={"seeds": ["http://127.0.0.1:99999/"]})
             await pre_engine.dispose()
 
-            scope_json = json.dumps({"enabled": False})
+            scope_json = json.dumps({"enabled": True, "in_scope": ["*://127.0.0.1*", "*://localhost*"]})
             import sys
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "pwnproxy.services.crawler.crawler_worker",
@@ -495,6 +495,9 @@ class TestCrawlerAPI:
 
         sm = MagicMock()
         sm.get_crawler_engine.return_value = engine
+        # Target policy (10-dic-2026): start requires an on scope with rules
+        # covering the seed; MagicMock would duck-type through nothing.
+        sm.scope = ScopeConfig({"enabled": True, "in_scope": ["target.com"]})
         app.state.session_manager = sm
 
         crawler_mock = MagicMock()
@@ -835,7 +838,7 @@ class TestCrawlEngineRun:
 class TestWorkerCrawlE2EExtended:
     async def _spawn_worker(self, tmp: str, feed_server, extra_args: list[str]):
         db_path = str(Path(tmp) / "crawler.db")
-        scope_json = json.dumps({"enabled": False})
+        scope_json = json.dumps({"enabled": True, "in_scope": ["*://127.0.0.1*", "*://localhost*"]})
         import sys
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "pwnproxy.services.crawler.crawler_worker",
@@ -1107,6 +1110,9 @@ class TestCrawlerAPIConflict:
 
         sm = MagicMock()
         sm.get_crawler_engine.return_value = engine
+        # Scope must allow the seed so the 409 tested here is the busy-slot
+        # one, not the target-policy refusal (10-dic-2026).
+        sm.scope = ScopeConfig({"enabled": True, "in_scope": ["target.com"]})
         app.state.session_manager = sm
 
         crawler_mock = MagicMock()
@@ -1995,6 +2001,9 @@ class TestBruteforceAPI:
         await js.update_status(1, "running")
         sm = MagicMock()
         sm.get_crawler_engine.return_value = engine
+        # Scope must allow the base URL so the 409 tested here is the busy-slot
+        # one, not the target-policy refusal (10-dic-2026).
+        sm.scope = ScopeConfig({"enabled": True, "in_scope": ["target.com"]})
         app.state.session_manager = sm
         crawler_mock = MagicMock()
         crawler_mock.running = True
@@ -2012,7 +2021,10 @@ class TestBruteforceAPI:
         await st.create_table()
         sm = MagicMock()
         sm.get_crawler_engine.return_value = engine
-        sm.scope = ScopeConfig({"enabled": False, "in_scope": [], "out_of_scope": []})
+        # Target policy (10-dic-2026): the 200 path requires an on scope with
+        # rules covering the base URL; this test used to run with the scope
+        # disabled and a partial per-URL check that let it through.
+        sm.scope = ScopeConfig({"enabled": True, "in_scope": ["target.com"]})
         app.state.session_manager = sm
         crawler_mock = MagicMock()
         crawler_mock.running = True

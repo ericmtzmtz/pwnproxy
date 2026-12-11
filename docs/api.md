@@ -679,6 +679,17 @@ curl -X POST http://127.0.0.1:17171/api/v1/crawler/start \
   -d '{"seeds": ["https://target.com/"], "depth": 3}'
 ```
 
+Nothing that generates traffic on its own starts without the scope **on** with at least one include
+rule, and every seed in scope (the target policy; bruteforce uses the same rule). A refusal arrives
+**before any job row is created**, as structured `detail`, and publishes a `crawl.blocked` event:
+
+- `409` — the gate is closed: `{"reason": "scope_off" | "scope_no_rules", "message": "<server sentence>", "urls": []}`
+- `422` — some seeds are out of scope: `{"reason": "out_of_scope", "message": "...", "urls": ["<offending>"]}`
+
+`message` is owned by the server (`build_target_blocked_message`) — clients show it verbatim and never
+map `reason` codes to words. The crawler worker re-verifies on receipt and the engine refuses to fetch an
+out-of-scope seed even if those layers were bypassed.
+
 #### Get crawl status
 
 ```bash
@@ -696,6 +707,32 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/cra
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/discovered
 ```
+
+## Directory bruteforce
+
+Same target policy as the crawler: `POST /api/v1/bruteforce/start` answers `409` (gate closed) or `422`
+(base URLs out of scope, listed in `detail.urls`) with the same structured `detail` and the display label
+«Brute force». Wordlist errors keep their own plain-text `422`.
+
+## Target-policy state and events
+
+`GET /api/v1/workers` publishes the global verdict so clients can disable «Start» up front:
+
+```json
+{"crawl_allowed": false, "crawl_blocked_reason": "The scope is off. Turn the scope on and add at least one target."}
+```
+
+Per-URL verdicts stay per-request (the start endpoints list the offending URLs in the `422`).
+
+Every refusal — API-side before the job exists, worker-side on re-verification, or a running job stopped
+because a live `scope.updated` closed the gate — publishes `crawl.blocked` on `/ws/events`:
+
+```json
+{"type": "crawl.blocked", "job_type": "crawl" | "bruteforce", "reason": "…", "message": "…", "urls": ["…"]}
+```
+
+A job stopped mid-run by the policy ends terminal `failed` with the policy sentence as its error (never a
+generic "cancelled"), and no extra `crawl.failed` follows it.
 
 ## Health
 
