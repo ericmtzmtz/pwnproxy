@@ -189,6 +189,13 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/flows/42
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/findings
 ```
 
+Every row is **one logical finding**: repeated detections of the same identity (same scanner,
+method, normalized URL, parameter and technique) collapse into a single row that carries
+`occurrences` (how many times it was seen) and `last_seen` (when the most recent occurrence
+arrived). A stronger repeat upgrades the row in place (confidence/severity/evidence climb);
+an equal-or-weaker one only bumps the counters. The JSONL export
+(`GET /api/v1/findings/export-triage`) includes both fields as well.
+
 #### Get findings by scanner
 
 ```bash
@@ -229,6 +236,19 @@ Response `201`:
 {"id": 17, "scanner": "sqli", "session_id": "acme"}
 ```
 
+A POST whose finding **already exists** answers `200` instead — the stored row plus
+`"duplicate": true`, `"outcome"` (`merged` or `upgraded`), `occurrences` and `last_seen`:
+
+```json
+{"id": 17, "scanner": "sqli", "session_id": "acme", "duplicate": true,
+ "outcome": "merged", "occurrences": 3, "last_seen": "2026-12-10T21:15:09+00:00", "...": "..."}
+```
+
+An equal-or-weaker repeat merges silently (no live event). A **stronger** repeat (higher
+confidence, or higher severity at equal confidence) upgrades the row and re-announces it on
+`finding.stored` with the **same id** tagged `"updated": true`, so clients replace the row they
+already show instead of appending another one.
+
 | Field | Required | Notes |
 |---|---|---|
 | `scanner` | yes | 1-255 chars, must exist in the plugin catalog (enabled or not) |
@@ -245,17 +265,20 @@ Response `201`:
 | `extra` | no | JSON object, up to 65 536 serialized bytes |
 | `request_data` | no | JSON object (the triggering request), same size cap |
 
-Codes: `201` saved; `422` invalid field, unknown field, out-of-range size or a
+Codes: `201` saved (new logical finding); `200` duplicate (merged or upgraded — body is the
+stored row with `"duplicate": true`); `422` invalid field, unknown field, out-of-range size or a
 `scanner` that is not in the catalog (the message names it and points at
 `GET /api/v1/plugins`); `409` no active session; `500` the storage write failed
 (`detail` is always `could not save finding` — the exception goes to the server
 log, never into the response body).
 
-The finding is persisted with the same `FindingStorage.save` the internal scanners use
-(so the triage callback runs) and only then announced: the stored row is published on
-`finding.stored` (the channel `/ws/findings` and `/ws/events` forward, once per finding) and,
-for plugins that declare `consumes=["finding"]`, on the raw `finding` channel as before.
-**There is no deduplication:** two identical POSTs create two findings.
+The finding is persisted with the same deduplicated `FindingStorage.save_or_merge` the internal
+scanners use (so the triage callback runs on creation and on upgrades) and only then announced:
+the stored row is published on `finding.stored` (the channel `/ws/findings` and `/ws/events`
+forward, once per created or upgraded finding) and, for plugins that declare
+`consumes=["finding"]`, on the raw `finding` channel as before. One row per logical finding:
+repeats bump `occurrences`/`last_seen` instead of creating rows, and an identity can be split on
+purpose by plugin authors via `extra["dedup_key"]` (see the plugin architecture guide).
 
 **Access control.** Any token (`full` or `agent`) can publish: this endpoint is a normal write
 route. What protects it is the token, not the body validation — validation keeps garbage out, it is
@@ -330,6 +353,13 @@ plugin it has never heard of.
 
 A `PATCH` writes only the keys it carries and leaves the rest alone; a `POST` requires every field
 the schema marks `required`.
+
+The fields always travel **inside `values`**. A write that carries nothing to write — `{}`,
+`{"values": {}}`, or the fields sent one level too high (`{"label": "x"}`) — answers `422` with
+`{"field": "values", "message": "Nothing to change: send the fields to write inside \"values\"."}`,
+naming the misplaced top-level keys when there are any (names only, never values). Such a request
+never reaches the plugin and leaves no audit line. On a `POST` an empty `values` is legal: the
+schema decides whether a field is required and answers its own `422`.
 
 #### Schema
 
@@ -655,11 +685,14 @@ All four need the token in the subprotocol (`["pwnproxy", "pwnproxy-token.<token
 they close with `4401` before any event is delivered.
 
 Both finding streams forward the **stored row** (the same fields as an item of
-`GET /api/v1/findings`, plus `session_id`) published on the bus channel `finding.stored`, so
-`id` is always the id in the session database. Findings from a plugin, from a built-in scanner
-and from `POST /api/v1/findings` look identical here. A message the relay cannot serialise is
-logged and skipped; it never closes the socket. The `findings:{session_id}` room receives the
-same row inside the room envelope `{type, session_id, job_id, data}`.
+`GET /api/v1/findings`, including `occurrences` and `last_seen`, plus `session_id`) published on
+the bus channel `finding.stored`, so `id` is always the id in the session database. Findings from
+a plugin, from a built-in scanner and from `POST /api/v1/findings` look identical here. Only
+created or upgraded findings are announced: merged repeats stay silent, and an upgrade reuses the
+existing `id` with `"updated": true` — clients should replace the row they already show. A message
+the relay cannot serialise is logged and skipped; it never closes the socket. The
+`findings:{session_id}` room receives the same row inside the room envelope
+`{type, session_id, job_id, data}`.
 
 ## Crawler
 
@@ -671,6 +704,17 @@ curl -X POST http://127.0.0.1:17171/api/v1/crawler/start \
   -H "Content-Type: application/json" \
   -d '{"seeds": ["https://target.com/"], "depth": 3}'
 ```
+
+Nothing that generates traffic on its own starts without the scope **on** with at least one include
+rule, and every seed in scope (the target policy; bruteforce uses the same rule). A refusal arrives
+**before any job row is created**, as structured `detail`, and publishes a `crawl.blocked` event:
+
+- `409` — the gate is closed: `{"reason": "scope_off" | "scope_no_rules", "message": "<server sentence>", "urls": []}`
+- `422` — some seeds are out of scope: `{"reason": "out_of_scope", "message": "...", "urls": ["<offending>"]}`
+
+`message` is owned by the server (`build_target_blocked_message`) — clients show it verbatim and never
+map `reason` codes to words. The crawler worker re-verifies on receipt and the engine refuses to fetch an
+out-of-scope seed even if those layers were bypassed.
 
 #### Get crawl status
 
@@ -689,6 +733,32 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/cra
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/discovered
 ```
+
+## Directory bruteforce
+
+Same target policy as the crawler: `POST /api/v1/bruteforce/start` answers `409` (gate closed) or `422`
+(base URLs out of scope, listed in `detail.urls`) with the same structured `detail` and the display label
+«Brute force». Wordlist errors keep their own plain-text `422`.
+
+## Target-policy state and events
+
+`GET /api/v1/workers` publishes the global verdict so clients can disable «Start» up front:
+
+```json
+{"crawl_allowed": false, "crawl_blocked_reason": "The scope is off. Turn the scope on and add at least one target."}
+```
+
+Per-URL verdicts stay per-request (the start endpoints list the offending URLs in the `422`).
+
+Every refusal — API-side before the job exists, worker-side on re-verification, or a running job stopped
+because a live `scope.updated` closed the gate — publishes `crawl.blocked` on `/ws/events`:
+
+```json
+{"type": "crawl.blocked", "job_type": "crawl" | "bruteforce", "reason": "…", "message": "…", "urls": ["…"]}
+```
+
+A job stopped mid-run by the policy ends terminal `failed` with the policy sentence as its error (never a
+generic "cancelled"), and no extra `crawl.failed` follows it.
 
 ## Health
 

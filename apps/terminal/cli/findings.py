@@ -89,8 +89,15 @@ async def _list_findings(scanner: str | None, limit: int):
     table.add_column("Param", style="yellow")
     table.add_column("Payload", style="magenta")
     table.add_column("Severity", style="red")
+    table.add_column("Seen", justify="right")
 
     for f in all_findings:
+        occurrences = f.get("occurrences") or 1
+        seen = str(occurrences) if occurrences > 1 else "1"
+        last_seen = f.get("last_seen")
+        if occurrences > 1 and last_seen:
+            # Hover-free hint: the count is the column, the date rides on it.
+            seen = f"×{occurrences} ({str(last_seen)[:16]})"
         table.add_row(
             str(f.get("id", "")),
             f.get("scanner", ""),
@@ -98,6 +105,7 @@ async def _list_findings(scanner: str | None, limit: int):
             f.get("param_name", "") or "",
             (f.get("payload", "") or "")[:40],
             f.get("severity", "medium"),
+            seen,
         )
 
     console.print(table)

@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from pwnproxy.shared.models import Flow
+
 _GOLDEN_DIR = Path(__file__).parent
 
 
@@ -31,21 +33,21 @@ def _load_target_module(name: str, filename: str):
     return module
 
 
-async def _run_scanner(plugin_cls, config: dict, url: str, flow_id: str) -> list:
+async def _run_scanner(plugin_cls, config: dict, url: str, flow_id: str, flow: Flow | None = None) -> list:
     from pwnproxy.plugins.core.loader import PluginLoader
-    from pwnproxy.shared.models import Flow
 
     loader = PluginLoader()
     plugin = plugin_cls()
     await loader.load_builtin(plugin, config=config)
     try:
-        flow = Flow(
-            id=flow_id,
-            method="GET",
-            url=url,
-            request_headers={},
-            request_body=None,
-        )
+        if flow is None:
+            flow = Flow(
+                id=flow_id,
+                method="GET",
+                url=url,
+                request_headers={},
+                request_body=None,
+            )
         return await loader.run_scan(flow)
     finally:
         try:
@@ -126,6 +128,63 @@ class TestGoldenSqliTargets:
         assert f.severity == "high"
         # 4-round stable differential → inferred (not raw content extraction).
         assert f.confidence == "inferred", f"boolean-blind should be inferred, got {f.confidence}"
+
+    @pytest.mark.asyncio
+    async def test_zero_findings_on_pdf(self, target):
+        """Binary endpoint: a PDF answer must never become a SQL error finding."""
+        from pwnproxy.plugins.scanners.sqli.plugin import SQLiScannerPlugin
+
+        findings = await _run_scanner(
+            SQLiScannerPlugin,
+            {"depth": "fast", "evasion_level": "none"},
+            f"{target.base_url}/sqli/pdf?id=1",
+            "golden-sqli-pdf",
+        )
+        assert findings == [], f"false positives on /sqli/pdf: {[f.technique for f in findings]}"
+
+    @pytest.mark.asyncio
+    async def test_zero_findings_on_preexisting_error(self, target):
+        """The page already prints a MySQL error without any payload: the
+        baseline check must attribute nothing to the parameter."""
+        from pwnproxy.plugins.scanners.sqli.plugin import SQLiScannerPlugin
+
+        findings = await _run_scanner(
+            SQLiScannerPlugin,
+            {"depth": "fast", "evasion_level": "none"},
+            f"{target.base_url}/sqli/preexisting?id=1",
+            "golden-sqli-preexisting",
+        )
+        assert findings == [], (
+            f"pre-existing error reported as injection: {[f.evidence for f in findings]}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_captured_pdf_flow_is_skipped_without_requests(self, target):
+        """End-to-end: the response captured by the proxy reaches the stage,
+        so a binary captured flow is skipped without a single replayed request."""
+        from pwnproxy.plugins.scanners.sqli.plugin import SQLiScannerPlugin
+
+        before = target.request_count
+        url = f"{target.base_url}/sqli/pdf?id=1"
+        flow = Flow(
+            id="golden-sqli-pdf-captured",
+            method="GET",
+            url=url,
+            request_headers={},
+            request_body=None,
+            status_code=200,
+            response_headers={"content-type": "application/pdf"},
+            response_body=target.pdf_body,
+        )
+        findings = await _run_scanner(
+            SQLiScannerPlugin,
+            {"depth": "fast", "evasion_level": "none"},
+            url,
+            flow.id,
+            flow,
+        )
+        assert findings == []
+        assert target.request_count == before, "binary captured flow must not be replayed"
 
 
 # ── XSS golden targets ─────────────────────────────────────────────────────

@@ -11,6 +11,8 @@ export interface FindingRow {
   payload: string;
   evidence: string;
   timestamp: string;
+  occurrences?: number;
+  last_seen?: string | null;
 }
 
 export type ReportAudience = "executive" | "technical" | "remediation";

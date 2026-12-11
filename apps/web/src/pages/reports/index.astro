@@ -40,6 +40,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
   import { listFindings } from "@/api/findings/calls";
   import { listPlugins } from "@/api/plugins/calls";
   import { el, svgIcon } from "@/utils/dom";
+  import { formatTimestamp } from "@/utils/formatTimestamp";
 
   const findingsDiv = document.getElementById("findings-content") as HTMLDivElement;
   const filtersDiv = document.getElementById("scanner-filters");
@@ -90,15 +91,23 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
   }
 
   /** Scanner, severity, URL, param, technique and payload all come from the target. */
-  function findingRow(finding: { scanner: string; severity: string; url: string; param_name: string; technique: string; payload: string }): HTMLTableRowElement {
+  function findingRow(finding: { scanner: string; severity: string; url: string; param_name: string; technique: string; payload: string; occurrences?: number; last_seen?: string | null }): HTMLTableRowElement {
     const row = el("tr", "bg-neutral-950 hover:bg-neutral-900/50");
     const url = el("td", "max-w-[250px] truncate px-2 py-1.5 text-neutral-400", finding.url);
     url.title = finding.url;
     const payload = el("td", "max-w-[150px] truncate px-2 py-1.5 font-mono text-neutral-400", finding.payload);
     payload.title = finding.payload;
+    const severityCell = el("td", `px-2 py-1.5 font-semibold ${SEVERITY_COLOR[finding.severity] ?? "text-neutral-400"}`, finding.severity);
+    if ((finding.occurrences ?? 1) > 1) {
+      const badge = el("span", "ml-1 rounded bg-neutral-800 px-1 py-0.5 text-[10px] font-semibold text-neutral-300", `×${finding.occurrences}`);
+      badge.title = finding.last_seen
+        ? `Seen ${finding.occurrences} times — last ${formatTimestamp(finding.last_seen)}`
+        : `Seen ${finding.occurrences} times`;
+      severityCell.append(badge);
+    }
     row.append(
       el("td", "px-2 py-1.5 font-mono uppercase text-neutral-300", finding.scanner),
-      el("td", `px-2 py-1.5 font-semibold ${SEVERITY_COLOR[finding.severity] ?? "text-neutral-400"}`, finding.severity),
+      severityCell,
       url,
       el("td", "px-2 py-1.5 font-mono text-neutral-300", finding.param_name),
       el("td", "px-2 py-1.5 text-neutral-400", finding.technique),
@@ -107,7 +116,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
     return row;
   }
 
-  function findingsTable(items: { scanner: string; severity: string; url: string; param_name: string; technique: string; payload: string }[]): HTMLElement {
+  function findingsTable(items: { scanner: string; severity: string; url: string; param_name: string; technique: string; payload: string; occurrences?: number; last_seen?: string | null }[]): HTMLElement {
     const wrap = el("div", undefined);
     wrap.append(el("div", "mb-2 text-xs text-neutral-500", `${items.length} finding${items.length !== 1 ? "s" : ""}`));
 

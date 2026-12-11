@@ -20,6 +20,9 @@ interface Finding {
   severity: "info" | "low" | "medium" | "high";
   title: string;
   description: string;
+  /** Repeat counter of the logical finding; replaces the row when it climbs. */
+  occurrences?: number;
+  last_seen?: string | null;
 }
 
 export function ProxyPage() {
@@ -110,7 +113,14 @@ const onWsMessage = useCallback(
       } else if (msg.type === "finding") {
         const finding = msg as unknown as Finding;
         setFindings((prev) => {
-          if (prev.some((p) => p.scanner === finding.scanner && p.id === finding.id)) return prev;
+          // A repeat keeps the same id (merge/upgrade): replace the row we
+          // already show instead of appending a duplicate.
+          const idx = prev.findIndex((p) => p.id === finding.id && p.scanner === finding.scanner);
+          if (idx >= 0) {
+            const next = [...prev];
+            next[idx] = { ...next[idx], ...finding };
+            return next;
+          }
           return [finding, ...prev].slice(0, 200);
         });
         // Toast notification with debounce per scanner

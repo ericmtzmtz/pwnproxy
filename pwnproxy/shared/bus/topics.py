@@ -31,6 +31,11 @@ CRAWL_STARTED = "crawl.started"
 CRAWL_PROGRESS = "crawl.progress"
 CRAWL_COMPLETED = "crawl.completed"
 CRAWL_FAILED = "crawl.failed"
+#: A crawl/bruteforce start was refused (or a running job stopped) by the
+#: target policy. Payload: ``{job_type, reason, message, urls, job_id?}`` —
+#: ``message`` is the sentence from ``build_target_blocked_message``, shown
+#: verbatim by every client. Covers both job types (``job_type`` says which).
+CRAWL_BLOCKED = "crawl.blocked"
 CRAWLER_FLOW = "crawler.flow"
 CRAWLER_URL = "crawler.url"
 
@@ -79,6 +84,7 @@ TOPIC_QOS: dict[str, QoSClass] = {
     SCOPE_UPDATED:         QoSClass.CRITICAL,
     CRAWL_STARTED:         QoSClass.CRITICAL,
     CRAWL_FAILED:          QoSClass.CRITICAL,
+    CRAWL_BLOCKED:         QoSClass.CRITICAL,
     CRAWL_COMPLETED:       QoSClass.CRITICAL,
     BRUTEFORCE_STARTED:    QoSClass.CRITICAL,
     BRUTEFORCE_COMPLETED:  QoSClass.CRITICAL,

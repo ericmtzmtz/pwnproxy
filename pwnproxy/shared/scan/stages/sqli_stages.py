@@ -4,6 +4,11 @@ import time
 
 from pwnproxy.shared.canary import get_registry
 from pwnproxy.shared.models import Flow
+from pwnproxy.shared.scan.content_types import (
+    header_value,
+    is_known_binary,
+    response_is_textual,
+)
 from pwnproxy.shared.scan.finding import Finding
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request
@@ -114,6 +119,17 @@ class ErrorBasedStage(DetectionStage):
         findings: list[Finding] = []
         confirmed: set[tuple] = set()
 
+        # §7 text-evidence rule: a captured binary response (PDF/image/archive)
+        # cannot carry a textual SQL error message — skip the whole flow
+        # without a single request when the captured flow carries the type.
+        captured_type = header_value(flow.response_headers, "content-type")
+        if is_known_binary(captured_type):
+            logger.info(
+                "ErrorBasedStage: captured response of %s is binary (%s) — skipping",
+                flow.url, captured_type,
+            )
+            return StageResult(findings=findings, confirmed_points=confirmed)
+
         for point in injection_points:
             if self._deadline_exceeded():
                 break
@@ -142,6 +158,15 @@ class ErrorBasedStage(DetectionStage):
             for payload in self._error_payloads:
                 resp = await self._replayer.replay(point, payload.value, timeout=3.0, evasion_level=self._evasion)
                 if resp is None:
+                    continue
+                # A binary answer (file download endpoint) cannot carry a
+                # textual SQL error signature; decoded junk must never be
+                # compared against the patterns.
+                if not response_is_textual(resp):
+                    logger.info(
+                        "ErrorBasedStage: binary response to payload at %s — skipping",
+                        point.key,
+                    )
                     continue
                 # Intermediary responses (429/503 rate limit, 502 bad gateway)
                 # are NOT SQL error signals — a dead/half-open proxy or bot

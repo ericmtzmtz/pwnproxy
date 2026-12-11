@@ -171,17 +171,19 @@ def test_the_findings_endpoint_returns_the_stored_location(api):
     assert (listed["total"], [item["param_location"] for item in listed["items"]]) == (1, ["path"])
 
 
-def test_two_identical_posts_create_two_findings(api):
-    client, _, _, _ = api
+def test_an_identical_repeat_is_a_200_duplicate_on_one_row(api):
+    """Replaced rule (findings-dedup, 10-dic-2026): two identical POSTs used to
+    create two rows (``201``/``201``, different ids). One row per logical
+    finding now: the repeat merges into the first row and answers ``200`` with
+    ``"duplicate": true``."""
+    client, engine, _, _ = api
 
     first = client.post("/api/v1/findings", json=VALID_BODY)
     second = client.post("/api/v1/findings", json=VALID_BODY)
 
-    assert (first.status_code, second.status_code, first.json()["id"] != second.json()["id"]) == (
-        201,
-        201,
-        True,
-    )
+    assert (first.status_code, second.status_code, second.json()["id"]) == (201, 200, first.json()["id"])
+    assert (second.json()["duplicate"], second.json()["occurrences"]) == (True, 2)
+    assert [(row["id"], row["occurrences"]) for row in _rows(engine)] == [(first.json()["id"], 2)]
 
 
 def test_an_installed_but_disabled_plugin_may_publish(api, install_fake_plugin):

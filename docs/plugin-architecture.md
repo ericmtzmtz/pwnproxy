@@ -216,6 +216,28 @@ keeps working). Every scanner MUST emit fully populated `Finding` objects:
 **Evidence** MUST be a human-readable string with concrete values, e.g.
 `"Response length diff: TRUE=246, FALSE=158 (diff=88)"`.
 
+**Identity and deduplication (one row per logical finding):** the session database keeps a single
+row per *logical* finding. Its fingerprint is computed by the core (`pwnproxy/shared/findings/fingerprint.py`)
+from `scanner`, `method`, the normalized `url` (scheme/host lower-cased, default ports dropped,
+query **parameter names only**, no fragment), `param_name`, `param_location`, `technique` and —
+when present — `extra["dedup_key"]`. Repeated detections of the same identity bump
+`occurrences`/`last_seen` on that row instead of inserting new ones; a strictly stronger repeat
+(higher confidence, or higher severity at equal confidence) upgrades the row's evidence in place.
+Payload, evidence, timestamps, severity and confidence never split the identity.
+
+If your plugin reports several genuinely distinct results that would otherwise share all of the
+above (for example one endpoint checked as different "cells" or roles), put a stable label in
+`extra["dedup_key"]` — any short text. Findings whose `dedup_key` differs are stored (and
+reported) separately:
+
+```python
+yield Finding(..., extra={"dedup_key": f"cell:{cell_name}"})
+```
+
+Without a `dedup_key`, everything the fingerprint sees comes from the standard fields; do not
+encode identity in `payload`/`evidence` (they are per-occurrence data and are overwritten by the
+strongest sighting).
+
 ### 3.4 Plugin configuration and actions (for authors)
 
 The load-time contract of §3.2 does not change. A plugin that wants its settings editable from
@@ -533,6 +555,39 @@ Normative requirements:
   is a no-op, so an unbudgeted loop can overrun the chain budget.
 - **Errors**: wrap risky logic so a stage failure yields an empty `StageResult`; never
   abort the chain.
+- **Text evidence and baseline**: a stage that matches *text* patterns in the response body
+  MUST only confirm when the body is textual — `pwnproxy/shared/scan/content_types.py` provides
+  `is_known_binary()`, `is_textual()`, `response_is_textual()` and `header_value()`; a declared
+  binary type (PDF, image, archive) skips the flow without extra requests when the captured flow
+  carries it — and the matched signature MUST NOT match the baseline: the body captured by the
+  proxy, or one `send_clean()` per injection point reused for every payload when the flow has no
+  captured body. No baseline ⇒ no finding (fail closed).
+
+  Baseline fetch has ONE implementation: `pwnproxy/shared/scan/baseline.py` →
+  `fetch_response_baseline(replayer, flow, point)` (captured body when complete, otherwise one
+  clean request per point). Do not add a second baseline mechanism; new text-evidence stages call
+  it and pass the result to their injected detector (`baseline=` keyword) plus keep a stage-level
+  drop when the evidence is literally part of the baseline.
+
+  Compliant stages (the rule was generalized from command injection in PR #50 to lfi/sqli):
+
+  - `CommandInjectionStage` — detector `has_command_output(body, baseline="")`.
+  - LFI `SimpleStage` / `PHPWrapperStage` (`shared/scan/stages/lfi_stages.py`) — the injected
+    matcher is called as `match(body, baseline=...)`; `plugins/scanners/lfi/signatures.py`
+    confirms by *groups* of co-occurring real file structures (`root:` passwd line **plus**
+    another user line, both hosts loops, win.ini header **plus** a real section), never by weak
+    standalone tokens (`/bin/bash`, `/bin/sh`, bare `[fonts]` — documentation-page prose). The
+    PHP group decodes `php://filter` base64 blobs and requires decoded PHP source (`<?php`/`<?=`)
+    absent from the baseline (encoded or decoded form).
+  - `ErrorBasedStage` (sqli) — keeps its own `send_clean()` baseline comparison (a pre-existing
+    DBMS error skips the point) and applies the content-type gate: a captured binary flow skips
+    the whole stage without requests; a binary answer to a payload is never compared.
+
+  Wiring requirement: the captured response only reaches the stage if the plugin passes it.
+  Scanners that rebuild a synthetic per-point `Flow` (`_scan_point(point, source=None)` in the
+  command-injection and sqli scanners) MUST accept and copy the source flow's `status_code`,
+  `response_headers`, `response_body` and `response_body_truncated`; LFI passes the captured flow
+  through `LFIScanner.scan(flow, points)` directly.
 
 ```python
 @dataclass

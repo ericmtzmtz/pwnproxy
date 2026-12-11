@@ -15,6 +15,18 @@ from pwnproxy.transport.rest.app import app
 SCOPE_OFF = "Scope is off: active scanners only run on in-scope traffic. Turn the scope on."
 NO_RULES = "Scope has no include rules: add at least one target to scan."
 
+#: Target-policy verdict (generic sentences) per scope state — same fields the
+#: two start endpoints enforce and the Web UI uses to disable «Start».
+CRAWL_OFF = {
+    "crawl_allowed": False,
+    "crawl_blocked_reason": "The scope is off. Turn the scope on and add at least one target.",
+}
+CRAWL_NO_RULES = {
+    "crawl_allowed": False,
+    "crawl_blocked_reason": "The scope has no include rules. Add at least one target.",
+}
+CRAWL_ON = {"crawl_allowed": True, "crawl_blocked_reason": None}
+
 #: The two fields under test, per scope state.
 OFF = {"active_scan_allowed": False, "active_scan_blocked_reason": SCOPE_OFF}
 ON_WITHOUT_RULES = {"active_scan_allowed": False, "active_scan_blocked_reason": NO_RULES}
@@ -87,29 +99,39 @@ class TestScopeEndpointPublishesTheVerdict:
 
 
 class TestWorkersEndpointPublishesTheVerdict:
-    def _body(self, verdict: dict) -> dict:
+    def _body(self, verdict: dict, crawl_verdict: dict) -> dict:
         return {
             "tasks": [],
             "crawler_jobs": [],
             "autoscan": {"running": False, "active": None, "last": None},
             "proxy": {"running": False, "port": None, "capture_enabled": False},
             **verdict,
+            **crawl_verdict,
         }
 
     def test_scope_off(self, scan_status_client):
         with scan_status_client(ScopeConfig({"enabled": False, "in_scope": []})) as client:
             response = client.get("/api/v1/workers")
 
-        assert (response.status_code, response.json()) == (200, self._body(OFF))
+        assert (response.status_code, response.json()) == (200, self._body(OFF, CRAWL_OFF))
 
     def test_scope_on_without_include_rules(self, scan_status_client):
         with scan_status_client(ScopeConfig({"enabled": True, "in_scope": []})) as client:
             response = client.get("/api/v1/workers")
 
-        assert (response.status_code, response.json()) == (200, self._body(ON_WITHOUT_RULES))
+        assert (response.status_code, response.json()) == (
+            200, self._body(ON_WITHOUT_RULES, CRAWL_NO_RULES)
+        )
 
     def test_scope_on_with_a_rule(self, scan_status_client):
         with scan_status_client(ScopeConfig({"enabled": True, "in_scope": ["localhost:3000"]})) as client:
             response = client.get("/api/v1/workers")
 
-        assert (response.status_code, response.json()) == (200, self._body(ON_WITH_RULE))
+        assert (response.status_code, response.json()) == (200, self._body(ON_WITH_RULE, CRAWL_ON))
+
+    def test_unreadable_scope_refuses_too(self, scan_status_client):
+        """A scope that is not a ScopeConfig fails closed like the start gate."""
+        with scan_status_client(MagicMock()) as client:
+            response = client.get("/api/v1/workers")
+
+        assert (response.status_code, response.json()["crawl_allowed"]) == (200, False)
