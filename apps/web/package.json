@@ -12,8 +12,8 @@
   },
   "dependencies": {
     "@astrojs/preact": "^6.1.6",
-    "@types/react": "^19.3.0",
-    "astro": "^7.4.5",
+    "@types/react": "^19.3.3",
+    "astro": "^7.4.14",
     "preact": "^11.2.0"
   },
   "devDependencies": {
