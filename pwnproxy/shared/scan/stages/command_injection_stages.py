@@ -10,10 +10,10 @@ any payload is sent.
 import logging
 
 from pwnproxy.shared.models import Flow
+from pwnproxy.shared.scan.baseline import fetch_response_baseline
 from pwnproxy.shared.scan.content_types import (
     header_value,
     is_known_binary,
-    is_textual,
     response_is_textual,
 )
 from pwnproxy.shared.scan.finding import Finding
@@ -172,28 +172,10 @@ class CommandInjectionStage(DetectionStage):
     async def _baseline(self, flow: Flow, point: InjectionPoint) -> tuple[str, bool] | None:
         """Return ``(text, is_textual)`` for the response without a payload.
 
-        Uses the body captured by the proxy when it is available and complete
-        (free), otherwise sends **one** clean request for the point — the result
-        is reused for every payload of that point.
-
-        Args:
-            flow: Captured flow, possibly without a response.
-            point: Injection point whose clean response is the baseline.
-
-        Returns:
-            ``(text, is_textual)``, or ``None`` when no baseline could be
-            obtained (the caller then skips the point — fail closed).
+        Delegates to :func:`pwnproxy.shared.scan.baseline.fetch_response_baseline`
+        — the single baseline mechanism shared with the LFI stages: captured
+        body when complete (free), otherwise one clean request per injection
+        point reused for every payload. ``None`` means no baseline could be
+        obtained (the caller then skips the point — fail closed).
         """
-        if flow.response_body and not flow.response_body_truncated:
-            content_type = header_value(flow.response_headers, "content-type")
-            raw = flow.response_body
-            text = (
-                raw.decode("utf-8", "replace")
-                if isinstance(raw, (bytes, bytearray))
-                else str(raw)
-            )
-            return text, is_textual(content_type, raw)
-        resp = await self._replayer.send_clean(point, timeout=10.0)
-        if resp is None:
-            return None
-        return resp.text or "", response_is_textual(resp)
+        return await fetch_response_baseline(self._replayer, flow, point)

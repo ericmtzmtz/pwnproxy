@@ -100,7 +100,7 @@ WHITELIST: dict[str, str] = {
         "placeholder http://proxy:8080 — ejemplo de un proxy de upstream ajeno, "
         "no el puerto de pwnproxy"
     ),
-    "pwnproxy/shared/scan/stages/sqli_stages.py:394": (
+    "pwnproxy/shared/scan/stages/sqli_stages.py:419": (
         "VARCHAR(8000) — tipo de columna T-SQL, no un puerto"
     ),
     "pwnproxy/transport/rest/session.py:15": (
