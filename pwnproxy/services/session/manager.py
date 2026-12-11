@@ -578,9 +578,13 @@ class SessionManager:
         new_scanner = create_async_engine(scanner_url, echo=False)
         await self._scanner_engine.dispose()
         self._scanner_engine = new_scanner
-        from pwnproxy.shared.findings.storage import FindingORM
-        async with new_scanner.begin() as conn:
-            await conn.run_sync(FindingORM.metadata.create_all)
+        # Single migration path (same as startup): ``create_table`` creates the
+        # schema when missing AND runs the additive ``findings-dedup`` migration
+        # on databases from before it. A bare ``metadata.create_all`` skips the
+        # pre-existing table, leaving old sessions without the fingerprint
+        # columns — every later save would then die on the missing column.
+        from pwnproxy.shared.findings.storage import FindingStorage
+        await FindingStorage(new_scanner).create_table()
 
         tokens_db = session_path / "tokens.db"
         await self._token_storage.repoint(str(tokens_db.absolute()))

@@ -600,8 +600,13 @@ class UniversalPluginLoader:
                             continue
                         try:
                             storage = FindingStorage(sm.get_scanner_engine())
-                            record_id = await storage.save(finding)
-                            row = await storage.get(record_id)
+                            result = await storage.save_or_merge(finding)
+                            if result.outcome == "merged":
+                                # An equal-or-weaker repeat of a finding the UI
+                                # already has: counters moved, nothing new to
+                                # announce (repeats must not flood the stream).
+                                continue
+                            row = await storage.get(result.id)
                         except Exception as e:
                             # No row, no event: the UI must never show a finding
                             # that is not in the session database.
@@ -610,10 +615,13 @@ class UniversalPluginLoader:
                         if row is None:
                             logger.warning(
                                 "Saved finding %s could not be re-read; no live event emitted",
-                                record_id,
+                                result.id,
                             )
                             continue
-                        publish_stored_finding(self.hook_bus, row, self._events_session_id())
+                        publish_stored_finding(
+                            self.hook_bus, row, self._events_session_id(),
+                            updated=result.outcome == "upgraded",
+                        )
                 asyncio.create_task(_consume_findings())
         except Exception as e:
             logger.error("Failed to wire FindingStorage: %s", e)

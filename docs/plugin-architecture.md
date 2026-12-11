@@ -216,6 +216,28 @@ keeps working). Every scanner MUST emit fully populated `Finding` objects:
 **Evidence** MUST be a human-readable string with concrete values, e.g.
 `"Response length diff: TRUE=246, FALSE=158 (diff=88)"`.
 
+**Identity and deduplication (one row per logical finding):** the session database keeps a single
+row per *logical* finding. Its fingerprint is computed by the core (`pwnproxy/shared/findings/fingerprint.py`)
+from `scanner`, `method`, the normalized `url` (scheme/host lower-cased, default ports dropped,
+query **parameter names only**, no fragment), `param_name`, `param_location`, `technique` and —
+when present — `extra["dedup_key"]`. Repeated detections of the same identity bump
+`occurrences`/`last_seen` on that row instead of inserting new ones; a strictly stronger repeat
+(higher confidence, or higher severity at equal confidence) upgrades the row's evidence in place.
+Payload, evidence, timestamps, severity and confidence never split the identity.
+
+If your plugin reports several genuinely distinct results that would otherwise share all of the
+above (for example one endpoint checked as different "cells" or roles), put a stable label in
+`extra["dedup_key"]` — any short text. Findings whose `dedup_key` differs are stored (and
+reported) separately:
+
+```python
+yield Finding(..., extra={"dedup_key": f"cell:{cell_name}"})
+```
+
+Without a `dedup_key`, everything the fingerprint sees comes from the standard fields; do not
+encode identity in `payload`/`evidence` (they are per-occurrence data and are overwritten by the
+strongest sighting).
+
 ### 3.4 Plugin configuration and actions (for authors)
 
 The load-time contract of §3.2 does not change. A plugin that wants its settings editable from

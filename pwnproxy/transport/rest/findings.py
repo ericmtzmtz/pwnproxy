@@ -4,14 +4,14 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.shared.findings.events import publish_stored_finding
-from pwnproxy.shared.findings.storage import FindingORM
+from pwnproxy.shared.findings.storage import FindingORM, public_row_dict
 
 logger = logging.getLogger(__name__)
 
@@ -142,6 +142,7 @@ def _known_scanner_names(request: Request) -> set[str]:
     status_code=201,
     summary="Publish a finding from an external producer",
     responses={
+        200: {"description": "The finding already existed: merged (equal-or-weaker repeat) or upgraded (stronger repeat). Body is the stored row plus 'duplicate': true; no event is published on a plain merge."},
         409: {"description": "No active session"},
         422: {"description": "Invalid body, or scanner not in the plugin catalog"},
         500: {"description": "The finding could not be stored; the body is the fixed detail 'could not save finding' (nothing is published)"},
@@ -150,19 +151,26 @@ def _known_scanner_names(request: Request) -> set[str]:
 async def create_finding(payload: FindingCreate, request: Request):
     """Publish a finding from an external producer.
 
-    Same path as an internal scanner finding: ``FindingStorage.save`` persists
-    the row (which fires the triage callback) and only **after** a successful
+    Same path as an internal scanner finding: ``FindingStorage.save_or_merge``
+    persists the row (deduplicated by fingerprint, which fires the triage
+    callback only for ``created``/``upgraded``) and only **after** a successful
     save the row is announced on the ``finding.stored`` channel — the one
     ``/ws/findings`` and ``/ws/events`` forward — and, for plugins that declare
     ``consumes=["finding"]``, on the raw ``finding`` channel as before.
+
+    A new logical finding answers ``201 {"id", "scanner", "session_id"}`` (the
+    historical shape) and publishes both channels. An **equal-or-weaker repeat**
+    merges into the existing row: ``200`` with the stored row plus
+    ``"duplicate": true`` and **no event at all** (repeats must not flood the
+    UI). A **stronger repeat** upgrades the row in place and answers ``200``
+    with the row, ``"duplicate": true`` and the events carry the same id
+    tagged ``"updated": true`` so clients replace instead of append.
 
     ``scanner`` must be a name in the plugin catalog (``422`` otherwise, with a
     pointer to ``GET /api/v1/plugins``); no active session is a ``409`` (writing
     into the default ``~/.pwnproxy/scanner_results.db`` would leave a file with
     no owner); a storage failure is a ``500`` with a fixed message (the
     exception goes to the log only) and publishes nothing.
-
-    There is **no deduplication**: two identical POSTs create two rows.
 
     Security: the whole API has no authentication. It binds to ``127.0.0.1`` by
     default; exposing it outside the machine turns this endpoint into a way to
@@ -204,15 +212,23 @@ async def create_finding(payload: FindingCreate, request: Request):
 
     storage = FindingStorage(session_manager.get_scanner_engine())
     try:
-        finding_id = await storage.save(finding)
+        result = await storage.save_or_merge(finding)
     except Exception as exc:  # storage is the boundary: no row, no event, 500
         logger.warning("could not persist finding from '%s': %s", payload.scanner, exc)
         raise HTTPException(status_code=500, detail="could not save finding") from exc
 
-    row = await storage.get(finding_id)
+    duplicate = result.outcome != "created"
+    if result.outcome == "merged":
+        # Equal-or-weaker repeat: counters moved, the UI already has this row.
+        return JSONResponse(
+            status_code=200,
+            content=await _duplicate_body(storage, result.id, payload.scanner, session_id),
+        )
+
+    row = await storage.get(result.id)
     if row is None:  # saved but unreadable: announce what we know, never fail
-        logger.warning("saved finding %s could not be re-read; announcing a partial row", finding_id)
-        row = {"id": finding_id, "scanner": finding.scanner, "url": finding.url}
+        logger.warning("saved finding %s could not be re-read; announcing a partial row", result.id)
+        row = {"id": result.id, "scanner": finding.scanner, "url": finding.url}
 
     hook_bus = getattr(request.app.state, "hook_bus", None)
     if hook_bus is not None:
@@ -224,10 +240,36 @@ async def create_finding(payload: FindingCreate, request: Request):
         except Exception:  # a dead subscriber must not fail a persisted finding
             logger.debug("could not publish the finding event", exc_info=True)
     # Stored channel: the only one the WebSocket relays read, so the UI gets the
-    # row exactly once even when no plugin consumes findings.
-    publish_stored_finding(hook_bus, row, session_id)
+    # row exactly once even when no plugin consumes findings. Upgrades reuse the
+    # same id tagged ``updated`` so clients replace the row they already show.
+    publish_stored_finding(
+        hook_bus, row, session_id, updated=result.outcome == "upgraded",
+    )
 
-    return {"id": finding_id, "scanner": payload.scanner, "session_id": session_id}
+    if duplicate:
+        return JSONResponse(
+            status_code=200,
+            content=await _duplicate_body(storage, result.id, payload.scanner, session_id, outcome=result.outcome),
+        )
+    return {"id": result.id, "scanner": payload.scanner, "session_id": session_id}
+
+
+async def _duplicate_body(storage, finding_id: int, scanner: str, session_id: str, outcome: str = "merged") -> dict:
+    """Build the ``200`` body for a repeated finding: the stored row + flags.
+
+    Datetime columns are rendered as ISO-8601 strings (the same shape
+    ``GET /findings`` serialises through its response model).
+    """
+    row = await storage.get(finding_id) or {}
+    body: dict[str, Any] = {
+        **row,
+        "id": finding_id,
+        "scanner": scanner,
+        "session_id": session_id,
+        "duplicate": True,
+        "outcome": outcome,
+    }
+    return {key: value.isoformat() if isinstance(value, datetime) else value for key, value in body.items()}
 
 
 @router.patch("/findings/{finding_id}/feedback", response_model=TriageFeedbackResponse)
@@ -291,6 +333,8 @@ async def _export_lines(storage):
             "confidence": row.get("confidence"),
             "payload": row.get("payload"),
             "evidence": row.get("evidence"),
+            "occurrences": row.get("occurrences", 1),
+            "last_seen": row.get("last_seen"),
             "triage_score": row.get("triage_score"),
             "triage_verdict": row.get("triage_verdict"),
             "triage_method": row.get("triage_method"),
@@ -335,7 +379,7 @@ async def get_findings(
             sel_q = sel_q.order_by(FindingORM.id.desc()).limit(per_page).offset(offset)
             result = await session.execute(sel_q)
             rows = result.scalars().all()
-            items = [{c.name: getattr(r, c.name) for c in FindingORM.__table__.columns} for r in rows]
+            items = [public_row_dict(r) for r in rows]
             return {"items": items, "total": total, "page": page, "per_page": per_page}
         except Exception as exc:
             logger.warning(f"Could not query findings: {exc}")
@@ -362,7 +406,7 @@ async def list_all_findings(
             sel_q = sel_q.order_by(FindingORM.id.desc()).limit(per_page).offset(offset)
             result = await session.execute(sel_q)
             rows = result.scalars().all()
-            items = [{c.name: getattr(r, c.name) for c in FindingORM.__table__.columns} for r in rows]
+            items = [public_row_dict(r) for r in rows]
             return {"items": items, "total": total, "page": page, "per_page": per_page}
         except Exception as exc:
             logger.warning(f"Could not query findings: {exc}")

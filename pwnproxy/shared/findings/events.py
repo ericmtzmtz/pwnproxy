@@ -42,16 +42,21 @@ def stored_event(row: dict, session_id: str | None = None) -> dict:
     return event
 
 
-def publish_stored_finding(hook_bus: Any, row: dict, session_id: str | None = None) -> dict | None:
+def publish_stored_finding(hook_bus: Any, row: dict, session_id: str | None = None, updated: bool = False) -> dict | None:
     """Publish a persisted finding row on :data:`FINDING_STORED_CHANNEL`.
 
     Call this **only after** a successful save: if the save failed there is no
-    row to announce and nothing should reach the UI.
+    row to announce and nothing should reach the UI. Equal-or-weaker repeats
+    are merged silently by ``FindingStorage.save_or_merge`` and must not be
+    published at all; pass ``updated=True`` when the row *climbed* (a stronger
+    occurrence replaced its evidence) so clients replace the existing entry
+    instead of appending another one — the payload keeps the same ``id``.
 
     Args:
         hook_bus: The ``HookBus`` (or ``None`` when the process has none).
         row: The stored row, as returned by ``FindingStorage.get``/``list``.
         session_id: Session name to tag the event with (rooms filter on it).
+        updated: Marks an upgrade of an already-published finding id.
 
     Returns:
         The published payload, or ``None`` when no bus was given. A bus that
@@ -61,6 +66,8 @@ def publish_stored_finding(hook_bus: Any, row: dict, session_id: str | None = No
     if hook_bus is None or not row:
         return None
     event = stored_event(row, session_id)
+    if updated:
+        event["updated"] = True
     try:
         hook_bus.publish(FINDING_STORED_CHANNEL, event)
     except Exception:  # a dead subscriber must not fail a persisted finding

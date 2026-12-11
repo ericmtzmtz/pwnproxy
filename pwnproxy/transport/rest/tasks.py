@@ -135,19 +135,26 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
             pass
 
     # Persist findings to the active session so they show up in /findings
-    # and the web UI (not just in the task result).
+    # and the web UI (not just in the task result). Repeats of an existing
+    # logical finding merge into its row instead of piling up duplicates.
     try:
         from pwnproxy.shared.findings.storage import FindingStorage
         sm = getattr(request.app.state, "session_manager", None)
         if sm is not None:
             storage = FindingStorage(sm.get_scanner_engine())
+            merged = 0
             for f in findings:
                 # Tag the originating scan so the triage LLM budget is per-scan.
                 extra = dict(f.extra or {})
                 extra["scan_id"] = task_id
                 f.extra = extra
-                await storage.save(f)
-            logger.info("Persisted %d finding(s) from scan %s", len(findings), task_id)
+                result = await storage.save_or_merge(f)
+                if result.outcome == "merged":
+                    merged += 1
+            logger.info(
+                "Persisted %d finding(s) from scan %s (%d merged as repeats)",
+                len(findings) - merged, task_id, merged,
+            )
     except Exception as e:
         logger.warning("Could not persist findings to session: %s", e)
 
