@@ -39,6 +39,8 @@ from pwnproxy.transport.rest.app import app
 DETECTED_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 #: The whole event the UI receives for the finding the plugin below yields.
+#: ``last_seen`` is wall-clock (when the row was written) and is checked by
+#: ``_check_finding_event``; every other key is asserted exactly.
 EXPECTED_FINDING_EVENT = {
     "type": "finding",
     "id": 1,
@@ -55,12 +57,23 @@ EXPECTED_FINDING_EVENT = {
     "timestamp": "2026-01-02 03:04:05",
     "extra": {},
     "request_data": None,
+    "occurrences": 1,
     "triage_score": None,
     "triage_verdict": None,
     "triage_method": None,
     "triage_reason": None,
     "session_id": "demo",
 }
+
+
+def _check_finding_event(event: dict) -> None:
+    """Assert the full event shape; ``last_seen`` is a real timestamp."""
+    assert {k: v for k, v in event.items() if k != "last_seen"} == EXPECTED_FINDING_EVENT
+    try:
+        datetime.strptime(event["last_seen"], "%Y-%m-%d %H:%M:%S.%f")
+    except ValueError:
+        # SQLite drops a microsecond component that is exactly zero.
+        datetime.strptime(event["last_seen"], "%Y-%m-%d %H:%M:%S")
 
 #: ``POST /api/v1/findings`` body; ``sqli`` is a built-in name in the catalog.
 POST_BODY = {
@@ -228,11 +241,9 @@ def test_a_plugin_finding_is_stored_once_and_reaches_both_streams(live):
             from_findings = _receive_json(findings_ws)
             from_events = _receive_json(events_ws)
 
-    assert (from_findings, from_events, len(_rows(live.engine))) == (
-        EXPECTED_FINDING_EVENT,
-        EXPECTED_FINDING_EVENT,
-        1,
-    )
+    assert len(_rows(live.engine)) == 1
+    _check_finding_event(from_findings)
+    _check_finding_event(from_events)
 
 
 def test_a_builtin_loaded_scanner_takes_the_same_path(live):
