@@ -4,7 +4,7 @@ import { deleteFinding, deleteFindings, triageFeedback } from "@/api/findings/ca
 import { createTab } from "@/api/repeater/calls";
 import { buildScanTargetQuery } from "@/utils/scanTarget";
 import type { Finding } from "@/api/findings/types";
-import { formatTimeOnly } from "@/utils/formatTimestamp";
+import { formatTimeOnly, formatTimestamp } from "@/utils/formatTimestamp";
 
 interface FindingsTableProps {
   findings: Finding[];
@@ -214,6 +214,14 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                   </td>
                   <td class={`px-3 py-2 text-xs font-semibold ${severityColors[f.severity] ?? "text-neutral-400"}`}>
                     {f.severity}
+                    {(f.occurrences ?? 1) > 1 && (
+                      <span
+                        class="ml-1 rounded bg-neutral-800 px-1 py-0.5 text-[10px] font-semibold text-neutral-300"
+                        title={`Seen ${f.occurrences} times${f.last_seen ? ` — last ${formatTimestamp(f.last_seen)}` : ""}`}
+                      >
+                        ×{f.occurrences}
+                      </span>
+                    )}
                   </td>
                   <td class="px-3 py-2 text-xs text-neutral-400">{f.method || "—"}</td>
                   <td class="max-w-[300px] truncate px-3 py-2 text-xs text-neutral-300" title={f.url}>
@@ -225,7 +233,10 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                   </td>
                   <td class="px-3 py-2"><TriageCell f={f} /></td>
                   <td class="px-3 py-2 text-xs text-neutral-500">
-                    {formatTimeOnly(f.timestamp)}
+                    {/* Repeated findings are dated by their latest sighting. */}
+                    {(f.occurrences ?? 1) > 1 && f.last_seen
+                      ? formatTimeOnly(f.last_seen)
+                      : formatTimeOnly(f.timestamp)}
                   </td>
                 </tr>
                 {isOpen && (
