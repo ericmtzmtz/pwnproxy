@@ -206,3 +206,34 @@ def _serialize_request(req: httpx.Request) -> dict:
         "headers": headers,
         "body": body,
     }
+
+
+#: Maximum number of characters kept in ``response_data["body"]``.
+MAX_RESPONSE_BODY_CHARS = 8192
+
+
+def serialize_response(resp: httpx.Response) -> dict:
+    """Serialize an httpx.Response into the finding response_data shape.
+
+    The body is decoded as UTF-8 with replacement characters and truncated to
+    :data:`MAX_RESPONSE_BODY_CHARS` characters; ``length`` always reports the
+    real byte size of the response before truncation. ``headers`` is
+    ``dict(resp.headers)``: httpx lowercases header names and joins repeated
+    headers with ``", "``.
+
+    Args:
+        resp: The HTTP response that evidenced the finding.
+
+    Returns:
+        ``{"status", "headers", "body", "body_truncated", "length"}`` where
+        ``body`` is ``None`` when the response body is empty.
+    """
+    content = resp.content
+    text = content.decode("utf-8", "replace") if content else ""
+    return {
+        "status": int(resp.status_code),
+        "headers": dict(resp.headers),
+        "body": text[:MAX_RESPONSE_BODY_CHARS] if text else None,
+        "body_truncated": len(text) > MAX_RESPONSE_BODY_CHARS,
+        "length": len(content),
+    }

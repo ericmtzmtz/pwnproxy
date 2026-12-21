@@ -23,7 +23,7 @@ import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from pwnproxy.shared.findings.fingerprint import finding_fingerprint
-from pwnproxy.shared.findings.storage import FindingORM, FindingStorage
+from pwnproxy.shared.findings.storage import FindingStorage
 from pwnproxy.shared.scan.finding import Finding
 
 T0 = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
@@ -333,6 +333,18 @@ def _dump(db_path: Path, table: str) -> list[tuple]:
     return rows
 
 
+def _findings_row_dict(db_path: Path, row: tuple) -> dict:
+    """Map a raw ``SELECT *`` findings row by the table's *physical* column order.
+
+    ``ALTER TABLE ADD COLUMN`` appends migrated columns at the end, so the
+    order of ``FindingORM.__table__.columns`` no longer matches ``SELECT *``.
+    """
+    conn = sqlite3.connect(db_path)
+    columns = [info[1] for info in conn.execute("PRAGMA table_info(findings)")]
+    conn.close()
+    return dict(zip(columns, row, strict=True))
+
+
 class TestMigration:
     def test_existing_duplicates_are_merged_with_history_moved(self, tmp_path, caplog):
         import logging
@@ -360,7 +372,7 @@ class TestMigration:
         assert len(findings_after) == 2, f"the duplicate group must collapse: {findings_after}"
         assert survivor[0][0] == 1  # the oldest row survives
         # Identity columns are shared by construction; strength columns come from row 2.
-        row = dict(zip([c.name for c in FindingORM.__table__.columns], survivor[0], strict=True))
+        row = _findings_row_dict(db_path, survivor[0])
         assert (row["confidence"], row["severity"]) == ("confirmed", "critical")
         assert (row["payload"], row["evidence"]) == ("strong-payload", "strong-evidence")
         assert (row["triage_verdict"], row["triage_method"], row["triage_score"]) == (
@@ -372,7 +384,7 @@ class TestMigration:
         assert str(row["last_seen"]).startswith("2026-02-02")  # newest timestamp of the group
         # The lone finding is untouched apart from the new columns.
         lone = [r for r in findings_after if r[1] == "xss"][0]
-        lone_row = dict(zip([c.name for c in FindingORM.__table__.columns], lone, strict=True))
+        lone_row = _findings_row_dict(db_path, lone)
         assert (lone_row["occurrences"], lone_row["payload"]) == (1, "p-xss")
         # Triage history follows the surviving ids.
         assert sorted(hist[1] for hist in history) == [1, 3]
@@ -405,7 +417,7 @@ class TestMigration:
         asyncio.run(engine.dispose())
 
         assert len(after) == 1
-        migrated = dict(zip([c.name for c in FindingORM.__table__.columns], after[0], strict=True))
+        migrated = _findings_row_dict(db_path, after[0])
         # Original data is byte-identical…
         assert (migrated["id"], migrated["scanner"], migrated["url"], migrated["payload"]) == (
             7, "xss", "http://t.local/s?q=1", "p",

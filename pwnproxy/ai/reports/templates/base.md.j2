@@ -81,6 +81,13 @@ Request/response data:
 {{ s.request_data_json }}
 ```
 {% endif %}
+{% if s.response_data_json %}
+Response data:
+
+```
+{{ s.response_data_json }}
+```
+{% endif %}
 
 {% endfor %}
 

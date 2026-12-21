@@ -127,4 +127,5 @@ def _finding_to_dict(f: Finding) -> dict:
         "evidence": f.evidence,
         "timestamp": f.timestamp.isoformat() if hasattr(f.timestamp, "isoformat") else f.timestamp,
         "request_data": getattr(f, "request_data", None),
+        "response_data": getattr(f, "response_data", None),
     }

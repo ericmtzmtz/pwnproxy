@@ -3,7 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { deleteFinding, deleteFindings, triageFeedback } from "@/api/findings/calls";
 import { createTab } from "@/api/repeater/calls";
 import { buildScanTargetQuery } from "@/utils/scanTarget";
-import type { Finding } from "@/api/findings/types";
+import type { Finding, ResponseData } from "@/api/findings/types";
 import { formatTimeOnly, formatTimestamp } from "@/utils/formatTimestamp";
 
 interface FindingsTableProps {
@@ -78,6 +78,43 @@ function TriageCell({ f }: { f: Finding }) {
 function toast(severity: string, message: string) {
   const title = severity === "error" ? "Error" : "Done";
   window.dispatchEvent(new CustomEvent("pwnproxy-toast", { detail: { title, message, severity } }));
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes.toLocaleString("en-US")} bytes`;
+}
+
+/** The response that triggered the finding: status and size on the summary, body on demand. */
+function ResponseBlock({ response }: { response: ResponseData }) {
+  const { status, body, body_truncated, length } = response;
+  if (body === null || body === "") {
+    return (
+      <div class="text-xs text-neutral-400">
+        <span class="font-semibold text-neutral-300">Response:</span>{" "}
+        <span class="font-mono">{status}</span> · <span class="font-mono">{formatBytes(length)}</span> ·{" "}
+        <span class="text-neutral-500">No body</span>
+      </div>
+    );
+  }
+  return (
+    <details class="text-xs text-neutral-400">
+      <summary class="cursor-pointer select-none">
+        <span class="font-semibold text-neutral-300">Response:</span>{" "}
+        <span class="font-mono">{status}</span> · <span class="font-mono">{formatBytes(length)}</span>
+      </summary>
+      <div class="mt-1.5 space-y-1">
+        <pre
+          role="region"
+          aria-label="Response body"
+          tabIndex={0}
+          class="max-h-64 overflow-auto rounded border border-neutral-800 bg-neutral-950 p-2"
+        ><code>{body}</code></pre>
+        {body_truncated && <p class="text-neutral-500">Response body truncated</p>}
+      </div>
+    </details>
+  );
 }
 
 export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
@@ -260,6 +297,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                             <code class="rounded bg-neutral-800 px-1.5 py-0.5 font-mono text-neutral-200">{f.evidence}</code>
                           </div>
                         )}
+                        {f.response_data && <ResponseBlock response={f.response_data} />}
                         {f.triage_verdict && (
                           <div class="text-xs text-neutral-400">
                             <span class="font-semibold text-neutral-300">Triage:</span>{" "}
