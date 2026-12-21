@@ -10,7 +10,7 @@ from pwnproxy.plugins.scanners.xss.dom_sinks import (
     find_sink_snippet,
     find_sinks,
 )
-from pwnproxy.plugins.scanners.xss.payloads import get_payloads_for_context
+from pwnproxy.plugins.scanners.xss.payloads import get_payloads_for_context_for
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.replayer import RequestReplayer
@@ -43,12 +43,13 @@ class XSSScanner:
         The chain escalates by waves up to ``self._depth`` and tiers its
         time budget by that depth (3000/15000/30000 ms).
         """
+        payloads_for_context = get_payloads_for_context_for(self._depth)
         stages = [
             ReflectedStage(
                 self._replayer,
                 ContextAnalyzer,
                 ReflectionContext,
-                get_payloads_for_context,
+                payloads_for_context,
                 evasion_level=self._evasion,
             ),
             StoredStage(self._replayer, evasion_level=self._evasion, stored_payloads=self._stored_payloads),
@@ -64,7 +65,7 @@ class XSSScanner:
                 self._replayer,
                 ContextAnalyzer,
                 ReflectionContext,
-                get_payloads_for_context,
+                payloads_for_context,
                 evasion_level=self._evasion,
             ),
         ]
