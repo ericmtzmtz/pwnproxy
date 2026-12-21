@@ -128,10 +128,14 @@ def create_chain(
 
 class BudgetChain(DetectionChain):
     """DetectionChain with automatic wave escalation and budget tracking.
-    
+
     Runs stages in waves by depth level. If a wave produces no findings
     and unconfirmed injection points remain, escalates to the next wave
     as long as the time budget has not been exhausted.
+
+    Injection points confirmed by a stage are excluded from every later
+    stage, including the remaining stages of the same wave: the list of
+    unconfirmed points is recomputed before each stage runs.
     """
 
     BUDGET_MS = {
@@ -187,6 +191,11 @@ class BudgetChain(DetectionChain):
             wave_findings = 0
             for stage in wave_stages:
                 if (time.monotonic() - start) * 1000 >= self._budget_ms:
+                    break
+                # Recompute before every stage: a stage earlier in this same
+                # wave may have confirmed points since the wave started.
+                remaining = [p for p in injection_points if p.key not in confirmed_keys]
+                if not remaining:
                     break
                 try:
                     stage.set_deadline(deadline)
