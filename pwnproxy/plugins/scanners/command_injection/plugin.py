@@ -3,6 +3,7 @@ from collections.abc import AsyncGenerator
 from pwnproxy.plugins.core.base import Finding, PluginMetadata, ScannerPlugin
 from pwnproxy.plugins.scanners.command_injection.scanner import CommandInjectionScanner
 from pwnproxy.shared.models import Flow
+from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.params import extract as extract_params
 from pwnproxy.shared.scan.replayer import RequestReplayer
 
@@ -29,15 +30,22 @@ class CommandInjectionScannerPlugin(ScannerPlugin):
         self._scanner = CommandInjectionScanner(self._replayer, depth, evasion)
     
     async def on_flow(self, flow: Flow) -> AsyncGenerator[Finding, None]:
+        """Deduplicate the flow's injection points and scan them in one envelope.
+
+        The scanner's ``scan_flow`` caps the time of the whole flow (see
+        ``FlowBudget``); this method only decides which points take part.
+        """
         points = extract_params(flow)
         seen = set()
+        unique_points: list[InjectionPoint] = []
         for point in points:
             key = (point.host + point.path, point.name, point.location)
             if key in seen:
                 continue
             seen.add(key)
-            async for finding in self._scanner._scan_point(point, flow):
-                yield finding
+            unique_points.append(point)
+        async for finding in self._scanner.scan_flow(flow, unique_points):
+            yield finding
     
     async def on_unload(self) -> None:
         await self._replayer.close()

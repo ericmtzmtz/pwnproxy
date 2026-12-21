@@ -8,8 +8,8 @@ from pwnproxy.plugins.core.base import Finding, PluginMetadata, ScannerPlugin
 from pwnproxy.plugins.scanners.ssrf.scanner import SSRFScanner
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
+from pwnproxy.shared.scan.params import InjectionPoint, is_url_like_param
 from pwnproxy.shared.scan.params import extract as extract_params
-from pwnproxy.shared.scan.params import is_url_like_param
 from pwnproxy.shared.scan.replayer import RequestReplayer
 
 
@@ -43,8 +43,14 @@ class SSRFScannerPlugin(ScannerPlugin):
         )
 
     async def on_flow(self, flow: Flow) -> AsyncGenerator[Finding, None]:
+        """Filter and deduplicate the flow's injection points, then scan them in one envelope.
+
+        Only URL-like query/body parameters are SSRF candidates. The scanner's
+        ``scan_flow`` caps the time of the whole flow (see ``FlowBudget``).
+        """
         points = extract_params(flow)
         seen = set()
+        unique_points: list[InjectionPoint] = []
         for point in points:
             if point.location != "query" and point.location != "body":
                 continue
@@ -54,8 +60,9 @@ class SSRFScannerPlugin(ScannerPlugin):
             if key in seen:
                 continue
             seen.add(key)
-            async for finding in self._scanner._scan_point(point):
-                yield finding
+            unique_points.append(point)
+        async for finding in self._scanner.scan_flow(flow, unique_points):
+            yield finding
 
     async def on_unload(self) -> None:
         await self._replayer.close()
