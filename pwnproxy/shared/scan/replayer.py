@@ -116,7 +116,12 @@ class RequestReplayer:
         timeout: float,
         evasion_level: str = "none",
     ) -> httpx.Response | None:
-        """Build and send the request with rate limiting, returning response or None on failure."""
+        """Build and send the request with rate limiting, returning response or None on failure.
+
+        The per-request ``timeout`` is applied through the request ``timeout``
+        extension: ``httpx.AsyncClient.send()`` takes no ``timeout`` keyword, so
+        without the extension httpx would fall back to the client default (30 s).
+        """
         async with self._global_semaphore:
             async with self._host_lock:
                 if point.host not in self._host_semaphores:
@@ -125,6 +130,7 @@ class RequestReplayer:
                 await asyncio.sleep(0.1)  # inter-request delay
                 try:
                     request = self._build_request(point, payload, evasion_level)
+                    request.extensions["timeout"] = httpx.Timeout(timeout).as_dict()
                     resp = await self._client.send(request)
                     return resp
                 except Exception as exc:

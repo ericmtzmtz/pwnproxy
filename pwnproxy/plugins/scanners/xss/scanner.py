@@ -10,12 +10,11 @@ from pwnproxy.plugins.scanners.xss.dom_sinks import (
     find_sink_snippet,
     find_sinks,
 )
-from pwnproxy.plugins.scanners.xss.payloads import get_payloads_for_context_for
+from pwnproxy.plugins.scanners.xss.payloads import get_payloads_for_context
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.replayer import RequestReplayer
 from pwnproxy.shared.scan.stages.xss_stages import (
-    ContextAwareStage,
     DomStage,
     ReflectedStage,
     StoredStage,
@@ -42,14 +41,19 @@ class XSSScanner:
 
         The chain escalates by waves up to ``self._depth`` and tiers its
         time budget by that depth (3000/15000/30000 ms).
+
+        ``ReflectedStage`` is tiered: it re-runs in every wave and receives
+        the two-argument ``get_payloads_for_context(context, tier)`` lookup,
+        using the tier of the wave (fast payloads in the FAST wave, plus the
+        standard ones in the STANDARD wave, ...). ``ContextAwareStage`` is no
+        longer part of the scanner chain (kept in ``xss_stages`` for tests).
         """
-        payloads_for_context = get_payloads_for_context_for(self._depth)
         stages = [
             ReflectedStage(
                 self._replayer,
                 ContextAnalyzer,
                 ReflectionContext,
-                payloads_for_context,
+                get_payloads_for_context,
                 evasion_level=self._evasion,
             ),
             StoredStage(self._replayer, evasion_level=self._evasion, stored_payloads=self._stored_payloads),
@@ -59,13 +63,6 @@ class XSSScanner:
                 find_sink_snippet,
                 find_param_location_sinks,
                 find_param_location_snippet,
-                evasion_level=self._evasion,
-            ),
-            ContextAwareStage(
-                self._replayer,
-                ContextAnalyzer,
-                ReflectionContext,
-                payloads_for_context,
                 evasion_level=self._evasion,
             ),
         ]

@@ -28,6 +28,27 @@ from pwnproxy.shared.scan.stage import (
 
 logger = logging.getLogger(__name__)
 
+_DEPTH_ORDER = {
+    DetectionDepth.FAST: 0,
+    DetectionDepth.STANDARD: 1,
+    DetectionDepth.DEEP: 2,
+}
+
+
+def _depth_order(depth: DetectionDepth) -> int:
+    """Numeric order of a depth level (FAST 0, STANDARD 1, DEEP 2)."""
+    return _DEPTH_ORDER[depth]
+
+
+def _is_tiered(stage: DetectionStage) -> bool:
+    """True only for stages that opt into per-wave re-runs.
+
+    Identity check on purpose: a ``MagicMock(spec=DetectionStage)`` exposes
+    ``tiered`` as a truthy child mock, so plain truthiness would misclassify
+    every mocked stage as tiered.
+    """
+    return getattr(stage, "tiered", False) is True
+
 
 class DetectionChain:
     """Orchestrates multiple detection stages in order.
@@ -136,6 +157,17 @@ class BudgetChain(DetectionChain):
     Injection points confirmed by a stage are excluded from every later
     stage, including the remaining stages of the same wave: the list of
     unconfirmed points is recomputed before each stage runs.
+
+    Stages flagged ``tiered = True`` re-run in every wave from their
+    ``min_depth`` up to the chain ceiling, and each wave tells them its depth
+    through ``set_deadline(deadline, tier=wave_depth)`` so they use that wave's
+    payload tier (cheap payloads first, more only if still unconfirmed).
+    Non-tiered stages run only in the wave matching their ``min_depth``.
+
+    When a stage reports a budget cut (``StageResult.truncated`` /
+    ``truncated_points``), the chain accumulates it in ``truncated`` /
+    ``truncated_points``; ``reset()`` clears that state (and every stage's
+    per-run state) at the start of each ``run``.
     """
 
     BUDGET_MS = {
@@ -156,18 +188,39 @@ class BudgetChain(DetectionChain):
         super().__init__(stages, depth)
         self._max_depth = max_depth
         self._budget_ms = budget_ms
+        self.truncated = False
+        self.truncated_points: set[tuple] = set()
+
+    def reset(self) -> None:
+        """Clear the chain's truncation state and every stage's per-run state."""
+        self.truncated = False
+        self.truncated_points = set()
+        for stage in self.stages:
+            stage.reset()
 
     async def run(
         self,
         flow: Flow,
         injection_points: list[InjectionPoint],
+        *,
+        deadline: float | None = None,
     ) -> AsyncGenerator[Finding, None]:
+        """Run the wave escalation and yield findings.
+
+        Args:
+            flow: The HTTP flow to test.
+            injection_points: Injection points to test.
+            deadline: Optional absolute monotonic deadline; when omitted it is
+                ``now + budget_ms / 1000``.
+        """
         confirmed_keys: set[tuple] = set()
         start = time.monotonic()
-        # Absolute deadline shared by all stages: start + budget. A stage that
-        # supports an intra-stage deadline (e.g. BooleanBlindStage) stops testing
-        # remaining points once this is exceeded.
-        deadline = start + (self._budget_ms / 1000.0)
+        # Absolute deadline shared by all stages (start + budget unless the
+        # caller supplied one). A stage that supports an intra-stage deadline
+        # stops testing once this is exceeded.
+        if deadline is None:
+            deadline = start + (self._budget_ms / 1000.0)
+        self.reset()
         waves_order = [DetectionDepth.FAST, DetectionDepth.STANDARD, DetectionDepth.DEEP]
 
         for wave_depth in waves_order:
@@ -175,8 +228,7 @@ class BudgetChain(DetectionChain):
             if not self._depth_allows(wave_depth):
                 continue
 
-            elapsed_ms = (time.monotonic() - start) * 1000
-            if elapsed_ms >= self._budget_ms:
+            if time.monotonic() >= deadline:
                 logger.info("BudgetChain: budget exhausted at wave %s", wave_depth.value)
                 break
 
@@ -184,13 +236,17 @@ class BudgetChain(DetectionChain):
             if not remaining:
                 break
 
-            wave_stages = [s for s in self.stages if s.min_depth == wave_depth]
+            wave_stages = [
+                s for s in self.stages
+                if (_is_tiered(s) and _depth_order(s.min_depth) <= _depth_order(wave_depth))
+                or (not _is_tiered(s) and s.min_depth == wave_depth)
+            ]
             if not wave_stages:
                 continue
 
             wave_findings = 0
             for stage in wave_stages:
-                if (time.monotonic() - start) * 1000 >= self._budget_ms:
+                if time.monotonic() >= deadline:
                     break
                 # Recompute before every stage: a stage earlier in this same
                 # wave may have confirmed points since the wave started.
@@ -198,8 +254,10 @@ class BudgetChain(DetectionChain):
                 if not remaining:
                     break
                 try:
-                    stage.set_deadline(deadline)
+                    stage.set_deadline(deadline, tier=wave_depth)
                     result = await stage.execute(flow, remaining)
+                    self.truncated = self.truncated or getattr(result, "truncated", False)
+                    self.truncated_points.update(getattr(result, "truncated_points", set()))
                     for finding in result.findings:
                         wave_findings += 1
                         yield finding
@@ -212,12 +270,7 @@ class BudgetChain(DetectionChain):
                 logger.debug("BudgetChain: escalating to next wave (%s)", wave_depth.value)
 
     def _depth_allows(self, wave_depth: DetectionDepth) -> bool:
-        depth_order = {
-            DetectionDepth.FAST: 0,
-            DetectionDepth.STANDARD: 1,
-            DetectionDepth.DEEP: 2,
-        }
-        return depth_order[self.depth] <= depth_order[wave_depth] <= depth_order[self._max_depth]
+        return _depth_order(self.depth) <= _depth_order(wave_depth) <= _depth_order(self._max_depth)
 
 
 def chain_from_depth(stages: list[DetectionStage], depth: str = "fast", budget_ms: int | None = None) -> BudgetChain:
