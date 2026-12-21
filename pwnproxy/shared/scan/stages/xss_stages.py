@@ -13,6 +13,12 @@ import re
 import uuid
 
 from pwnproxy.shared.models import Flow
+from pwnproxy.shared.scan.content_types import (
+    SCRIPT_MIME_TYPES,
+    header_value,
+    mime_type,
+    response_can_render_markup,
+)
 from pwnproxy.shared.scan.finding import Finding
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request
@@ -27,9 +33,30 @@ def _default_canary() -> str:
     return f"pwnxss-{uuid.uuid4().hex[:12]}"
 
 
-def _reflect_contexts(analyzer, body: str, canary: str, reflection_context) -> list:
+def _is_script_document(response) -> bool:
+    """True when the response is served with a JavaScript MIME type.
+
+    Such a response is executable JavaScript even without ``<script>`` tags,
+    so :meth:`ContextAnalyzer.analyze` treats quoted reflections as
+    ``js_string``.
+    """
+    content_type = header_value(getattr(response, "headers", None), "content-type")
+    return mime_type(content_type) in SCRIPT_MIME_TYPES
+
+
+def _reflect_contexts(
+    analyzer,
+    body: str,
+    canary: str,
+    reflection_context,
+    script_document: bool = False,
+) -> list:
     """Reflection contexts of the canary, excluding UNKNOWN."""
-    return [c for c in analyzer.analyze(body, canary) if c != reflection_context.UNKNOWN]
+    return [
+        c
+        for c in analyzer.analyze(body, canary, script_document=script_document)
+        if c != reflection_context.UNKNOWN
+    ]
 
 
 class ReflectedStage(DetectionStage):
@@ -77,12 +104,22 @@ class ReflectedStage(DetectionStage):
             )
             if probe is None:
                 continue
+            # A response that cannot render markup (text/plain, JSON, ...)
+            # never yields reflected XSS nor unescaped-reflection.
+            if not response_can_render_markup(probe):
+                continue
 
             # Not reflected at all → no XSS signal, skip the point.
             if canary not in probe.text:
                 continue
 
-            contexts = _reflect_contexts(analyzer, probe.text, canary, self._reflection_context)
+            contexts = _reflect_contexts(
+                analyzer,
+                probe.text,
+                canary,
+                self._reflection_context,
+                _is_script_document(probe),
+            )
             exploitable_ctx = None
             exploitable_payload = None
             reason = None
@@ -97,7 +134,13 @@ class ReflectedStage(DetectionStage):
                     )
                     if injected is None:
                         continue
-                    exploitable, _, r = analyzer.is_exploitable(injected.text, payload_obj.value)
+                    if not response_can_render_markup(injected):
+                        continue
+                    exploitable, _, r = analyzer.is_exploitable(
+                        injected.text,
+                        payload_obj.value,
+                        script_document=_is_script_document(injected),
+                    )
                     if exploitable:
                         exploitable_ctx = ctx
                         exploitable_payload = payload_obj.value
@@ -180,9 +223,13 @@ class StoredStage(DetectionStage):
                 )
                 if resp is None:
                     continue
+                if not response_can_render_markup(resp):
+                    continue
 
                 clean_resp = await self._replayer.send_clean(point, timeout=5.0)
                 if clean_resp is None:
+                    continue
+                if not response_can_render_markup(clean_resp):
                     continue
 
                 if self._is_reflected(clean_resp.text, payload):
@@ -384,8 +431,16 @@ class ContextAwareStage(DetectionStage):
             )
             if probe is None:
                 continue
+            if not response_can_render_markup(probe):
+                continue
 
-            contexts = _reflect_contexts(analyzer, probe.text, canary, self._reflection_context)
+            contexts = _reflect_contexts(
+                analyzer,
+                probe.text,
+                canary,
+                self._reflection_context,
+                _is_script_document(probe),
+            )
             found = False
             for ctx in contexts:
                 payloads = get_payloads_for_context(ctx.value)
@@ -398,7 +453,13 @@ class ContextAwareStage(DetectionStage):
                     )
                     if injected is None:
                         continue
-                    exploitable, _, reason = analyzer.is_exploitable(injected.text, payload_obj.value)
+                    if not response_can_render_markup(injected):
+                        continue
+                    exploitable, _, reason = analyzer.is_exploitable(
+                        injected.text,
+                        payload_obj.value,
+                        script_document=_is_script_document(injected),
+                    )
                     if exploitable:
                         req = self._replayer.build_payload_request(point, payload_obj.value, evasion_level=self._evasion)
                         findings.append(Finding(

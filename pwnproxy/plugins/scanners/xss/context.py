@@ -24,17 +24,36 @@ NON_EXEC_WITHOUT_BREAKOUT = {
 _EVENT_HANDLER_RE = re.compile(r"\bon\w+\s*=", re.IGNORECASE)
 _JS_URI_RE = re.compile(r"^\s*javascript\s*:|^\s*data\s*:", re.IGNORECASE)
 _JS_BREAK_CHARS = ("'", '"', "`")
+_SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>.*?</script\s*>", re.IGNORECASE | re.DOTALL)
 
 
 class ContextAnalyzer:
-    def analyze(self, body: str, canary: str) -> list[ReflectionContext]:
+    def analyze(
+        self,
+        body: str,
+        canary: str,
+        script_document: bool = False,
+    ) -> list[ReflectionContext]:
+        """Analyze the context of every reflection of ``canary`` in ``body``.
+
+        Args:
+            body: Response body text.
+            canary: Marker (or payload) whose reflections are classified.
+            script_document: ``True`` when the response itself is served with a
+                JavaScript MIME type (``application/javascript``, ...), so the
+                whole body is a script even without ``<script>`` tags.
+
+        Returns:
+            The distinct reflection contexts found, or
+            ``[ReflectionContext.UNKNOWN]`` when there is no match.
+        """
         if not body or not canary:
             return [ReflectionContext.UNKNOWN]
 
         positions = self._find_positions(body, canary)
         contexts: list[ReflectionContext] = []
         for pos, _ in positions:
-            ctx = self._detect_context(body, canary, pos)
+            ctx = self._detect_context(body, canary, pos, script_document)
             if ctx not in contexts:
                 contexts.append(ctx)
         return contexts or [ReflectionContext.UNKNOWN]
@@ -50,11 +69,17 @@ class ContextAnalyzer:
             start = pos + 1
         return positions
 
-    def _detect_context(self, body: str, canary: str, pos: int) -> ReflectionContext:
+    def _detect_context(
+        self,
+        body: str,
+        canary: str,
+        pos: int,
+        script_document: bool = False,
+    ) -> ReflectionContext:
         ctx = self._check_html_comment(body, canary, pos)
         if ctx:
             return ctx
-        ctx = self._check_js_string(body, canary, pos)
+        ctx = self._check_js_string(body, canary, pos, script_document)
         if ctx:
             return ctx
         ctx = self._check_svg_namespace(body, canary, pos)
@@ -83,9 +108,24 @@ class ContextAnalyzer:
                 return ReflectionContext.HTML_COMMENT
         return None
 
-    def _check_js_string(self, body: str, canary: str, pos: int) -> ReflectionContext | None:
+    def _check_js_string(
+        self,
+        body: str,
+        canary: str,
+        pos: int,
+        script_document: bool = False,
+    ) -> ReflectionContext | None:
         if not body or not canary:
             return None
+        # The reflection must really sit inside a <script>...</script> block;
+        # a quote in a plain-text/JSON error message is not a JS string.
+        if not script_document:
+            in_script_block = any(
+                match.start() <= pos < match.end()
+                for match in _SCRIPT_BLOCK_RE.finditer(body)
+            )
+            if not in_script_block:
+                return None
         before = body[max(0, pos - 200):pos]
         after = body[pos + len(canary):pos + len(canary) + 200]
 
@@ -145,11 +185,18 @@ class ContextAnalyzer:
             return ReflectionContext.HTML_BODY
         return None
 
-    def is_exploitable(self, body: str, payload: str) -> tuple[bool, list[ReflectionContext], str]:
+    def is_exploitable(
+        self,
+        body: str,
+        payload: str,
+        script_document: bool = False,
+    ) -> tuple[bool, list[ReflectionContext], str]:
         """Single decision point for whether a reflected payload is exploitable.
 
         ``body`` is the reflected HTTP response; ``payload`` is the injected
         value. Returns ``(exploitable, contexts, reason)``.
+        ``script_document`` is forwarded to :meth:`analyze` for responses
+        served with a JavaScript MIME type.
 
         A payload is only exploitable when it appears UNESCAPED (the raw
         payload string is present verbatim — an HTML-escaped double) AND it
@@ -159,9 +206,13 @@ class ContextAnalyzer:
         if not body or not payload:
             return (False, [], "no body or payload")
         if payload not in body:
-            return (False, self.analyze(body, payload), "payload not reflected unescaped")
+            return (
+                False,
+                self.analyze(body, payload, script_document=script_document),
+                "payload not reflected unescaped",
+            )
 
-        contexts = self.analyze(body, payload)
+        contexts = self.analyze(body, payload, script_document=script_document)
         for ctx in contexts:
             if ctx in NON_EXEC_WITHOUT_BREAKOUT:
                 if self._breaks_out(ctx, body, payload):
