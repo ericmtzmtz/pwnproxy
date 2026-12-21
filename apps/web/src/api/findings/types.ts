@@ -5,6 +5,15 @@ export interface RequestData {
   body: string | null;
 }
 
+/** HTTP response that triggered the finding (not the original flow's response). */
+export interface ResponseData {
+  status: number;
+  headers: Record<string, string>;
+  body: string | null;
+  body_truncated: boolean;
+  length: number;
+}
+
 export type TriageVerdict = "true_positive" | "false_positive" | "uncertain";
 export type TriageMethod = "heuristic" | "llm" | "human";
 
@@ -26,6 +35,7 @@ export interface Finding {
   /** When the most recent occurrence arrived ("-" when the row predates dedup). */
   last_seen?: string | null;
   request_data?: RequestData | null;
+  response_data?: ResponseData | null;
   triage_score?: number | null;
   triage_verdict?: TriageVerdict | null;
   triage_method?: TriageMethod | null;
