@@ -1,3 +1,4 @@
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -235,6 +236,7 @@ def _stage(order: int, min_depth: DetectionDepth, result: StageResult) -> MagicM
     stage = MagicMock(spec=DetectionStage)
     stage.order = order
     stage.min_depth = min_depth
+    stage.tiered = False
     stage.should_run.return_value = True
     stage.execute.return_value = result
     return stage
@@ -365,3 +367,169 @@ async def test_budget_chain_cross_wave_not_called_when_all_points_confirmed(flow
 
     fast_stage.execute.assert_called_once()
     standard_stage.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_does_not_rerun_stage_with_mock_tiered_attribute(flow, points):
+    """Regression: ``tiered`` is checked with identity (``is True``).
+
+    A ``MagicMock(spec=DetectionStage)`` that never sets ``tiered`` exposes a
+    truthy child mock; with a plain truthiness check every mocked stage would
+    be treated as tiered and re-run in the STANDARD wave.
+    """
+    stage = MagicMock(spec=DetectionStage)
+    stage.order = 0
+    stage.min_depth = DetectionDepth.FAST
+    stage.execute.return_value = StageResult(findings=[], confirmed_points=set())
+    # The trap itself: truthy, but not the boolean True.
+    assert bool(stage.tiered) is True
+    assert stage.tiered is not True
+
+    chain = BudgetChain(
+        [stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.STANDARD,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, points):
+        pass
+
+    stage.execute.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_passes_wave_depth_as_tier_to_set_deadline(flow, points):
+    """Each wave tells the stage which payload tier applies via the tier kwarg."""
+    fast_stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points=set()))
+    standard_stage = _stage(1, DetectionDepth.STANDARD, StageResult(findings=[], confirmed_points=set()))
+
+    chain = BudgetChain(
+        [fast_stage, standard_stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.STANDARD,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, points):
+        pass
+
+    assert fast_stage.set_deadline.call_args.kwargs["tier"] == DetectionDepth.FAST
+    assert standard_stage.set_deadline.call_args.kwargs["tier"] == DetectionDepth.STANDARD
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_runs_no_stage_when_deadline_is_already_expired(flow, points):
+    stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points=set()))
+    chain = BudgetChain(
+        [stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.DEEP,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, points, deadline=time.monotonic()):
+        pass
+
+    stage.execute.assert_not_called()
+    stage.set_deadline.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_reruns_tiered_stage_with_each_wave_tier(flow, points):
+    """A tiered stage runs in FAST and again in STANDARD (nothing confirmed)."""
+    stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points=set()))
+    stage.tiered = True
+
+    chain = BudgetChain(
+        [stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.STANDARD,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, points):
+        pass
+
+    assert stage.execute.call_count == 2
+    tiers = [call.kwargs["tier"] for call in stage.set_deadline.call_args_list]
+    assert tiers == [DetectionDepth.FAST, DetectionDepth.STANDARD]
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_tiered_stage_runs_only_in_fast_wave_when_ceiling_is_fast(flow, points):
+    stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points=set()))
+    stage.tiered = True
+
+    chain = BudgetChain(
+        [stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.FAST,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, points):
+        pass
+
+    stage.execute.assert_called_once()
+    assert stage.set_deadline.call_args.kwargs["tier"] == DetectionDepth.FAST
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_tiered_stage_not_rerun_after_confirming_the_point(flow, points):
+    """Confirmed points are excluded from every later wave, tiered or not."""
+    stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points={points[0].key}))
+    stage.tiered = True
+
+    chain = BudgetChain(
+        [stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.STANDARD,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, points):
+        pass
+
+    stage.execute.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_propagates_truncation_and_clears_it_on_next_run(flow, points):
+    key = points[0].key
+    stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points=set()))
+    stage.tiered = True
+    stage.execute.side_effect = [
+        StageResult(
+            findings=[],
+            confirmed_points=set(),
+            truncated=True,
+            truncated_points={key},
+        ),
+        StageResult(findings=[], confirmed_points=set()),
+    ]
+    chain = BudgetChain(
+        [stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.FAST,
+        budget_ms=30000,
+    )
+
+    async for _ in chain.run(flow, points):
+        pass
+    assert chain.truncated is True
+    assert chain.truncated_points == {key}
+
+    async for _ in chain.run(flow, points):
+        pass
+    assert chain.truncated is False
+    assert chain.truncated_points == set()
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_resets_stages_at_start_of_run(flow, points):
+    stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points=set()))
+    chain = BudgetChain(
+        [stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.FAST,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, points):
+        pass
+
+    stage.reset.assert_called_once()
