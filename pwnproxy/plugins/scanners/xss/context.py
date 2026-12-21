@@ -24,7 +24,7 @@ NON_EXEC_WITHOUT_BREAKOUT = {
 _EVENT_HANDLER_RE = re.compile(r"\bon\w+\s*=", re.IGNORECASE)
 _JS_URI_RE = re.compile(r"^\s*javascript\s*:|^\s*data\s*:", re.IGNORECASE)
 _JS_BREAK_CHARS = ("'", '"', "`")
-_SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>.*?</script\s*>", re.IGNORECASE | re.DOTALL)
+_SCRIPT_BLOCK_RE = re.compile(r"<script\b[^>]*>.*?</script\b[^>]*>", re.IGNORECASE | re.DOTALL)
 
 
 class ContextAnalyzer:
