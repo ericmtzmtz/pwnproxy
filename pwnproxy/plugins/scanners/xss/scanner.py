@@ -2,7 +2,7 @@ import logging
 from collections.abc import AsyncGenerator
 
 from pwnproxy.plugins.core.base import Finding
-from pwnproxy.plugins.core.chain import DetectionChain, DetectionDepth
+from pwnproxy.plugins.core.chain import BudgetChain, chain_from_depth
 from pwnproxy.plugins.scanners.xss.context import ContextAnalyzer, ReflectionContext
 from pwnproxy.plugins.scanners.xss.dom_sinks import (
     find_param_location_sinks,
@@ -37,7 +37,12 @@ class XSSScanner:
         self._evasion = evasion
         self._stored_payloads = stored_payloads or []
 
-    async def _scan_point(self, point: InjectionPoint) -> AsyncGenerator[Finding, None]:
+    def _build_chain(self) -> BudgetChain:
+        """Build the budgeted detection chain for the configured depth.
+
+        The chain escalates by waves up to ``self._depth`` and tiers its
+        time budget by that depth (3000/15000/30000 ms).
+        """
         stages = [
             ReflectedStage(
                 self._replayer,
@@ -63,7 +68,10 @@ class XSSScanner:
                 evasion_level=self._evasion,
             ),
         ]
-        chain = DetectionChain(stages, DetectionDepth(self._depth))
+        return chain_from_depth(stages, self._depth)
+
+    async def _scan_point(self, point: InjectionPoint) -> AsyncGenerator[Finding, None]:
+        chain = self._build_chain()
 
         body_bytes = point.original_body.encode() if point.original_body else None
         flow = Flow(

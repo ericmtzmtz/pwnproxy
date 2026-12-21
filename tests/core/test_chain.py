@@ -229,3 +229,139 @@ async def test_budget_chain_depth_limits_waves():
 
     fast_stage.execute.assert_called_once()
     standard_stage.execute.assert_not_called()
+
+
+def _stage(order: int, min_depth: DetectionDepth, result: StageResult) -> MagicMock:
+    stage = MagicMock(spec=DetectionStage)
+    stage.order = order
+    stage.min_depth = min_depth
+    stage.should_run.return_value = True
+    stage.execute.return_value = result
+    return stage
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_drops_points_confirmed_by_earlier_stage_in_same_wave(flow):
+    """Regression: a later stage in the same wave must not receive already-confirmed points.
+
+    Two FAST stages: the first confirms one point, so the second must only
+    see the still-unconfirmed point (regression for the stale ``remaining``
+    snapshot computed once per wave).
+    """
+    confirmed = MagicMock(spec=InjectionPoint)
+    confirmed.key = ("GET", "test.com/", "a", "query")
+    unconfirmed = MagicMock(spec=InjectionPoint)
+    unconfirmed.key = ("GET", "test.com/", "b", "query")
+
+    first_stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points={confirmed.key}))
+    second_stage = _stage(1, DetectionDepth.FAST, StageResult(findings=[], confirmed_points=set()))
+
+    chain = BudgetChain(
+        [second_stage, first_stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.FAST,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, [confirmed, unconfirmed]):
+        pass
+
+    first_stage.execute.assert_called_once()
+    second_stage.execute.assert_called_once()
+    assert second_stage.execute.call_args[0][1] == [unconfirmed]
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_does_not_call_later_stage_when_wave_stage_confirms_all(flow, points):
+    """If an earlier stage of the wave confirms every point, later stages are not called at all."""
+    first_stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points={points[0].key}))
+    second_stage = _stage(1, DetectionDepth.FAST, StageResult(findings=[], confirmed_points=set()))
+
+    chain = BudgetChain(
+        [first_stage, second_stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.FAST,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, points):
+        pass
+
+    first_stage.execute.assert_called_once()
+    second_stage.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_passes_unconfirmed_points_to_later_stage(flow):
+    """Negative case: points nobody confirmed still reach the later stage in the wave."""
+    point_a = MagicMock(spec=InjectionPoint)
+    point_a.key = ("GET", "test.com/", "a", "query")
+    point_b = MagicMock(spec=InjectionPoint)
+    point_b.key = ("GET", "test.com/", "b", "query")
+
+    first_stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points=set()))
+    second_stage = _stage(1, DetectionDepth.FAST, StageResult(findings=[], confirmed_points=set()))
+
+    chain = BudgetChain(
+        [first_stage, second_stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.FAST,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, [point_a, point_b]):
+        pass
+
+    first_stage.execute.assert_called_once()
+    second_stage.execute.assert_called_once()
+    assert second_stage.execute.call_args[0][1] == [point_a, point_b]
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_cross_wave_excludes_points_confirmed_in_earlier_wave(flow):
+    """A point confirmed in the FAST wave is not passed to the STANDARD wave; the other point is."""
+    confirmed = MagicMock(spec=InjectionPoint)
+    confirmed.key = ("GET", "test.com/", "a", "query")
+    unconfirmed = MagicMock(spec=InjectionPoint)
+    unconfirmed.key = ("GET", "test.com/", "b", "query")
+
+    fast_stage = _stage(0, DetectionDepth.FAST, StageResult(findings=[], confirmed_points={confirmed.key}))
+    standard_stage = _stage(1, DetectionDepth.STANDARD, StageResult(findings=[], confirmed_points=set()))
+
+    chain = BudgetChain(
+        [fast_stage, standard_stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.STANDARD,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, [confirmed, unconfirmed]):
+        pass
+
+    fast_stage.execute.assert_called_once()
+    standard_stage.execute.assert_called_once()
+    assert standard_stage.execute.call_args[0][1] == [unconfirmed]
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_cross_wave_not_called_when_all_points_confirmed(flow):
+    """With two points, confirming both in FAST means the STANDARD wave does not run."""
+    point_a = MagicMock(spec=InjectionPoint)
+    point_a.key = ("GET", "test.com/", "a", "query")
+    point_b = MagicMock(spec=InjectionPoint)
+    point_b.key = ("GET", "test.com/", "b", "query")
+
+    fast_stage = _stage(
+        0,
+        DetectionDepth.FAST,
+        StageResult(findings=[], confirmed_points={point_a.key, point_b.key}),
+    )
+    standard_stage = _stage(1, DetectionDepth.STANDARD, StageResult(findings=[], confirmed_points=set()))
+
+    chain = BudgetChain(
+        [fast_stage, standard_stage],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.STANDARD,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, [point_a, point_b]):
+        pass
+
+    fast_stage.execute.assert_called_once()
+    standard_stage.execute.assert_not_called()

@@ -1,7 +1,7 @@
 from collections.abc import AsyncGenerator
 
 from pwnproxy.plugins.core.base import Finding
-from pwnproxy.plugins.core.chain import DetectionChain, DetectionDepth
+from pwnproxy.plugins.core.chain import chain_from_depth
 from pwnproxy.plugins.scanners.command_injection.payloads import (
     COMMAND_PAYLOADS,
     WINDOWS_PAYLOADS,
@@ -21,11 +21,11 @@ class CommandInjectionScanner:
 
     def __init__(self, replayer: RequestReplayer, depth="fast", evasion="none"):
         payloads = COMMAND_PAYLOADS + WINDOWS_PAYLOADS
-        self._chain = DetectionChain([
+        self._chain = chain_from_depth([
             CommandInjectionStage(
                 replayer, payloads, has_command_output, get_evidence, evasion,
             ),
-        ], DetectionDepth(depth))
+        ], depth=depth)
 
     async def _scan_point(
         self, point: InjectionPoint, source: Flow | None = None
