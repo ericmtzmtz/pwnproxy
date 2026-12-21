@@ -41,7 +41,12 @@ def test_build_chain_uses_budget_chain_tiered_by_depth(depth, expected_ms):
 
 @pytest.mark.parametrize(
     ("depth", "expected_len"),
-    [("fast", 2), ("standard", len(HTML_BODY_PAYLOADS)), ("deep", len(HTML_BODY_PAYLOADS))],
+    [
+        ("fast", 2),
+        # standard drops the 2 deep-tier html_body payloads (11 + 4 standard = 15)
+        ("standard", len(HTML_BODY_PAYLOADS) - 2),
+        ("deep", len(HTML_BODY_PAYLOADS)),
+    ],
 )
 @pytest.mark.parametrize("stage_cls", [ReflectedStage, ContextAwareStage])
 def test_build_chain_payload_filter_follows_depth(stage_cls, depth, expected_len):

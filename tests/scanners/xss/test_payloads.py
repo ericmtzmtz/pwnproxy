@@ -38,18 +38,18 @@ class TestPayloadCounts:
         assert "HTML5 video source onerror" in descs
         assert "Cookie exfiltration via fetch" in descs
         assert "Stealth console.log (stored XSS)" in descs
-        assert len(HTML_BODY_PAYLOADS) == 11
+        assert len(HTML_BODY_PAYLOADS) == 17
 
     def test_attr_has_polyglot(self):
         descs = {p.description for p in ATTR_BREAKOUT_PAYLOADS}
         assert "Polyglot across contexts" in descs
-        assert len(ATTR_BREAKOUT_PAYLOADS) == 5
+        assert len(ATTR_BREAKOUT_PAYLOADS) == 9
 
     def test_js_has_template_literal(self):
         descs = {p.description for p in JS_STRING_PAYLOADS}
         assert "Template-literal JS string breakout" in descs
         assert "Cookie steal via fetch breakout" in descs
-        assert len(JS_STRING_PAYLOADS) == 6
+        assert len(JS_STRING_PAYLOADS) == 7
 
     def test_url_has_base64(self):
         descs = {p.description for p in URL_CONTEXT_PAYLOADS}
