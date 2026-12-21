@@ -3,9 +3,9 @@ breakdown in aggregates, host grouping, and technique/confidence narrative hints
 import asyncio
 
 from pwnproxy.ai.llm.testing import FakeLLMClient
-from pwnproxy.ai.reports.analyzer import dedup_findings, risk_aggregates
+from pwnproxy.ai.reports.analyzer import _finding_context, dedup_findings, risk_aggregates
 from pwnproxy.ai.reports.generator import GroupNarrative, ReportGenerator
-from pwnproxy.ai.reports.redact import redact_request_data, redact_secrets
+from pwnproxy.ai.reports.redact import redact_request_data, redact_response_data, redact_secrets
 from pwnproxy.ai.reports.render import render_html, render_markdown
 
 SESSION_COOKIE = "PHPSESSID=d1878681b66c88d09b4635443ac15174; security=high"
@@ -129,6 +129,81 @@ class TestReportIntegrationRedaction:
                                                      remediation_steps=[])],
                                      "exec", "technical")
         assert "d1878681b66c88d09b4635443ac15174" not in context["sections"][0]["request_data_json"]
+
+
+RESPONSE_DATA_WITH_COOKIE = {
+    "status": 200,
+    "headers": {
+        "set-cookie": "sessionid=d1878681b66c88d09b4635443ac15174; Path=/",
+        "content-type": "text/html",
+    },
+    "body": "ok",
+    "body_truncated": False,
+    "length": 2,
+}
+
+
+class TestResponseDataRedaction:
+    def test_set_cookie_in_response_data_is_redacted(self):
+        out = redact_response_data(RESPONSE_DATA_WITH_COOKIE)
+        assert (
+            out,
+            RESPONSE_DATA_WITH_COOKIE["headers"]["set-cookie"],
+        ) == (
+            {
+                "status": 200,
+                "headers": {
+                    "set-cookie": "sessionid=[redacted]; Path=/",
+                    "content-type": "text/html",
+                },
+                "body": "ok",
+                "body_truncated": False,
+                "length": 2,
+            },
+            "sessionid=d1878681b66c88d09b4635443ac15174; Path=/",
+        )
+
+    def test_generated_report_redacts_response_set_cookie(self):
+        findings = [_finding(confidence="confirmed", response_data=RESPONSE_DATA_WITH_COOKIE)]
+        groups = dedup_findings(findings)
+        for g in groups:
+            g["facts"] = {"title": "T", "severity": "high", "vector": "v",
+                          "key_evidence": "e", "impact": "i", "remediation": "r"}
+            g["flagged"] = False
+        gen = ReportGenerator(FakeLLMClient(), session_name="test")
+        aggregates = risk_aggregates(groups, raw_count=1)
+        context = gen._build_context(aggregates, groups,
+                                     [GroupNarrative(title="T", description="", impact_paragraph="",
+                                                     remediation_steps=[])],
+                                     "exec", "technical")
+        md = render_markdown(context)
+        assert (
+            "d1878681b66c88d09b4635443ac15174" in context["sections"][0]["response_data_json"],
+            "d1878681b66c88d09b4635443ac15174" in md,
+            "sessionid=[redacted]" in context["sections"][0]["response_data_json"],
+            "Response data:" in md,
+        ) == (False, False, True, True)
+
+    def test_analyzer_context_redacts_response_data(self):
+        group = {
+            "url": "http://a.local/1",
+            "method": "GET",
+            "scanner": "sqli",
+            "technique": "error-based",
+            "param_name": "id",
+            "param_location": "query",
+            "severity": "high",
+            "confidence": "confirmed",
+            "payloads": ["'"],
+            "evidence": "syntax error",
+            "response_data": RESPONSE_DATA_WITH_COOKIE,
+        }
+        context = _finding_context(group)
+        assert (
+            "d1878681b66c88d09b4635443ac15174" in context,
+            "sessionid=[redacted]" in context,
+            "response_data:" in context,
+        ) == (False, True, True)
 
 
 class TestRiskAggregatesConfidence:

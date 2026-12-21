@@ -35,7 +35,7 @@ from pwnproxy.shared.scan.content_types import (
 )
 from pwnproxy.shared.scan.finding import Finding
 from pwnproxy.shared.scan.params import InjectionPoint
-from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request
+from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request, serialize_response
 from pwnproxy.shared.scan.stage import DetectionDepth, DetectionStage, StageResult
 
 logger = logging.getLogger(__name__)
@@ -166,6 +166,7 @@ class _TextEvidenceLfiStage(DetectionStage):
                         evidence=(evidence or "")[:500],
                         extra={"os": os_type},
                         request_data=_serialize_request(req),
+                        response_data=serialize_response(resp),
                     ))
                     confirmed.add(_point_key(point))
                     break
@@ -250,6 +251,7 @@ class LfiOOBStage(DetectionStage):
                     evidence=f"OOB callback received from {hit.callback_ip}",
                     extra={"oob_token": canary.token},
                     request_data=_serialize_request(req),
+                    response_data=None,  # OOB callback finding: no HTTP response evidences it
                 ))
                 confirmed.add(_point_key(point))
 

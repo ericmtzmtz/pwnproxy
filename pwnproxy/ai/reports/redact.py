@@ -82,6 +82,15 @@ def redact_request_data(rd: Any) -> Any:
     return rd
 
 
+def redact_response_data(rd: Any) -> Any:
+    """Return a deep copy of response_data with credentials redacted.
+
+    Same rules as :func:`redact_request_data` (``set-cookie`` is in
+    ``_HEADER_SECRET_KEYS``); the original structure is never mutated.
+    """
+    return redact_request_data(rd)
+
+
 # Header/value keys that are credentials outright: their entire value is a secret.
 _HEADER_SECRET_KEYS = {
     "cookie", "set-cookie",

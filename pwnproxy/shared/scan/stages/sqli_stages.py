@@ -11,7 +11,7 @@ from pwnproxy.shared.scan.content_types import (
 )
 from pwnproxy.shared.scan.finding import Finding
 from pwnproxy.shared.scan.params import InjectionPoint
-from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request
+from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request, serialize_response
 from pwnproxy.shared.scan.response_compare import (
     Fingerprint,
     is_boolean_differentiable,
@@ -191,6 +191,7 @@ class ErrorBasedStage(DetectionStage):
                         evidence=evidence,
                         extra={"dbms": dbms},
                         request_data=_serialize_request(req),
+                        response_data=serialize_response(resp),
                     ))
                     confirmed.add(_point_key(point))
                     break
@@ -226,6 +227,7 @@ class ErrorBasedStage(DetectionStage):
             else:
                 confidence, severity = "tentative", "medium"
             trigger = five_xx_payloads[0]
+            trigger_resp = five_xx[0][1]
             req = self._replayer.build_payload_request(point, trigger, evasion_level=self._evasion)
             n_triggers = len(five_xx_payloads)
             extra: dict = {"dbms": "unknown", "status_differential": True, "control_passed": True}
@@ -248,6 +250,7 @@ class ErrorBasedStage(DetectionStage):
                 ),
                 extra=extra,
                 request_data=_serialize_request(req),
+                response_data=serialize_response(trigger_resp),
             ))
             confirmed.add(_point_key(point))
 
@@ -353,6 +356,7 @@ class BooleanBlindStage(DetectionStage):
                     f"baseline {'stable' if stable else 'UNSTABLE'}"
                 ),
                 request_data=_serialize_request(req),
+                response_data=serialize_response(round1_true),
             ))
             confirmed.add(_point_key(point))
 
@@ -445,6 +449,7 @@ class OOBStage(DetectionStage):
                     evidence=f"OOB callback received from {hit.callback_ip}",
                     extra={"dbms": "multi", "oob_token": canary.token},
                     request_data=_serialize_request(req),
+                    response_data=None,  # OOB callback finding: no HTTP response evidences it
                 ))
                 confirmed.add(_point_key(point))
 
@@ -500,6 +505,7 @@ async def _check_time_based(
                             payload=pl.value,
                             evidence=f"Primary delay ({elapsed:.0f}ms vs baseline {baseline_ms:.0f}ms) but confirmation failed",
                             request_data=_serialize_request(req),
+                            response_data=serialize_response(resp),
                         ),
                         pl.dbms or "unknown",
                     )
@@ -513,6 +519,7 @@ async def _check_time_based(
                             payload=pl.value,
                             evidence=f"Delay: baseline={baseline_ms:.0f}ms, primary={elapsed:.0f}ms, confirm={celapsed:.0f}ms",
                             request_data=_serialize_request(req),
+                            response_data=serialize_response(cresp),
                         ),
                         pl.dbms or "unknown",
                     )
@@ -525,6 +532,7 @@ async def _check_time_based(
                     payload=pl.value,
                     evidence=f"Primary delay ({elapsed:.0f}ms) but confirmation below threshold",
                     request_data=_serialize_request(req),
+                    response_data=serialize_response(resp),
                 ),
                 pl.dbms or "unknown",
             )

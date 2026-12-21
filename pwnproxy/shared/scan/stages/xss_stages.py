@@ -21,7 +21,7 @@ from pwnproxy.shared.scan.content_types import (
 )
 from pwnproxy.shared.scan.finding import Finding
 from pwnproxy.shared.scan.params import InjectionPoint
-from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request
+from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request, serialize_response
 from pwnproxy.shared.scan.stage import DetectionDepth, DetectionStage, StageResult
 
 logger = logging.getLogger(__name__)
@@ -166,6 +166,7 @@ class ReflectedStage(DetectionStage):
                     evidence=f"Exploitable reflection in {exploitable_ctx.value}: {reason}",
                     extra={"context": exploitable_ctx.value, "reason": reason},
                     request_data=_serialize_request(req),
+                    response_data=serialize_response(injected),
                 ))
                 confirmed.add(self._point_key(point))
             else:
@@ -185,6 +186,7 @@ class ReflectedStage(DetectionStage):
                     payload=canary,
                     evidence="Canary reflected but no exploitable breakout found",
                     request_data=_serialize_request(req),
+                    response_data=serialize_response(probe),
                 ))
 
         return StageResult(findings=findings, confirmed_points=confirmed)
@@ -246,6 +248,7 @@ class StoredStage(DetectionStage):
                         payload=payload,
                         evidence="Payload persisted across requests (stored XSS)",
                         request_data=_serialize_request(req),
+                        response_data=serialize_response(resp),
                     ))
                     confirmed.add(self._point_key(point))
                     break
@@ -368,6 +371,7 @@ class DomStage(DetectionStage):
                 evidence=evidence,
                 extra={"dom_sink": sink.name, "snippet": snippet},
                 request_data=_serialize_request(req),
+                response_data=serialize_response(probe),
             ))
             confirmed.add(self._point_key(point))
 
@@ -475,6 +479,7 @@ class ContextAwareStage(DetectionStage):
                             evidence=f"Context-aware exploitable reflection in {ctx.value}: {reason}",
                             extra={"context": ctx.value, "reason": reason},
                             request_data=_serialize_request(req),
+                            response_data=serialize_response(injected),
                         ))
                         confirmed.add(self._point_key(point))
                         found = True

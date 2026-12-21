@@ -161,6 +161,37 @@ def test_the_optional_fields_are_stored_when_present(api):
     )
 
 
+def test_response_data_is_stored_and_returned_by_the_findings_endpoint(api):
+    client, _, _, _ = api
+    response_data = {
+        "status": 200,
+        "headers": {"content-type": "text/html; charset=utf-8"},
+        "body": "SQL syntax error in the response body",
+        "body_truncated": False,
+        "length": 39,
+    }
+
+    response = client.post("/api/v1/findings", json={**VALID_BODY, "response_data": response_data})
+    listed = client.get("/api/v1/findings/sqli").json()
+
+    assert (
+        response.status_code,
+        [item["response_data"] for item in listed["items"]],
+    ) == (201, [response_data])
+
+
+def test_a_finding_published_without_response_data_stores_null(api):
+    client, _, _, _ = api
+
+    response = client.post("/api/v1/findings", json=VALID_BODY)
+    listed = client.get("/api/v1/findings/sqli").json()
+
+    assert (
+        response.status_code,
+        [item["response_data"] for item in listed["items"]],
+    ) == (201, [None])
+
+
 def test_the_findings_endpoint_returns_the_stored_location(api):
     client, _, _, _ = api
     body = {**VALID_BODY, "param_location": "path"}
@@ -215,6 +246,7 @@ def test_an_installed_but_disabled_plugin_may_publish(api, install_fake_plugin):
         pytest.param({"method": "x" * 11}, id="method-too-long"),
         pytest.param({"unknown_field": 1}, id="unknown-field"),
         pytest.param({"extra": {"blob": "x" * 65_537}}, id="extra-too-large"),
+        pytest.param({"response_data": {"blob": "x" * 65_537}}, id="response-data-too-large"),
     ],
 )
 def test_invalid_bodies_are_422_and_write_nothing(api, override):

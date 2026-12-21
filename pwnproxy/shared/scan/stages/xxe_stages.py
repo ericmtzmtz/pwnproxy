@@ -14,7 +14,7 @@ from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.finding import Finding
 from pwnproxy.shared.scan.params import InjectionPoint, _header
 from pwnproxy.shared.scan.protocols import XMLMutableReplayer
-from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request
+from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request, serialize_response
 from pwnproxy.shared.scan.stage import DetectionDepth, DetectionStage, StageResult
 
 logger = logging.getLogger(__name__)
@@ -91,6 +91,7 @@ class XxeErrorBasedStage(DetectionStage):
                     payload=self._entity_xml,
                     evidence=f"XML error signature: {error_sigs[0][:200]}",
                     request_data=_serialize_request(req),
+                    response_data=serialize_response(resp),
                 ))
                 confirmed.add(self._point_key(point))
 
@@ -159,6 +160,7 @@ class JSONMutateStage(DetectionStage):
                     payload=self._xml_template,
                     evidence=f"JSON endpoint accepted XML with XXE (status={resp.status_code})",
                     request_data=_serialize_request(req),
+                    response_data=serialize_response(resp),
                 ))
                 confirmed.add(self._point_key(point))
 
@@ -234,6 +236,7 @@ class XxeOOBStage(DetectionStage):
                     evidence=f"OOB callback received from {hit.callback_ip}",
                     extra={"oob_token": canary.token, "callback_ip": hit.callback_ip},
                     request_data=_serialize_request(req),
+                    response_data=None,  # OOB callback finding: no HTTP response evidences it
                 ))
                 confirmed.add(self._point_key(point))
 

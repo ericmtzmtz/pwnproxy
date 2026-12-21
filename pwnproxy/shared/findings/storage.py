@@ -5,7 +5,7 @@ definition of what makes two detections the *same* finding). A repeated save
 of the same fingerprint merges into the existing row: ``occurrences`` bumps,
 ``last_seen`` advances and only a strictly stronger occurrence (higher
 confidence, or higher severity at equal confidence) replaces the stored
-payload/evidence/request_data/extra and re-runs triage. The whole decision
+payload/evidence/request_data/response_data/extra and re-runs triage. The whole decision
 lives in one SQLite transaction per save (unique index + conditional
 ``UPDATE``), so two concurrent saves of the same finding converge to a single
 row. Pre-existing databases are merged by the additive migration in
@@ -95,6 +95,7 @@ class FindingORM(Base):
     timestamp = Column(DateTime, default=lambda: datetime.now(UTC))
     extra = Column(JSON, default=dict)
     request_data = Column(JSON, default=None)
+    response_data = Column(JSON, default=None)
     triage_score = Column(Float, default=None)
     triage_verdict = Column(String(20), default=None)
     triage_method = Column(String(10), default=None)
@@ -156,7 +157,7 @@ def _migrate_findings_dedup(conn) -> None:
     the fingerprint of every row that lacks one with the single
     :func:`finding_fingerprint`; for each fingerprint shared by several rows,
     keep the oldest (smallest id) updated with the strongest occurrence's
-    confidence/severity/payload/evidence/request_data/extra/triage-*, set
+    confidence/severity/payload/evidence/request_data/response_data/extra/triage-*, set
     ``occurrences`` to the group size and ``last_seen`` to the newest
     timestamp, move ``triage_history`` onto the survivor and delete the rest;
     create the unique index. Safe to run twice.
@@ -170,6 +171,7 @@ def _migrate_findings_dedup(conn) -> None:
         ("last_seen", "DATETIME"),
         # Historical additive columns, kept here so one place owns the schema.
         ("request_data", "JSON"),
+        ("response_data", "JSON"),
         ("triage_score", "FLOAT"),
         ("triage_verdict", "VARCHAR(20)"),
         ("triage_method", "VARCHAR(10)"),
@@ -215,6 +217,7 @@ def _migrate_findings_dedup(conn) -> None:
                 payload=strongest["payload"],
                 evidence=strongest["evidence"],
                 request_data=strongest["request_data"],
+                response_data=strongest["response_data"],
                 extra=strongest["extra"],
                 triage_score=strongest["triage_score"],
                 triage_verdict=strongest["triage_verdict"],
@@ -292,8 +295,8 @@ class FindingStorage:
           evidence changes, ``occurrences += 1`` and ``last_seen = now``. No
           triage re-run, no event: repeats must not flood the UI.
         - **upgraded** — a stronger occurrence (higher confidence; severity at
-          equal confidence): payload/evidence/request_data/extra are replaced,
-          counters bump and triage re-runs. The comparison happens *again* in
+          equal confidence): payload/evidence/request_data/response_data/extra
+          are replaced, counters bump and triage re-runs. The comparison happens *again* in
           SQL (a rank guard on the stored values) so two concurrent savers can
           never write a weaker occurrence over a stronger one.
 
@@ -311,6 +314,7 @@ class FindingStorage:
         table = FindingORM.__table__
         extra = finding.extra if hasattr(finding, "extra") else {}
         request_data = finding.request_data if hasattr(finding, "request_data") else None
+        response_data = finding.response_data if hasattr(finding, "response_data") else None
         statement = sqlite_insert(table).values(
             fingerprint=fingerprint,
             scanner=finding.scanner,
@@ -326,6 +330,7 @@ class FindingStorage:
             timestamp=getattr(finding, "timestamp", None) or now,
             extra=extra,
             request_data=request_data,
+            response_data=response_data,
             occurrences=1,
             last_seen=now,
         ).on_conflict_do_nothing(index_elements=["fingerprint"])
@@ -364,6 +369,7 @@ class FindingStorage:
                             payload=finding.payload,
                             evidence=finding.evidence,
                             request_data=request_data,
+                            response_data=response_data,
                             extra=extra,
                             occurrences=table.c.occurrences + 1,
                             last_seen=now,

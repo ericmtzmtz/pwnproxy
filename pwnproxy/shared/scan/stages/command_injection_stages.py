@@ -18,7 +18,7 @@ from pwnproxy.shared.scan.content_types import (
 )
 from pwnproxy.shared.scan.finding import Finding
 from pwnproxy.shared.scan.params import InjectionPoint
-from pwnproxy.shared.scan.replayer import RequestReplayer
+from pwnproxy.shared.scan.replayer import RequestReplayer, serialize_response
 from pwnproxy.shared.scan.stage import DetectionDepth, DetectionStage, StageResult
 
 logger = logging.getLogger(__name__)
@@ -161,6 +161,7 @@ class CommandInjectionStage(DetectionStage):
                             payload=payload.value,
                             evidence=evidence,
                             timestamp=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+                            response_data=serialize_response(resp),
                         ))
                         confirmed.add(point.key)
                         break
