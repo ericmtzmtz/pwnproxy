@@ -12,6 +12,7 @@ from pwnproxy.plugins.scanners.sqli.payloads import (
 from pwnproxy.plugins.scanners.sqli.scanner import SQLiScanner
 from pwnproxy.plugins.scanners.sqli.signatures import ERROR_SIGNATURES
 from pwnproxy.shared.models import Flow
+from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.params import extract as extract_params
 from pwnproxy.shared.scan.replayer import RequestReplayer
 from pwnproxy.shared.scan.stages.sqli_stages import (
@@ -55,18 +56,25 @@ class SQLiScannerPlugin(ScannerPlugin):
             TimeBlindStage(self._replayer, get_time_payloads(), evasion_level),
             OOBStage(self._replayer, evasion_level),
         ], depth=depth)
-        self._scanner = SQLiScanner(chain)
+        self._scanner = SQLiScanner(chain, depth=depth)
 
     async def on_flow(self, flow: Flow) -> AsyncGenerator[Finding, None]:
+        """Deduplicate the flow's injection points and scan them in one envelope.
+
+        The scanner's ``scan_flow`` caps the time of the whole flow (see
+        ``FlowBudget``); this method only decides which points take part.
+        """
         points = extract_params(flow)
         seen = set()
+        unique_points: list[InjectionPoint] = []
         for point in points:
             key = (point.host + point.path, point.name, point.location)
             if key in seen:
                 continue
             seen.add(key)
-            async for finding in self._scanner._scan_point(point, flow):
-                yield finding
+            unique_points.append(point)
+        async for finding in self._scanner.scan_flow(flow, unique_points):
+            yield finding
 
     async def on_unload(self) -> None:
         await self._replayer.close()
