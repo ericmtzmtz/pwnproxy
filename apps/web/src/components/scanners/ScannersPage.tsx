@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { createTab } from "@/api/repeater/calls";
 import { launchScan } from "@/api/scan/calls";
+import type { DetectionDepth } from "@/api/scan/types";
 import { listPlugins } from "@/api/plugins/calls";
 import type { PluginInfo } from "@/api/plugins/types";
 import { PluginToggle } from "@/components/plugins/PluginToggle";
@@ -28,12 +29,31 @@ function badgeClass(scanner: string): string {
 
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "OPTIONS", "DELETE", "HEAD"];
 
-function readScanParams() {
+// The three depths the server accepts for POST /scan (it rejects anything
+// else with a 400). Labels describe budget/depth, not a technique: every
+// scanner runs over the same BudgetChain, so "error-based" would be a lie.
+const DETECTION_DEPTHS: DetectionDepth[] = ["fast", "standard", "deep"];
+const DETECTION_DEPTH_LABELS: Record<DetectionDepth, string> = {
+  fast: "Fast — quick pass, shortest budget",
+  standard: "Standard — adds deeper payloads and stages",
+  deep: "Deep — every stage, longest budget",
+};
+
+function readScanParams(): {
+  url: string;
+  method: string;
+  body: string;
+  content_type: string;
+  cookies: string;
+  scanners: string;
+  detection_depth: DetectionDepth;
+} {
   if (typeof window === "undefined") {
-    return { url: "", method: "GET", body: "", content_type: "", cookies: "", scanners: "" };
+    return { url: "", method: "GET", body: "", content_type: "", cookies: "", scanners: "", detection_depth: "fast" };
   }
   const p = new URLSearchParams(location.search);
   const method = (p.get("method") ?? "GET").toUpperCase();
+  const depth = p.get("detection_depth");
   return {
     url: p.get("url") ?? "",
     method: HTTP_METHODS.includes(method) ? method : "GET",
@@ -43,6 +63,8 @@ function readScanParams() {
     // Not validated against a name list: the catalog decides what exists (it
     // arrives after mount) and the server rejects an unknown name with a clear error.
     scanners: p.get("scanners") ?? "",
+    // Validated against the three values the server accepts; anything else falls back to "fast".
+    detection_depth: (DETECTION_DEPTHS as string[]).includes(depth ?? "") ? (depth as DetectionDepth) : "fast",
   };
 }
 
@@ -54,6 +76,7 @@ export function ScannersPage() {
   const [contentType, setContentType] = useState(init.current.content_type);
   const [cookies, setCookies] = useState(init.current.cookies);
   const [selectedScanner, setSelectedScanner] = useState(init.current.scanners);
+  const [detectionDepth, setDetectionDepth] = useState<DetectionDepth>(init.current.detection_depth);
   const [scanning, setScanning] = useState(false);
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [pluginsError, setPluginsError] = useState<string | null>(null);
@@ -175,7 +198,7 @@ export function ScannersPage() {
     if (!url) return;
     setScanning(true);
     try {
-      const opts: { method?: string; body?: string; content_type?: string; cookies?: string } = { method };
+      const opts: { method?: string; body?: string; content_type?: string; cookies?: string; detection_depth?: DetectionDepth } = { method, detection_depth: detectionDepth };
       if (cookies) opts.cookies = cookies;
       const bodyCapable = !["GET", "HEAD"].includes(method);
       if (bodyCapable && body) opts.body = body;
@@ -184,7 +207,7 @@ export function ScannersPage() {
       const placeholder = {
         id: scan_id, status: "running", type: "scan",
         progress: 0, total: 0,
-        config: { url, scanners: selectedScanner || "All", method },
+        config: { url, scanners: selectedScanner || "All", method, detection_depth: detectionDepth },
         result: null, error: null,
         created_at: new Date().toISOString(), completed_at: null,
       } as TaskStatus;
@@ -239,7 +262,7 @@ export function ScannersPage() {
       <div class="rounded-lg border border-neutral-800 bg-neutral-950 p-4">
         <h3 class="mb-3 text-sm font-semibold text-neutral-200">New Scan</h3>
         <form onSubmit={handleSubmit}>
-          <div class="flex items-end gap-3">
+          <div class="flex flex-wrap items-end gap-3">
             <div class="flex-1">
               <label for="target-url" class="mb-1 block text-xs font-medium text-neutral-400">Target URL</label>
               <input
@@ -273,6 +296,19 @@ export function ScannersPage() {
                 <option value="">All scanners</option>
                 {enabledPlugins.map((p) => (
                   <option key={p.name} value={p.name}>{p.name.toUpperCase()} only</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label for="depth-select" class="mb-1 block text-xs font-medium text-neutral-400">Detection depth</label>
+              <select
+                id="depth-select"
+                value={detectionDepth}
+                onChange={(e) => setDetectionDepth((e.target as HTMLSelectElement).value as DetectionDepth)}
+                class="rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+              >
+                {DETECTION_DEPTHS.map((d) => (
+                  <option key={d} value={d}>{DETECTION_DEPTH_LABELS[d]}</option>
                 ))}
               </select>
             </div>

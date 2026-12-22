@@ -65,7 +65,7 @@ The `401`/`503` responses keep the CORS headers, so the Web UI can read the stat
 | Token | Scope |
 |---|---|
 | `api-token`, `PWNPROXY_API_TOKEN` | `full` |
-| `mcp-token` | `agent` |
+| `mcp-token`, `PWNPROXY_MCP_TOKEN` | `agent` |
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/auth/whoami
@@ -86,6 +86,10 @@ To contain an agent, run it on another machine or under another user.
 `PWNPROXY_API_TOKEN` adds a `full` token and wins over `api-token`. The API accepts it **in addition
 to** the files and never writes it to disk. Use it in CI and in containers that have no
 `~/.pwnproxy`.
+
+The MCP **ignores** this variable: it only ever sends an `agent` token (`PWNPROXY_MCP_TOKEN` or
+`<config_dir>/mcp-token`), so a `full` value in its environment never reaches the API (see
+[`mcp.md`](mcp.md)).
 
 ```bash
 PWNPROXY_API_TOKEN=$(cat /run/secrets/pwnproxy) pwnproxy start
@@ -563,6 +567,24 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   "http://127.0.0.1:17171/api/v1/scan?url=https%3A%2F%2Fexample.com%2Fpage%3Fid%3D1&scanners=sqli,xss"
 ```
 
+The endpoint takes query params: `url` (required), `scanners` (comma-separated), `detection_depth`,
+`evasion_level`, and the fields of the target request (`method`, `body`, `content_type`, `cookies`,
+`headers` — `headers` is a JSON object whose values are strings).
+
+`detection_depth` and `evasion_level` are validated **before** the task is created:
+
+| Param | Valid values | Default |
+|---|---|---|
+| `detection_depth` | `fast`, `standard`, `deep` | `fast` |
+| `evasion_level` | `none`, `light`, `aggressive` | `none` |
+
+An unknown value answers `400` with the exact list of valid values, and no task is created:
+
+```json
+{"detail": "detection_depth must be one of: fast, standard, deep"}
+{"detail": "evasion_level must be one of: none, light, aggressive"}
+```
+
 #### Poll scan results
 
 ```bash
@@ -601,6 +623,39 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/sessions/1
 ```bash
 curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/sessions/1
 ```
+
+#### Get scope
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/sessions/scope
+```
+
+```json
+{
+  "in_scope": ["*.example.com"],
+  "out_of_scope": ["ads.example.com"],
+  "enabled": true,
+  "active_scan_allowed": true,
+  "active_scan_blocked_reason": null
+}
+```
+
+`active_scan_allowed` (bool) says whether automatically captured traffic is delivered to the
+active scanners: the scope must be **on** with at least one include rule. The server owns the
+rule — clients never recompute it. `active_scan_blocked_reason` carries the sentence to display
+when it is blocked, and `null` when it is allowed:
+
+```json
+{
+  "active_scan_allowed": false,
+  "active_scan_blocked_reason": "Scope is off: active scanners only run on in-scope traffic. Turn the scope on."
+}
+```
+
+The other blocked sentence is `"Scope has no include rules: add at least one target to scan."`
+`GET /api/v1/workers` publishes the same verdict and the same sentence (see
+[Target-policy state and events](#target-policy-state-and-events)). Capture and history are not
+affected by either: with the scope off, traffic keeps being captured, stored and shown.
 
 ## Interceptor
 
@@ -742,13 +797,21 @@ Same target policy as the crawler: `POST /api/v1/bruteforce/start` answers `409`
 
 ## Target-policy state and events
 
-`GET /api/v1/workers` publishes the global verdict so clients can disable «Start» up front:
+`GET /api/v1/workers` publishes the global verdicts so clients can disable «Start» up front:
 
 ```json
-{"crawl_allowed": false, "crawl_blocked_reason": "The scope is off. Turn the scope on and add at least one target."}
+{
+  "active_scan_allowed": false,
+  "active_scan_blocked_reason": "Scope is off: active scanners only run on in-scope traffic. Turn the scope on.",
+  "crawl_allowed": false,
+  "crawl_blocked_reason": "The scope is off. Turn the scope on and add at least one target."
+}
 ```
 
-Per-URL verdicts stay per-request (the start endpoints list the offending URLs in the `422`).
+`active_scan_allowed` / `active_scan_blocked_reason` are the auto-scan verdict — the same pair
+(and the same sentences) as `GET /api/v1/sessions/scope`: the strip shows the auto-scan as paused
+with that reason instead of "idle". `crawl_allowed` / `crawl_blocked_reason` gate the crawler and
+the bruteforce. Per-URL verdicts stay per-request (the start endpoints list the offending URLs in the `422`).
 
 Every refusal — API-side before the job exists, worker-side on re-verification, or a running job stopped
 because a live `scope.updated` closed the gate — publishes `crawl.blocked` on `/ws/events`:

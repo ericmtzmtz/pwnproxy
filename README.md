@@ -364,7 +364,8 @@ Then configure your MCP-compatible agent:
 The MCP server acts as a thin integration layer over the pwnproxy platform.
 
 It authenticates with `~/.pwnproxy/mcp-token` (scope `agent`), created by the first `pwnproxy
-start`; `PWNPROXY_API_TOKEN` in the `env` block replaces it. The `agent` scope keeps the credentials
+start`; `PWNPROXY_MCP_TOKEN` in the `env` block replaces it (`PWNPROXY_API_TOKEN`, scope `full`,
+is ignored by the MCP). The `agent` scope keeps the credentials
 of your test accounts out of the agent's tools, but it does not contain an agent that has a shell on
 the same machine — see [`docs/mcp.md`](docs/mcp.md).
 

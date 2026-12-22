@@ -14,7 +14,10 @@ The file holds the token and nothing else: a trailing newline would break
 
 Where: :func:`pwnproxy.shared.config_dir.config_dir` (``PWNPROXY_CONFIG_DIR`` or
 ``~/.pwnproxy``). ``PWNPROXY_API_TOKEN`` is an extra *``full``* token that is
-never written to disk (the CI path).
+never written to disk (the CI path), and ``PWNPROXY_MCP_TOKEN`` is an extra
+*``agent``* token for the MCP client, also never written to disk. When the agent
+variable repeats a ``full`` token value, ``full`` wins and the collision is
+logged once per process without the value.
 
 The file is re-read on every authentication attempt on purpose: 43 bytes cost
 microseconds and rotation becomes immediate across processes — the CLI runs in a
@@ -48,6 +51,10 @@ SCOPE_AGENT = "agent"
 #: Environment variable that adds a ``full`` token without touching the disk.
 TOKEN_ENV = "PWNPROXY_API_TOKEN"
 
+#: Environment variable that adds an ``agent`` token (the MCP's) without
+#: touching the disk. Its value is never written to any file.
+AGENT_TOKEN_ENV = "PWNPROXY_MCP_TOKEN"
+
 #: Entropy of a generated token, in bytes (43 characters once url-safe encoded).
 TOKEN_BYTES = 32
 
@@ -66,6 +73,7 @@ WS_UNAUTHORIZED_CLOSE_CODE = 4401
 _FILE_FOR_SCOPE: dict[str, str] = {SCOPE_FULL: API_TOKEN_FILE, SCOPE_AGENT: MCP_TOKEN_FILE}
 
 __all__ = [
+    "AGENT_TOKEN_ENV",
     "API_TOKEN_FILE",
     "MCP_TOKEN_FILE",
     "SCOPES",
@@ -199,29 +207,71 @@ def rotate_token(scope: str = SCOPE_FULL) -> str:
     return token
 
 
+#: One-shot guard for the duplicate-scope warning. ``_token_entries()`` runs on
+#: every authentication (:func:`find_token` calls it and the files are re-read
+#: on every attempt), so without this guard the log would repeat the warning on
+#: every request instead of once per process.
+_duplicate_agent_token_warned = False
+
+
+def _warn_duplicate_agent_token() -> None:
+    """Log once per process that ``AGENT_TOKEN_ENV`` repeats a ``full`` token.
+
+    ``full`` wins over ``agent`` (the ``full`` entries are evaluated first), so
+    the repeated token keeps its ``full`` scope; this is a configuration hint,
+    not an error. The token value is **never** logged.
+    """
+    global _duplicate_agent_token_warned
+    if _duplicate_agent_token_warned:
+        return
+    _duplicate_agent_token_warned = True
+    logger.warning(
+        "%s repeats a full-scope token; keeping full scope (the value is not logged)",
+        AGENT_TOKEN_ENV,
+    )
+
+
 def _token_entries() -> list[tuple[str, str, str]]:
     """Return ``(token, scope, source)`` for every configured token.
 
-    ``source`` is ``"env"``, ``"api-token"`` or ``"mcp-token"`` — the value the
-    auth layer publishes as ``request.state.token_source``. The environment
-    variable comes first so it wins if it repeats a file value.
+    ``source`` is ``"env"``, ``"env-agent"``, ``"api-token"`` or
+    ``"mcp-token"`` — the value the auth layer publishes as
+    ``request.state.token_source``.
+
+    The ``full`` entries (:data:`TOKEN_ENV` and the ``api-token`` file) come
+    **first**, then the ``agent`` entries (:data:`AGENT_TOKEN_ENV` and the
+    ``mcp-token`` file), so a value repeated across both scopes never lowers a
+    ``full`` token to ``agent`` (callers keep the first match;
+    :func:`load_server_tokens` uses ``setdefault``). When
+    :data:`AGENT_TOKEN_ENV` repeats a ``full`` value, :func:`_token_entries`
+    logs the warning exactly once per process, without the value.
     """
     entries: list[tuple[str, str, str]] = []
-    env_token = (os.environ.get(TOKEN_ENV) or "").strip()
-    if env_token:
-        entries.append((env_token, SCOPE_FULL, "env"))
-    for scope in SCOPES:
-        token = read_token(scope)
-        if token:
-            entries.append((token, scope, _FILE_FOR_SCOPE[scope]))
+    env_full = (os.environ.get(TOKEN_ENV) or "").strip()
+    if env_full:
+        entries.append((env_full, SCOPE_FULL, "env"))
+    full_file = read_token(SCOPE_FULL)
+    if full_file:
+        entries.append((full_file, SCOPE_FULL, API_TOKEN_FILE))
+    env_agent = (os.environ.get(AGENT_TOKEN_ENV) or "").strip()
+    if env_agent:
+        if env_agent in {value for value in (env_full, full_file) if value}:
+            _warn_duplicate_agent_token()
+        entries.append((env_agent, SCOPE_AGENT, "env-agent"))
+    agent_file = read_token(SCOPE_AGENT)
+    if agent_file:
+        entries.append((agent_file, SCOPE_AGENT, MCP_TOKEN_FILE))
     return entries
 
 
 def load_server_tokens() -> dict[str, str]:
     """Return ``{token: scope}`` for every token the server should accept.
 
-    That is ``PWNPROXY_API_TOKEN`` (``full``) plus both files, when they exist
-    and are non-empty. Nothing is created here: reading is a read.
+    That is ``PWNPROXY_API_TOKEN`` (``full``) and ``PWNPROXY_MCP_TOKEN``
+    (``agent``) plus both files, when they exist and are non-empty. A value
+    repeated across sources keeps the widest scope (``full`` wins, and the
+    ``full`` entry is evaluated first). Nothing is created here: reading is a
+    read.
     """
     tokens: dict[str, str] = {}
     for token, scope, _source in _token_entries():

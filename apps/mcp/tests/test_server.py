@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
@@ -175,9 +176,10 @@ class TestAgentToken:
 
     @pytest.fixture(autouse=True)
     def isolated_config(self, tmp_path, monkeypatch):
-        """Point the config dir at ``tmp_path`` and drop the env override."""
+        """Point the config dir at ``tmp_path`` and drop the env overrides."""
         monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path))
         monkeypatch.delenv("PWNPROXY_API_TOKEN", raising=False)
+        monkeypatch.delenv("PWNPROXY_MCP_TOKEN", raising=False)
         return tmp_path
 
     @pytest.mark.asyncio
@@ -202,13 +204,78 @@ class TestAgentToken:
         assert server.token_file() == isolated_config / "mcp-token"
         await client.close()
 
-    def test_env_token_wins_over_the_file(self, isolated_config, monkeypatch):
+    def test_env_agent_token_wins_over_the_file(self, isolated_config, monkeypatch):
+        """Scenario «La variable del agente gana al archivo»: ``PWNPROXY_MCP_TOKEN`` > file."""
         from pwnproxy_mcp.server import MCPApiClient
 
         (isolated_config / "mcp-token").write_text("agent-token-from-file", encoding="utf-8")
-        monkeypatch.setenv("PWNPROXY_API_TOKEN", "env-token-for-ci")
+        monkeypatch.setenv("PWNPROXY_MCP_TOKEN", "env-agent-token")
         client = MCPApiClient(base_url="http://localhost:8000/api/v1", session=None)
-        assert client._client.headers.get("Authorization") == "Bearer env-token-for-ci"
+        assert client._client.headers.get("Authorization") == "Bearer env-agent-token"
+
+    def test_full_env_token_never_reaches_the_mcp(self, isolated_config, monkeypatch):
+        """Scenario «El token full del entorno no llega al MCP»: the file wins over ``F``."""
+        from pwnproxy_mcp.server import MCPApiClient
+
+        (isolated_config / "mcp-token").write_text("agent-token-from-file", encoding="utf-8")
+        monkeypatch.setenv("PWNPROXY_API_TOKEN", "full-token-never-sent")
+        client = MCPApiClient(base_url="http://localhost:8000/api/v1", session=None)
+        assert client._client.headers.get("Authorization") == "Bearer agent-token-from-file"
+
+    def test_only_full_token_in_env_sends_no_authorization(self, isolated_config, monkeypatch):
+        """Scenario «Solo hay token full en el entorno»: ``F`` is ignored, no header goes out."""
+        from pwnproxy_mcp.server import MCPApiClient
+
+        monkeypatch.setenv("PWNPROXY_API_TOKEN", "full-token-never-sent")
+        client = MCPApiClient(base_url="http://localhost:8000/api/v1", session=None)
+        assert "Authorization" not in client._client.headers
+
+    @pytest.mark.asyncio
+    async def test_401_says_the_full_env_token_is_ignored(self, isolated_config, monkeypatch):
+        """The 401 of a token-less request explains that ``PWNPROXY_API_TOKEN`` is ignored."""
+        from pwnproxy_mcp.server import MCPApiClient
+
+        monkeypatch.setenv("PWNPROXY_API_TOKEN", "full-token-never-sent")
+        client = MCPApiClient(base_url="http://localhost:8000/api/v1", session=None)
+        mock_resp = MagicMock()
+        mock_resp.status_code = 401
+        mock_resp.json = MagicMock(return_value={"detail": "Missing or invalid API token"})
+        mock_resp.text = "Missing or invalid API token"
+        client._client = AsyncMock()
+        client._client.request = AsyncMock(return_value=mock_resp)
+
+        result = await client.get("/flows")
+
+        assert result["status_code"] == 401
+        assert "PWNPROXY_API_TOKEN is ignored" in result["error"]
+        assert "PWNPROXY_MCP_TOKEN" in result["error"]
+        assert str(isolated_config / "mcp-token") in result["error"]
+        assert "pwnproxy api token --scope agent" in result["error"]
+        # The token value never appears in the error.
+        assert "full-token-never-sent" not in result["error"]
+        await client.close()
+
+    @pytest.mark.asyncio
+    async def test_health_check_works_without_any_token(self, isolated_config, monkeypatch):
+        """Scenario «health_check no necesita token»: no env, no file → no Authorization."""
+        import httpx
+        from pwnproxy_mcp import server
+
+        seen: dict[str, str | None] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["authorization"] = request.headers.get("Authorization")
+            return httpx.Response(200, json={"status": "ok"})
+
+        client = server.MCPApiClient(base_url="http://api.test/api/v1", session=None)
+        client._client._transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(server, "_client", client)
+
+        result = await server.handle_call("health_check", {})
+
+        assert result == {"status": "ok"}
+        assert seen["authorization"] is None
+
 
     def test_without_any_token_no_authorization_header(self, isolated_config):
         from pwnproxy_mcp.server import MCPApiClient
@@ -240,8 +307,11 @@ class TestAgentToken:
         result = await client.get("/flows")
         assert result["status_code"] == 401
         assert str(isolated_config / "mcp-token") in result["error"]
+        assert "PWNPROXY_MCP_TOKEN" in result["error"]
         assert "pwnproxy api token --scope agent" in result["error"]
         assert "Connection refused" not in result["error"]
+        # Without ``PWNPROXY_API_TOKEN`` set there is nothing to say is ignored.
+        assert "PWNPROXY_API_TOKEN is ignored" not in result["error"]
         await client.close()
 
 
@@ -454,14 +524,15 @@ def api(tmp_path, monkeypatch):
     """Install :class:`FakeApi` as the API the MCP talks to.
 
     The agent token goes to a **temporary** config dir, so the real
-    ``~/.pwnproxy`` is never read and the ``PWNPROXY_API_TOKEN`` of the session
-    (a ``full`` token) cannot mask what this package sends.
+    ``~/.pwnproxy`` is never read and the ``PWNPROXY_API_TOKEN`` /
+    ``PWNPROXY_MCP_TOKEN`` of the session cannot mask what this package sends.
     """
     import httpx
     from pwnproxy_mcp import server
 
     monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path))
     monkeypatch.delenv("PWNPROXY_API_TOKEN", raising=False)
+    monkeypatch.delenv("PWNPROXY_MCP_TOKEN", raising=False)
     (tmp_path / "mcp-token").write_text(AGENT_TOKEN, encoding="utf-8")
 
     fake = FakeApi()
@@ -652,14 +723,29 @@ class TestPluginConfigTools:
 
 
 class _ToolRecorder:
-    """Minimal stand-in for ``FastMCP``: records the name of each declared tool."""
+    """Minimal stand-in for ``FastMCP``: records every tool and resource declared.
+
+    ``tools`` and ``resources`` keep the registered functions so a test can call
+    them directly — the client they resolve when they run is what ``configure``
+    must replace.
+    """
 
     def __init__(self) -> None:
         self.names: list[str] = []
+        self.tools: dict[str, Any] = {}
+        self.resources: dict[str, Any] = {}
 
     def tool(self):
         def register(fn):
             self.names.append(fn.__name__)
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return register
+
+    def resource(self, uri: str):
+        def register(fn):
+            self.resources[uri] = fn
             return fn
 
         return register
@@ -708,6 +794,174 @@ class TestToolDeclarations:
             for tool in sorted(EXPECTED_TOOLS)
             if any(plugin in tool for plugin in names)
         ] == []
+
+
+class TestConfigureAppliesToEveryHandler:
+    """Scenario «configure aplica a todas las herramientas» (design §1).
+
+    The handlers used to close over the client captured at registration time, so
+    ``configure(api_base=...)`` left the already-registered tools and resources
+    talking to the old URL and token. Each handler must resolve the client when
+    it runs — the FastMCP path and the JSON-RPC path alike.
+    """
+
+    @pytest.mark.asyncio
+    async def test_tool_and_resource_use_the_base_set_by_configure(self, api, monkeypatch):
+        import httpx
+        from pwnproxy_mcp import server
+
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+        server._register_resources(recorder)
+
+        # ``configure`` builds an ``MCPApiClient`` that has no MockTransport, so
+        # the constructor is intercepted here: the client it builds talks to the
+        # FakeApi (so every request is recorded) and its base_url is what we
+        # assert on. Patching the constructor is narrower than patching
+        # ``httpx.AsyncClient``, which would also catch unrelated clients.
+        real_client = server.MCPApiClient
+        built: list[str] = []
+
+        def recording_client(*args, **kwargs):
+            client = real_client(*args, **kwargs)
+            client._client._transport = httpx.MockTransport(api.handler)
+            built.append(str(client._client.base_url))
+            return client
+
+        monkeypatch.setattr(server, "MCPApiClient", recording_client)
+
+        await recorder.tools["configure"]("http://otro:17171/api/v1")
+        await recorder.tools["health_check"]()
+        await recorder.resources["flows://{flow_id}"]("1")
+        await server.handle_call("proxy_status", {})
+
+        assert built == ["http://otro:17171/api/v1/"]
+        assert [(r["method"], r["url"], r["authorization"]) for r in api.seen] == [
+            ("GET", "http://otro:17171/api/v1/health", f"Bearer {AGENT_TOKEN}"),
+            ("GET", "http://otro:17171/api/v1/flows/1", f"Bearer {AGENT_TOKEN}"),
+            ("GET", "http://otro:17171/api/v1/proxy/status", f"Bearer {AGENT_TOKEN}"),
+        ]
+
+
+class TestTriggerScanFullTarget:
+    """Scenario «MCP trigger_scan reenvía el objetivo completo» (specs/scan-request-target).
+
+    Both MCP paths — the FastMCP tool and the JSON-RPC ``handle_call`` — go
+    through the one builder, so they send the same params to ``POST /scan``.
+    """
+
+    #: The authenticated POST target of the spec scenario.
+    AUTHENTICATED = {
+        "url": "http://t/login",
+        "method": "POST",
+        "body": "u=a",
+        "content_type": "application/x-www-form-urlencoded",
+        "cookies": "sid=1",
+        "headers": {"X-A": "1"},
+    }
+
+    #: What ``POST /scan`` must receive for it (empty optionals omitted,
+    #: ``method`` always sent, ``headers`` serialized as JSON).
+    AUTHENTICATED_PARAMS = {
+        "url": "http://t/login",
+        "method": "POST",
+        "detection_depth": "fast",
+        "evasion_level": "none",
+        "body": "u=a",
+        "content_type": "application/x-www-form-urlencoded",
+        "cookies": "sid=1",
+        "headers": '{"X-A": "1"}',
+    }
+
+    MINIMAL_PARAMS = {
+        "url": "http://t/",
+        "method": "GET",
+        "detection_depth": "fast",
+        "evasion_level": "none",
+    }
+
+    @staticmethod
+    def _query(url: str) -> dict[str, str]:
+        from urllib.parse import parse_qsl, urlparse
+
+        return dict(parse_qsl(urlparse(url).query))
+
+    @pytest.mark.asyncio
+    async def test_authenticated_scan_is_the_same_through_both_paths(self, api):
+        from pwnproxy_mcp import server
+
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+
+        await recorder.tools["trigger_scan"](**TestTriggerScanFullTarget.AUTHENTICATED)
+        await server.handle_call("trigger_scan", dict(TestTriggerScanFullTarget.AUTHENTICATED))
+
+        assert len(api.seen) == 2
+        assert all(r["method"] == "POST" for r in api.seen)
+        assert all(r["url"].startswith("http://api.test/api/v1/scan?") for r in api.seen)
+        queries = [self._query(r["url"]) for r in api.seen]
+        assert queries[0] == TestTriggerScanFullTarget.AUTHENTICATED_PARAMS
+        # The two paths build the same params (one shared builder).
+        assert queries[1] == queries[0]
+
+    @pytest.mark.asyncio
+    async def test_minimal_call_sends_exactly_the_defaults_through_both_paths(self, api):
+        from pwnproxy_mcp import server
+
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+
+        await recorder.tools["trigger_scan"]("http://t/")
+        await server.handle_call("trigger_scan", {"url": "http://t/"})
+
+        assert len(api.seen) == 2
+        assert [self._query(r["url"]) for r in api.seen] == [
+            TestTriggerScanFullTarget.MINIMAL_PARAMS,
+            TestTriggerScanFullTarget.MINIMAL_PARAMS,
+        ]
+
+    def test_tool_definition_matches_the_function_signature(self, api):
+        """Scenario «El esquema JSON-RPC coincide»: 9 properties, ``required: ["url"]``."""
+        import inspect
+
+        from pwnproxy_mcp import server
+
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+        definition = next(t for t in server.TOOL_DEFINITIONS if t["name"] == "trigger_scan")
+        fn = recorder.tools["trigger_scan"]
+
+        assert definition["inputSchema"] == {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "scanners": {"type": "string"},
+                "detection_depth": {"type": "string"},
+                "evasion_level": {"type": "string"},
+                "method": {"type": "string"},
+                "body": {"type": "string"},
+                "content_type": {"type": "string"},
+                "cookies": {"type": "string"},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+            },
+            "required": ["url"],
+        }
+        signature = inspect.signature(fn)
+        assert list(signature.parameters) == list(definition["inputSchema"]["properties"])
+        assert {
+            name: param.default
+            for name, param in signature.parameters.items()
+            if param.default is not inspect.Parameter.empty
+        } == {
+            "scanners": "",
+            "detection_depth": "fast",
+            "evasion_level": "none",
+            "method": "GET",
+            "body": "",
+            "content_type": "",
+            "cookies": "",
+            "headers": None,
+        }
 
 
 #: What the plugin tools call, as section A declares it. A route that is renamed

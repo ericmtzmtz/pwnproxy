@@ -17,8 +17,16 @@ The API now requires a token on every route except `GET /api/v1/health`, and the
 
 | Source | Scope | When |
 |---|---|---|
-| `PWNPROXY_API_TOKEN` | `full` | Set in the MCP `env` block: it wins over the file |
+| `PWNPROXY_MCP_TOKEN` | `agent` | Set in the MCP `env` block: it wins over the file |
 | `<config_dir>/mcp-token` | `agent` | The normal case |
+
+`PWNPROXY_API_TOKEN` (scope `full`) is **ignored** by the MCP: the agent never operates with the
+`full` credential of the Web UI or the CLI. If that is the only token in the environment, every
+tool answers the `401` explained below, which says so.
+
+> **Migrating:** if your MCP `env` block still carries `PWNPROXY_API_TOKEN`, replace it with
+> `PWNPROXY_MCP_TOKEN` set to the value of `pwnproxy api token --scope agent`, or delete it and
+> let the MCP read `<config_dir>/mcp-token`.
 
 `<config_dir>` is `PWNPROXY_CONFIG_DIR` when set, otherwise `~/.pwnproxy`. `pwnproxy start` creates
 `mcp-token` on its first run; `pwnproxy api token --scope agent` prints it. The header goes on every
@@ -38,9 +46,18 @@ A `401` comes back as an explicit error, never as a connection failure:
 
 ```
 401 Unauthorized — the API rejected the token. The MCP uses the agent token in
-/home/you/.pwnproxy/mcp-token; run 'pwnproxy api token --scope agent' to see it
-(or set PWNPROXY_API_TOKEN to reuse a known token).
+/home/you/.pwnproxy/mcp-token; run 'pwnproxy api token --scope agent' to see it (or set
+PWNPROXY_MCP_TOKEN to provide it directly).
 ```
+
+When `PWNPROXY_API_TOKEN` is also defined, the message gains one more sentence:
+
+```
+ Note: PWNPROXY_API_TOKEN is ignored by the MCP (full scope); set PWNPROXY_MCP_TOKEN or use /home/you/.pwnproxy/mcp-token instead.
+```
+
+That note appears **only** when `PWNPROXY_API_TOKEN` is defined in the environment; without it the
+`401` is exactly the block above.
 
 What to do, in order:
 
@@ -131,8 +148,8 @@ server connects to pwnproxy's API via HTTP — update `PUBLIC_API_BASE` to point
 to your pwnproxy instance.
 
 A remote MCP also needs the **token of the machine running the API**: copy its `mcp-token` into the
-remote `<config_dir>`, point `PWNPROXY_CONFIG_DIR` at that directory, or set `PWNPROXY_API_TOKEN`
-(the `full` token) in the `env` block. Without one every tool answers `401`.
+remote `<config_dir>`, point `PWNPROXY_CONFIG_DIR` at that directory, or set `PWNPROXY_MCP_TOKEN`
+(the `agent` token) in the `env` block. Without one every tool answers `401`.
 
 ### Using env vars (no configure tool needed)
 
@@ -277,6 +294,33 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 | `get_scan_results` | Get scan results |
 | `export_results` | Export scan results (json/sarif/html/pdf) |
 | `health_check` | Check API health |
+
+### `trigger_scan` parameters
+
+| Param | Default | Notes |
+|---|---|---|
+| `url` | — (required) | The target URL |
+| `scanners` | `""` | Comma-separated scanner names |
+| `detection_depth` | `fast` | `fast`, `standard` or `deep` |
+| `evasion_level` | `none` | `none`, `light` or `aggressive` |
+| `method` | `GET` | HTTP method of the target request |
+| `body` | `""` | Request body |
+| `content_type` | `""` | Request content type |
+| `cookies` | `""` | Cookie header value |
+| `headers` | — | Object of string → string; forwarded to the API as JSON |
+
+They are forwarded to `POST /api/v1/scan` as query params, so an authenticated scan the Web UI can
+launch, the MCP can repeat — empty optionals are not sent; `url`, `method`, `detection_depth` and
+`evasion_level` always are:
+
+```
+trigger_scan(url="http://bwapp.local/login", method="POST", body="u=a&password=b",
+             content_type="application/x-www-form-urlencoded",
+             cookies="sessionid=1", headers={"X-Requested-With": "test"})
+```
+
+The API validates `detection_depth`, `evasion_level` and `headers` and answers `400` with the exact
+list of valid values (see [`api.md`](api.md)).
 
 ### Plugin configuration tools
 

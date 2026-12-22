@@ -96,6 +96,18 @@ curl -x http://127.0.0.1:17170 http://example.com
 
 Configure your browser's HTTP proxy to `127.0.0.1:17170`. For HTTPS interception, install the mitmproxy CA certificate (`~/.mitmproxy/mitmproxy-ca-cert.pem`).
 
+> **Chrome and Edge never send `localhost`/`127.0.0.1` through the proxy** — they bypass loopback
+> addresses on purpose. To capture traffic aimed at your own machine, either:
+>
+> - launch the browser without the implicit loopback bypass:
+>   `chrome --proxy-server=http://127.0.0.1:17170 --proxy-bypass-list="<-loopback>"`
+>   (`<-loopback>` cancels the built-in bypass rule), or
+> - use a name that is not a loopback literal: `127.0.0.1.nip.io` (resolves to `127.0.0.1`) or a
+>   `hosts` entry such as `127.0.0.1 pwnproxy.local`, and browse to that name.
+>
+> Firefox does not send `localhost` through the proxy either: set
+> `network.proxy.allow_hijacking_localhost = true` in `about:config`.
+
 ### Burp Suite Chaining
 
 1. In Burp Suite, go to **Settings → Network → Connections → Upstream Proxy Servers**
