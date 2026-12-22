@@ -30,6 +30,9 @@
 #   and the value is visible in `docker inspect`.
 #   The MCP gets its own token (scope "agent") with:
 #     docker compose exec backend cat /data/.pwnproxy/mcp-token
+#   (or set PWNPROXY_MCP_TOKEN in the MCP client's env block; the MCP ignores
+#    PWNPROXY_API_TOKEN above — that one has full scope and is for the Web UI,
+#    the TUI, the CLI and CI)
 #
 # Ports are overridable:
 #   PROXY_PORT=19080 API_PORT=19000 CALLBACK_PORT=19081 WEB_PORT=19082 \
