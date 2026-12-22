@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
+import http.server
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -63,19 +65,65 @@ def test_app(api_client):
         asyncio.run(task_engine.dispose())
 
 
+class _FixedResponseHandler(http.server.BaseHTTPRequestHandler):
+    """Minimal handler answering every request with the fixed ``200`` of ``_FIXED_RESPONSE``."""
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *args):
+        """Keep the attack's per-request log out of the test output."""
+
+
 class TestIntruder:
     def test_run_sniper(self, test_app):
+        """The attack runs against a loopback server this test starts — no network.
+
+        ``ThreadingHTTPServer`` on ``127.0.0.1:0``, **not** the asyncio helper of
+        this file: this test is synchronous and uses ``TestClient(app)``, whose
+        anyio portal runs in another thread while the main thread blocks, so an
+        asyncio server outside that portal would not pump events while
+        ``IntruderEngine`` connects. A closed port would instead let the runner
+        pass the body retrying failed connections without exercising the send
+        path. The runner is cancelled when the ``with`` of the client exits
+        (before the fixture's ``dispose()``); the cancel at the end runs
+        through the app's own loop, and nothing is asserted about its result
+        (the task may already be done).
+        """
         client, wl = test_app
-        r = client.post("/api/v1/intruder/run", json={
-            "raw_request": "GET /?user=§admin§ HTTP/1.1\r\nHost: x.com\r\n\r\n",
-            "mode": "sniper",
-            "wordlist_path": wl,
-            "concurrency": 1,
-        })
-        assert r.status_code in (200, 500)
-        if r.status_code == 200:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FixedResponseHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            r = client.post("/api/v1/intruder/run", json={
+                "raw_request": (
+                    f"GET /?user=§admin§ HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    "X-Forwarded-Proto: http\r\n"
+                    "\r\n"
+                ),
+                "mode": "sniper",
+                "wordlist_path": wl,
+                "concurrency": 1,
+            })
             data = r.json()
-            assert data["total"] == 3
+            assert (
+                r.status_code,
+                data["total"],
+                data["status"],
+                bool(data["task_id"]),
+                data["task_id"] == data["attack_id"],
+            ) == (200, 3, "running", True, True)
+            client.post(f"/api/v1/tasks/{data['task_id']}/cancel")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     def test_no_markers_error(self, test_app):
         client, wl = test_app
