@@ -686,6 +686,34 @@ class UniversalPluginLoader:
         for name in list(self._plugins.keys()):
             await self.unload(name)
 
+    def collect_coverage(self) -> dict[str, dict]:
+        """Read + reset every loaded scanner's per-scan coverage.
+
+        Calls ``take_coverage()`` on each loaded :class:`ScannerPlugin` (the
+        read resets their accumulators, so one call per scan) and keeps only
+        the scanners that reported something.
+
+        Returns:
+            ``{plugin_name: ScanCoverage.to_dict()}`` — points counted in
+            words, never internal keys. A plugin whose coverage read fails is
+            logged and skipped; it must not break the scan result.
+        """
+        collected: dict[str, dict] = {}
+        for plugin in self._plugins.values():
+            if not isinstance(plugin, ScannerPlugin):
+                continue
+            take = getattr(plugin, "take_coverage", None)
+            if not callable(take):
+                continue
+            try:
+                coverage = take()
+            except Exception as e:  # a broken reporter must not break the scan
+                logger.error("Coverage error for %s: %s", getattr(plugin.metadata, "name", "?"), e)
+                continue
+            if coverage:
+                collected[getattr(plugin.metadata, "name", "?")] = coverage
+        return collected
+
 
 # Backward compatibility - keep the old PluginLoader interface for existing code
 class PluginLoader(UniversalPluginLoader):

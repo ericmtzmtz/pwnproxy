@@ -120,12 +120,27 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
     if scan_session:
         with contextlib.suppress(Exception):
             loader._current_scan_session = scan_session
+    # The scan_log rows land in the same database the TUI reads: the live
+    # scanner engine when the API has one (session-scoped or the default),
+    # else the ScanLogStore default (PWNPROXY_CONFIG_DIR / ~/.pwnproxy).
+    scanner_engine = getattr(request.app.state, "scanner_engine", None)
+    log_db_path = None
+    if scanner_engine is not None:
+        try:
+            log_db_path = scanner_engine.url.database
+        except Exception:
+            log_db_path = None
+    # Per-scanner coverage, filled in place by scan_target (read + reset of
+    # the loaders' accumulators happens exactly once per scan).
+    coverage: dict[str, dict] = {}
     try:
         findings = await scan_target(
             loader, url, 60,
             extra_headers=extra_headers or None,
             method=method,
             body=body,
+            coverage_out=coverage,
+            db_path=log_db_path,
         )
     finally:
         try:
@@ -163,7 +178,7 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
         task_id,
         status="completed" if not any(f.get("severity") == "error" for f in result_data) else "failed",
         progress=1,
-        result={"findings": result_data, "count": len(result_data)},
+        result={"findings": result_data, "count": len(result_data), "coverage": coverage},
     )
     hook_bus = request.app.state.hook_bus
     if hook_bus:
@@ -180,6 +195,15 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
 
         mgr = getattr(request.app.state, "session_manager", None)
         session_name = config.get("session_name") or (mgr.active_name if mgr else "")
+        # Coverage travels right before the terminal event: same task/session
+        # tags so RoomDispatcher routes it to ``job:<task_id>`` (and falls
+        # back to the session room through ``session_id``).
+        hook_bus.publish("scan.coverage", {
+            "task_id": task_id,
+            "session_id": session_name,
+            "scanners": coverage,
+            "timestamp": datetime.now(UTC).isoformat(),
+        })
         hook_bus.publish("scan.completed", {
             "task_id": task_id,
             "findings_count": len(result_data) if result_data else 0,

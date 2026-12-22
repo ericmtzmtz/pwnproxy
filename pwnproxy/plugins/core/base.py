@@ -77,6 +77,7 @@ from pwnproxy.plugins.core.config_schema import (  # noqa: F401  (configuration 
 )
 from pwnproxy.plugins.core.contracts import FlowConsumer
 from pwnproxy.shared.models import Flow
+from pwnproxy.shared.scan.coverage import CoverageAccumulator
 from pwnproxy.shared.scan.finding import Finding  # noqa: F401  (re-exported for plugins)
 
 # Expose datetime in builtins for test modules that reference it without import
@@ -139,6 +140,14 @@ class PwnPlugin:
 
 
 class ScannerPlugin(PwnPlugin, FlowConsumer):
+    """Scanner contract plus the per-scan coverage reporting channel.
+
+    Coverage bookkeeping lives here so every scanner reports the same shape
+    (``ScanCoverage.to_dict()`` in words, never internal keys) and the loader
+    can read + reset it with :meth:`collect_coverage`. See
+    ``openspec/changes/scan-coverage-channel``.
+    """
+
     category: str = "scanner"
     consumes: list[str] = ["flow"]
     produces: list[str] = ["finding"]
@@ -146,6 +155,62 @@ class ScannerPlugin(PwnPlugin, FlowConsumer):
     async def on_flow(self, flow: Flow) -> AsyncGenerator[Finding, None]:
         raise NotImplementedError
         yield  # Make this a generator (never reached but required for type)
+
+    @property
+    def coverage_accumulator(self) -> CoverageAccumulator:
+        """Lazy per-scan coverage accumulator (created on first use).
+
+        Scanner plugins are long-lived singletons; the accumulator survives
+        between flows of one scan and is emptied by :meth:`take_coverage`.
+        """
+        accumulator = getattr(self, "_coverage_accumulator", None)
+        if accumulator is None:
+            name = self.metadata.name if self.metadata else self.__class__.__name__
+            accumulator = CoverageAccumulator(name)
+            self._coverage_accumulator = accumulator
+        return accumulator
+
+    def _accumulate_envelope_coverage(self, points: list) -> None:
+        """Record the truncation state left behind by ``scan_flow``.
+
+        For the point-oriented scanners (xss, ssrf, sqli, command-injection):
+        reads ``self._scanner``'s ``FlowBudgetMixin`` state after the flow's
+        envelope closed — ``_last_truncated_points`` (the cut/skipped point
+        keys) and ``_last_flow_budget.truncated`` (the hard envelope cut at
+        least once → ``capped``). Missing/mock attributes count as nothing
+        truncated; the points themselves always count.
+        """
+        scanner = getattr(self, "_scanner", None)
+        truncated_keys = getattr(scanner, "_last_truncated_points", None)
+        if not isinstance(truncated_keys, (set, frozenset, list, tuple)):
+            truncated_keys = ()
+        budget = getattr(scanner, "_last_flow_budget", None)
+        capped = getattr(budget, "truncated", False) is True
+        self.coverage_accumulator.add_flow(len(points), truncated_keys, capped=capped)
+
+    def _accumulate_chain_coverage(self, points: list) -> None:
+        """Record ``self._scanner.chain``'s truncation state after a whole-flow run.
+
+        For lfi/xxe, whose chain is built once and reset at the start of every
+        ``run``: ``chain.truncated_points`` holds the cut point keys. These
+        scanners have no flow envelope, so ``capped`` stays False.
+        """
+        scanner = getattr(self, "_scanner", None)
+        chain = getattr(scanner, "chain", None)
+        truncated_keys = getattr(chain, "truncated_points", None)
+        if not isinstance(truncated_keys, (set, frozenset, list, tuple)):
+            truncated_keys = ()
+        self.coverage_accumulator.add_flow(len(points), truncated_keys, capped=False)
+
+    def take_coverage(self) -> dict | None:
+        """Return this scanner's aggregated coverage and reset the accumulator.
+
+        Returns:
+            The ``ScanCoverage.to_dict()`` accumulated since the last call, or
+            ``None`` when no injection point was tested (the scanner did not
+            run, or the flows had nothing injectable).
+        """
+        return self.coverage_accumulator.take()
 
 
 class HookPlugin(PwnPlugin):
