@@ -24,11 +24,61 @@ defaults:
     shell: bash
 
 jobs:
+  # Decides which jobs run: a docs-only or Web-UI-only change skips the Python
+  # suite. TWO dorny/paths-filter steps on purpose: `predicate-quantifier` is
+  # an action-wide input, so in a single step `every` would also apply to the
+  # `web` filter, whose two positive patterns could never match one file the
+  # same way (intersection = empty -> `web` never true).
+  changes:
+    name: "Changed paths"
+    runs-on: ubuntu-latest
+    # The action queries the GitHub API on pull_request events.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      python: ${{ steps.python.outputs.python }}
+      web: ${{ steps.web.outputs.web }}
+    steps:
+      # Full history: on `push` the action diffs locally and the default
+      # depth-1 checkout can leave the commit range empty.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Python changes
+        id: python
+        uses: dorny/paths-filter@v3
+        with:
+          # Closed by exclusion (fails towards running): any file that is not
+          # documentation and not Web UI triggers the suite.
+          predicate-quantifier: 'every'
+          filters: |
+            python:
+              - '**'
+              - '!docs/**'
+              - '!*.md'
+              - '!apps/web/**'
+      - name: Web changes
+        id: web
+        uses: dorny/paths-filter@v3
+        with:
+          # Default quantifier ('some'): either pattern triggers.
+          filters: |
+            web:
+              - 'apps/web/**'
+              - '.github/**'
+
   # Local actions (uses: ./...) are resolved from the workspace, so every job
   # checks out FIRST, then applies the shared `prepare` composite (python +
   # poetry via pipx + poetry install).
+  #
+  # A skipped job counts as approved in the required checks, so these never
+  # skip silently: they run unless `changes` succeeded AND reported no Python
+  # change — and `workflow_dispatch` always runs everything.
   suite:
     name: "Suite (unit + api + core)"
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -38,6 +88,8 @@ jobs:
 
   goldens:
     name: "Golden E2E workflows"
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -47,6 +99,8 @@ jobs:
 
   perf-check:
     name: "Perf baseline check"
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     # Escape hatch for noisy shared runners: report the result as an artifact
     # instead of blocking PRs when the variance is environmental, not a real
@@ -64,6 +118,43 @@ jobs:
           name: perf-check-output
           path: tests/perf/
           if-no-files-found: ignore
+
+  # Architecture guards read apps/web/src/** and docs/*.md — exactly what the
+  # `python` filter excludes — so this job has NO needs and NO if: it runs on
+  # every push and PR. Otherwise a web-only or docs-only PR could leave master
+  # red for the next Python PR without anyone seeing it.
+  architecture:
+    name: "Architecture guards"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/prepare
+      - name: Run architecture guards
+        run: poetry run pytest tests/architecture -q
+
+  # Web UI typecheck + build. Same skip pattern as the Python jobs, with the
+  # `web` output. Not a required check yet (the ruleset decides).
+  web:
+    name: "Web UI (typecheck + build)"
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install dependencies
+        working-directory: apps/web
+        run: npm ci
+      - name: Typecheck
+        working-directory: apps/web
+        run: npm run typecheck
+      - name: Build
+        working-directory: apps/web
+        run: npm run build
 
   flaky-check:
     name: "Zero-flaky check (manual, N=3)"
