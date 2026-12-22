@@ -5,14 +5,18 @@ The API requires ``Authorization: Bearer <token>`` on every route except
 and ``httpx``, see ``pyproject.toml``), so it cannot import
 ``pwnproxy.shared.api_token``; it mirrors the two rules that matter:
 
-* the token is the **agent** one — ``mcp-token`` in the pwnproxy config dir
-  (``PWNPROXY_CONFIG_DIR`` or ``~/.pwnproxy``) — and ``PWNPROXY_API_TOKEN``, when
-  defined, wins over the file (the CI path);
-* a ``401`` is translated into a message that names the file and the command that
-  shows the token, never into a bare "401" or a connection error.
+* the token is the **agent** one — ``PWNPROXY_MCP_TOKEN`` when defined and
+  non-empty, else ``mcp-token`` in the pwnproxy config dir (``PWNPROXY_CONFIG_DIR``
+  or ``~/.pwnproxy``). ``PWNPROXY_API_TOKEN`` (``full`` scope) is never read:
+  when it is the only token present the ``401`` message says the MCP ignores it;
+* a ``401`` is translated into a message that names the file, the environment
+  variable and the command that shows the token, never into a bare "401" or a
+  connection error.
 
 The token is read when a client is built, so rotating it is followed by
-``configure(api_base=...)`` (which rebuilds the client) or a restart.
+``configure(api_base=...)`` (which rebuilds the client) or a restart. Every
+handler resolves the client when it runs, so ``configure`` applies to the tools
+and resources registered before it.
 
 A plugin publishes its own configuration (settings, collections, actions) and
 this server exposes it through **generic** tools —one set for every plugin, no
@@ -54,8 +58,14 @@ TIMEOUT = 30.0
 #: File that holds the ``agent`` token (same name the server uses).
 MCP_TOKEN_FILE = "mcp-token"
 
-#: Environment variable that overrides the token from the file (CI).
-TOKEN_ENV = "PWNPROXY_API_TOKEN"
+#: Environment variable that overrides the token from the file (CI): holds the
+#: same ``agent`` token the server accepts as ``PWNPROXY_MCP_TOKEN``.
+TOKEN_ENV = "PWNPROXY_MCP_TOKEN"
+
+#: Environment variable the MCP never reads: it carries a ``full``-scope token.
+#: Its presence only enriches the ``401`` explanation (it says it is ignored);
+#: its value is never logged nor published.
+FULL_TOKEN_ENV = "PWNPROXY_API_TOKEN"
 
 
 def config_dir() -> Path:
@@ -69,8 +79,11 @@ def token_file() -> Path:
 
 
 def read_agent_token() -> Optional[str]:
-    """Return the agent token: the env value if set, else the file, else ``None``.
+    """Return the agent token: ``PWNPROXY_MCP_TOKEN`` if set, else the file, else ``None``.
 
+    ``PWNPROXY_API_TOKEN`` (``full`` scope) is **never** read: when it is the only
+    token present there is no agent token and the request goes out unauthenticated
+    (``GET /api/v1/health`` still works; anything else answers ``401``/``503``).
     Read on every call (not at import) so ``configure`` and the tests see the
     current environment, and so a rotated file is picked up by the next client.
     An unreadable file counts as "no token": the API then answers ``503``/``401``
@@ -92,12 +105,22 @@ def auth_headers() -> dict[str, str]:
 
 
 def unauthorized_message() -> str:
-    """Return the explanation of a ``401``, naming the file and the command."""
-    return (
-        "401 Unauthorized — the API rejected the token. The MCP uses the agent token in "
-        f"{token_file()}; run 'pwnproxy api token --scope agent' to see it (or set "
-        f"{TOKEN_ENV} to reuse a known token)."
+    """Return the explanation of a ``401``, naming the file, the env var and the command.
+
+    When ``PWNPROXY_API_TOKEN`` is defined the message also says the MCP ignores
+    it (it carries a ``full``-scope token). No token value appears in the text.
+    """
+    message = (
+        "401 Unauthorized — the API rejected the token. The MCP uses the agent token "
+        f"in {token_file()}; run 'pwnproxy api token --scope agent' to see it (or set "
+        f"{TOKEN_ENV} to provide it directly)."
     )
+    if (os.environ.get(FULL_TOKEN_ENV) or "").strip():
+        message += (
+            f" Note: {FULL_TOKEN_ENV} is ignored by the MCP (full scope); set "
+            f"{TOKEN_ENV} or use {token_file()} instead."
+        )
+    return message
 
 
 class MCPApiClient:
@@ -175,6 +198,42 @@ def _ok(data: Any) -> str:
     return json.dumps(data, indent=2, default=str)
 
 
+def build_scan_params(
+    url: str,
+    scanners: str = "",
+    detection_depth: str = "fast",
+    evasion_level: str = "none",
+    method: str = "GET",
+    body: str = "",
+    content_type: str = "",
+    cookies: str = "",
+    headers: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """Build the ``POST /scan`` query params shared by both MCP paths.
+
+    ``trigger_scan`` (FastMCP) and ``handle_call`` (JSON-RPC) must send the same
+    params, so both go through this one builder. Empty optionals are omitted;
+    ``method`` is always sent. ``headers`` is serialized as JSON — the shape the
+    API expects (an object whose values are strings).
+    """
+    params = {"url": url, "method": method or "GET"}
+    if scanners:
+        params["scanners"] = scanners
+    if detection_depth:
+        params["detection_depth"] = detection_depth
+    if evasion_level:
+        params["evasion_level"] = evasion_level
+    if body:
+        params["body"] = body
+    if content_type:
+        params["content_type"] = content_type
+    if cookies:
+        params["cookies"] = cookies
+    if headers:
+        params["headers"] = json.dumps(headers)
+    return params
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
 
@@ -197,9 +256,10 @@ def main():
 
 Default API: http://127.0.0.1:17171/api/v1 (env: PUBLIC_API_BASE).
 
-Authentication: every request carries the agent token (env PWNPROXY_API_TOKEN,
-else <config dir>/mcp-token). A 401 means the token is missing or was rotated —
-ask the user to run `pwnproxy api token --scope agent`.
+Authentication: every request carries the agent token (env PWNPROXY_MCP_TOKEN,
+else <config dir>/mcp-token). PWNPROXY_API_TOKEN has full scope and is ignored
+by the MCP. A 401 means the token is missing or was rotated — ask the user to
+run `pwnproxy api token --scope agent`.
 
 If health_check returns Connection refused, ask the user for their 
  pwnproxy API URL (e.g. http://192.168.1.93:17171/api/v1) and call 
@@ -214,8 +274,6 @@ If health_check returns Connection refused, ask the user for their
 
 
 def _register_tools(mcp):
-    c = get_client()
-
     @mcp.tool()
     async def configure(api_base: str = DEFAULT_API_BASE, session: str = "") -> str:
         """Point the client at another API URL/session (the agent token is re-read)."""
@@ -225,86 +283,86 @@ def _register_tools(mcp):
 
     @mcp.tool()
     async def proxy_status() -> str:
-        return _ok(await c.get("/proxy/status"))
+        return _ok(await get_client().get("/proxy/status"))
 
     @mcp.tool()
     async def proxy_toggle() -> str:
-        return _ok(await c.put("/proxy/toggle"))
+        return _ok(await get_client().put("/proxy/toggle"))
 
     @mcp.tool()
     async def list_flows(limit: int = 50, offset: int = 0) -> str:
-        return _ok(await c.get("/flows", params={"limit": limit, "offset": offset}))
+        return _ok(await get_client().get("/flows", params={"limit": limit, "offset": offset}))
 
     @mcp.tool()
     async def get_flow(flow_id: int) -> str:
-        return _ok(await c.get(f"/flows/{flow_id}"))
+        return _ok(await get_client().get(f"/flows/{flow_id}"))
 
     @mcp.tool()
     async def delete_flow(flow_id: int) -> str:
-        return _ok(await c.delete(f"/flows/{flow_id}"))
+        return _ok(await get_client().delete(f"/flows/{flow_id}"))
 
     @mcp.tool()
     async def list_findings(scanner: str = "", severity: str = "", limit: int = 50, offset: int = 0) -> str:
         if scanner:
-            return _ok(await c.get(f"/findings/{scanner}", params={"severity": severity, "limit": limit, "offset": offset}))
-        return _ok(await c.get("/findings", params={"severity": severity, "limit": limit, "offset": offset}))
+            return _ok(await get_client().get(f"/findings/{scanner}", params={"severity": severity, "limit": limit, "offset": offset}))
+        return _ok(await get_client().get("/findings", params={"severity": severity, "limit": limit, "offset": offset}))
 
     @mcp.tool()
     async def delete_finding(scanner: str, finding_id: str) -> str:
-        return _ok(await c.delete(f"/findings/{scanner}/{finding_id}"))
+        return _ok(await get_client().delete(f"/findings/{scanner}/{finding_id}"))
 
     @mcp.tool()
     async def list_sessions() -> str:
-        return _ok(await c.get("/sessions"))
+        return _ok(await get_client().get("/sessions"))
 
     @mcp.tool()
     async def create_session(name: str) -> str:
-        return _ok(await c.post("/sessions/manage", json={"action": "create", "name": name}))
+        return _ok(await get_client().post("/sessions/manage", json={"action": "create", "name": name}))
 
     @mcp.tool()
     async def switch_session(name: str) -> str:
-        return _ok(await c.post("/sessions/manage", json={"action": "load", "name": name}))
+        return _ok(await get_client().post("/sessions/manage", json={"action": "load", "name": name}))
 
     @mcp.tool()
     async def get_scope() -> str:
-        return _ok(await c.get("/sessions/scope"))
+        return _ok(await get_client().get("/sessions/scope"))
 
     @mcp.tool()
     async def update_scope(in_scope: list[str] = [], out_of_scope: list[str] = [], enabled: bool = True) -> str:
-        return _ok(await c.put("/sessions/scope", json={"in_scope": in_scope, "out_of_scope": out_of_scope, "enabled": enabled}))
+        return _ok(await get_client().put("/sessions/scope", json={"in_scope": in_scope, "out_of_scope": out_of_scope, "enabled": enabled}))
 
     @mcp.tool()
     async def repeater_send(raw_request: str, tab_id: int = 0) -> str:
-        return _ok(await c.post("/repeater/send", json={"raw_request": raw_request, "tab_id": tab_id}))
+        return _ok(await get_client().post("/repeater/send", json={"raw_request": raw_request, "tab_id": tab_id}))
 
     @mcp.tool()
     async def list_repeater_tabs() -> str:
-        return _ok(await c.get("/repeater/tabs"))
+        return _ok(await get_client().get("/repeater/tabs"))
 
     @mcp.tool()
     async def intruder_run(url: str, payload_positions: list[str] = [], wordlist: list[str] = [], mode: str = "sniper", concurrency: int = 5) -> str:
-        return _ok(await c.post("/intruder/run", json={"url": url, "payload_positions": payload_positions, "wordlist": wordlist, "mode": mode, "concurrency": concurrency}))
+        return _ok(await get_client().post("/intruder/run", json={"url": url, "payload_positions": payload_positions, "wordlist": wordlist, "mode": mode, "concurrency": concurrency}))
 
     @mcp.tool()
     async def get_intruder_results(attack_id: str) -> str:
-        return _ok(await c.get(f"/intruder/attack/{attack_id}"))
+        return _ok(await get_client().get(f"/intruder/attack/{attack_id}"))
 
     @mcp.tool()
     async def list_tasks(type: str = "") -> str:
         params = {"type": type} if type else {}
-        return _ok(await c.get("/tasks", params=params))
+        return _ok(await get_client().get("/tasks", params=params))
 
     @mcp.tool()
     async def get_task(task_id: str) -> str:
-        return _ok(await c.get(f"/tasks/{task_id}"))
+        return _ok(await get_client().get(f"/tasks/{task_id}"))
 
     @mcp.tool()
     async def cancel_task(task_id: str) -> str:
-        return _ok(await c.post(f"/tasks/{task_id}/cancel"))
+        return _ok(await get_client().post(f"/tasks/{task_id}/cancel"))
 
     @mcp.tool()
     async def list_plugins() -> str:
-        return _ok(await c.get("/plugins"))
+        return _ok(await get_client().get("/plugins"))
 
     @mcp.tool()
     async def toggle_plugin(name: str) -> str:
@@ -315,7 +373,7 @@ def _register_tools(mcp):
         turn a disabled plugin **on**. Read the state from ``list_plugins`` after
         the call.
         """
-        return _ok(await c.post(f"/plugins/{name}/toggle"))
+        return _ok(await get_client().post(f"/plugins/{name}/toggle"))
 
     # -- Plugin configuration: one generic set of tools for every plugin ------
     # Nothing here knows a plugin by name: the shape comes from the plugin's own
@@ -331,7 +389,7 @@ def _register_tools(mcp):
         Empty lists mean the plugin declares no configuration (still a 200). A
         403 means this resource is not covered by your token's scope.
         """
-        return _ok(await c.get(f"/plugins/{name}/schema"))
+        return _ok(await get_client().get(f"/plugins/{name}/schema"))
 
     @mcp.tool()
     async def plugin_config_get(name: str) -> str:
@@ -340,7 +398,7 @@ def _register_tools(mcp):
         A secret field comes back as {"set": true|false}, never as a value. A 403
         means this resource is not covered by your token's scope.
         """
-        return _ok(await c.get(f"/plugins/{name}/settings"))
+        return _ok(await get_client().get(f"/plugins/{name}/settings"))
 
     @mcp.tool()
     async def plugin_config_set(name: str, values: dict) -> str:
@@ -350,7 +408,7 @@ def _register_tools(mcp):
         secret field needs the `full` token (the Web UI or the CLI), so a secret
         cannot be written from here.
         """
-        return _ok(await c.patch(f"/plugins/{name}/settings", json={"values": values}))
+        return _ok(await get_client().patch(f"/plugins/{name}/settings", json={"values": values}))
 
     @mcp.tool()
     async def plugin_collection_list(name: str, collection: str) -> str:
@@ -358,7 +416,7 @@ def _register_tools(mcp):
 
         A 403 means this resource is not covered by your token's scope.
         """
-        return _ok(await c.get(f"/plugins/{name}/collections/{collection}"))
+        return _ok(await get_client().get(f"/plugins/{name}/collections/{collection}"))
 
     @mcp.tool()
     async def plugin_collection_create(name: str, collection: str, values: dict) -> str:
@@ -369,7 +427,7 @@ def _register_tools(mcp):
         by your token's scope (a secret field needs the `full` token).
         """
         return _ok(
-            await c.post(f"/plugins/{name}/collections/{collection}", json={"values": values})
+            await get_client().post(f"/plugins/{name}/collections/{collection}", json={"values": values})
         )
 
     @mcp.tool()
@@ -382,7 +440,7 @@ def _register_tools(mcp):
         field needs the `full` token); `404` means the item is gone.
         """
         return _ok(
-            await c.patch(
+            await get_client().patch(
                 f"/plugins/{name}/collections/{collection}/{item_id}",
                 json={"values": values},
             )
@@ -394,7 +452,7 @@ def _register_tools(mcp):
 
         A 403 means this resource is not covered by your token's scope.
         """
-        return _ok(await c.delete(f"/plugins/{name}/collections/{collection}/{item_id}"))
+        return _ok(await get_client().delete(f"/plugins/{name}/collections/{collection}/{item_id}"))
 
     @mcp.tool()
     async def plugin_action(name: str, action: str, parameters: dict) -> str:
@@ -407,47 +465,63 @@ def _register_tools(mcp):
         `409` means the plugin is not loaded.
         """
         return _ok(
-            await c.post(f"/plugins/{name}/actions/{action}", json={"parameters": parameters})
+            await get_client().post(f"/plugins/{name}/actions/{action}", json={"parameters": parameters})
         )
 
     @mcp.tool()
-    async def trigger_scan(url: str, scanners: str = "", detection_depth: str = "fast", evasion_level: str = "none") -> str:
-        params = {"url": url}
-        if scanners:
-            params["scanners"] = scanners
-        if detection_depth:
-            params["detection_depth"] = detection_depth
-        if evasion_level:
-            params["evasion_level"] = evasion_level
-        return _ok(await c.post("/scan", params=params))
+    async def trigger_scan(
+        url: str,
+        scanners: str = "",
+        detection_depth: str = "fast",
+        evasion_level: str = "none",
+        method: str = "GET",
+        body: str = "",
+        content_type: str = "",
+        cookies: str = "",
+        headers: Optional[dict[str, str]] = None,
+    ) -> str:
+        return _ok(
+            await get_client().post(
+                "/scan",
+                params=build_scan_params(
+                    url,
+                    scanners=scanners,
+                    detection_depth=detection_depth,
+                    evasion_level=evasion_level,
+                    method=method,
+                    body=body,
+                    content_type=content_type,
+                    cookies=cookies,
+                    headers=headers,
+                ),
+            )
+        )
 
     @mcp.tool()
     async def get_scan_results(scan_id: str) -> str:
-        return _ok(await c.get(f"/scan/{scan_id}"))
+        return _ok(await get_client().get(f"/scan/{scan_id}"))
 
     @mcp.tool()
     async def export_results(scan_id: str, format: str = "json") -> str:
-        return _ok(await c.get(f"/export/{scan_id}", params={"format": format}))
+        return _ok(await get_client().get(f"/export/{scan_id}", params={"format": format}))
 
     @mcp.tool()
     async def health_check() -> str:
-        return _ok(await c.get("/health"))
+        return _ok(await get_client().get("/health"))
 
 
 def _register_resources(mcp):
-    c = get_client()
-
     @mcp.resource("flows://{flow_id}")
     async def flow_resource(flow_id: str) -> str:
-        return _ok(await c.get(f"/flows/{flow_id}"))
+        return _ok(await get_client().get(f"/flows/{flow_id}"))
 
     @mcp.resource("findings://{scanner}/{finding_id}")
     async def finding_resource(scanner: str, finding_id: str) -> str:
-        return _ok(await c.get(f"/findings/{scanner}/{finding_id}"))
+        return _ok(await get_client().get(f"/findings/{scanner}/{finding_id}"))
 
     @mcp.resource("sessions://{name}")
     async def session_resource(name: str) -> str:
-        result = await c.get("/sessions")
+        result = await get_client().get("/sessions")
         if isinstance(result, list):
             for s in result:
                 if s.get("name") == name:
@@ -487,7 +561,7 @@ TOOL_DEFINITIONS = [
     {"name": "plugin_collection_update", "description": "Change some fields of one item (partial)", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "collection": {"type": "string"}, "item_id": {"type": "string"}, "values": {"type": "object"}}, "required": ["name", "collection", "item_id", "values"]}},
     {"name": "plugin_collection_delete", "description": "Delete one item of a collection", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "collection": {"type": "string"}, "item_id": {"type": "string"}}, "required": ["name", "collection", "item_id"]}},
     {"name": "plugin_action", "description": "Run a plugin action: inline result, or a task_id for a long one (403 = outside your token's scope)", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "action": {"type": "string"}, "parameters": {"type": "object"}}, "required": ["name", "action", "parameters"]}},
-    {"name": "trigger_scan", "description": "Trigger scan on URL with detection depth and evasion level", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "scanners": {"type": "string"}, "detection_depth": {"type": "string"}, "evasion_level": {"type": "string"}}, "required": ["url"]}},
+    {"name": "trigger_scan", "description": "Trigger a scan on a URL (full POST target: method, body, content type, cookies, headers) with detection depth and evasion level", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "scanners": {"type": "string"}, "detection_depth": {"type": "string"}, "evasion_level": {"type": "string"}, "method": {"type": "string"}, "body": {"type": "string"}, "content_type": {"type": "string"}, "cookies": {"type": "string"}, "headers": {"type": "object", "additionalProperties": {"type": "string"}}}, "required": ["url"]}},
     {"name": "get_scan_results", "description": "Get scan task results", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "export_results", "description": "Export scan results (json/sarif/html/pdf)", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}, "format": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "health_check", "description": "Check pwnproxy API health", "inputSchema": {"type": "object", "properties": {}}},
@@ -541,7 +615,20 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
         "plugin_collection_update": lambda: c.patch(f"/plugins/{arguments['name']}/collections/{arguments['collection']}/{arguments['item_id']}", json={"values": arguments.get("values", {})}),
         "plugin_collection_delete": lambda: c.delete(f"/plugins/{arguments['name']}/collections/{arguments['collection']}/{arguments['item_id']}"),
         "plugin_action": lambda: c.post(f"/plugins/{arguments['name']}/actions/{arguments['action']}", json={"parameters": arguments.get("parameters", {})}),
-        "trigger_scan": lambda: c.post("/scan", params={"url": arguments["url"], **({"scanners": arguments["scanners"]} if arguments.get("scanners") else {}), **({"detection_depth": arguments["detection_depth"]} if arguments.get("detection_depth") else {}), **({"evasion_level": arguments["evasion_level"]} if arguments.get("evasion_level") else {})}),
+        "trigger_scan": lambda: c.post(
+            "/scan",
+            params=build_scan_params(
+                arguments["url"],
+                scanners=arguments.get("scanners", ""),
+                detection_depth=arguments.get("detection_depth", "fast"),
+                evasion_level=arguments.get("evasion_level", "none"),
+                method=arguments.get("method", "GET"),
+                body=arguments.get("body", ""),
+                content_type=arguments.get("content_type", ""),
+                cookies=arguments.get("cookies", ""),
+                headers=arguments.get("headers"),
+            ),
+        ),
         "get_scan_results": lambda: c.get(f"/scan/{arguments['scan_id']}"),
         "export_results": lambda: c.get(f"/export/{arguments['scan_id']}", params={"format": arguments.get("format", "json")}),
         "health_check": lambda: c.get("/health"),
