@@ -14,6 +14,8 @@ from pwnproxy.plugins.core.loader import (
     PluginNotFoundError,
     PluginUnavailableError,
 )
+from pwnproxy.shared.scan.evasion import EvasionLevel
+from pwnproxy.shared.scan.stage import DetectionDepth
 
 logger = logging.getLogger(__name__)
 
@@ -173,11 +175,36 @@ async def launch_scan(
     body: str = "",
     content_type: str = "",
 ):
+    """Launch a scan task against ``url``.
+
+    ``detection_depth`` (``DetectionDepth``) and ``evasion_level``
+    (:class:`EvasionLevel`) are validated **before** the task is created: an
+    unknown value answers ``400`` with the exact list of valid values instead
+    of launching a task that would fail later inside the runner. ``headers``
+    must be a JSON object whose values are strings (JSON keys always are):
+    valid JSON that is not an object answers ``400`` with ``"headers must be a
+    valid JSON object"``, and a non-string value answers ``400`` with
+    ``"each headers value must be a string"`` — both before creating the task.
+    Omitted parameters keep their defaults (``fast`` and ``none``).
+    """
     mgr = getattr(request.app.state, "session_manager", None)
     store = mgr.task_store if mgr and mgr.task_store else getattr(request.app.state, "task_store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="Task store not available")
     session_name = mgr.active_name if mgr else ""
+
+    valid_depths = [depth.value for depth in DetectionDepth]
+    if detection_depth not in valid_depths:
+        raise HTTPException(
+            status_code=400,
+            detail=f"detection_depth must be one of: {', '.join(valid_depths)}",
+        )
+    valid_levels = [level.value for level in EvasionLevel]
+    if evasion_level not in valid_levels:
+        raise HTTPException(
+            status_code=400,
+            detail=f"evasion_level must be one of: {', '.join(valid_levels)}",
+        )
 
     config = {
         "url": url,
@@ -195,11 +222,15 @@ async def launch_scan(
     if cookies:
         config["cookies"] = cookies
     if headers:
-        import json
         try:
-            config["headers"] = json.loads(headers)
+            parsed_headers = json.loads(headers)
         except json.JSONDecodeError:
             raise HTTPException(status_code=400, detail="headers must be a valid JSON object") from None
+        if not isinstance(parsed_headers, dict):
+            raise HTTPException(status_code=400, detail="headers must be a valid JSON object")
+        if not all(isinstance(value, str) for value in parsed_headers.values()):
+            raise HTTPException(status_code=400, detail="each headers value must be a string")
+        config["headers"] = parsed_headers
     task_id = await store.create("scan", config, session_name=session_name)
 
     from pwnproxy.transport.rest.tasks import _launch_task_runner
