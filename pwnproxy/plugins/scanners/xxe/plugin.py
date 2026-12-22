@@ -60,6 +60,9 @@ class XXEScannerPlugin(ScannerPlugin):
         findings = await self._scanner.scan(flow, valid_points)
         for finding in findings:
             yield finding
+        # Whole-flow chain run finished: record the points its budget cut
+        # (read + reset later by ``take_coverage``; lfi/xxe have no envelope).
+        self._accumulate_chain_coverage(valid_points)
 
     async def on_unload(self) -> None:
         await self._replayer.close()

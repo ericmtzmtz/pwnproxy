@@ -63,6 +63,9 @@ class SSRFScannerPlugin(ScannerPlugin):
             unique_points.append(point)
         async for finding in self._scanner.scan_flow(flow, unique_points):
             yield finding
+        # Flow envelope closed: record what the budget cut (read + reset later
+        # by ``take_coverage``; see ScannerPlugin in plugins/core/base.py).
+        self._accumulate_envelope_coverage(unique_points)
 
     async def on_unload(self) -> None:
         await self._replayer.close()

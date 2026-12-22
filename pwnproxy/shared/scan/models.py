@@ -21,3 +21,10 @@ class ScanLog(Base):
     finding_count: Mapped[int] = mapped_column(default=0)
     started_at: Mapped[datetime] = mapped_column(default=func.now())
     completed_at: Mapped[datetime] = mapped_column(default=func.now())
+    # Truncation reporting (openspec/changes/scan-coverage-channel): how many
+    # injection points the budget cut for this scanner run, and which ones in
+    # words (JSON list of {"name", "location", "truncated"} PointCoverage
+    # dicts, or None when nothing was truncated). Pre-existing databases get
+    # these columns through the guarded ALTER in ScanLogStore.create_table.
+    truncated: Mapped[int] = mapped_column(default=0)
+    truncated_points: Mapped[str | None] = mapped_column(nullable=True, default=None)

@@ -11,6 +11,7 @@ from pwnproxy.plugins.core.loader import PluginLoader
 from pwnproxy.services.findings.engine import ExportEngine
 from pwnproxy.services.scan.runner import scan_target
 from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
+from pwnproxy.shared.scan.coverage import summarize
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -55,11 +56,13 @@ def url(
             body = None
         if body and content_type:
             extra_headers["Content-Type"] = content_type
+        coverage: dict[str, dict] = {}
         findings = await _scan_target(
             loader, target, timeout,
             method=req_method, body=body, extra_headers=extra_headers,
+            coverage_out=coverage,
         )  # config is baked into loader; _scan_target no longer takes depth/evasion
-        _output_findings(findings, output, output_file)
+        _output_findings(findings, output, output_file, coverage=coverage)
         if findings:
             raise typer.Exit(1)
 
@@ -109,47 +112,48 @@ async def _scan_target(
     extra_headers: dict[str, str] | None = None,
     method: str = "GET",
     body: str | None = None,
+    coverage_out: dict[str, dict] | None = None,
 ) -> list[Finding]:
-    """Print the scan banner and delegate to the shared one-shot runner."""
+    """Print the scan banner, delegate to the shared one-shot runner.
+
+    Also reports the run's coverage: when the budget truncated at least one
+    injection point, one plain-English line follows the ``Completed`` line
+    (never internal keys), and the per-scanner coverage dicts are handed to
+    ``coverage_out`` for the SARIF export.
+    """
     console.print(f"[cyan]Scanning:[/cyan] {target}")
     start = time.monotonic()
+    coverage: dict[str, dict] = {}
     try:
         findings = await scan_target(
             loader, target, timeout,
             extra_headers=extra_headers, method=method, body=body,
+            coverage_out=coverage,
         )
     except Exception as exc:
         console.print(f"[red]Request failed:[/red] {exc}")
         raise
     elapsed = time.monotonic() - start
     console.print(f"[cyan]Completed in[/cyan] {elapsed:.1f}s — [bold]{len(findings)}[/bold] finding(s)")
+    _print_coverage_note(coverage)
     _print_xss_scope_note(findings)
+    if coverage_out is not None:
+        coverage_out.update(coverage)
     return findings
 
 
-async def _scan_target(
-    loader: PluginLoader,
-    target: str,
-    timeout: int,
-    extra_headers: dict[str, str] | None = None,
-    method: str = "GET",
-    body: str | None = None,
-) -> list[Finding]:
-    """Print the scan banner and delegate to the shared one-shot runner."""
-    console.print(f"[cyan]Scanning:[/cyan] {target}")
-    start = time.monotonic()
-    try:
-        findings = await scan_target(
-            loader, target, timeout,
-            extra_headers=extra_headers, method=method, body=body,
+def _print_coverage_note(coverage: dict[str, dict]) -> None:
+    """Print the budget-truncation line when any point was cut short.
+
+    Aggregates every scanner's coverage into one sentence in words
+    (``Coverage: 3 of 12 point(s) truncated by the scan budget``); prints
+    nothing when no point was truncated.
+    """
+    total, truncated, _capped = summarize(coverage)
+    if truncated > 0:
+        console.print(
+            f"Coverage: {truncated} of {total} point(s) truncated by the scan budget"
         )
-    except Exception as exc:
-        console.print(f"[red]Request failed:[/red] {exc}")
-        raise
-    elapsed = time.monotonic() - start
-    console.print(f"[cyan]Completed in[/cyan] {elapsed:.1f}s — [bold]{len(findings)}[/bold] finding(s)")
-    _print_xss_scope_note(findings)
-    return findings
 
 
 def _print_xss_scope_note(findings: list[Finding]) -> None:
@@ -165,8 +169,14 @@ def _print_xss_scope_note(findings: list[Finding]) -> None:
     )
 
 
-def _output_findings(findings: list[Finding], fmt: str, output_file: str | None) -> None:
-    engine = ExportEngine(findings)
+def _output_findings(
+    findings: list[Finding],
+    fmt: str,
+    output_file: str | None,
+    coverage: dict | None = None,
+) -> None:
+    """Write the export; only the SARIF format embeds the coverage property."""
+    engine = ExportEngine(findings, coverage=coverage)
     result = engine.write(fmt, output_file)
     if output_file:
         console.print(f"[green]Written:[/green] {output_file}")
