@@ -32,6 +32,7 @@ from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocketDisconnect
 
 from pwnproxy.shared.api_token import (
+    AGENT_TOKEN_ENV,
     SCOPE_AGENT,
     SCOPE_FULL,
     WS_SUBPROTOCOL,
@@ -71,9 +72,10 @@ def raw_client():
 
 @pytest.fixture
 def tokens_in_config_dir(tmp_path, monkeypatch):
-    """Move the token files to ``tmp_path`` and drop the env token."""
+    """Move the token files to ``tmp_path`` and drop the env tokens."""
     monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path))
     monkeypatch.delenv("PWNPROXY_API_TOKEN", raising=False)
+    monkeypatch.delenv(AGENT_TOKEN_ENV, raising=False)
     return tmp_path
 
 
@@ -204,6 +206,38 @@ class TestWhoami:
 
     def test_whoami_without_a_token_is_401(self, raw_client):
         assert raw_client.get("/api/v1/auth/whoami").status_code == 401
+
+
+class TestAgentEnvToken:
+    """``PWNPROXY_MCP_TOKEN`` authenticates over HTTP as ``agent``.
+
+    Contract in ``specs/api-auth/spec.md`` of the change
+    ``backlog-hardening-2026-12``: ``whoami`` reports ``agent`` for the env
+    agent token, and a route that requires ``full`` answers ``403``.
+    """
+
+    def test_the_agent_env_token_reports_agent(self, tokens_in_config_dir, monkeypatch):
+        monkeypatch.setenv(AGENT_TOKEN_ENV, "mcp-env-token")
+
+        with TestClient(app, headers={"Authorization": "Bearer mcp-env-token"}) as client:
+            response = client.get("/api/v1/auth/whoami")
+
+        assert (response.status_code, response.json()) == (200, {"scope": "agent"})
+
+    def test_the_agent_env_token_is_403_on_a_full_route(
+        self, plugin_config, tokens_in_config_dir, monkeypatch
+    ):
+        """The ``ping`` action requires ``full``: the env agent token is refused."""
+        from ._plugin_config_fakes import NAME, ConfigPlugin
+
+        monkeypatch.setenv(AGENT_TOKEN_ENV, "mcp-env-token")
+        client = TestClient(app, headers={"Authorization": "Bearer mcp-env-token"})
+        plugin = ConfigPlugin()
+        scene = plugin_config(plugin, client=client)
+
+        response = scene.client.post(f"/api/v1/plugins/{NAME}/actions/ping", json={"parameters": {"name": "app"}})
+
+        assert (response.status_code, response.json()) == (403, FORBIDDEN_BODY)
 
 
 class TestRequireScope:
