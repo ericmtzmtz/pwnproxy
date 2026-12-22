@@ -9,6 +9,7 @@ export async function launchScan(url: string, scanners = "", opts?: ScanLaunchOp
   if (opts?.body) params.set("body", opts.body);
   if (opts?.content_type) params.set("content_type", opts.content_type);
   if (opts?.cookies) params.set("cookies", opts.cookies);
+  if (opts?.detection_depth) params.set("detection_depth", opts.detection_depth);
   const res = await apiFetch(`${API_BASE}/scan?${params}`, { method: "POST" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));

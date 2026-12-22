@@ -26,11 +26,14 @@ export interface LaunchResponse {
   status: string;
 }
 
+export type DetectionDepth = "fast" | "standard" | "deep";
+
 export interface ScanLaunchOptions {
   method?: string;
   body?: string;
   content_type?: string;
   cookies?: string;
+  detection_depth?: DetectionDepth;
 }
 
 export interface BurpImportResponse {
