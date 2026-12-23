@@ -1,11 +1,14 @@
 import builtins
 import json
+import tempfile
+from pathlib import Path
 
 import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from apps.terminal.cli.session_prompt import _interactive_session_prompt
 from pwnproxy.services.session.manager import SESSIONS_ROOT, SessionManager
 
 console = Console()
@@ -22,6 +25,54 @@ def session_default(ctx: typer.Context):
         return
     for s in sessions:
         console.print(f"  [cyan]{s['name']}[/]")
+
+
+@app.command()
+def pick():
+    """Interactively choose which session to work in and record it as the last one.
+
+    Used by the dev scripts (``dev.ps1 -Reload`` / ``dev.sh``) before launching
+    the backend with ``--resume-last``: whatever is chosen here is what the
+    backend restores, and every hot reload since then re-restores the session
+    active at that moment without asking again. Exits 0 when a session was
+    chosen or created, 2 when the user chose to quit. Does not open any port.
+    """
+    import asyncio
+
+    from pwnproxy.services.session.storage import TokenStorage
+    from pwnproxy.shared.db import create_engine as create_bootstrap_engine
+
+    async def _run() -> None:
+        # Bootstrap engines only exist so SessionManager.create can repoint
+        # them to the chosen session; temp files keep them away from real state.
+        with tempfile.TemporaryDirectory(prefix="pwnproxy-pick-") as tmp:
+            traffic_engine = create_bootstrap_engine(db_path=str(Path(tmp) / "traffic.db"))
+            scanner_engine = create_bootstrap_engine(db_path=str(Path(tmp) / "scanner.db"))
+            token_storage = TokenStorage(db_path=str(Path(tmp) / "tokens.db"))
+            await token_storage.init()
+            manager = SessionManager(traffic_engine, scanner_engine, token_storage)
+            try:
+                chosen = await _interactive_session_prompt(manager)
+                if chosen and chosen != "__quit__":
+                    # An existing session was picked: load it so it becomes the
+                    # recorded last session (create() already did that for new ones).
+                    await manager.load(chosen)
+            finally:
+                for engine in (
+                    manager._traffic_engine,
+                    manager._scanner_engine,
+                    manager._crawler_engine,
+                    manager._cartographer_engine,
+                    token_storage.engine,
+                ):
+                    if engine is not None:
+                        await engine.dispose()
+                if manager.task_store is not None:
+                    await manager.task_store.dispose()
+            if chosen == "__quit__":
+                raise typer.Exit(2)
+
+    asyncio.run(_run())
 
 
 @app.command()

@@ -4,6 +4,15 @@
 #           executable on PATH (fallback only)
 #
 #   ./dev.sh             — start dev environment
+#   ./dev.sh --reload    — hot-reload the backend: any saved *.py under
+#                          pwnproxy/ or apps/ (except apps/web) restarts the
+#                          whole backend tree; events go to .dev-logs/reload.log
+#
+# On interactive terminals the script first asks which session to work in
+# ('pwnproxy session pick') and the backend restores that choice
+# (--resume-last); hot reloads restore the session active at each restart.
+# When stdin is not interactive the prompt is skipped and the previous
+# behaviour is kept.
 #
 # The Web UI runs in the background and the box with the URL is printed only
 # after it answers on its own port, so the printed link works on the first
@@ -16,10 +25,22 @@
 # (aiosqlite & co.), so it dies at import time.
 set -euo pipefail
 
+# ── Arguments ───────────────────────────────────────────────────
+RELOAD=0
+case "${1:-}" in
+    --reload) RELOAD=1; shift ;;
+    "") ;;
+    *)
+        echo "usage: ./dev.sh [--reload]" >&2
+        exit 1
+        ;;
+esac
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_DIR="${REPO_ROOT}/.dev-logs"
 LOG_FILE="${LOG_DIR}/pwnproxy.log"
 WEB_LOG="${LOG_DIR}/webui.log"
+RELOAD_LOG="${LOG_DIR}/reload.log"
 
 PROXY_PORT="${PWNPROXY_PROXY_PORT:-17170}"
 API_PORT="${PWNPROXY_API_PORT:-17171}"
@@ -81,7 +102,7 @@ cleanup() {
     trap '' INT TERM
     echo ""
     echo "[dev] Shutting down..."
-    for pid in "${TAIL_PID:-}" "${WEB_PID:-}" "${PROXY_PID:-}"; do
+    for pid in "${TAIL_PID:-}" "${RELOAD_TAIL_PID:-}" "${WEB_PID:-}" "${PROXY_PID:-}"; do
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || true
         fi
@@ -107,12 +128,66 @@ print_log_tail() {
     gray "[dev]   log: ${path}"
 }
 
+# ── Choose the session to work in (interactive terminals only) ──
+# 'session pick' writes the choice as the last session; the backend then
+# starts with --resume-last so hot reloads restore the session active at each
+# restart. Non-interactive stdin (CI, pipes): keep the previous behaviour.
+SESSION_PICKED=0
+if [ -t 0 ]; then
+    echo "[dev] Choosing which session to work in..."
+    pick_code=0
+    "${PWN_CMD[@]}" session pick || pick_code=$?
+    if [ "$pick_code" -eq 2 ]; then
+        yellow "[dev] No session chosen. Exiting."
+        exit 0
+    fi
+    if [ "$pick_code" -ne 0 ]; then
+        red "[ERROR] 'session pick' failed (exit code ${pick_code})."
+        exit 1
+    fi
+    SESSION_PICKED=1
+else
+    gray "[dev] stdin is not interactive; skipping the session prompt."
+fi
+
+START_ARGS=(start --proxy-port "$PROXY_PORT" --api-port "$API_PORT" --callback-port "$CALLBACK_PORT")
+if [ "$SESSION_PICKED" = "1" ]; then
+    START_ARGS+=(--resume-last)
+fi
+
 # ── Start Proxy ────────────────────────────────────────────────
 mkdir -p "$LOG_DIR"
 : > "$LOG_FILE"
+: > "$RELOAD_LOG"
+if [ "$RELOAD" = "1" ]; then
+    PYTHON_CMD=()
+    if [ -f "${REPO_ROOT}/pyproject.toml" ] && command -v poetry >/dev/null 2>&1; then
+        # '--' stops Poetry from eating the supervisor's own options (--health-url & co.);
+        # see tests/dev/test_dev_scripts_poetry_dash.py.
+        PYTHON_CMD=(poetry run -- python)
+    elif command -v python3 >/dev/null 2>&1; then
+        PYTHON_CMD=(python3)
+    elif command -v python >/dev/null 2>&1; then
+        PYTHON_CMD=(python)
+    else
+        red "[ERROR] --reload needs a Python interpreter (poetry or python on PATH)."
+        exit 1
+    fi
+    PROXY_CMD=("${PYTHON_CMD[@]}" "${REPO_ROOT}/scripts/dev_reload.py"
+        --health-url "$HEALTH_URL"
+        --ports "${PROXY_PORT},${API_PORT},${CALLBACK_PORT}"
+        --log "$RELOAD_LOG"
+        --repo-root "$REPO_ROOT"
+        --child-log "$LOG_FILE"
+        --
+        "${PWN_CMD[@]}" "${START_ARGS[@]}")
+    gray "[dev] Hot-reload ON: watching pwnproxy/ and apps/ (log: ${RELOAD_LOG})"
+else
+    PROXY_CMD=("${PWN_CMD[@]}" "${START_ARGS[@]}")
+fi
 echo "[dev] Starting proxy on port ${PROXY_PORT}..."
 gray "[dev]   log: ${LOG_FILE}"
-"${PWN_CMD[@]}" start --proxy-port "$PROXY_PORT" --api-port "$API_PORT" --callback-port "$CALLBACK_PORT" >>"$LOG_FILE" 2>&1 &
+"${PROXY_CMD[@]}" >>"$LOG_FILE" 2>&1 &
 PROXY_PID=$!
 
 # ── Poll health endpoint ───────────────────────────────────────
@@ -216,6 +291,9 @@ echo "--- pwnproxy Dev Environment ---"
 echo "  API     -> http://127.0.0.1:${API_PORT}"
 echo "  Proxy   -> http://127.0.0.1:${PROXY_PORT}"
 echo "  Docs    -> http://127.0.0.1:${API_PORT}/docs"
+if [ "$RELOAD" = "1" ]; then
+    echo "  Reload  -> on (watching pwnproxy/, apps/)"
+fi
 echo "  Web UI  -> ${WEB_UI_URL}"
 if [ -n "$API_TOKEN" ]; then
     echo "             (open this URL: the token travels in the fragment, never to a server)"
@@ -233,6 +311,12 @@ echo "[dev] Web UI output follows (Ctrl+C stops everything)"
 # ── Follow the Web UI output until Ctrl+C (or until it dies) ───
 tail -n +1 -f "$WEB_LOG" &
 TAIL_PID=$!
+
+if [ "$RELOAD" = "1" ]; then
+    # Show every hot reload live alongside the Web UI output.
+    tail -n +1 -f "$RELOAD_LOG" &
+    RELOAD_TAIL_PID=$!
+fi
 
 web_code=0
 wait "$WEB_PID" 2>/dev/null || web_code=$?

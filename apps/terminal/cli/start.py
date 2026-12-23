@@ -10,9 +10,9 @@ from pathlib import Path
 import typer
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import Prompt
 
 from apps.api.server import start_api_server
+from apps.terminal.cli.session_prompt import _interactive_session_prompt
 from pwnproxy.services.crawler.process import CrawlerProcess
 from pwnproxy.services.proxy.proxy_process import ProxyProcess
 from pwnproxy.services.proxy.relay import relay_worker_event
@@ -119,77 +119,6 @@ def _plugin_configs(callback_port: int) -> dict[str, dict]:
     return {"ssrf": {"callback_port": callback_port}}
 
 
-async def _interactive_session_prompt(session_manager) -> str | None:
-    sessions = session_manager.list()
-    has_sessions = len(sessions) > 0
-
-    if has_sessions:
-        choices = "1"
-        prompt_text = "[1] Resume last session"
-        last = await session_manager._read_last_session()
-        if last and any(s["name"] == last for s in sessions):
-            prompt_text += f" [dim]({last})[/]"
-        options = "[1] Resume  [2] Browse all sessions  [3] New session  [q] Quit"
-
-        if len(sessions) >= 2:
-            choices += "23"
-        else:
-            options = "[1] Browse all sessions  [2] New session  [q] Quit"
-            choices = "12"
-
-        console.print(Panel(prompt_text, title="[bold]Session[/]"))
-        answer = Prompt.ask(options, choices=list(choices) + ["q"], default="1")
-
-        if answer == "q":
-            return "__quit__"
-        if answer == "3" or (answer == "2" and len(sessions) < 2):
-            name = Prompt.ask("Session name")
-            if name.strip():
-                try:
-                    await session_manager.create(name.strip())
-                    return None
-                except ValueError:
-                    console.print(f"[red]Session '{name}' already exists[/]")
-                    return await _interactive_session_prompt(session_manager)
-            return await _interactive_session_prompt(session_manager)
-        if answer == "2" and len(sessions) >= 2:
-            console.print("\n[bold]Available sessions:[/]")
-            for i, s in enumerate(sessions, 1):
-                modified = (s.get("last_modified") or "")[:19]
-                console.print(f"  {i}. {s['name']} [dim]({modified})[/]")
-            num = Prompt.ask(
-                "Enter number to load, [n] New session, [q] Quit",
-                choices=[str(i) for i in range(1, len(sessions) + 1)] + ["n", "q"],
-            )
-            if num == "q":
-                return "__quit__"
-            if num == "n":
-                name = Prompt.ask("Session name")
-                if name.strip():
-                    try:
-                        await session_manager.create(name.strip())
-                        return None
-                    except ValueError:
-                        console.print(f"[red]Session '{name}' already exists[/]")
-                        return await _interactive_session_prompt(session_manager)
-                return await _interactive_session_prompt(session_manager)
-            idx = int(num) - 1
-            return sessions[idx]["name"]
-        if last and any(s["name"] == last for s in sessions):
-            return last
-        return sessions[0]["name"]
-    else:
-        console.print(Panel("[yellow]No sessions found. Create one to get started.[/]", title="[bold]Session[/]"))
-        answer = Prompt.ask("[1] Create a new session  [q] Quit", choices=["1", "q"], default="1")
-        if answer == "q":
-            return "__quit__"
-        name = Prompt.ask("Session name")
-        if name.strip():
-            await session_manager.create(name.strip())
-            return None
-        return await _interactive_session_prompt(session_manager)
-
-
 def start(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind address for both proxy and API"),
     proxy_port: int = typer.Option(DEFAULT_PROXY_PORT, "--proxy-port", help="Proxy listen port"),
@@ -200,8 +129,23 @@ def start(
     session: str = typer.Option(None, "--session", help="Load an existing session on boot"),
     session_name: str = typer.Option(None, "--session-name", help="Create and activate a new session on boot"),
     no_restore_session: bool = typer.Option(False, "--no-restore-session", help="Start with empty state, do not restore last session"),
+    resume_last: bool = typer.Option(False, "--resume-last", help="Restore the last used session without asking (used by dev scripts after 'session pick'); falls back to 'default' when none is recorded"),
     callback_port: int = typer.Option(DEFAULT_CALLBACK_PORT, "--callback-port", help="Port for SSRF callback server"),
 ):
+    # Fail fast on flag combinations that contradict each other: --resume-last
+    # already decides which session to use, so mixing it with the explicit
+    # session selectors or with --no-restore-session is always a mistake.
+    conflicts = [
+        name for name, value in (
+            ("--session", session),
+            ("--session-name", session_name),
+            ("--no-restore-session", no_restore_session),
+        ) if value
+    ]
+    if resume_last and conflicts:
+        console.print(f"[bold red]ERROR:[/] --resume-last cannot be combined with {', '.join(conflicts)}.")
+        raise typer.Exit(2)
+
     async def _run():
         # Reconfigure logging based on mode
         for h in logging.root.handlers[:]:
@@ -343,8 +287,13 @@ def start(
         session_manager.set_module_providers(interceptor_controller=interceptor_controller)
 
         # ── Session operations ──
+        async def _use_default_session() -> None:
+            session_manager._active_name = "default"
+            session_manager._active_path = Path.home() / ".pwnproxy" / "sessions" / "default"
+            await session_manager._point_engines(session_manager._active_path)
+
         prompted = False
-        if not session and not session_name and not no_restore_session and not tui:
+        if not session and not session_name and not no_restore_session and not resume_last and not tui:
             chosen = await _interactive_session_prompt(session_manager)
             if chosen == "__quit__":
                 console.print("[yellow]Exiting.[/]")
@@ -355,9 +304,12 @@ def start(
 
         if not prompted:
             if no_restore_session:
-                session_manager._active_name = "default"
-                session_manager._active_path = Path.home() / ".pwnproxy" / "sessions" / "default"
-                await session_manager._point_engines(session_manager._active_path)
+                await _use_default_session()
+            elif resume_last:
+                await session_manager.start()
+                if session_manager.active_name is None:
+                    logger.info("No previous session to restore; starting with 'default'.")
+                    await _use_default_session()
             else:
                 await session_manager.start()
         if session_name:

@@ -4,7 +4,16 @@
 #           or a pwnproxy executable on PATH (fallback only)
 #   dev.ps1              — start dev environment
 #   dev.ps1 -Verbose     — same, but pwnproxy output stays in this console
+#   dev.ps1 -Reload      — hot-reload the backend: any saved *.py under pwnproxy/
+#                          or apps/ (except apps/web) restarts the whole backend
+#                          tree; reload events appear in .dev-logs/reload.log
 #   dev.ps1 -KillPort    — free all pwnproxy ports (proxy, API, callback, Web UI)
+#
+# On interactive consoles the script first asks which session to work in
+# ('pwnproxy session pick') and the backend restores that choice
+# (--resume-last); hot reloads restore the session active at each restart.
+# When stdin is not interactive the prompt is skipped and the previous
+# behaviour (--no-restore-session) is kept.
 #
 # The Web UI runs in the background and the box with the URL is printed only
 # after it answers on its own port, so the printed link works on the first
@@ -18,6 +27,7 @@
 
 param(
     [switch]$KillPort,
+    [switch]$Reload,
     [switch]$Verbose
 )
 
@@ -103,6 +113,7 @@ $LogFile    = Join-Path $LogDir "pwnproxy.log"
 $ErrLogFile = Join-Path $LogDir "pwnproxy.err.log"
 $WebLog     = Join-Path $LogDir "webui.log"
 $WebErrLog  = Join-Path $LogDir "webui.err.log"
+$ReloadLog  = Join-Path $LogDir "reload.log"
 
 # How long to wait for the Web UI port to answer before giving up (seconds).
 $WebWaitSeconds = 60
@@ -150,6 +161,26 @@ function Get-PwnCommand {
     return $null
 }
 
+# Python used to run scripts/dev_reload.py (the -Reload supervisor). The repo
+# virtualenv first, global executable only as fallback. The '--' stops Poetry
+# from parsing options of its OWN out of the rest of the line: without it,
+# Poetry 2.x swallows the supervisor's --health-url & co. ("The option
+# \"--health-url\" does not exist"). See tests/dev/test_dev_scripts_poetry_dash.py.
+function Get-PythonCommand {
+    param([string]$RepoRoot)
+
+    $hasPyproject = Test-Path -LiteralPath (Join-Path $RepoRoot "pyproject.toml")
+    $poetry = Get-Command "poetry" -ErrorAction SilentlyContinue
+    if ($hasPyproject -and $poetry) {
+        return [pscustomobject]@{ FilePath = $poetry.Source; Prefix = @("run", "--", "python") }
+    }
+    $py = Get-Command "python", "python3" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($py) {
+        return [pscustomobject]@{ FilePath = $py.Source; Prefix = @() }
+    }
+    return $null
+}
+
 function Get-LogTail {
     param([string]$Path, [int]$Lines = 25)
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return @() }
@@ -160,6 +191,21 @@ function Test-PortBusyError {
     param([string[]]$Lines)
     if (-not $Lines -or $Lines.Count -eq 0) { return $false }
     return (($Lines -join "`n") -match 'Errno 10048|WinError 10048|address already in use|only one usage of each socket address|EADDRINUSE')
+}
+
+# Start-Process joins an -ArgumentList ARRAY with spaces but does NOT quote the
+# elements, so any entry containing spaces (repo root, log files, the poetry
+# executable...) would split into several arguments of the child command line.
+# Build ONE command-line string instead, applying CreateProcess quoting rules:
+# wrap in double quotes what contains spaces or quotes, escaping embedded
+# quotes with backslashes. Arrays without spaces produce the very same line as
+# before, so the non -Reload flow is unchanged byte for byte.
+function ConvertTo-CommandLine {
+    param([string[]]$Arguments)
+    $quoted = foreach ($arg in $Arguments) {
+        if ($arg -match '[\s"]') { '"' + ($arg -replace '"', '\"') + '"' } else { $arg }
+    }
+    return ($quoted -join " ")
 }
 
 # Real diagnostics for a pwnproxy that died: exit code, log tail, log paths.
@@ -336,17 +382,44 @@ $env:PUBLIC_API_BASE = "http://${WebApiHost}:${ApiPort}/api/v1"
 
 Write-Host "`n[dev] Starting pwnproxy dev environment..." -ForegroundColor Cyan
 
+# -- 0. Choose the session to work in (interactive consoles only) --
+# 'session pick' writes the choice as the last session; the backend then starts
+# with --resume-last so hot reloads restore the session active at each restart.
+# Non-interactive stdin (CI, pipes): keep the previous behaviour untouched.
+$SessionPicked = $false
+if ([Console]::IsInputRedirected) {
+    Write-Host "[dev] stdin is not interactive; skipping the session prompt (using --no-restore-session)." -ForegroundColor Gray
+} else {
+    Write-Host "[dev] Choosing which session to work in..." -ForegroundColor Cyan
+    & $Pwn.FilePath ($Pwn.Prefix + @("session", "pick"))
+    if ($LASTEXITCODE -eq 2) {
+        Write-Host "[dev] No session chosen. Exiting." -ForegroundColor Yellow
+        exit 0
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[ERROR] 'session pick' failed (exit code $LASTEXITCODE)." -ForegroundColor Red
+        exit 1
+    }
+    $SessionPicked = $true
+}
+
 # -- 1. Start pwnproxy in background --
+if ($SessionPicked) {
+    $sessionFlag = "--resume-last"
+} else {
+    $sessionFlag = "--no-restore-session"
+}
 $pwnCommandArgs = @(
-    "start", "--host", "$ApiHost", "--proxy-port", "$ProxyPort", "--api-port", "$ApiPort", "--callback-port", "$CallbackPort", "--no-restore-session"
+    "start", "--host", "$ApiHost", "--proxy-port", "$ProxyPort", "--api-port", "$ApiPort", "--callback-port", "$CallbackPort", $sessionFlag
 )
 $pwnArgs = @{ PassThru = $true }
+New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+Remove-Item -LiteralPath $ReloadLog -Force -ErrorAction SilentlyContinue
 if ($Verbose) {
     $pwnArgs["NoNewWindow"] = $true
     Write-Host "[dev] Starting proxy on port ${ProxyPort} (API: ${ApiHost}:${ApiPort})... (verbose)" -ForegroundColor Yellow
     Write-Host "[dev]   pwnproxy logs will appear below" -ForegroundColor Gray
 } else {
-    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
     Remove-Item -LiteralPath $LogFile, $ErrLogFile -Force -ErrorAction SilentlyContinue
     $pwnArgs["WindowStyle"] = "Hidden"
     $pwnArgs["RedirectStandardOutput"] = $LogFile
@@ -354,7 +427,30 @@ if ($Verbose) {
     Write-Host "[dev] Starting proxy on port ${ProxyPort} (API: ${ApiHost}:${ApiPort})..." -ForegroundColor Yellow
     Write-Host "[dev]   log: $LogFile" -ForegroundColor Gray
 }
-$proxyJob = Start-Process @pwnArgs -FilePath $Pwn.FilePath -ArgumentList ($Pwn.Prefix + $pwnCommandArgs)
+if ($Reload) {
+    $Py = Get-PythonCommand -RepoRoot $RepoRoot
+    if (-not $Py) {
+        Write-Host "[ERROR] -Reload needs a Python interpreter (poetry or python on PATH) to run scripts/dev_reload.py." -ForegroundColor Red
+        exit 1
+    }
+    $supervisorScript = Join-Path $RepoRoot "scripts\dev_reload.py"
+    $backendArgs = @($Pwn.FilePath) + @($Pwn.Prefix) + @($pwnCommandArgs)
+    $supervisorArgs = @(
+        "--health-url", $HealthUrl,
+        "--ports", "$ProxyPort,$ApiPort,$CallbackPort",
+        "--log", $ReloadLog,
+        "--repo-root", $RepoRoot,
+        "--child-log", $LogFile,
+        "--"
+    )
+    $procFile = $Py.FilePath
+    $procArgs = @($Py.Prefix) + @($supervisorScript) + $supervisorArgs + $backendArgs
+    Write-Host "[dev] Hot-reload ON: watching pwnproxy/ and apps/ (log: $ReloadLog)" -ForegroundColor Gray
+} else {
+    $procFile = $Pwn.FilePath
+    $procArgs = @($Pwn.Prefix) + @($pwnCommandArgs)
+}
+$proxyJob = Start-Process @pwnArgs -FilePath $procFile -ArgumentList (ConvertTo-CommandLine $procArgs)
 
 # -- 2. Poll API health endpoint --
 Write-Host "[dev] Waiting for API to be ready..." -ForegroundColor Yellow
@@ -504,6 +600,9 @@ if ($WebUi.HasToken) {
 } else {
     Write-Host "            (open this URL and paste the token the UI asks for)" -ForegroundColor DarkGray
 }
+if ($Reload) {
+    Write-Host "  Reload -> on (watching pwnproxy/, apps/)" -ForegroundColor Green
+}
 if (-not $Verbose) {
     Write-Host "  Log    -> $LogFile" -ForegroundColor Green
 }
@@ -516,16 +615,20 @@ Write-Host "Press Ctrl+C to stop" -ForegroundColor DarkGray
 Write-Host ""
 
 # -- 7. Follow the Web UI output until Ctrl+C (or until it dies) --
+# With -Reload the supervisor log is followed too, so every hot reload shows up live.
 Write-Host "[dev] Web UI output follows (Ctrl+C stops everything)" -ForegroundColor Gray
-$followState = @{ $WebLog = [long]0; $WebErrLog = [long]0 }
+$followPaths = @($WebLog, $WebErrLog)
+if ($Reload) { $followPaths += $ReloadLog }
+$followState = @{}
+foreach ($path in $followPaths) { $followState[$path] = [long]0 }
 try {
     while (-not $webJob.HasExited) {
-        foreach ($path in @($WebLog, $WebErrLog)) {
+        foreach ($path in $followPaths) {
             Watch-WebLogFile -State $followState -Path $path
         }
     }
     # Flush whatever the Web UI wrote on its way out.
-    foreach ($path in @($WebLog, $WebErrLog)) {
+    foreach ($path in $followPaths) {
         Watch-WebLogFile -State $followState -Path $path
     }
     $webExit = $webJob.ExitCode
