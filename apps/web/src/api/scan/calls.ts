@@ -9,6 +9,9 @@ export async function launchScan(url: string, scanners = "", opts?: ScanLaunchOp
   if (opts?.body) params.set("body", opts.body);
   if (opts?.content_type) params.set("content_type", opts.content_type);
   if (opts?.cookies) params.set("cookies", opts.cookies);
+  // The server reads `headers` as a query parameter: a JSON object whose values
+  // are all strings (it answers 400 otherwise). Empty maps are not sent.
+  if (opts?.headers && Object.keys(opts.headers).length > 0) params.set("headers", JSON.stringify(opts.headers));
   if (opts?.detection_depth) params.set("detection_depth", opts.detection_depth);
   const res = await apiFetch(`${API_BASE}/scan?${params}`, { method: "POST" });
   if (!res.ok) {
