@@ -468,6 +468,8 @@ EXPECTED_TOOLS = frozenset(
         "trigger_scan",
         "get_scan_results",
         "export_results",
+        "run_cartographer",
+        "get_app_map",
         "health_check",
     }
 )
