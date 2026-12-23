@@ -112,13 +112,17 @@ class TestPointFamilyTakeCoverage:
 
         assert taken == {
             "scanner": "xss",
+            "status": "ran",
             "points_total": 2,
             "points_truncated": 2,
+            "requests_sent": 0,
             "points": [
                 {"name": "redirect", "location": "query", "truncated": True},
                 {"name": "url", "location": "query", "truncated": True},
             ],
             "capped": True,
+            "skip_reason": None,
+            "error": None,
         }
         # Read + reset: a second take with no new flow reports nothing.
         assert plugin.take_coverage() is None
@@ -132,10 +136,14 @@ class TestPointFamilyTakeCoverage:
 
         assert taken == {
             "scanner": "sqli",
+            "status": "ran",
             "points_total": 2,
             "points_truncated": 0,
+            "requests_sent": 0,
             "points": [],
             "capped": False,
+            "skip_reason": None,
+            "error": None,
         }
 
     def test_two_flows_accumulate_and_dedupe_points(self):
@@ -174,10 +182,14 @@ class TestPointFamilyTakeCoverage:
         # Points still count; junk keys and the non-True cap flag contribute nothing.
         assert taken == {
             "scanner": "xss",
+            "status": "ran",
             "points_total": 2,
             "points_truncated": 0,
+            "requests_sent": 0,
             "points": [],
             "capped": False,
+            "skip_reason": None,
+            "error": None,
         }
 
 
@@ -191,13 +203,17 @@ class TestChainFamilyTakeCoverage:
 
         assert taken == {
             "scanner": "lfi",
+            "status": "ran",
             "points_total": 2,
             "points_truncated": 2,
+            "requests_sent": 0,
             "points": [
                 {"name": "file", "location": "query", "truncated": True},
                 {"name": "id", "location": "query", "truncated": True},
             ],
             "capped": False,  # lfi/xxe have no flow envelope
+            "skip_reason": None,
+            "error": None,
         }
         assert plugin.take_coverage() is None
 
@@ -211,10 +227,14 @@ class TestChainFamilyTakeCoverage:
         taken = plugin.take_coverage()
         assert taken == {
             "scanner": "xxe",
+            "status": "ran",
             "points_total": 2,
             "points_truncated": 0,
+            "requests_sent": 0,
             "points": [],
             "capped": False,
+            "skip_reason": None,
+            "error": None,
         }
 
 
@@ -256,10 +276,14 @@ class TestCollectCoverage:
         assert collected == {
             "xss": {
                 "scanner": "xss",
+                "status": "ran",
                 "points_total": 3,
                 "points_truncated": 1,
+                "requests_sent": 0,
                 "points": [{"name": "id", "location": "query", "truncated": True}],
                 "capped": True,
+                "skip_reason": None,
+                "error": None,
             }
         }
 

@@ -14,6 +14,7 @@ from pwnproxy.plugins.scanners.command_injection.signatures import (
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.replayer import RequestReplayer
+from pwnproxy.shared.scan.stage import HUNT_DEPTH
 from pwnproxy.shared.scan.stages.command_injection_stages import CommandInjectionStage
 
 
@@ -30,8 +31,14 @@ class CommandInjectionScanner(FlowBudgetMixin):
         ], depth=depth)
         self._reset_flow_truncation()
 
-    def _tier_ms(self) -> float:
-        """Per-point budget in milliseconds for the configured depth."""
+    def _tier_ms(self) -> float | None:
+        """Per-point budget in milliseconds for the configured depth.
+
+        ``None`` in hunt mode (``openspec/changes/glass-box-hunt-mode``): the
+        flow envelope is removed and every point gets an unlimited slice.
+        """
+        if self._depth == HUNT_DEPTH:
+            return None
         return BudgetChain.BUDGET_MS[DetectionDepth(self._depth)]
 
     async def scan_flow(

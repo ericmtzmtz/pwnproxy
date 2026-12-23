@@ -46,16 +46,32 @@ class TestScanCoverage:
             points_truncated=1,
             points=[PointCoverage(name="id", location="query", truncated=True)],
             capped=True,
+            status="ran",
+            requests_sent=40,
         )
         payload = coverage.to_dict()
         assert payload == {
             "scanner": "xss",
+            "status": "ran",
             "points_total": 12,
             "points_truncated": 1,
+            "requests_sent": 40,
             "points": [{"name": "id", "location": "query", "truncated": True}],
             "capped": True,
+            "skip_reason": None,
+            "error": None,
         }
         assert json.loads(json.dumps(payload)) == payload
+
+    def test_default_status_is_ran_and_every_key_is_always_present(self):
+        # The 9 reporting keys exist even for a bare instance: consumers never
+        # have to guess whether a key is missing.
+        payload = ScanCoverage(scanner="cors").to_dict()
+        assert set(payload) == {
+            "scanner", "status", "points_total", "points_truncated",
+            "requests_sent", "points", "capped", "skip_reason", "error",
+        }
+        assert payload["status"] == "ran"
 
 
 class TestCoverageAccumulator:
@@ -66,13 +82,17 @@ class TestCoverageAccumulator:
         taken = acc.take()
         assert taken == {
             "scanner": "xss",
+            "status": "ran",
             "points_total": 12,
             "points_truncated": 2,
+            "requests_sent": 0,
             "points": [
                 {"name": "id", "location": "query", "truncated": True},
                 {"name": "tag", "location": "header", "truncated": True},
             ],
             "capped": True,
+            "skip_reason": None,
+            "error": None,
         }
 
     def test_take_resets_so_second_call_reports_nothing(self):
@@ -110,6 +130,181 @@ class TestCoverageAccumulator:
         taken = acc.take()
         assert taken["points"] == [{"name": "ok", "location": "query", "truncated": True}]
         assert taken["points_truncated"] == 1
+
+
+class TestCoverageStatuses:
+    """Glass-box statuses: ran / skipped / failed and their precedence."""
+
+    def test_ran_status_with_zero_points_but_requests(self):
+        # A scanner that sent requests but found nothing injectable still ran.
+        acc = CoverageAccumulator("cors")
+        acc.add_flow(0, [], requests_sent=3)
+        taken = acc.take()
+        assert taken == {
+            "scanner": "cors",
+            "status": "ran",
+            "points_total": 0,
+            "points_truncated": 0,
+            "requests_sent": 3,
+            "points": [],
+            "capped": False,
+            "skip_reason": None,
+            "error": None,
+        }
+
+    def test_add_ran_marks_ran_with_everything_zero(self):
+        # Flow-level scanners (no points, maybe no requests) must still report.
+        acc = CoverageAccumulator("authorization-matrix")
+        acc.add_ran()
+        taken = acc.take()
+        assert taken["status"] == "ran"
+        assert taken["points_total"] == 0
+        assert taken["requests_sent"] == 0
+
+    def test_add_ran_accumulates_points_requests_and_capped(self):
+        acc = CoverageAccumulator("matrix")
+        acc.add_ran(points_total=4, requests_sent=2, capped=True)
+        acc.add_ran(points_total=1, requests_sent=1)
+        taken = acc.take()
+        assert (taken["points_total"], taken["requests_sent"], taken["capped"]) == (5, 3, True)
+        assert taken["status"] == "ran"
+
+    def test_skipped_status_carries_the_first_reason_only(self):
+        acc = CoverageAccumulator("sqli")
+        acc.add_skip("No injectable parameters found in request")
+        acc.add_skip("Second reason must not overwrite the first")
+        taken = acc.take()
+        assert taken == {
+            "scanner": "sqli",
+            "status": "skipped",
+            "points_total": 0,
+            "points_truncated": 0,
+            "requests_sent": 0,
+            "points": [],
+            "capped": False,
+            "skip_reason": "No injectable parameters found in request",
+            "error": None,
+        }
+
+    def test_blank_skip_reason_is_ignored(self):
+        acc = CoverageAccumulator("sqli")
+        acc.add_skip("   ")
+        acc.add_skip("")
+        assert acc.take() is None  # nothing recorded -> nothing to report
+
+    def test_failed_status_keeps_partial_data(self):
+        acc = CoverageAccumulator("xss")
+        acc.add_flow(3, [_key(name="id")], capped=True, requests_sent=7)
+        acc.add_failure("boom while testing")
+        taken = acc.take()
+        assert taken["status"] == "failed"
+        assert taken["error"] == "boom while testing"
+        assert taken["skip_reason"] is None
+        # Partial data accumulated before the failure survives the report.
+        assert (taken["points_total"], taken["requests_sent"], taken["capped"]) == (3, 7, True)
+        assert taken["points"] == [{"name": "id", "location": "query", "truncated": True}]
+
+    def test_failed_beats_ran_and_skipped_multi_flow(self):
+        # Precedence failed > ran > skipped: flow 1 ran, flow 2 skipped,
+        # flow 3 failed -> the whole scan reports "failed".
+        acc = CoverageAccumulator("ssrf")
+        acc.add_flow(2, [], requests_sent=4)
+        acc.add_skip("No URL-like query or body parameters found")
+        acc.add_failure("callback listener died")
+        taken = acc.take()
+        assert taken["status"] == "failed"
+        assert taken["error"] == "callback listener died"
+        assert taken["points_total"] == 2
+        assert taken["requests_sent"] == 4
+
+    def test_ran_beats_skipped_multi_flow(self):
+        # A scanner that ran on one flow and skipped another reports "ran".
+        acc = CoverageAccumulator("ssrf")
+        acc.add_skip("No URL-like query or body parameters found")
+        acc.add_flow(1, [], requests_sent=2)
+        taken = acc.take()
+        assert taken["status"] == "ran"
+        assert taken["skip_reason"] is None
+        assert taken["points_total"] == 1
+
+    def test_take_resets_status_flags_too(self):
+        acc = CoverageAccumulator("x")
+        acc.add_skip("nothing")
+        acc.add_flow(1, [])
+        assert acc.take()["status"] == "ran"
+        # Both the skip and the run are gone: a fresh accumulator reports None.
+        assert acc.take() is None
+        acc.add_skip("nothing again")
+        assert acc.take()["status"] == "skipped"
+
+    def test_negative_points_with_requests_still_marks_ran(self):
+        # add_flow(-5, ...) alone is ignored, but with requests it is real activity.
+        acc = CoverageAccumulator("x")
+        acc.add_flow(-5, [], requests_sent=1)
+        taken = acc.take()
+        assert taken["status"] == "ran"
+        assert taken["points_total"] == 0
+        assert taken["requests_sent"] == 1
+
+    def test_non_integer_requests_sent_contributes_nothing(self):
+        # Defensive: a mock or legacy shape must not poison the counter.
+        acc = CoverageAccumulator("x")
+        acc.add_flow(2, [], requests_sent="5")  # type: ignore[arg-type]
+        taken = acc.take()
+        assert taken["status"] == "ran"
+        assert taken["requests_sent"] == 0
+
+
+class TestSanitizeCoverageError:
+    def test_collapses_whitespace_and_newlines(self):
+        from pwnproxy.shared.scan.coverage import sanitize_coverage_error
+
+        assert sanitize_coverage_error("boom\n  at line two\tand three") == "boom at line two and three"
+
+    def test_removes_windows_absolute_paths(self):
+        from pwnproxy.shared.scan.coverage import sanitize_coverage_error
+
+        out = sanitize_coverage_error(r"open failed: C:\Users\ericm\secrets\db.toml (denied)")
+        assert "C:\\" not in out and "ericm" not in out
+        assert out.startswith("open failed:")
+
+    def test_removes_posix_absolute_paths(self):
+        from pwnproxy.shared.scan.coverage import sanitize_coverage_error
+
+        out = sanitize_coverage_error("No such file or directory: '/home/eric/.pwnproxy/config.toml'")
+        assert "/home/eric" not in out
+
+    def test_truncates_to_160_characters(self):
+        from pwnproxy.shared.scan.coverage import sanitize_coverage_error
+
+        out = sanitize_coverage_error("x" * 500)
+        assert len(out) == 160
+
+
+class TestSummarizeScanners:
+    def test_counts_statuses_and_totals(self):
+        from pwnproxy.shared.scan.coverage import CoverageSummary, summarize_scanners
+
+        coverage = {
+            "xss": {"status": "ran", "points_total": 10, "points_truncated": 3,
+                    "requests_sent": 40, "capped": True},
+            "sqli": {"status": "skipped", "points_total": 0, "points_truncated": 0,
+                     "requests_sent": 0, "capped": False,
+                     "skip_reason": "No injectable parameters found in request"},
+            "lfi": {"status": "failed", "points_total": 2, "points_truncated": 0,
+                    "requests_sent": 5, "capped": False, "error": "boom"},
+            "cors": {"points_total": 1, "points_truncated": 0, "requests_sent": 2,
+                     "capped": False},  # legacy dict without status -> ran
+        }
+        assert summarize_scanners(coverage) == CoverageSummary(
+            ran_count=2, skipped_count=1, failed_count=1,
+            points_total=13, points_truncated=3, requests_sent=47, capped_any=True,
+        )
+
+    def test_empty_coverage_is_all_zero(self):
+        from pwnproxy.shared.scan.coverage import CoverageSummary, summarize_scanners
+
+        assert summarize_scanners({}) == CoverageSummary()
 
 
 class TestSummarize:

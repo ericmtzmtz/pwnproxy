@@ -119,6 +119,11 @@ async def _log_scan_to_db(
     (nothing ran, or the flows had no injectable points) the database is not
     touched at all — no store, no file, no table.
 
+    The row ``status`` mirrors the coverage ``status``: ``"ran"`` (or absent,
+    for legacy dicts) becomes ``"completed"``, ``"skipped"`` and ``"failed"``
+    are stored verbatim, together with ``requests_sent`` / ``skip_reason`` /
+    ``error`` (glass-box reporting).
+
     Args:
         flow: The scanned flow (its id/url/method identify the row).
         findings: Findings of the whole run; ``finding_count`` per row is the
@@ -140,16 +145,26 @@ async def _log_scan_to_db(
             await store.create_table()
             for scanner_name, entry in coverage.items():
                 points = entry.get("points") or []
+                coverage_status = entry.get("status") or "ran"
+                if coverage_status == "skipped":
+                    row_status = "skipped"
+                elif coverage_status == "failed":
+                    row_status = "failed"
+                else:  # "ran" or a legacy dict without the key
+                    row_status = "completed"
                 await store.insert_scan_log(
                     flow_id=flow.id,
                     url=flow.url,
                     method=flow.method,
                     scanner_name=scanner_name,
-                    status="completed",
+                    status=row_status,
                     duration_ms=duration_ms,
                     finding_count=counts.get(scanner_name, 0),
                     truncated=int(entry.get("points_truncated", 0)),
                     truncated_points=json.dumps(points) if points else None,
+                    requests_sent=int(entry.get("requests_sent", 0) or 0),
+                    skip_reason=entry.get("skip_reason"),
+                    error=entry.get("error"),
                 )
         finally:
             await store.dispose()

@@ -17,6 +17,25 @@ class RequestReplayer:
         self._global_semaphore = asyncio.Semaphore(5)
         self._host_semaphores: dict[str, asyncio.Semaphore] = {}
         self._host_lock = asyncio.Lock()
+        #: HTTP requests sent since the last :meth:`take_requests_sent` (glass-box
+        #: coverage: the scan report says how much work each scanner did).
+        self._requests_sent: int = 0
+
+    @property
+    def requests_sent(self) -> int:
+        """HTTP requests sent so far (payload replays + clean baselines)."""
+        return self._requests_sent
+
+    def take_requests_sent(self) -> int:
+        """Return the requests-sent counter and reset it to zero.
+
+        Read + reset so the coverage accumulator sees each request exactly
+        once per scan: the scanner plugin calls this when it records the
+        flow's coverage.
+        """
+        taken = self._requests_sent
+        self._requests_sent = 0
+        return taken
 
     def _build_request(
         self,
@@ -100,6 +119,7 @@ class RequestReplayer:
     async def send_clean(self, point: InjectionPoint, timeout: float = 10.0) -> httpx.Response | None:
         headers = dict(point.original_headers)
         body = point.original_body.encode() if point.original_body else None
+        self._requests_sent += 1
         try:
             return await self._client.request(
                 point.method.upper(), point.url,
@@ -131,6 +151,7 @@ class RequestReplayer:
                 try:
                     request = self._build_request(point, payload, evasion_level)
                     request.extensions["timeout"] = httpx.Timeout(timeout).as_dict()
+                    self._requests_sent += 1
                     resp = await self._client.send(request)
                     return resp
                 except Exception as exc:

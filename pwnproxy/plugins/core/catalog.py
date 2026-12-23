@@ -333,8 +333,13 @@ def scan_config(
     ignore the extra key. Without it the SSRF payloads would knock on the
     default port while the listener sits elsewhere.
 
+    ``manual_scan`` is always ``True`` here: this config feeds the one-shot
+    scan path (CLI, ``POST /scan``, MCP), which is manual by definition and
+    therefore the only path allowed to ask for ``depth="hunt"``. The live
+    proxy's auto-scan path builds its own config without this key.
+
     Args:
-        detection_depth: ``fast`` | ``standard`` | ``deep``.
+        detection_depth: ``fast`` | ``standard`` | ``deep`` | ``hunt``.
         evasion_level: ``none`` | ``light`` | ``aggressive``.
         callback_port: Port of the local OOB listener.
 
@@ -345,6 +350,7 @@ def scan_config(
         "depth": detection_depth,
         "evasion_level": evasion_level,
         "callback_port": callback_port,
+        "manual_scan": True,
     }
 
 
@@ -374,6 +380,13 @@ async def build_scan_loader(
     The set of scanners comes from :func:`discover_plugins`, never from a
     hardcoded registry: built-ins and enabled installed plugins both qualify.
 
+    Failure isolation (glass-box, ``openspec/changes/glass-box-hunt-mode``):
+    on the implicit path (no explicit ``scanners``) a plugin that fails to
+    start never aborts the scan — the failure is recorded on the loader
+    (``record_plugin_failure``) and surfaces in ``collect_coverage()`` with
+    ``status="failed"``. An explicitly requested broken scanner still fails
+    the whole scan with a ``ValueError`` (the caller asked for *that* plugin).
+
     Args:
         scanners: Names to load; ``None`` (or empty) means "every enabled
             plugin in the catalog".
@@ -390,6 +403,8 @@ async def build_scan_loader(
         ValueError: a requested name is not in the catalog, or it is in the
             catalog but could not be resolved (broken plugin).
     """
+    import contextlib
+
     from pwnproxy.plugins.core.loader import PluginLoader
 
     records = discover_plugins()
@@ -402,6 +417,8 @@ async def build_scan_loader(
     else:
         blocked = set(disabled_plugins)
         enabled_names = {record.name for record in records if record.name not in blocked}
+
+    loader = PluginLoader()
 
     if scanners:
         wanted: list[str] = []
@@ -416,11 +433,53 @@ async def build_scan_loader(
                 wanted.append(name)
         targets = [by_name[name] for name in wanted]
     else:
-        targets = [record for record in records if record.name in enabled_names]
+        # Implicit catalog: every plugin the user has enabled. A plugin that
+        # is enabled but already broken at discovery time (and not in
+        # ``disabled_plugins``) is reported through the scan coverage instead
+        # of vanishing silently.
+        if disabled_plugins is None:
+            activation = load_activation()
+            user_enabled = {
+                record.name
+                for record in records
+                if activation.get(record.name, record.source == SOURCE_BUILTIN)
+            }
+        else:
+            user_enabled = set(enabled_names)
+        targets = []
+        for record in records:
+            if record.name not in user_enabled:
+                continue
+            if record.error:
+                loader.record_plugin_failure(
+                    record.name, "Plugin could not be loaded (check Settings)"
+                )
+                continue
+            targets.append(record)
 
-    loader = PluginLoader()
     for record in targets:
         if record.name not in enabled_names or record.error or record.factory is None:
             continue
-        await loader.load_builtin(record.factory(), config=plugin_config)
+        if scanners:
+            # Explicit request: a scanner that cannot start fails the whole
+            # scan (the caller asked for *that* plugin) — previous behaviour.
+            await loader.load_builtin(record.factory(), config=plugin_config)
+            continue
+        plugin = None
+        try:
+            plugin = record.factory()
+            await loader.load_builtin(plugin, config=plugin_config)
+        except Exception as exc:
+            # ``load_builtin`` registers the plugin before ``on_load``; a
+            # half-loaded plugin must not stay in the loaded set, and one
+            # broken scanner must not abort the rest of the scan. The failure
+            # surfaces later through ``collect_coverage()``.
+            if plugin is not None:
+                loader._plugins.pop(record.name, None)
+                with contextlib.suppress(Exception):
+                    await plugin.on_unload()
+            logger.warning("Scanner %s failed to start: %s", record.name, exc)
+            loader.record_plugin_failure(
+                record.name, f"Plugin failed to start ({type(exc).__name__})"
+            )
     return loader

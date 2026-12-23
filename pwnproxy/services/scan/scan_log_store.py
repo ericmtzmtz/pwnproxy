@@ -28,6 +28,9 @@ def _default_db_path() -> str:
 _SCAN_LOG_ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("truncated", "INTEGER NOT NULL DEFAULT 0"),
     ("truncated_points", "TEXT"),
+    ("requests_sent", "INTEGER NOT NULL DEFAULT 0"),
+    ("skip_reason", "TEXT"),
+    ("error", "TEXT"),
 )
 
 
@@ -50,7 +53,7 @@ class ScanLogStore:
 
     @staticmethod
     def _ensure_scan_log_columns(conn) -> None:
-        """ALTER in the truncation columns when an old ``scan_log`` table predates them.
+        """ALTER in the columns a pre-existing ``scan_log`` table lacks.
 
         Checks ``PRAGMA table_info(scan_log)`` first: fresh tables (just
         created with every column) and tables that already have the columns
@@ -79,6 +82,9 @@ class ScanLogStore:
         finding_count: int = 0,
         truncated: int = 0,
         truncated_points: str | None = None,
+        requests_sent: int = 0,
+        skip_reason: str | None = None,
+        error: str | None = None,
     ) -> None:
         """Insert one scan-log row.
 
@@ -88,6 +94,12 @@ class ScanLogStore:
             truncated_points: JSON list of ``PointCoverage`` dicts (words:
                 ``{"name", "location", "truncated"}``) for the cut points, or
                 ``None`` when nothing was truncated.
+            requests_sent: HTTP requests the scanner sent
+                (``ScanCoverage["requests_sent"]``).
+            skip_reason: Why the scanner did not run
+                (``ScanCoverage["skip_reason"]``), else ``None``.
+            error: Sanitized failure text (``ScanCoverage["error"]``), else
+                ``None``.
         """
         now = datetime.utcnow()
         entry = ScanLog(
@@ -102,6 +114,9 @@ class ScanLogStore:
             completed_at=now,
             truncated=truncated,
             truncated_points=truncated_points,
+            requests_sent=requests_sent,
+            skip_reason=skip_reason,
+            error=error,
         )
         async with self.session_factory() as session:
             session.add(entry)

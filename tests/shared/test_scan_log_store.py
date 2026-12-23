@@ -63,12 +63,17 @@ class TestFreshDatabase:
 
         asyncio.run(run())
 
-        assert _columns(db)[-2:] == ["truncated", "truncated_points"]
+        assert _columns(db)[-5:] == [
+            "truncated", "truncated_points",
+            "requests_sent", "skip_reason", "error",
+        ]
         rows = _rows(db)
         assert len(rows) == 1
         assert rows[0]["scanner_name"] == "xss"
         assert rows[0]["truncated"] == 1
         assert json.loads(rows[0]["truncated_points"]) == points
+        # Glass-box columns default on a plain insert.
+        assert (rows[0]["requests_sent"], rows[0]["skip_reason"], rows[0]["error"]) == (0, None, None)
 
     def test_defaults_when_truncation_not_given(self, tmp_path):
         db = str(tmp_path / "scan.db")
@@ -115,7 +120,10 @@ class TestPreExistingDatabase:
 
         # The ALTER leaves the new columns at the end; the pre-existing row gets
         # the column defaults (NOT NULL DEFAULT 0 -> 0, nullable text -> NULL).
-        assert _columns(db)[-2:] == ["truncated", "truncated_points"]
+        assert _columns(db)[-5:] == [
+            "truncated", "truncated_points",
+            "requests_sent", "skip_reason", "error",
+        ]
         rows = _rows(db)
         assert [r["flow_id"] for r in rows] == ["old", "f2"]
         assert rows[0]["truncated"] == 0
