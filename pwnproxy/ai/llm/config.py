@@ -3,17 +3,88 @@ import os
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from pwnproxy.ai.llm.errors import LLMConfigError
 
 KNOWN_PROVIDERS = ("ollama", "openai", "anthropic")
+
+#: Valid reasoning-effort levels (OpenCode style), accepted lowercased or not.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
+def parse_reasoning_effort(raw: str) -> str:
+    """Normalize one effort value to lowercase; raise LLMConfigError listing valid values."""
+    value = str(raw).strip()
+    if value.lower() not in REASONING_EFFORTS:
+        raise LLMConfigError(
+            f"Invalid reasoning effort '{value}'; expected one of: {', '.join(REASONING_EFFORTS)}"
+        )
+    return value.lower()
+
+
+def split_model_effort(model: str) -> tuple[str, str | None]:
+    """Split ``base#effort`` into (clean model, normalized effort or None).
+
+    ``base`` must be non-empty and must not carry another ``#``; the suffix is
+    validated against REASONING_EFFORTS.
+    """
+    if "#" not in model:
+        return model, None
+    base, _, suffix = model.rpartition("#")
+    if not base:
+        raise LLMConfigError(f"Invalid model '{model}': missing model name before '#'")
+    if "#" in base:
+        raise LLMConfigError(f"Invalid model '{model}': only one '#' effort suffix is allowed")
+    return base, parse_reasoning_effort(suffix)
+
+
+def resolve_model_and_effort(
+    model: str | None, reasoning_effort: str | None
+) -> tuple[str | None, str | None]:
+    """Merge a model string with an explicit effort into (clean model, effort).
+
+    The model may carry an OpenCode-style ``#effort`` suffix; an explicit
+    ``reasoning_effort`` is validated and lowercased. Both forms may agree
+    (case-insensitive); a contradiction raises LLMConfigError.
+    """
+    clean_model, suffix_effort = split_model_effort(model) if model else (model, None)
+    if reasoning_effort is None:
+        return clean_model, suffix_effort
+    explicit = parse_reasoning_effort(reasoning_effort)
+    if suffix_effort is not None and suffix_effort != explicit:
+        raise LLMConfigError(
+            f"Conflicting reasoning effort for model '{clean_model}': "
+            f"model suffix '#{suffix_effort}' vs reasoning_effort '{explicit}'"
+        )
+    return clean_model, explicit
+
+
+def model_with_effort(model: str, reasoning_effort: str | None) -> str:
+    """Cache-key form of a model id: ``base#effort`` when effort is set, else ``base``.
+
+    Changing the effort therefore changes the key, invalidating per-model
+    caches (e.g. the cartographer's semantic slice cache). A model that already
+    carries a ``#`` suffix is returned unchanged.
+    """
+    if reasoning_effort and "#" not in model:
+        return f"{model}#{reasoning_effort}"
+    return model
 
 
 class ProviderSettings(BaseModel):
     model: str | None = None
     api_key: str | None = None
     base_url: str | None = None
+    reasoning_effort: str | None = None
+
+    @model_validator(mode="after")
+    def _normalize_reasoning_effort(self) -> "ProviderSettings":
+        """Split a ``#effort`` model suffix into ``reasoning_effort`` and validate both."""
+        self.model, self.reasoning_effort = resolve_model_and_effort(
+            self.model, self.reasoning_effort
+        )
+        return self
 
 
 class LLMSettings(BaseModel):
@@ -56,16 +127,19 @@ def load_llm_config(config_dir: Path | None = None) -> LLMSettings:
             model=(env.get("PWNPROXY_AI_OLLAMA_MODEL") or _section(data, "ollama").get("model") or "llama3.2"),
             base_url=(env.get("PWNPROXY_AI_OLLAMA_BASE_URL") or _section(data, "ollama").get("base_url") or "http://127.0.0.1:11434"),
             api_key=None,
+            reasoning_effort=_section(data, "ollama").get("reasoning_effort"),
         ),
         openai=ProviderSettings(
             model=(_section(data, "openai").get("model") or "gpt-4o-mini"),
             api_key=(env.get("PWNPROXY_AI_OPENAI_API_KEY") or env.get("OPENAI_API_KEY") or _section(data, "openai").get("api_key")),
             base_url=(_section(data, "openai").get("base_url")),
+            reasoning_effort=_section(data, "openai").get("reasoning_effort"),
         ),
         anthropic=ProviderSettings(
             model=(_section(data, "anthropic").get("model") or "claude-3-5-haiku-latest"),
             api_key=(env.get("PWNPROXY_AI_ANTHROPIC_API_KEY") or env.get("ANTHROPIC_API_KEY") or _section(data, "anthropic").get("api_key")),
             base_url=(_section(data, "anthropic").get("base_url")),
+            reasoning_effort=_section(data, "anthropic").get("reasoning_effort"),
         ),
     )
     settings.validate_providers()

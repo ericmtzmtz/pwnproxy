@@ -27,18 +27,24 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from pwnproxy.services.cartographer.chunk_scoring import (
+    compute_chunk_label,
+    compute_priority_score,
+)
 from pwnproxy.services.cartographer.schemas import ChunkManifestEntry
 
 #: Capture truncation threshold (matches ``shared.db.truncate_body``).
 TRUNCATED_BODY_BYTES = 1_048_576
 
-#: Substring hits that raise a chunk's priority score (case-insensitive).
-PRIORITY_KEYWORDS = (
-    "admin", "role", "oauth", "audit", "billing", "org", "institution",
-    "internal", "staff", "auth", "member", "invite", "provisioning", "scim",
-    "agent", "token", "webhook", "settings",
-)
-_PRIORITY_POINTS_PER_KEYWORD = 10
+#: Extensions that mark a candidate as a real static asset. Routes like
+#: ``/g``, ``/,`` or ``/_next/static/immutable`` (no file) are RSC/HTML junk
+#: and never resolve to a fetchable asset.
+VALID_CHUNK_EXTENSIONS = (".js", ".mjs", ".css", ".js.map")
+
+#: Characters stripped from both ends of a candidate path: JSON escapes
+#: (``\"/_next/...js\``), stray backslashes and control whitespace left by
+#: serialized RSC/HTML payloads.
+_ESCAPE_WRAP_CHARS = "\\\\\"'`\x00\x0b\x0c"
 
 SOURCE_MAP_RE = re.compile(r"sourceMappingURL=([^\s\"'*)]+)")
 WEBPACK_MAP_RE = re.compile(r"""\{((?:\d+\s*:\s*["'][0-9a-fA-F]{4,}["']\s*,?\s*){2,})\}""")
@@ -49,7 +55,6 @@ NEW_URL_META_RE = re.compile(
     r"""new\s+URL\s*\(\s*["'`]([^"'`\n]{2,160})["'`]\s*,\s*import\.meta\.url"""
 )
 LITERAL_RE = re.compile(r"""["']([^"'\n]{1,180})["']""")
-_EXTENSION_RE = re.compile(r"(?:\.chunk|\.min)?\.(?:m?js|css)$", re.IGNORECASE)
 
 
 # ── Flow access helpers ───────────────────────────────────────────────────────
@@ -148,21 +153,21 @@ def _webpack_prefix_base(bundle_url: str, prefix: str) -> str:
     return urljoin(bundle_url, prefix)
 
 
-def compute_priority_score(url: str, label: str = "") -> int:
-    """Keyword score: +10 per distinct priority keyword present (lowercased)."""
-    haystack = url.lower()
-    hits = sum(1 for keyword in PRIORITY_KEYWORDS if keyword in haystack)
-    return hits * _PRIORITY_POINTS_PER_KEYWORD
+def _sanitize_candidate(ref: str) -> str:
+    """Strip JSON/serialization escape wrapping from a candidate chunk path.
+
+    Next.js App Router RSC payloads embed paths inside double-escaped JSON
+    strings (``\\"/_next/static/chunks/2m796iyaeyb9x.js\\""``); a naive
+    capture keeps a trailing backslash that makes ``validate_asset_url``
+    reject the URL (``does not end with ('.js', ...)``) and hides the fact
+    that the chunk was already loaded in traffic.
+    """
+    return ref.strip().strip(_ESCAPE_WRAP_CHARS).strip()
 
 
-def compute_chunk_label(url: str) -> str:
-    """Human label for a chunk URL: file stem minus extension and hash tail."""
-    path = urlsplit(url).path
-    stem = path.rsplit("/", 1)[-1]
-    stem = _EXTENSION_RE.sub("", stem)
-    # Drop trailing build-hash segments ("RoleEditor-a1b2c3d4" -> "RoleEditor").
-    stem = re.sub(r"[-.][0-9a-fA-F]{6,}$", "", stem)
-    return stem or path
+def _is_valid_chunk_path(url: str) -> bool:
+    """True when the URL path ends in a static asset extension (no junk)."""
+    return urlsplit(url).path.lower().endswith(VALID_CHUNK_EXTENSIONS)
 
 
 def _extract_lazy_chunks(text: str, bundle_url: str) -> list[str]:
@@ -171,7 +176,7 @@ def _extract_lazy_chunks(text: str, bundle_url: str) -> list[str]:
     seen: set[str] = set()
 
     def add(url: str) -> None:
-        if url and url not in seen:
+        if url and _is_valid_chunk_path(url) and url not in seen:
             seen.add(url)
             candidates.append(url)
 
@@ -190,13 +195,13 @@ def _extract_lazy_chunks(text: str, bundle_url: str) -> list[str]:
             add(_clean(base + chunk_id + "." + chunk_hash + suffix))
 
     for match in NEXT_CHUNK_RE.finditer(text):
-        add(_resolve(bundle_url, match.group(1)))
+        add(_resolve(bundle_url, _sanitize_candidate(match.group(1))))
 
     for match in DYNAMIC_IMPORT_RE.finditer(text):
-        add(_resolve(bundle_url, match.group(1)))
+        add(_resolve(bundle_url, _sanitize_candidate(match.group(1))))
 
     for match in NEW_URL_META_RE.finditer(text):
-        add(_resolve(bundle_url, match.group(1)))
+        add(_resolve(bundle_url, _sanitize_candidate(match.group(1))))
 
     return candidates
 

@@ -4,6 +4,7 @@ from pwnproxy.transport.rest.cartographer import router as cartographer
 from pwnproxy.transport.rest.crawler import router as crawler
 from pwnproxy.transport.rest.docs import router as docs
 from pwnproxy.transport.rest.findings import router as findings
+from pwnproxy.transport.rest.flow_replay import router as flow_replay
 from pwnproxy.transport.rest.health import router as health
 from pwnproxy.transport.rest.interceptor import router as interceptor
 from pwnproxy.transport.rest.intruder import router as intruder
@@ -25,6 +26,7 @@ __all__ = [
     "crawler",
     "docs",
     "findings",
+    "flow_replay",
     "health",
     "interceptor",
     "intruder",

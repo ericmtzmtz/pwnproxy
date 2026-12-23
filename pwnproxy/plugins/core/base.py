@@ -126,6 +126,9 @@ class PluginMetadata:
 class PluginContext:
     config: dict = field(default_factory=dict)
     hook_bus: Any = None
+    #: Read-only session window (:class:`~pwnproxy.plugins.core.session_reader.SessionReader`)
+    #: wired by the loader when a session manager is available; ``None`` otherwise.
+    session_reader: Any = None
 
     def update(self, **overrides) -> None:
         self.config = {**self.config, **overrides}
@@ -157,6 +160,24 @@ class PwnPlugin:
 
     async def on_unload(self) -> None:
         pass
+
+    def emit_finding(self, finding: Finding) -> bool:
+        """Publish ``finding`` on the standard ``finding`` channel.
+
+        Lets an on-demand action (e.g. ``run_action``) persist a finding
+        through the loader's storage consumer (``_consume_findings``) without
+        touching ``scanner_results.db`` or any other store directly.
+
+        Returns:
+            ``True`` when the finding was published, ``False`` when the plugin
+            has no context or the context has no hook bus (nothing published).
+        """
+        context = self.context
+        hook_bus = getattr(context, "hook_bus", None) if context is not None else None
+        if hook_bus is None:
+            return False
+        hook_bus.publish("finding", finding)
+        return True
 
 
 class ScannerPlugin(PwnPlugin, FlowConsumer):

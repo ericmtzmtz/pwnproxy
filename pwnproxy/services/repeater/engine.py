@@ -18,14 +18,17 @@ class RepeaterEngine:
 
         Args:
             parsed: dict with keys method, path, headers, body.
-                    The Host header determines the base URL.
+                    The Host header determines the base URL. A ``url`` key,
+                    when present, is used verbatim instead (flow replay knows
+                    the exact scheme://netloc and must not re-derive it from
+                    headers).
         """
         client = await self._get_client()
         headers = parsed.get("headers", {})
         host = _header(headers, "host") or "localhost"
         scheme = _header(headers, "x-forwarded-proto") or "http"
         path = parsed.get("path", "/")
-        url = f"{scheme}://{host}{path}"
+        url = parsed.get("url") or f"{scheme}://{host}{path}"
         method = parsed.get("method", "GET")
         body = parsed.get("body", "")
 

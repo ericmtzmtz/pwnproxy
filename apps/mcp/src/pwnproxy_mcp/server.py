@@ -42,6 +42,9 @@ from typing import Any, Optional
 
 import httpx
 
+from .flow_tools import build_flow_search_params, call_replay_flow, call_search_flows, register_flow_tools
+from .instructions import MCP_INSTRUCTIONS
+
 logger = logging.getLogger(__name__)
 
 # Default API location. This package is standalone (its only requirements are
@@ -301,19 +304,7 @@ def main():
 
     try:
         from mcp.server.fastmcp import FastMCP
-        mcp = FastMCP("pwnproxy", instructions="""pwnproxy MCP server.
-
-Default API: http://127.0.0.1:17171/api/v1 (env: PUBLIC_API_BASE).
-
-Authentication: every request carries the agent token (env PWNPROXY_MCP_TOKEN,
-else <config dir>/mcp-token). PWNPROXY_API_TOKEN has full scope and is ignored
-by the MCP. A 401 means the token is missing or was rotated — ask the user to
-run `pwnproxy api token --scope agent`.
-
-If health_check returns Connection refused, ask the user for their 
- pwnproxy API URL (e.g. http://192.168.1.93:17171/api/v1) and call 
- configure(api_base=\"<url>\") to set it before retrying.
-""")
+        mcp = FastMCP("pwnproxy", instructions=MCP_INSTRUCTIONS)
         _register_tools(mcp)
         _register_resources(mcp)
         mcp.run(transport="stdio")
@@ -339,8 +330,28 @@ def _register_tools(mcp):
         return _ok(await get_client().put("/proxy/toggle"))
 
     @mcp.tool()
-    async def list_flows(limit: int = 50, offset: int = 0) -> str:
-        return _ok(await get_client().get("/flows", params={"limit": limit, "offset": offset}))
+    async def list_flows(
+        limit: int = 50,
+        offset: int = 0,
+        host: Optional[str] = None,
+        path_contains: Optional[str] = None,
+        method: Optional[str] = None,
+        status_code: Optional[int] = None,
+    ) -> str:
+        """List proxied flows (full detail). Use search_flows for the compact tactical view."""
+        return _ok(
+            await get_client().get(
+                "/flows",
+                params=build_flow_search_params(
+                    host=host,
+                    path_contains=path_contains,
+                    method=method,
+                    status_code=status_code,
+                    limit=limit,
+                    offset=offset,
+                ),
+            )
+        )
 
     @mcp.tool()
     async def get_flow(flow_id: int) -> str:
@@ -349,6 +360,10 @@ def _register_tools(mcp):
     @mcp.tool()
     async def delete_flow(flow_id: int) -> str:
         return _ok(await get_client().delete(f"/flows/{flow_id}"))
+
+    # -- Tactical flow search & replay (flow_tools.py): one registration call
+    # keeps server.py lean; both tools share their builders with handle_call.
+    register_flow_tools(mcp, get_client=get_client, ok=_ok)
 
     @mcp.tool()
     async def list_findings(scanner: str = "", severity: str = "", limit: int = 50, offset: int = 0) -> str:
@@ -371,6 +386,11 @@ def _register_tools(mcp):
     @mcp.tool()
     async def switch_session(name: str) -> str:
         return _ok(await get_client().post("/sessions/manage", json={"action": "load", "name": name}))
+
+    @mcp.tool()
+    async def get_active_session() -> str:
+        """The session currently active ({"name": ...}; name is null when none is loaded)."""
+        return _ok(await get_client().get("/sessions/active"))
 
     @mcp.tool()
     async def get_scope() -> str:
@@ -672,17 +692,20 @@ TOOL_DEFINITIONS = [
     {"name": "configure", "description": "Configure MCP client API base and session", "inputSchema": {"type": "object", "properties": {"api_base": {"type": "string"}, "session": {"type": "string"}}}},
     {"name": "proxy_status", "description": "Get proxy capture status", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "proxy_toggle", "description": "Toggle proxy capture on/off", "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "list_flows", "description": "List proxied flows from DB", "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}, "offset": {"type": "integer"}}}},
+    {"name": "list_flows", "description": "List proxied flows from DB (full detail); optional filters host, path_contains, method, status_code", "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}, "offset": {"type": "integer"}, "host": {"type": "string"}, "path_contains": {"type": "string"}, "method": {"type": "string"}, "status_code": {"type": "integer"}}}},
     {"name": "get_flow", "description": "Get flow by ID", "inputSchema": {"type": "object", "properties": {"flow_id": {"type": "integer"}}, "required": ["flow_id"]}},
     {"name": "delete_flow", "description": "Delete a flow", "inputSchema": {"type": "object", "properties": {"flow_id": {"type": "integer"}}, "required": ["flow_id"]}},
+    {"name": "search_flows", "description": "Surgical flow search (host, path_contains, method, status_code) returning a compact view: id, method, url, status_code, content_type, response_length, timestamp — never full bodies", "inputSchema": {"type": "object", "properties": {"host": {"type": "string"}, "path_contains": {"type": "string"}, "method": {"type": "string"}, "status_code": {"type": "integer"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}}},
     {"name": "list_findings", "description": "List scanner findings from DB", "inputSchema": {"type": "object", "properties": {"scanner": {"type": "string"}, "severity": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}}},
     {"name": "delete_finding", "description": "Delete a finding", "inputSchema": {"type": "object", "properties": {"scanner": {"type": "string"}, "finding_id": {"type": "string"}}, "required": ["scanner", "finding_id"]}},
     {"name": "list_sessions", "description": "List all sessions", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "create_session", "description": "Create a new session", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
     {"name": "switch_session", "description": "Switch to a different session", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+    {"name": "get_active_session", "description": "The session currently active (name is null when none is loaded)", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "get_scope", "description": "Get current scope config", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "update_scope", "description": "Update scope rules", "inputSchema": {"type": "object", "properties": {"in_scope": {"type": "array", "items": {"type": "string"}}, "out_of_scope": {"type": "array", "items": {"type": "string"}}, "enabled": {"type": "boolean"}}}},
     {"name": "repeater_send", "description": "Send raw HTTP request via repeater", "inputSchema": {"type": "object", "properties": {"raw_request": {"type": "string"}, "tab_id": {"type": "integer"}}, "required": ["raw_request"]}},
+    {"name": "replay_flow", "description": "Re-send a captured flow with surgical mutations (path override, header deletion, JSON patch) reusing its real session; request cookies/Authorization never appear in the answer", "inputSchema": {"type": "object", "properties": {"flow_id": {"type": "integer"}, "method": {"type": "string"}, "url": {"type": "string"}, "path": {"type": "string"}, "header_overrides": {"type": "object"}, "json_patch": {"type": "object"}, "body": {"type": "string"}, "save_tab": {"type": "boolean"}, "tab_name": {"type": "string"}}, "required": ["flow_id"]}},
     {"name": "list_repeater_tabs", "description": "List repeater tabs", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "intruder_run", "description": "Launch intruder attack", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "payload_positions": {"type": "array", "items": {"type": "string"}}, "wordlist": {"type": "array", "items": {"type": "string"}}, "mode": {"type": "string"}, "concurrency": {"type": "integer"}}, "required": ["url"]}},
     {"name": "get_intruder_results", "description": "Get intruder attack results", "inputSchema": {"type": "object", "properties": {"attack_id": {"type": "string"}}, "required": ["attack_id"]}},
@@ -728,9 +751,12 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
         "configure": lambda: _handle_configure(arguments),
         "proxy_status": lambda: c.get("/proxy/status"),
         "proxy_toggle": lambda: c.put("/proxy/toggle"),
-        "list_flows": lambda: c.get("/flows", params={"limit": arguments.get("limit", 50), "offset": arguments.get("offset", 0)}),
+        "list_flows": lambda: c.get("/flows", params=build_flow_search_params(host=arguments.get("host"), path_contains=arguments.get("path_contains"), method=arguments.get("method"), status_code=arguments.get("status_code"), limit=arguments.get("limit", 50), offset=arguments.get("offset", 0))),
         "get_flow": lambda: c.get(f"/flows/{arguments['flow_id']}"),
         "delete_flow": lambda: c.delete(f"/flows/{arguments['flow_id']}"),
+        "search_flows": lambda: call_search_flows(c, arguments),
+        "replay_flow": lambda: call_replay_flow(c, arguments),
+        "get_active_session": lambda: c.get("/sessions/active"),
         "list_findings": lambda: c.get(f"/findings/{arguments.get('scanner', '')}", params={"severity": arguments.get("severity", ""), "limit": arguments.get("limit", 50), "offset": arguments.get("offset", 0)}) if arguments.get("scanner") else c.get("/findings", params={"severity": arguments.get("severity", ""), "limit": arguments.get("limit", 50), "offset": arguments.get("offset", 0)}),
         "delete_finding": lambda: c.delete(f"/findings/{arguments['scanner']}/{arguments['finding_id']}"),
         "list_sessions": lambda: c.get("/sessions"),

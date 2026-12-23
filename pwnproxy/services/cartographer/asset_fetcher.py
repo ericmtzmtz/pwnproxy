@@ -63,7 +63,15 @@ FORBIDDEN_PREFIXES = (
 DEFAULT_MIN_INTERVAL_S = 0.25
 DEFAULT_MAX_REQUESTS = 35
 DEFAULT_MAX_BYTES = 15_000_000
-USER_AGENT = "pwnproxy-cartographer/1.0 (static assets only)"
+#: Standard browser User-Agent. Cloudflare Managed Rules 403 the previous
+#: custom ``pwnproxy-cartographer/1.0`` UA on real sites (studio.arc.io,
+#: portal.arc.io), burning the whole request budget with zero assets. The
+#: safety invariant is unchanged: CLEAN_HEADERS carries ONLY these two
+#: headers, built fresh per request.
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 #: The ONLY headers this fetcher ever sends. Built fresh per request so no
 #: caller-supplied mapping can leak a Cookie or an Authorization header.

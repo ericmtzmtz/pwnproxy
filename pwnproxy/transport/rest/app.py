@@ -12,6 +12,7 @@ from pwnproxy.transport.rest import (
     crawler,
     docs,
     findings,
+    flow_replay,
     health,
     interceptor,
     intruder,
@@ -92,6 +93,7 @@ app.include_router(session)
 app.include_router(tokens)
 app.include_router(interceptor)
 app.include_router(repeater)
+app.include_router(flow_replay)
 app.include_router(intruder)
 app.include_router(scanners)
 app.include_router(plugins)

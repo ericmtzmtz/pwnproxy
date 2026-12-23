@@ -3,8 +3,13 @@ from typing import ClassVar
 
 import httpx
 
+from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.models import LLMRequest, LLMResponse
 from pwnproxy.ai.llm.providers.base import Provider
+
+
+def _is_openrouter(base_url: str) -> bool:
+    return "openrouter.ai" in base_url.lower()
 
 
 class OpenAIProvider(Provider):
@@ -16,14 +21,26 @@ class OpenAIProvider(Provider):
         return "https://api.openai.com/v1"
 
     async def generate(self, request: LLMRequest, http: httpx.AsyncClient) -> LLMResponse:
+        # ``request.model`` may carry a ``#effort`` suffix in code; the request
+        # level wins over the provider-level ``reasoning_effort`` setting.
+        request_model, request_effort = resolve_model_and_effort(request.model, None)
+        effort = request_effort if request_effort is not None else self.reasoning_effort
         payload: dict = {
-            "model": request.model or self.model,
+            # The wire model is ALWAYS the clean id — never ``base#effort``.
+            "model": request_model or self.model,
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
         }
         if request.json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if effort is not None:
+            if _is_openrouter(self.base_url):
+                # OpenRouter /api/v1/chat/completions contract.
+                payload["reasoning"] = {"enabled": False} if effort == "none" else {"effort": effort}
+            else:
+                # OpenAI-direct / compatible endpoints contract.
+                payload["reasoning_effort"] = effort
         data = await self._post(
             http,
             f"{self.base_url}/chat/completions",

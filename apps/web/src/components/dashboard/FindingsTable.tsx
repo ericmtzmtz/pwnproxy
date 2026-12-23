@@ -4,7 +4,7 @@ import { deleteFinding, deleteFindings, triageFeedback } from "@/api/findings/ca
 import { createTab } from "@/api/repeater/calls";
 import { buildScanTargetQuery } from "@/utils/scanTarget";
 import type { Finding, ResponseData } from "@/api/findings/types";
-import { formatTimeOnly, formatTimestamp } from "@/utils/formatTimestamp";
+import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 
 interface FindingsTableProps {
   findings: Finding[];
@@ -269,11 +269,13 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                     {f.scanner}
                   </td>
                   <td class="px-3 py-2"><TriageCell f={f} /></td>
-                  <td class="px-3 py-2 text-xs text-neutral-500">
+                  <td class="whitespace-nowrap px-3 py-2 text-xs text-neutral-500">
                     {/* Repeated findings are dated by their latest sighting. */}
-                    {(f.occurrences ?? 1) > 1 && f.last_seen
-                      ? formatTimeOnly(f.last_seen)
-                      : formatTimeOnly(f.timestamp)}
+                    {(f.occurrences ?? 1) > 1 && f.last_seen ? (
+                      <span title={formatTimestamp(f.last_seen)}>{formatDateTimeShort(f.last_seen)}</span>
+                    ) : (
+                      <span title={formatTimestamp(f.timestamp)}>{formatDateTimeShort(f.timestamp)}</span>
+                    )}
                   </td>
                 </tr>
                 {isOpen && (

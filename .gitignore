@@ -49,4 +49,5 @@ apps/web/.astro/
 
 diag_*.py
 *.tmp
-pwnproxy_mcp
+# Anchored: the stray-dir scratch ignore must not swallow apps/mcp/src/pwnproxy_mcp/.
+/pwnproxy_mcp

@@ -1,0 +1,261 @@
+"""Read-only bridge from plugin code to the live session's captured data.
+
+Plugins receive a :class:`SessionReader` through ``PluginContext.session_reader``:
+the only sanctioned way for a plugin to read the active session's cartographer
+map and captured traffic. It follows session switches live (re-reading the
+``SessionManager`` on every call), never opens its own connections, and hands
+out immutable snapshots so a plugin cannot write back through them.
+
+Layering: ``plugins/core`` may import ``pwnproxy.shared.*`` and
+``pwnproxy.services.cartographer`` — never ``apps.*``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlparse
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from pwnproxy.services.cartographer.storage import CartographerStorage
+from pwnproxy.shared.db import FlowRecord
+from pwnproxy.shared.models import Flow
+
+__all__ = ["MappedEndpoint", "MappedGhostField", "SessionReader"]
+
+#: Page-size caps forwarded to ``get_map`` / applied to the flows page.
+_MAP_LIMIT_MAX = 1000
+_FLOW_LIMIT_MAX = 500
+
+
+@dataclass(frozen=True)
+class MappedEndpoint:
+    """Immutable snapshot of one cartographer endpoint (shadow or blocked)."""
+
+    kind: str
+    method: str
+    host: str
+    path_template: str
+    operation_key: str = ""
+    risk: str = "medium"
+    body_keys: tuple[str, ...] = ()
+    query_keys: tuple[str, ...] = ()
+    required_gates: tuple[str, ...] = ()
+    sink_tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MappedGhostField:
+    """Immutable snapshot of one cartographer ghost field (write/read pair)."""
+
+    direction: str
+    entity_family: str
+    write_method: str
+    write_host: str
+    write_path_template: str
+    read_host: str
+    read_path_template: str
+    field_key: str
+    operation_key: str = ""
+    inferred_value_type: str = "unknown"
+    classification: str = "medium"
+    sample_write_flow_id: int | None = None
+    sample_read_flow_id: int | None = None
+
+
+def _url_hostname(url: str) -> str:
+    """Lower-cased hostname of ``url`` (``""`` when it cannot be parsed)."""
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _flow_from_record(record: FlowRecord, session_name: str | None) -> Flow:
+    """Build a read-only :class:`Flow` view of a stored ``FlowRecord``."""
+    return Flow(
+        id=str(record.id),
+        method=record.method,
+        url=record.url,
+        request_headers=dict(record.request_headers or {}),
+        request_body=record.request_body,
+        status_code=record.status_code,
+        response_headers=dict(record.response_headers or {}),
+        response_body=record.response_body,
+        tls=bool(record.tls),
+        session_id=session_name,
+    )
+
+
+class SessionReader:
+    """Read-only window onto the active session, for plugin code.
+
+    Every method re-reads the session manager, so a hot session switch is
+    picked up on the next call. With no active session, no cartographer engine
+    or no run yet, the readers return ``[]``/``None``: an empty database is
+    never an error.
+    """
+
+    def __init__(self, session_manager: Any) -> None:
+        self._session_manager = session_manager
+
+    @property
+    def has_active_session(self) -> bool:
+        return bool(
+            self._session_manager
+            and getattr(self._session_manager, "has_active_session", False)
+        )
+
+    @property
+    def active_session_name(self) -> str | None:
+        return getattr(self._session_manager, "active_name", None) if self.has_active_session else None
+
+    def _cartographer_engine(self):
+        getter = getattr(self._session_manager, "get_cartographer_engine", None)
+        if callable(getter):
+            engine = getter()
+            if engine is not None:
+                return engine
+        return getattr(self._session_manager, "_cartographer_engine", None)
+
+    def _traffic_engine(self):
+        getter = getattr(self._session_manager, "get_traffic_engine", None)
+        return getter() if callable(getter) else None
+
+    async def list_endpoints(
+        self,
+        *,
+        kind: str | None = None,
+        host: str | None = None,
+        risk: str | None = None,
+        limit: int = 200,
+    ) -> list[MappedEndpoint]:
+        """Mapped endpoints of the latest run (``kind`` filtered in Python)."""
+        engine = self._cartographer_engine() if self.has_active_session else None
+        if engine is None:
+            return []
+        capped_limit = max(1, min(limit, _MAP_LIMIT_MAX))
+        # ``kind`` filters in Python: fetch the full map cap so the SQL page
+        # cannot starve the matching rows, then trim after filtering.
+        fetch_limit = _MAP_LIMIT_MAX if kind is not None else capped_limit
+        envelope = await CartographerStorage(engine).get_map(
+            section="endpoints",
+            risk=risk,
+            host=host,
+            limit=fetch_limit,
+        )
+        if not envelope.get("has_run"):
+            return []
+        endpoints: list[MappedEndpoint] = []
+        for row in envelope.get("endpoints", []):
+            if kind is not None and row.get("kind") != kind:
+                continue
+            host = row.get("host", "")
+            if not host:
+                # Relative routes (fetch('/api/...')) carry no host: derive it
+                # from the source asset so probes can actually hit them.
+                host = _url_hostname(row.get("source_asset", ""))
+            endpoints.append(
+                MappedEndpoint(
+                    kind=row.get("kind", ""),
+                    method=row.get("method", ""),
+                    host=host,
+                    path_template=row.get("path_template", ""),
+                    operation_key=row.get("operation_key", ""),
+                    risk=row.get("risk", "medium"),
+                    body_keys=tuple(row.get("body_keys") or ()),
+                    query_keys=tuple(row.get("query_keys") or ()),
+                    required_gates=tuple(row.get("required_gates") or ()),
+                    sink_tags=tuple(row.get("sink_tags") or ()),
+                )
+            )
+        return endpoints[:capped_limit]
+
+    async def list_ghost_fields(
+        self,
+        *,
+        host: str | None = None,
+        risk: str | None = None,
+        limit: int = 200,
+    ) -> list[MappedGhostField]:
+        """Mapped ghost fields of the latest run (write host or read host)."""
+        engine = self._cartographer_engine() if self.has_active_session else None
+        if engine is None:
+            return []
+        envelope = await CartographerStorage(engine).get_map(
+            section="ghost_fields",
+            risk=risk,
+            host=host,
+            limit=max(1, min(limit, _MAP_LIMIT_MAX)),
+        )
+        if not envelope.get("has_run"):
+            return []
+        return [
+            MappedGhostField(
+                direction=row.get("direction", ""),
+                entity_family=row.get("entity_family", ""),
+                write_method=row.get("write_method", ""),
+                write_host=row.get("write_host", ""),
+                write_path_template=row.get("write_path_template", ""),
+                read_host=row.get("read_host", ""),
+                read_path_template=row.get("read_path_template", ""),
+                field_key=row.get("field_key", ""),
+                operation_key=row.get("operation_key", ""),
+                inferred_value_type=row.get("inferred_value_type", "unknown"),
+                classification=row.get("classification", "medium"),
+                sample_write_flow_id=row.get("sample_write_flow_id"),
+                sample_read_flow_id=row.get("sample_read_flow_id"),
+            )
+            for row in envelope.get("ghost_fields", [])
+        ]
+
+    async def get_flow(self, flow_id: int) -> Flow | None:
+        """One captured flow by id, or ``None`` when absent/ineligible."""
+        if not self.has_active_session or flow_id <= 0:
+            return None
+        engine = self._traffic_engine()
+        if engine is None:
+            return None
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            record = await session.get(FlowRecord, flow_id)
+        if record is None:
+            return None
+        return _flow_from_record(record, self.active_session_name)
+
+    async def list_recent_flows(
+        self,
+        *,
+        host: str | None = None,
+        method: str | None = None,
+        limit: int = 100,
+    ) -> list[Flow]:
+        """Most recent flows (``ORDER BY id DESC``); ``method`` matches in SQL
+        (upper-cased), ``host`` gets a SQL substring pre-filter plus the exact
+        hostname check in Python (newer unrelated flows cannot starve it).
+        """
+        if not self.has_active_session:
+            return []
+        engine = self._traffic_engine()
+        if engine is None:
+            return []
+        stmt = (
+            select(FlowRecord)
+            .order_by(FlowRecord.id.desc())
+            .limit(max(1, min(limit, _FLOW_LIMIT_MAX)))
+        )
+        if method:
+            stmt = stmt.where(FlowRecord.method == method.upper())
+        if host:
+            stmt = stmt.where(FlowRecord.url.ilike(f"%//{host.lower()}%"))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            records = (await session.execute(stmt)).scalars().all()
+        session_name = self.active_session_name
+        flows = [_flow_from_record(record, session_name) for record in records]
+        if host:
+            wanted = host.lower()
+            flows = [flow for flow in flows if _url_hostname(flow.url) == wanted]
+        return flows

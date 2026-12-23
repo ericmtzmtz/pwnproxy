@@ -3,6 +3,7 @@ from typing import ClassVar
 
 import httpx
 
+from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.models import LLMRequest, LLMResponse
 from pwnproxy.ai.llm.providers.base import Provider
 
@@ -22,8 +23,11 @@ class AnthropicProvider(Provider):
             for m in request.messages
             if m.role in ("user", "assistant")
         ]
+        # Anthropic's thinking API is out of scope here: strip any ``#effort``
+        # suffix so the wire model is always the clean id.
+        request_model, _ = resolve_model_and_effort(request.model, None)
         payload: dict = {
-            "model": request.model or self.model,
+            "model": request_model or self.model,
             "messages": messages,
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,

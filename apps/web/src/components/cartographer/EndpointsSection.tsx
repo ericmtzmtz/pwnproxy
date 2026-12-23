@@ -1,0 +1,127 @@
+import { useState } from "preact/hooks";
+import type { EndpointEntry } from "@/api/cartographer/types";
+import { effectiveHost, sendEndpointToRepeater, sendEndpointToScanner } from "./cartographerActions";
+import { shortAsset } from "./cartographerLabels";
+import { DataTable, EmptySection, Notes, RiskBadge, Snippet } from "./cartographerBits";
+
+type EndpointAction = "repeater" | "scanner";
+
+function keyList(label: string, keys: string[]): preact.JSX.Element {
+  return (
+    <span class="block">
+      <span class="text-neutral-500">{label}: </span>
+      {keys.length > 0 ? (
+        <span class="font-mono text-[11px] text-neutral-300">{keys.join(", ")}</span>
+      ) : (
+        <span class="text-neutral-600">—</span>
+      )}
+    </span>
+  );
+}
+
+/**
+ * Shadow endpoints (present in JS, never seen in traffic) and blocked
+ * endpoints (attempted, but stopped by a gate). Keys/gates/sinks are rendered
+ * as readable words; the raw slice stays behind a details toggle.
+ */
+export function EndpointsSection({ entries }: { entries: EndpointEntry[] }) {
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+
+  if (entries.length === 0) {
+    return <EmptySection text="No endpoints recorded for these filters." />;
+  }
+
+  async function send(entry: EndpointEntry, action: EndpointAction, key: string) {
+    setBusyKey(key);
+    try {
+      if (action === "repeater") await sendEndpointToRepeater(entry);
+      else sendEndpointToScanner(entry);
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  return (
+    <DataTable headers={["Risk", "Kind", "Route", "Keys / gates / sinks", "Traffic", "Notes", "Actions"]}>
+      {entries.map((entry, index) => {
+        const rowKey = `${entry.host}${entry.path_template}:${index}`;
+        const buttonCls =
+          "rounded border border-primary-700 px-2 py-1 text-[11px] font-medium text-primary-300 transition-colors hover:bg-primary-900/30 hover:text-primary-200 disabled:cursor-not-allowed disabled:opacity-50";
+        return (
+          <tr key={rowKey} class="border-t border-neutral-800 align-top">
+            <td class="px-3 py-2">
+              <RiskBadge risk={entry.risk} />
+            </td>
+            <td class="px-3 py-2">
+              <span
+                class={`inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                  entry.kind === "blocked" ? "bg-red-900/40 text-red-400" : "bg-blue-900/40 text-blue-400"
+                }`}
+              >
+                {entry.kind === "blocked" ? "Blocked in traffic" : "Shadow"}
+              </span>
+            </td>
+            <td class="px-3 py-2">
+              <span class="block font-mono text-[11px] text-neutral-200">
+                {entry.method} {effectiveHost(entry.host, entry.source_asset)}
+                {entry.path_template}
+              </span>
+              {entry.operation_key && (
+                <span class="block font-mono text-[10px] text-neutral-500" title={entry.operation_key}>
+                  operation: {entry.operation_key}
+                </span>
+              )}
+              <span class="mt-0.5 block font-mono text-[10px] text-neutral-600" title={entry.source_asset}>
+                {shortAsset(entry.source_asset)}
+              </span>
+            </td>
+            <td class="max-w-[220px] px-3 py-2">
+              {keyList("Body", entry.body_keys)}
+              {keyList("Query", entry.query_keys)}
+              {keyList("Gates", entry.required_gates)}
+              {keyList("Sinks", entry.sink_tags)}
+            </td>
+            <td class="px-3 py-2 text-[11px] text-neutral-400">
+              {entry.hit_count > 0 ? (
+                <>
+                  Seen {entry.hit_count}×
+                  {entry.observed_statuses.length > 0 && (
+                    <span class="block font-mono text-[10px] text-neutral-500">
+                      {entry.observed_statuses.join(", ")}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span class="text-neutral-600">Never observed</span>
+              )}
+            </td>
+            <td class="max-w-[240px] px-3 py-2">
+              <Notes text={entry.semantic_notes} />
+              <Snippet text={entry.slice_snippet} />
+            </td>
+            <td class="px-3 py-2">
+              <span class="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  class={buttonCls}
+                  disabled={busyKey === `${rowKey}:repeater`}
+                  onClick={() => send(entry, "repeater", `${rowKey}:repeater`)}
+                >
+                  Repeater
+                </button>
+                <button
+                  type="button"
+                  class={buttonCls}
+                  disabled={busyKey === `${rowKey}:scanner`}
+                  onClick={() => send(entry, "scanner", `${rowKey}:scanner`)}
+                >
+                  Scan
+                </button>
+              </span>
+            </td>
+          </tr>
+        );
+      })}
+    </DataTable>
+  );
+}

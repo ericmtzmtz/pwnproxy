@@ -1,0 +1,299 @@
+"""Surgical flow search (GET /api/v1/flows) and flow replay (POST /api/v1/repeater/replay-flow).
+
+Expected values come from the contract: filters substring/exact, LIKE
+wildcards escaped, replay answer never carries request Cookie/Authorization.
+"""
+
+import asyncio
+import json
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+
+from pwnproxy.services.session.store import TaskStore
+from pwnproxy.shared.db import Base as CoreBase
+from pwnproxy.shared.db import FlowRecord
+from pwnproxy.shared.hooks import HookBus
+from pwnproxy.shared.task_model import create_task_engine, init_task_db
+from pwnproxy.transport.rest.app import app
+
+#: Secrets planted in the flow: they travel on the wire, never in a response.
+SECRET_COOKIE = "session=SECRET-COOKIE-VALUE"
+SECRET_AUTH = "Bearer SECRET-TOKEN-VALUE"
+
+SEEDED_FLOWS = [
+    # id 1 — the authenticated JSON flow used by every replay test.
+    dict(method="GET", url="http://studio.arc.io/api/orders/10", status_code=200,
+         request_headers={"Host": "studio.arc.io", "Cookie": SECRET_COOKIE, "Authorization": SECRET_AUTH,
+                          "Content-Type": "application/json"},
+         request_body=b'{"data": {"urlId": "own-42"}, "note": "keep"}'),
+    dict(method="POST", url="http://studio.arc.io/api/orders", status_code=401,
+         request_headers={"Host": "studio.arc.io"}, request_body=b'{"a": 1}'),
+    dict(method="GET", url="http://api.arc.io/api/sandbox?x=1", status_code=403, request_headers={}),
+    # id 4 — the host string lives in the PATH, not the hostname: host
+    # filters must not match it. id 5/6 — literal `%`: an unescaped LIKE would
+    # turn `%25` into a wildcard and match flow 6 too.
+    dict(method="GET", url="http://example.com/studio.arc.io/docs", status_code=200, request_headers={}),
+    dict(method="GET", url="http://static.example.com/pct/50%25-off", status_code=200, request_headers={}),
+    dict(method="GET", url="http://static.example.com/pct/50X25-off", status_code=200, request_headers={}),
+    dict(method="GET", url="http://example.com/raw", status_code=200, request_headers={},  # non-JSON body
+         request_body=b"plain text"),
+]
+
+
+@pytest.fixture
+def scene(api_client):
+    """API app with a seeded traffic DB, a real TaskStore and a mock session manager."""
+    app.state.hook_bus = HookBus()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        traffic_engine = create_async_engine(f"sqlite+aiosqlite:///{Path(tmp) / 'traffic.db'}")
+        task_engine = create_task_engine(str(tmp))
+
+        async def _init():
+            async with traffic_engine.begin() as conn:
+                await conn.run_sync(CoreBase.metadata.create_all)
+            await init_task_db(task_engine)
+
+        asyncio.run(_init())
+        task_store = TaskStore(task_engine)
+        asyncio.run(task_store.init())
+
+        session_mgr = MagicMock()
+        session_mgr.active_name = "default"
+        session_mgr.task_store = task_store
+        session_mgr.get_traffic_engine.return_value = traffic_engine
+        app.state.session_manager = session_mgr
+
+        factory = sessionmaker(traffic_engine, class_=AsyncSession, expire_on_commit=False)
+
+        async def _seed():
+            async with factory() as session:
+                for row in SEEDED_FLOWS:
+                    session.add(FlowRecord(
+                        method=row["method"], url=row["url"], status_code=row["status_code"],
+                        request_headers=row["request_headers"], request_body=row.get("request_body"),
+                        response_headers={}, response_body=None, timestamp=datetime.utcnow(),
+                    ))
+                await session.commit()
+
+        asyncio.run(_seed())
+
+        with api_client(app) as client:
+            yield client
+
+        asyncio.run(traffic_engine.dispose())
+        asyncio.run(task_engine.dispose())
+
+
+def _mock_engine(captured: list, resp_text: str = "RESPONSE-OK"):
+    """A RepeaterEngine stand-in that records what would go on the wire."""
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.headers = {"content-type": "text/plain"}
+    mock_resp.text = resp_text
+    engine = MagicMock()
+    engine.send = AsyncMock(side_effect=lambda parsed: captured.append(parsed) or mock_resp)
+    engine.close = AsyncMock()
+    return engine
+
+
+class TestFlowSearch:
+    def test_host_matches_hostname_substring_case_insensitive(self, scene):
+        data = scene.get("/api/v1/flows?host=STUDIO.ARC.IO").json()
+        assert [f["id"] for f in data] == [2, 1]  # both flows live on studio.arc.io
+        data = scene.get("/api/v1/flows?host=arc.io").json()
+        assert [f["id"] for f in data] == [3, 2, 1]
+
+    def test_host_never_matches_through_the_path(self, scene):
+        # Flow 4 carries "studio.arc.io" in its path but its host is example.com.
+        data = scene.get("/api/v1/flows?host=studio.arc.io").json()
+        assert [f["id"] for f in data] == [2, 1]
+        assert 4 not in [f["id"] for f in data]
+
+    def test_path_contains_case_insensitive(self, scene):
+        data = scene.get("/api/v1/flows?path_contains=/API/SANDBOX").json()
+        assert [f["id"] for f in data] == [3]
+
+    def test_path_contains_escapes_percent_literally(self, scene):
+        # Unescaped, "%" would be a LIKE wildcard and flow 6 would match too.
+        data = scene.get("/api/v1/flows", params={"path_contains": "50%25-off"}).json()
+        assert [f["id"] for f in data] == [5]
+
+    def test_method_filter_is_exact_case_insensitive(self, scene):
+        data = scene.get("/api/v1/flows?method=post").json()
+        assert [f["id"] for f in data] == [2]
+
+    def test_status_code_filter_exact(self, scene):
+        assert [f["id"] for f in scene.get("/api/v1/flows?status_code=401").json()] == [2]
+        assert [f["id"] for f in scene.get("/api/v1/flows?status_code=403").json()] == [3]
+
+    def test_filters_combine_with_each_other(self, scene):
+        data = scene.get("/api/v1/flows?host=arc.io&method=GET&status_code=403").json()
+        assert [f["id"] for f in data] == [3]
+
+    def test_filters_combine_with_limit_offset(self, scene):
+        data = scene.get("/api/v1/flows?host=arc.io&limit=2&offset=0").json()
+        assert [f["id"] for f in data] == [3, 2]
+
+    def test_unfiltered_contract_unchanged(self, scene):
+        data = scene.get("/api/v1/flows?limit=2").json()
+        assert [f["id"] for f in data] == [7, 6]  # newest first, as before
+        data = scene.get("/api/v1/flows?since_id=5").json()
+        assert [f["id"] for f in data] == [6, 7]  # ascending, as before
+
+    def test_since_id_combines_with_filters(self, scene):
+        data = scene.get("/api/v1/flows?since_id=3&status_code=200").json()
+        assert [f["id"] for f in data] == [4, 5, 6, 7]
+
+
+class TestReplayFlow:
+    def _replay(self, scene, captured, payload, resp_text="RESPONSE-OK"):
+        with patch("pwnproxy.transport.rest.flow_replay.RepeaterEngine",
+                   return_value=_mock_engine(captured, resp_text)):
+            return scene.post("/api/v1/repeater/replay-flow", json=payload)
+
+    def test_path_override_keeps_session_headers_and_host(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {"flow_id": 1, "path": "/api/orders/11"})
+        assert r.status_code == 200
+        sent = captured[0]
+        assert sent["url"] == "http://studio.arc.io/api/orders/11"
+        assert sent["method"] == "GET"
+        assert sent["headers"]["Cookie"] == SECRET_COOKIE
+        assert sent["headers"]["Authorization"] == SECRET_AUTH
+        # httpx recomputes these; a stale copy would break the wire request.
+        assert "Host" not in sent["headers"]
+        assert "Content-Length" not in sent["headers"]
+        body = r.json()
+        assert body["url_sent"] == "http://studio.arc.io/api/orders/11"
+        assert body["method_sent"] == "GET"
+        assert body["status_code"] == 200
+        assert body["body"] == "RESPONSE-OK"
+        assert body["body_truncated"] is False
+        assert body["task_id"]
+        assert isinstance(body["elapsed_ms"], (int, float))
+
+    def test_header_overrides_none_strips_auth_cookies(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {
+            "flow_id": 1,
+            "header_overrides": {"authorization": None, "Cookie": None},
+        })
+        assert r.status_code == 200
+        keys = {k.lower() for k in captured[0]["headers"]}
+        assert "authorization" not in keys
+        assert "cookie" not in keys
+
+    def test_header_overrides_string_adds_header(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {
+            "flow_id": 1, "header_overrides": {"Origin": "https://mirror.example.org"},
+        })
+        assert r.status_code == 200
+        assert captured[0]["headers"]["Origin"] == "https://mirror.example.org"
+
+    def test_json_patch_simple_key(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {"flow_id": 1, "json_patch": {"isPro": True}})
+        assert r.status_code == 200
+        assert json.loads(captured[0]["body"]) == {
+            "data": {"urlId": "own-42"}, "note": "keep", "isPro": True,
+        }
+        assert captured[0]["headers"]["Content-Type"] == "application/json"
+
+    def test_json_patch_dotted_key_creates_nested_dicts(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {"flow_id": 1, "json_patch": {"data.urlId": "victim"}})
+        assert r.status_code == 200
+        patched = json.loads(captured[0]["body"])
+        assert patched["data"]["urlId"] == "victim"
+        assert patched["note"] == "keep"
+
+    def test_json_patch_body_literal_replacement(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {"flow_id": 2, "body": "literal=1"})
+        assert r.status_code == 200
+        assert captured[0]["body"] == "literal=1"
+        assert captured[0]["method"] == "POST"
+
+    def test_method_override_is_uppercased(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {"flow_id": 1, "method": "delete"})
+        assert r.status_code == 200
+        assert r.json()["method_sent"] == "DELETE"
+        assert captured[0]["method"] == "DELETE"
+
+    def test_url_override_and_validation(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {"flow_id": 1, "url": "https://mirror.example.org/x"})
+        assert r.status_code == 200
+        assert captured[0]["url"] == "https://mirror.example.org/x"
+        r = scene.post("/api/v1/repeater/replay-flow", json={"flow_id": 1, "url": "ftp://x/"})
+        assert r.status_code == 422
+
+    def test_url_and_path_are_mutually_exclusive(self, scene):
+        r = scene.post("/api/v1/repeater/replay-flow", json={
+            "flow_id": 1, "url": "http://other.example/x", "path": "/y",
+        })
+        assert r.status_code == 422
+
+    def test_json_patch_and_body_are_mutually_exclusive(self, scene):
+        r = scene.post("/api/v1/repeater/replay-flow", json={
+            "flow_id": 1, "json_patch": {"isPro": True}, "body": "x",
+        })
+        assert r.status_code == 422
+
+    def test_json_patch_needs_json_object_body(self, scene):
+        r = scene.post("/api/v1/repeater/replay-flow", json={"flow_id": 7, "json_patch": {"a": 1}})
+        assert r.status_code == 422
+        r = scene.post("/api/v1/repeater/replay-flow", json={"flow_id": 3, "json_patch": {"a": 1}})
+        assert r.status_code == 422
+
+    def test_missing_flow_is_404(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {"flow_id": 9999})
+        assert r.status_code == 404
+        assert captured == []
+
+    def test_response_never_leaks_request_secrets(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {"flow_id": 1, "path": "/api/orders/11"})
+        assert r.status_code == 200
+        assert SECRET_COOKIE not in r.text
+        assert SECRET_AUTH not in r.text
+        assert "SECRET-COOKIE-VALUE" not in r.text
+        assert "SECRET-TOKEN-VALUE" not in r.text
+
+    def test_body_truncated_at_8kb(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {"flow_id": 1}, resp_text="A" * 9000)
+        body = r.json()
+        assert body["body_truncated"] is True
+        assert len(body["body"]) == 8192
+
+    def test_save_tab_stores_raw_request(self, scene, monkeypatch):
+        # The package re-exports the router under this name; the module object
+        # (where the helpers live) comes from sys.modules via import_module.
+        import importlib
+
+        flow_replay_mod = importlib.import_module("pwnproxy.transport.rest.flow_replay")
+        saved: dict = {}
+        captured: list = []
+        monkeypatch.setattr(flow_replay_mod, "_get_session_name",
+                            lambda request: "tactical-tab-test")
+        monkeypatch.setattr(flow_replay_mod, "_save_tabs",
+                            lambda name, tabs: saved.update(tabs))
+        r = self._replay(scene, captured, {
+            "flow_id": 1, "path": "/api/orders/11", "save_tab": True, "tab_name": "idor-proof",
+        })
+        assert r.status_code == 200
+        tab = next(iter(saved.values()))
+        assert tab["name"] == "idor-proof"
+        assert tab["raw_request"].startswith("GET /api/orders/11 HTTP/1.1")
+        assert "Host: studio.arc.io" in tab["raw_request"]
+        assert SECRET_COOKIE in tab["raw_request"]  # the tab is for the human, on the wire

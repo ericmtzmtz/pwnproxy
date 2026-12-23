@@ -3,6 +3,7 @@ from typing import ClassVar
 
 import httpx
 
+from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.errors import LLMUnavailable
 from pwnproxy.ai.llm.models import LLMRequest, LLMResponse
 from pwnproxy.ai.llm.providers.base import Provider
@@ -16,12 +17,28 @@ class OllamaProvider(Provider):
     def default_base_url(self) -> str:
         return "http://127.0.0.1:11434"
 
-    def __init__(self, model: str | None = None, api_key: str | None = None, base_url: str | None = None, timeout_s: float = 30.0):
-        super().__init__(model=model, api_key=None, base_url=base_url, timeout_s=timeout_s)
+    def __init__(
+        self,
+        model: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        timeout_s: float = 30.0,
+        reasoning_effort: str | None = None,
+    ):
+        super().__init__(
+            model=model,
+            api_key=None,
+            base_url=base_url,
+            timeout_s=timeout_s,
+            reasoning_effort=reasoning_effort,
+        )
 
     async def generate(self, request: LLMRequest, http: httpx.AsyncClient) -> LLMResponse:
+        # Ollama has no effort knob: strip any ``#effort`` suffix so the wire
+        # model is always the clean id.
+        request_model, _ = resolve_model_and_effort(request.model, None)
         payload: dict = {
-            "model": request.model or self.model,
+            "model": request_model or self.model,
             "messages": [{"role": m.role, "content": m.content} for m in request.messages],
             "stream": False,
             "options": {"temperature": request.temperature},
