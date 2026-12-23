@@ -1,15 +1,17 @@
 """Tactical MCP package tests: search_flows, replay_flow, get_active_session.
 
-Covers the JSON-RPC path (``handle_call``), the FastMCP path (real SDK,
-schema parity and an end-to-end call), and the auto-injected playbook
-(``MCP_INSTRUCTIONS``). Expected values come from the tactical-package
-contract, not from what the code returns.
+Covers the JSON-RPC path (``handle_call``), the tool-declaration parity
+(signatures vs ``TOOL_DEFINITIONS``, plus the real FastMCP surface when the
+optional SDK is installed), and the auto-injected playbook
+(``MCP_INSTRUCTIONS``). Expected values come from the contract, not from code.
 """
 
+import importlib.util
 import inspect
 import json
 import sys
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qsl, urlparse
 
 import httpx
@@ -164,63 +166,76 @@ class TestActiveSession:
         )
 
 
+class _ToolRecorder:
+    """Minimal stand-in for ``FastMCP``: records every tool declared.
+
+    ``tools`` keeps the registered functions so a test can call them directly —
+    the client they resolve when they run is the one the fixture patched.
+    """
+
+    def __init__(self) -> None:
+        self.tools: dict[str, Any] = {}
+
+    def tool(self):
+        def register(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return register
+
+
 class TestToolParity:
-    """The three declaration sites (FastMCP, TOOL_DEFINITIONS, handle_call) agree."""
+    """The declaration sites (signatures, TOOL_DEFINITIONS, FastMCP) agree.
+
+    Parity runs on the light ``_ToolRecorder`` (no optional ``mcp`` SDK needed,
+    as in the root CI); with the SDK present the real FastMCP surface too.
+    """
 
     @pytest.mark.asyncio
     async def test_fastmcp_and_tool_definitions_declare_the_same_tools(self):
-        from mcp.server.fastmcp import FastMCP
-
-        mcp = FastMCP("pwnproxy-parity", instructions=MCP_INSTRUCTIONS)
-        server._register_tools(mcp)
-
-        registered = {tool.name for tool in await mcp.list_tools()}
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
         declared = {t["name"] for t in server.TOOL_DEFINITIONS}
-        assert registered == declared
+        assert set(recorder.tools) == declared
+        try:
+            has_fastmcp = importlib.util.find_spec("mcp.server.fastmcp") is not None
+        except ModuleNotFoundError:  # find_spec imports the parent package: absent in root CI
+            has_fastmcp = False
+        if has_fastmcp:
+            from mcp.server.fastmcp import FastMCP
+            mcp = FastMCP("pwnproxy-parity", instructions=MCP_INSTRUCTIONS)
+            server._register_tools(mcp)
+            registered = {tool.name for tool in await mcp.list_tools()}
+            assert registered == declared
 
-    @pytest.mark.asyncio
-    async def test_input_schemas_match_the_signatures(self):
-        from mcp.server.fastmcp import FastMCP
-
-        mcp = FastMCP("pwnproxy-parity", instructions=MCP_INSTRUCTIONS)
-        server._register_tools(mcp)
-        tools = {tool.name: tool for tool in await mcp.list_tools()}
+    def test_input_schemas_match_the_signatures(self):
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
         defs = {t["name"]: t for t in server.TOOL_DEFINITIONS}
-
-        for name in ("search_flows", "replay_flow", "list_flows"):
-            assert set(tools[name].inputSchema["properties"]) == set(
-                defs[name]["inputSchema"]["properties"]
-            ), name
-
+        for name in ("search_flows", "replay_flow", "list_flows", "get_active_session"):
+            params = set(inspect.signature(recorder.tools[name]).parameters)
+            assert params == set(defs[name]["inputSchema"]["properties"]), name
         # replay_flow: only flow_id is required, on both declaration sites.
-        assert tools["replay_flow"].inputSchema.get("required") == ["flow_id"]
+        sig = inspect.signature(recorder.tools["replay_flow"]).parameters
+        required = [p for p, v in sig.items() if v.default is inspect.Parameter.empty]
+        assert required == ["flow_id"]
         assert defs["replay_flow"]["inputSchema"]["required"] == ["flow_id"]
 
     @pytest.mark.asyncio
-    async def test_fastmcp_search_flows_end_to_end(self, api):
-        from mcp.server.fastmcp import FastMCP
-
+    async def test_registered_search_flows_end_to_end(self, api):
         api.replies[("GET", "/api/v1/flows")] = (200, FULL_FLOWS)
-        mcp = FastMCP("pwnproxy-e2e", instructions=MCP_INSTRUCTIONS)
-        server._register_tools(mcp)
-
-        blocks, _structured = await mcp.call_tool("search_flows", {"host": "arc.io"})
-
-        # This SDK's call_tool answers with (content blocks, structured output).
-        assert json.loads(blocks[0].text) == [COMPACT_FLOW]
-        query = _query(api.seen[0]["url"])
-        assert query == {"limit": "25", "offset": "0", "host": "arc.io"}
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+        raw = await recorder.tools["search_flows"](host="arc.io")
+        assert json.loads(raw) == [COMPACT_FLOW]
+        assert _query(api.seen[0]["url"]) == {"limit": "25", "offset": "0", "host": "arc.io"}
 
     @pytest.mark.asyncio
-    async def test_fastmcp_replay_flow_end_to_end(self, api):
-        from mcp.server.fastmcp import FastMCP
-
-        mcp = FastMCP("pwnproxy-e2e", instructions=MCP_INSTRUCTIONS)
-        server._register_tools(mcp)
-
-        blocks, _structured = await mcp.call_tool("replay_flow", {"flow_id": 7, "path": "/api/x"})
-
-        assert json.loads(blocks[0].text) == {"ok": True}
+    async def test_registered_replay_flow_end_to_end(self, api):
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+        raw = await recorder.tools["replay_flow"](flow_id=7, path="/api/x")
+        assert json.loads(raw) == {"ok": True}
         assert api.seen[0]["body"] == {"flow_id": 7, "path": "/api/x"}
 
 
