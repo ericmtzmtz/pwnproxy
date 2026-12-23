@@ -1,0 +1,576 @@
+"""Orchestration of one JS-application-cartographer run.
+
+The service wires the deterministic pipeline (traffic catalog -> chunk
+manifest -> optional static-asset harvest -> per-bundle slicing -> traffic
+diff -> optional LLM semantic pass) into a single ``run()`` coroutine:
+
+- CPU-bound lexing/slicing never blocks the event loop: every bundle is
+  processed through :func:`asyncio.to_thread`, with a cooperative
+  cancellation check and an explicit ``await asyncio.sleep(0)`` yield
+  between bundles, so ``GET /api/v1/health`` and the WebSockets keep
+  answering while a large map is built.
+- Re-runs are incremental: parsed bundles are cached in
+  ``cartographer_bundle_cache`` keyed by ``(sha256, SLICER_VERSION)``, so a
+  second run over the same traffic pays no lexing CPU at all.
+- Everything is persisted in ONE atomic ``save_run`` write, and the terminal
+  ``cartographer.completed`` event is published to the HookBus with a
+  JSON-safe summary.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import hashlib
+import logging
+import tempfile
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from pwnproxy.ai.llm.client import LLMClient
+from pwnproxy.services.cartographer.asset_fetcher import (
+    StaticAssetFetcher,
+    StaticAssetPolicyError,
+    StaticRequestBudgetExceeded,
+)
+from pwnproxy.services.cartographer.boundary_slicer import slice_boundaries
+from pwnproxy.services.cartographer.chunk_manifest import extract_manifest_entries
+from pwnproxy.services.cartographer.extension_scanner import scan_extension_dir
+from pwnproxy.services.cartographer.js_lexer import index_bundle
+from pwnproxy.services.cartographer.js_slicer import SliceRecord, slice_js_bundle
+from pwnproxy.services.cartographer.schemas import (
+    SLICER_VERSION,
+    BoundaryEntry,
+    CartographerRunSummary,
+    ChunkManifestEntry,
+    EndpointEntry,
+    WebSocketRouteEntry,
+)
+from pwnproxy.services.cartographer.semantic import enrich_with_llm
+from pwnproxy.services.cartographer.storage import CartographerStorage
+from pwnproxy.services.cartographer.traffic_diff import (
+    compute_traffic_diff,
+    load_traffic_catalog_from_engine,
+)
+from pwnproxy.services.session.target_policy import (
+    TARGET_SCOPE_OFF,
+    build_target_blocked_message,
+)
+from pwnproxy.shared.bus.topics import CARTOGRAPHER_COMPLETED
+from pwnproxy.shared.db import FlowRecord
+
+logger = logging.getLogger(__name__)
+
+#: Safe cap for captured response bodies read for mapping (matches the
+#: static-asset fetcher's ``max_bytes``).
+_MAX_BODY_BYTES = 15_000_000
+
+_JS_CONTENT_MARKERS = ("javascript", "ecmascript")
+_JS_PATH_SUFFIXES = (".js", ".mjs")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _decompress_body(raw: bytes | None) -> bytes | None:
+    """Gunzip captured bodies with a hard size cap (zip-bomb safe)."""
+    if raw is None:
+        return None
+    if raw[:2] != b"\x1f\x8b":
+        return raw if len(raw) <= _MAX_BODY_BYTES else raw[:_MAX_BODY_BYTES]
+    try:
+        decompressed = gzip.decompress(raw)
+    except (OSError, ValueError, EOFError):
+        logger.debug("cartographer: corrupt gzip body dropped")
+        return b""
+    if len(decompressed) > _MAX_BODY_BYTES:
+        return b""
+    return decompressed
+
+
+def _content_type_of(headers: Any) -> str:
+    if not isinstance(headers, dict):
+        return ""
+    for key, value in headers.items():
+        if str(key).lower() == "content-type":
+            return str(value).lower()
+    return ""
+
+
+#: Bodies that can feed the chunk manifest or a bundle queue are the ONLY
+#: ones ever gunzipped: decompressing every captured body (images, fonts,
+#: API JSON) burned seconds of event-loop time on real sessions, and the
+#: pipeline never reads the others.
+_MANIFEST_CONTENT_MARKERS = ("javascript", "ecmascript", "html")
+_MANIFEST_PATH_SUFFIXES = (".js", ".mjs", ".html", ".htm")
+
+
+def _is_manifest_candidate(content_type: str, url: str) -> bool:
+    """True when a flow's body can feed the manifest or the bundle queue."""
+    if any(marker in content_type for marker in _MANIFEST_CONTENT_MARKERS):
+        return True
+    return urlsplit(url).path.lower().endswith(_MANIFEST_PATH_SUFFIXES)
+
+
+@dataclass
+class CapturedFlow:
+    """One traffic flow reduced to what the cartographer reads.
+
+    Field names mirror ``FlowRecord``/the manifest contract on purpose:
+    :func:`extract_manifest_entries` reads ``url``, ``response_body`` and
+    ``response_body_truncated`` off whatever it is given.
+    """
+
+    url: str
+    method: str
+    status_code: int | None
+    content_type: str
+    response_body: bytes | None
+    response_body_truncated: bool
+
+    @property
+    def is_js(self) -> bool:
+        if any(marker in self.content_type for marker in _JS_CONTENT_MARKERS):
+            return True
+        path = urlsplit(self.url).path.lower()
+        return path.endswith(_JS_PATH_SUFFIXES)
+
+
+def _build_flows_cpu(rows: Sequence[Any]) -> list[CapturedFlow]:
+    """CPU half of :meth:`CartographerService._load_flows` (runs in a thread).
+
+    Gunzip + header scan + dataclass construction for every captured flow;
+    kept off the event loop because on a real session it is seconds of work.
+    Only JS/HTML manifest candidates are decompressed — the pipeline never
+    reads any other body.
+    """
+    flows: list[CapturedFlow] = []
+    for row in rows:
+        url = row.url or ""
+        content_type = _content_type_of(row.response_headers)
+        body: bytes | None = None
+        if _is_manifest_candidate(content_type, url):
+            body = _decompress_body(row.response_body)
+        flows.append(
+            CapturedFlow(
+                url=url,
+                method=(row.method or "").upper(),
+                status_code=row.status_code,
+                content_type=content_type,
+                response_body=body,
+                response_body_truncated=bool(row.response_body_truncated),
+            )
+        )
+    return flows
+
+
+def _manifest_and_bundles_cpu(
+    flows: list[CapturedFlow], loaded_urls: list[str]
+) -> tuple[list[ChunkManifestEntry], list[ChunkManifestEntry], list[tuple[str, str]]]:
+    """CPU half of the manifest phase (runs inside ``asyncio.to_thread``).
+
+    Walks every JS/HTML body for chunk references and decodes the JS bodies
+    that become the bundle queue — seconds of regex work on a large session,
+    never on the event loop.
+    """
+    manifest = extract_manifest_entries(flows, loaded_urls=loaded_urls)
+    hidden_chunks = [
+        e
+        for e in manifest
+        if not e.loaded_in_traffic and e.chunk_url and not e.chunk_url.lower().endswith(".map")
+    ]
+    bundle_sources: list[tuple[str, str]] = [
+        (flow.response_body.decode("utf-8", errors="replace"), flow.url)
+        for flow in flows
+        if flow.response_body and flow.is_js
+    ]
+    return manifest, hidden_chunks, bundle_sources
+
+
+@dataclass
+class CartographerRunConfig:
+    """Per-run knobs of :meth:`CartographerService.run` (all opt-in)."""
+
+    fetch_static_assets: bool = False
+    use_llm: bool = False
+    max_llm_slices: int = 40
+    max_static_requests: int = 35
+    extension_dir: str | None = None
+
+
+def _dedupe_slices(slices: Sequence[SliceRecord]) -> list[SliceRecord]:
+    """Globally dedupe slices by SHA-1, keeping the highest score."""
+    by_sha1: dict[str, SliceRecord] = {}
+    for slice_record in slices:
+        existing = by_sha1.get(slice_record.slice_sha1)
+        if existing is None or slice_record.score > existing.score:
+            by_sha1[slice_record.slice_sha1] = slice_record
+    return list(by_sha1.values())
+
+
+class CartographerService:
+    """Runs the cartographer pipeline over one session's captured traffic."""
+
+    def __init__(
+        self,
+        traffic_engine: AsyncEngine,
+        storage: CartographerStorage,
+        session_id: str,
+        *,
+        session_path: Path | None = None,
+        scope: Any = None,
+        llm_client: LLMClient | None = None,
+        hook_bus: Any = None,
+        http_client: httpx.AsyncClient | None = None,
+        allow_llm_config_fallback: bool = True,
+    ) -> None:
+        self._traffic_engine = traffic_engine
+        self._storage = storage
+        self._session_id = session_id
+        self._session_path = Path(session_path) if session_path is not None else None
+        self._scope = scope
+        self._llm_client = llm_client
+        self._hook_bus = hook_bus
+        self._http_client = http_client
+        self._allow_llm_config_fallback = allow_llm_config_fallback
+
+    # -- phases -----------------------------------------------------------------
+
+    async def _load_flows(self) -> list[CapturedFlow]:
+        """Read captured flows (explicit columns) with gunzipped bodies.
+
+        The DB read stays on the event loop; every CPU-bound step (gunzip,
+        header scan, ``CapturedFlow`` construction) runs inside
+        ``asyncio.to_thread`` so a session with MB-sized bodies never blocks
+        the heartbeat. Only JS/HTML manifest candidates are decompressed.
+        """
+        statement = (
+            select(
+                FlowRecord.id,
+                FlowRecord.method,
+                FlowRecord.url,
+                FlowRecord.status_code,
+                FlowRecord.response_headers,
+                FlowRecord.response_body,
+                FlowRecord.response_body_truncated,
+            )
+            .order_by(FlowRecord.id)
+        )
+        async with self._traffic_engine.connect() as connection:
+            result = await connection.execute(statement)
+            rows = result.all()
+        return await asyncio.to_thread(_build_flows_cpu, rows)
+
+    async def _fetch_static_assets(
+        self,
+        manifest: list[ChunkManifestEntry],
+        bundle_sources: list[tuple[str, str]],
+        config: CartographerRunConfig,
+        flows: Sequence[CapturedFlow],
+    ) -> tuple[int, list[tuple[str, str]]]:
+        """Opt-in harvest: truncated bundles first, then hidden lazy chunks
+        by priority, then source maps. Returns (fetched count, bundle queue).
+
+        A truncated capture that was fetched whole REPLACES its partial body
+        in the queue; the partial slice is never produced.
+        """
+        gate = self._scope.target_gate_code() if self._scope is not None else TARGET_SCOPE_OFF
+        if self._scope is None or gate is not None:
+            raise StaticAssetPolicyError(
+                build_target_blocked_message(gate or TARGET_SCOPE_OFF, job="Cartographer")
+            )
+
+        if self._session_path is not None:
+            cache_dir = self._session_path / "cartographer_cache"
+        else:
+            cache_dir = Path(tempfile.mkdtemp(prefix="cartographer_cache_"))
+
+        http_origins = sorted(
+            {
+                f"{urlsplit(flow.url).scheme}://{urlsplit(flow.url).netloc}"
+                for flow in flows
+                if urlsplit(flow.url).scheme == "http"
+            }
+        )
+        referenced = [flow.url for flow in flows if flow.url]
+        referenced += [entry.chunk_url for entry in manifest if entry.chunk_url]
+
+        max_requests = max(1, min(int(config.max_static_requests), 100))
+        fetcher = StaticAssetFetcher(
+            str(cache_dir),
+            scope=self._scope,
+            client=self._http_client,
+            allowed_http_origins=http_origins,
+            referenced_urls=referenced,
+            max_requests=max_requests,
+        )
+        fetched = 0
+        replaced_urls: set[str] = set()
+        try:
+            truncated = [e for e in manifest if e.truncated_in_traffic and e.chunk_url]
+            lazy_hidden = sorted(
+                (
+                    e
+                    for e in manifest
+                    if not e.loaded_in_traffic
+                    and e.chunk_url
+                    and not e.chunk_url.lower().endswith(".map")
+                ),
+                key=lambda e: -e.priority_score,
+            )
+            source_maps = [
+                e
+                for e in manifest
+                if e.chunk_url.lower().endswith(".map") and e.sourcemap_status == "remote"
+            ]
+            for entry in (*truncated, *lazy_hidden, *source_maps):
+                is_map = entry.chunk_url.lower().endswith(".map")
+                try:
+                    result = await fetcher.get(entry.chunk_url)
+                except StaticRequestBudgetExceeded:
+                    break  # hard cap reached: keep what we have, never fail the run
+                except StaticAssetPolicyError as exc:
+                    logger.warning("cartographer static asset refused: %s", exc)
+                    continue
+                if result.error or result.status_code != 200 or result.body is None:
+                    if is_map:
+                        # 403/302/closed source maps continue without failing.
+                        entry.sourcemap_status = "unavailable"
+                    continue
+                fetched += 1
+                if is_map:
+                    entry.sourcemap_status = "fetched"
+                    continue
+                entry.fetched = True
+                replaced_urls.add(entry.chunk_url)
+                bundle_sources.append(
+                    (result.body.decode("utf-8", errors="replace"), entry.chunk_url)
+                )
+        finally:
+            await fetcher.aclose()
+
+        if replaced_urls:
+            bundle_sources = [
+                (text, asset) for (text, asset) in bundle_sources if asset not in replaced_urls
+            ]
+        return fetched, bundle_sources
+
+    def _slice_bundle_cpu(self, source: str, source_asset: str) -> dict[str, Any]:
+        """CPU-bound parse of one bundle (runs inside ``asyncio.to_thread``)."""
+        index = index_bundle(source)
+        result = slice_js_bundle(source, source_asset, bundle_index=index)
+        boundary_entries = slice_boundaries(source, source_asset, bundle_index=index)
+        return {
+            "endpoints": [entry.to_dict() for entry in result.endpoints],
+            "websockets": [route.to_dict() for route in result.websockets],
+            "boundaries": [entry.to_dict() for entry in boundary_entries],
+            "slices": [asdict(slice_record) for slice_record in result.slices],
+        }
+
+    async def _slice_bundles(
+        self,
+        bundle_sources: list[tuple[str, str]],
+        is_cancelled: Callable[[], bool] | None,
+    ) -> tuple[
+        list[EndpointEntry],
+        list[WebSocketRouteEntry],
+        list[BoundaryEntry],
+        list[SliceRecord],
+        int,
+        int,
+    ]:
+        """Slice every bundle: cache first, ``to_thread`` on miss.
+
+        Cooperative cancellation is checked before every bundle and the event
+        loop is yielded between bundles, so concurrent coroutines (health
+        checks, WebSocket relays, task runners) keep making progress.
+        """
+        endpoints: list[EndpointEntry] = []
+        websockets: list[WebSocketRouteEntry] = []
+        boundaries: list[BoundaryEntry] = []
+        slices: list[SliceRecord] = []
+        bundles_scanned = 0
+        bundles_from_cache = 0
+        local_cache: dict[str, dict[str, Any]] = {}
+
+        for source_text, source_asset in bundle_sources:
+            if is_cancelled is not None and is_cancelled():
+                raise asyncio.CancelledError()
+            await asyncio.sleep(0)  # yield the event loop between bundles
+
+            bundle_sha256 = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
+            bundles_scanned += 1
+
+            payload = local_cache.get(bundle_sha256)
+            if payload is None:
+                payload = await self._storage.get_cached_bundle(bundle_sha256, SLICER_VERSION)
+            if payload is not None:
+                bundles_from_cache += 1
+            else:
+                payload = await asyncio.to_thread(self._slice_bundle_cpu, source_text, source_asset)
+                await self._storage.put_cached_bundle(bundle_sha256, payload, SLICER_VERSION)
+            local_cache[bundle_sha256] = payload
+
+            for raw in payload.get("endpoints", []):
+                endpoints.append(EndpointEntry.from_dict(raw))
+            for raw in payload.get("websockets", []):
+                websockets.append(WebSocketRouteEntry.from_dict(raw))
+            for raw in payload.get("boundaries", []):
+                boundaries.append(BoundaryEntry.from_dict(raw))
+            for raw in payload.get("slices", []):
+                slices.append(
+                    SliceRecord(
+                        slice_sha1=raw["slice_sha1"],
+                        score=int(raw.get("score", 0)),
+                        text=raw.get("text", ""),
+                        source_asset=raw.get("source_asset", ""),
+                        start_offset=int(raw.get("start_offset", 0)),
+                        end_offset=int(raw.get("end_offset", 0)),
+                    )
+                )
+
+        return endpoints, websockets, boundaries, slices, bundles_scanned, bundles_from_cache
+
+    @staticmethod
+    async def _progress(
+        progress_cb: Callable[[int, int, str], Awaitable[None]] | None,
+        value: int,
+        phase: str,
+    ) -> None:
+        if progress_cb is not None:
+            await progress_cb(value, 100, phase)
+
+    # -- public API ---------------------------------------------------------------
+
+    async def run(
+        self,
+        config: CartographerRunConfig | None = None,
+        *,
+        task_id: str | None = None,
+        progress_cb: Callable[[int, int, str], Awaitable[None]] | None = None,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> CartographerRunSummary:
+        """Execute one full run and persist it atomically.
+
+        Raises:
+            asyncio.CancelledError: when cooperative cancellation fires
+                (mid-slicing or before persisting) — an incomplete run is
+                NEVER saved as ``"completed"``.
+            StaticAssetPolicyError: when ``fetch_static_assets`` is on and the
+                session scope gate is closed.
+        """
+        config = config or CartographerRunConfig()
+        run_id = uuid.uuid4().hex
+        started_at = _utc_now_iso()
+
+        await self._storage.create_table()
+        await self._progress(progress_cb, 5, "catalog")
+
+        flows = await self._load_flows()
+        catalog = await load_traffic_catalog_from_engine(self._traffic_engine)
+        await self._progress(progress_cb, 15, "manifest")
+
+        loaded_urls = [flow.url for flow in flows if flow.url]
+        manifest, hidden_chunks, bundle_sources = await asyncio.to_thread(
+            _manifest_and_bundles_cpu, flows, loaded_urls
+        )
+        truncated_count = sum(1 for e in manifest if e.truncated_in_traffic)
+
+        static_fetched = 0
+        if config.fetch_static_assets:
+            static_fetched, bundle_sources = await self._fetch_static_assets(
+                manifest, bundle_sources, config, flows
+            )
+
+        await self._progress(progress_cb, 30, "slicing")
+        endpoints, websockets, boundaries, slices, bundles_scanned, bundles_from_cache = (
+            await self._slice_bundles(bundle_sources, is_cancelled)
+        )
+
+        if config.extension_dir:
+            scan_result = await asyncio.to_thread(scan_extension_dir, config.extension_dir)
+            endpoints.extend(scan_result.endpoints)
+            websockets.extend(scan_result.websockets)
+            boundaries.extend(scan_result.boundaries)
+            slices.extend(scan_result.slices)
+
+        await self._progress(progress_cb, 70, "diff")
+        diff = await asyncio.to_thread(compute_traffic_diff, catalog, endpoints)
+
+        await self._progress(progress_cb, 80, "semantic")
+        deduped_slices = _dedupe_slices(slices)
+        map_endpoints = [*diff.shadow_endpoints, *diff.blocked_endpoints]
+        semantic = await enrich_with_llm(
+            deduped_slices,
+            endpoints=map_endpoints,
+            boundaries=boundaries,
+            storage=self._storage,
+            use_llm=config.use_llm,
+            max_llm_slices=config.max_llm_slices,
+            llm_client=self._llm_client,
+            allow_config_fallback=self._allow_llm_config_fallback,
+            is_cancelled=is_cancelled,
+        )
+
+        # Cooperative cancellation checkpoint: an interrupted run is never
+        # persisted, so the map never claims a run that did not finish.
+        if is_cancelled is not None and is_cancelled():
+            raise asyncio.CancelledError()
+
+        summary = CartographerRunSummary(
+            run_id=run_id,
+            session_id=self._session_id,
+            status="completed",
+            llm_status=semantic.llm_status,
+            llm_note=semantic.llm_note,
+            started_at=started_at,
+            finished_at=_utc_now_iso(),
+            bundles_scanned=bundles_scanned,
+            bundles_from_cache=bundles_from_cache,
+            bundles_truncated=truncated_count,
+            static_assets_fetched=static_fetched,
+            slices_total=len(deduped_slices),
+            shadow_endpoints_count=len(diff.shadow_endpoints),
+            blocked_endpoints_count=len(diff.blocked_endpoints),
+            unsent_ghost_fields_count=sum(
+                1 for g in diff.ghost_fields if g.direction == "unsent_entity_field"
+            ),
+            blind_write_fields_count=sum(
+                1 for g in diff.ghost_fields if g.direction == "blind_write_field"
+            ),
+            lazy_chunks_hidden_count=len(hidden_chunks),
+            websockets_count=len(websockets),
+            high_risk_boundaries_count=sum(1 for b in boundaries if b.risk == "high"),
+        )
+        await self._storage.save_run(
+            summary,
+            endpoints=map_endpoints,
+            ghost_fields=diff.ghost_fields,
+            chunks=manifest,
+            websockets=websockets,
+            boundaries=boundaries,
+        )
+        await self._progress(progress_cb, 100, "persisted")
+
+        if self._hook_bus is not None:
+            self._hook_bus.publish(
+                CARTOGRAPHER_COMPLETED,
+                {
+                    "task_id": task_id,
+                    "session_id": self._session_id,
+                    "run_id": summary.run_id,
+                    "summary": summary.to_dict(),
+                    "timestamp": summary.finished_at,
+                },
+            )
+        return summary

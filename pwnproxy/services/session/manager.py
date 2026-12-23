@@ -252,6 +252,7 @@ class SessionManager:
         self._proxy_engine: any | None = None
         self._pending_module_state: dict | None = None
         self._crawler_engine = None
+        self._cartographer_engine: AsyncEngine | None = None
         self._on_scope_change: Callable | None = None
 
     def set_scope_change_handler(self, handler: Callable) -> None:
@@ -591,6 +592,13 @@ class SessionManager:
 
         task_engine = create_task_engine(str(session_path))
         await init_task_db(task_engine)
+        # Shut the previous store down BEFORE its engine goes away: in-flight
+        # task coroutines are cancelled and their records moved to terminal
+        # states, so nothing is left "running" against a disposed database
+        # (which would also block the duplicate-run guard until the stale
+        # sweep fired minutes later).
+        if self.task_store is not None:
+            await self.task_store.dispose()
         self.task_store = TaskStore(task_engine)
         await self.task_store.init()
 
@@ -599,6 +607,18 @@ class SessionManager:
         if self._crawler_engine is not None:
             await self._crawler_engine.dispose()
         self._crawler_engine = create_async_engine(crawler_url, echo=False)
+
+        # Cartographer keeps its own per-session database (run history plus the
+        # bundle/slice caches). Disposing the previous engine first mirrors the
+        # crawler pattern: a session switch must never leave a live connection
+        # to the old session's cartographer.db.
+        cartographer_db = session_path / "cartographer.db"
+        cartographer_url = f"sqlite+aiosqlite:///{cartographer_db.absolute()}"
+        if self._cartographer_engine is not None:
+            await self._cartographer_engine.dispose()
+        self._cartographer_engine = create_async_engine(cartographer_url, echo=False)
+        from pwnproxy.services.cartographer.storage import CartographerStorage
+        await CartographerStorage(self._cartographer_engine).create_table()
 
     async def _write_last_session(self, name: str) -> None:
         SESSIONS_ROOT.mkdir(parents=True, exist_ok=True)
@@ -637,3 +657,8 @@ class SessionManager:
 
     def get_crawler_engine(self):
         return self._crawler_engine
+
+    def get_cartographer_engine(self) -> AsyncEngine | None:
+        """Per-session cartographer engine (``cartographer.db``), or ``None``
+        before the first session is pointed."""
+        return self._cartographer_engine
