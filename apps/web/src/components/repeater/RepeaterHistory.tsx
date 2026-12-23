@@ -26,6 +26,8 @@ function urlFromRaw(raw: string): string {
   const m = raw.trim().match(/^\w+\s+(\S+)/);
   if (!m) return "";
   const path = m[1];
+  // Absolute-form target already carries the scheme and host.
+  if (/^https?:\/\//i.test(path)) return path;
   const hostMatch = raw.match(/^Host:\s*(\S+)/im);
   const host = hostMatch ? hostMatch[1] : "";
   return host ? `${host}${path}` : path;

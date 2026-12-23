@@ -120,8 +120,12 @@ def _parse_raw_from_template(raw: str) -> dict:
             body_lines.append(line)
 
     host = headers.get("Host", "localhost")
-    scheme = headers.get("X-Forwarded-Proto", "https")
-    url = f"{scheme}://{host}{path}"
+    if path.lower().startswith(("http://", "https://")):
+        # Absolute-form target (tabs coming from the Repeater keep the scheme there).
+        url = path
+    else:
+        scheme = headers.get("X-Forwarded-Proto", "https")
+        url = f"{scheme}://{host}{path}"
     body = "\n".join(body_lines) if body_lines else ""
 
     return {

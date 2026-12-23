@@ -648,7 +648,7 @@ export function ScannersPage() {
                                                     .map(([k, v]) => `${k}: ${v}`)
                                                     .join("\n");
                                                   const body = rd.body ? `\n\n${rd.body}` : "\n\n";
-                                                  rawRequest = `${rd.method || "GET"} ${path} HTTP/1.1\n${headers}${body}`;
+                                                  rawRequest = `${rd.method || "GET"} ${rd.url} HTTP/1.1\n${headers}${body}`;
                                                   tabName = `${rd.method || "GET"} ${path.slice(0, 30)}`;
                                                 } else {
                                                   const u = new URL(f.url);
@@ -659,7 +659,7 @@ export function ScannersPage() {
                                                   if (f.param_location === "header" && f.param_name && f.payload) {
                                                     headers = `Host: ${u.host}\n${f.param_name}: ${f.payload}\nAccept: */*`;
                                                   }
-                                                  rawRequest = `${method} ${path} HTTP/1.1\n${headers}\n\n`;
+                                                  rawRequest = `${method} ${f.url} HTTP/1.1\n${headers}\n\n`;
                                                   tabName = `${method} ${path.slice(0, 30)}`;
                                                 }
                                                 const tab = await createTab({ name: tabName, raw_request: rawRequest });

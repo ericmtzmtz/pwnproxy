@@ -16,8 +16,8 @@ interface FlowRequestData {
 function buildRawRequest(data: FlowRequestData): string {
   const lines: string[] = [];
   const urlObj = new URL(data.url);
-  const path = urlObj.pathname + urlObj.search;
-  lines.push(`${data.method} ${path} HTTP/1.1`);
+  // Absolute-form target: keeps the scheme so the Repeater does not fall back to http.
+  lines.push(`${data.method} ${data.url} HTTP/1.1`);
   lines.push(`Host: ${urlObj.host}`);
   
   for (const [key, value] of Object.entries(data.headers)) {

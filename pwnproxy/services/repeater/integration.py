@@ -2,14 +2,17 @@ from pwnproxy.shared.models import Flow
 
 
 def format_flow_as_raw_request(flow: Flow) -> str:
-    """Format a Flow into a raw HTTP request string for the Repeater editor."""
-    path = flow.url
-    if "://" in path:
-        idx = path.find("/", path.find("://") + 3)
-        path = path[idx:] if idx != -1 else "/"
+    """Format a Flow into a raw HTTP request string for the Repeater editor.
+
+    The request line keeps the absolute-form target (``GET https://host/p``)
+    so the Repeater sends the same scheme the flow was captured on. An
+    origin-form target would lose it and the engine would fall back to http
+    (CloudFront then answers 301 to the https URL).
+    """
+    target = flow.url or "/"
 
     lines: list[str] = []
-    lines.append(f"{flow.method} {path} HTTP/1.1")
+    lines.append(f"{flow.method} {target} HTTP/1.1")
 
     has_host = False
     for key, value in flow.request_headers.items():
