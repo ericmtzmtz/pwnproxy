@@ -529,6 +529,17 @@ def _register_tools(mcp):
         cookies: str = "",
         headers: Optional[dict[str, str]] = None,
     ) -> str:
+        """Trigger a scan on a URL with detection depth and evasion level.
+
+        ``detection_depth``: ``"fast"`` | ``"standard"`` | ``"deep"`` |
+        ``"hunt"``. ``"hunt"`` runs every detection stage (FAST → STANDARD →
+        DEEP) with no time ceiling per flow or point — the slowest, most
+        thorough mode; it can take minutes on large targets. ``evasion_level``:
+        ``"none"`` | ``"light"`` | ``"aggressive"``. Optional full POST target:
+        ``method``, ``body``, ``content_type``, ``cookies``, ``headers``.
+        Answers ``{"scan_id", "task_id", "status": "running"}``; poll
+        ``get_scan_results`` with the ``scan_id``.
+        """
         return _ok(
             await get_client().post(
                 "/scan",
@@ -548,6 +559,13 @@ def _register_tools(mcp):
 
     @mcp.tool()
     async def get_scan_results(scan_id: str) -> str:
+        """Get scan task results: status, findings and per-scanner coverage.
+
+        The ``coverage`` dict maps each scanner name to its report with
+        ``status`` (``"ran"`` / ``"skipped"`` / ``"failed"``), ``points_total``,
+        ``points_truncated``, ``requests_sent``, ``skip_reason`` (why a scanner
+        had nothing to test) and ``error`` (why it failed).
+        """
         return _ok(await get_client().get(f"/scan/{scan_id}"))
 
     @mcp.tool()
@@ -681,8 +699,8 @@ TOOL_DEFINITIONS = [
     {"name": "plugin_collection_update", "description": "Change some fields of one item (partial)", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "collection": {"type": "string"}, "item_id": {"type": "string"}, "values": {"type": "object"}}, "required": ["name", "collection", "item_id", "values"]}},
     {"name": "plugin_collection_delete", "description": "Delete one item of a collection", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "collection": {"type": "string"}, "item_id": {"type": "string"}}, "required": ["name", "collection", "item_id"]}},
     {"name": "plugin_action", "description": "Run a plugin action: inline result, or a task_id for a long one (403 = outside your token's scope)", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "action": {"type": "string"}, "parameters": {"type": "object"}}, "required": ["name", "action", "parameters"]}},
-    {"name": "trigger_scan", "description": "Trigger a scan on a URL (full POST target: method, body, content type, cookies, headers) with detection depth and evasion level", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "scanners": {"type": "string"}, "detection_depth": {"type": "string"}, "evasion_level": {"type": "string"}, "method": {"type": "string"}, "body": {"type": "string"}, "content_type": {"type": "string"}, "cookies": {"type": "string"}, "headers": {"type": "object", "additionalProperties": {"type": "string"}}}, "required": ["url"]}},
-    {"name": "get_scan_results", "description": "Get scan task results", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}}, "required": ["scan_id"]}},
+    {"name": "trigger_scan", "description": "Trigger a scan on a URL (full POST target: method, body, content type, cookies, headers) with detection depth (fast, standard, deep, hunt — hunt runs every stage with no time ceiling) and evasion level", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "scanners": {"type": "string"}, "detection_depth": {"type": "string"}, "evasion_level": {"type": "string"}, "method": {"type": "string"}, "body": {"type": "string"}, "content_type": {"type": "string"}, "cookies": {"type": "string"}, "headers": {"type": "object", "additionalProperties": {"type": "string"}}}, "required": ["url"]}},
+    {"name": "get_scan_results", "description": "Get scan task results: status, findings and per-scanner coverage (status ran/skipped/failed, points, requests_sent, skip_reason, error)", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "export_results", "description": "Export scan results (json/sarif/html/pdf)", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}, "format": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "run_cartographer", "description": "Start a cartographer run that maps the hidden app surface of the active session (JS bundles, extensions, traffic); poll get_task, then read with get_app_map. No extension_dir here: that needs the full token (Web UI or CLI)", "inputSchema": {"type": "object", "properties": {"fetch_static_assets": {"type": "boolean"}, "use_llm": {"type": "boolean"}, "max_llm_slices": {"type": "integer"}, "max_static_requests": {"type": "integer"}}}},
     {"name": "get_app_map", "description": "Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) recorded for the active session", "inputSchema": {"type": "object", "properties": {"section": {"type": "string"}, "risk": {"type": "string"}, "host": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},

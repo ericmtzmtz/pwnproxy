@@ -27,6 +27,20 @@ class DetectionDepth(str, Enum):
     DEEP = "deep"           # All stages including OOB
 
 
+#: Manual-only depth (``openspec/changes/glass-box-hunt-mode``): runs every
+#: wave (FAST → STANDARD → DEEP) with **no** time ceiling per flow or point.
+#: Not a :class:`DetectionDepth` member on purpose — the enum keeps its three
+#: wave/tier values and every ``DetectionDepth(...)`` conversion stays valid.
+HUNT_DEPTH = "hunt"
+
+#: Depths an automatic scan may request (the proxy's live scanning path).
+AUTO_SCAN_DEPTHS: tuple[str, ...] = ("fast", "standard", "deep")
+
+#: Depths a manual one-shot scan may request (CLI, ``POST /scan``, MCP):
+#: everything in :data:`AUTO_SCAN_DEPTHS` plus :data:`HUNT_DEPTH`.
+MANUAL_SCAN_DEPTHS: tuple[str, ...] = ("fast", "standard", "deep", "hunt")
+
+
 @dataclass
 class StageResult:
     """Result from a detection stage execution.
@@ -174,7 +188,12 @@ class DetectionStage(ABC):
                 timeout=outer,
             )
         except TimeoutError:
-            self._mark_starved()
+            # With a wave deadline (``rem`` set) the timeout means the budget
+            # ran out — the wave is starved. Without one (hunt mode) the
+            # single HTTP request timed out on its own: return None for this
+            # payload but keep testing the rest.
+            if rem is not None:
+                self._mark_starved()
             return None
 
     async def _send_clean_budgeted(
@@ -205,7 +224,10 @@ class DetectionStage(ABC):
                 timeout=outer,
             )
         except TimeoutError:
-            self._mark_starved()
+            # Same rule as ``_replay_budgeted``: only a wave-deadline timeout
+            # starves the stage; a lone request timeout in hunt mode does not.
+            if rem is not None:
+                self._mark_starved()
             return None
 
     async def _sleep_budgeted(self, seconds: float) -> bool:
@@ -228,6 +250,9 @@ class DetectionStage(ABC):
 
 
 __all__ = [
+    "AUTO_SCAN_DEPTHS",
+    "HUNT_DEPTH",
+    "MANUAL_SCAN_DEPTHS",
     "DetectionDepth",
     "DetectionStage",
     "StageResult",

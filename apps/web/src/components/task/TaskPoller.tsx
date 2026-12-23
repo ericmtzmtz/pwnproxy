@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { pollTask } from "@/api/task/calls";
 import { intruderResults, repeaterResult, resultText, scanFindings } from "@/api/task/result";
-import type { RepeaterTaskResult, ScanFinding, TaskStatus } from "@/api/task/types";
+import { scanCoverage } from "@/api/task/types";
+import type { RepeaterTaskResult, ScanFinding, ScannerCoverageEntry, TaskStatus } from "@/api/task/types";
 import type { IntruderResult } from "@/api/intruder/types";
 
 interface TaskPollerProps {
@@ -125,7 +126,7 @@ export function TaskPoller({ taskId, onComplete }: TaskPollerProps) {
   }
 
   if (task.type === "scan" && task.result && Array.isArray(task.result.findings)) {
-    return <ScanResults findings={scanFindings(task.result)} />;
+    return <ScanResults findings={scanFindings(task.result)} coverage={scanCoverage(task.result)} />;
   }
 
   if (task.type === "intruder" && task.result && Array.isArray(task.result.results)) {
@@ -144,12 +145,20 @@ export function TaskPoller({ taskId, onComplete }: TaskPollerProps) {
   );
 }
 
-function ScanResults({ findings }: { findings: ScanFinding[] }) {
+function ScanResults({ findings, coverage }: { findings: ScanFinding[]; coverage: ScannerCoverageEntry[] }) {
+  const metrics = coverageMetrics(coverage);
+  // Open the glass box when the verdict is unclear (nothing found) or when
+  // something needs attention; fold it away when findings exist and the scan
+  // ran clean, to keep the result page quiet.
+  const defaultOpen = findings.length === 0 || metrics.failed > 0 || metrics.truncated > 0 || metrics.capped > 0;
   if (!findings || findings.length === 0) {
     return (
-      <div class="flex flex-col items-center justify-center py-12 text-sm text-neutral-600">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="mb-3 h-10 w-10"><path d="M20 6 9 17l-5-5" /></svg>
-        <p>No vulnerabilities found</p>
+      <div>
+        <div class="flex flex-col items-center justify-center py-12 text-sm text-neutral-600">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="mb-3 h-10 w-10"><path d="M20 6 9 17l-5-5" /></svg>
+          <p>No vulnerabilities found</p>
+        </div>
+        {coverage.length > 0 && <ScanCoveragePanel coverage={coverage} defaultOpen={defaultOpen} />}
       </div>
     );
   }
@@ -159,12 +168,12 @@ function ScanResults({ findings }: { findings: ScanFinding[] }) {
         <table class="w-full text-sm">
           <thead>
             <tr class="border-b border-neutral-800 bg-neutral-900">
-              <th class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">Severity</th>
-              <th class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">Scanner</th>
-              <th class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">URL</th>
-              <th class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">Param</th>
-              <th class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">Confidence</th>
-              <th class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">Payload</th>
+              <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">Severity</th>
+              <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">Scanner</th>
+              <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">URL</th>
+              <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">Param</th>
+              <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">Confidence</th>
+              <th scope="col" class="px-3 py-2 text-left text-xs font-semibold uppercase tracking-wider text-neutral-400">Payload</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-neutral-800">
@@ -173,7 +182,148 @@ function ScanResults({ findings }: { findings: ScanFinding[] }) {
         </table>
       </div>
       <div class="mt-2 text-right text-xs text-neutral-500">{findings.length} finding{findings.length !== 1 ? "s" : ""}</div>
+      {coverage.length > 0 && (
+        <div class="mt-4">
+          <ScanCoveragePanel coverage={coverage} defaultOpen={defaultOpen} />
+        </div>
+      )}
     </div>
+  );
+}
+
+interface CoverageMetrics {
+  ran: number;
+  requests: number;
+  skipped: number;
+  failed: number;
+  truncated: number;
+  capped: number;
+}
+
+function coverageMetrics(coverage: ScannerCoverageEntry[]): CoverageMetrics {
+  const metrics: CoverageMetrics = { ran: 0, requests: 0, skipped: 0, failed: 0, truncated: 0, capped: 0 };
+  for (const entry of coverage) {
+    if (entry.status === "ran") metrics.ran += 1;
+    else if (entry.status === "skipped") metrics.skipped += 1;
+    else metrics.failed += 1;
+    metrics.requests += entry.requests_sent;
+    metrics.truncated += entry.points_truncated;
+    if (entry.capped) metrics.capped += 1;
+  }
+  return metrics;
+}
+
+function coverageStatusBadge(entry: ScannerCoverageEntry): { label: string; className: string } {
+  if (entry.status === "failed") return { label: "Failed", className: "bg-red-900/40 text-red-400" };
+  if (entry.status === "skipped") return { label: "Skipped", className: "bg-neutral-800 text-neutral-500" };
+  if (entry.capped || entry.points_truncated > 0) return { label: "Capped", className: "bg-yellow-900/40 text-yellow-400" };
+  return { label: "Ran", className: "bg-green-900/40 text-green-400" };
+}
+
+/** A zero that never applied (skipped/failed scanner) is not a measurement. */
+function coverageRequests(entry: ScannerCoverageEntry) {
+  if (entry.status !== "ran" && entry.requests_sent === 0) return <span class="text-neutral-600">—</span>;
+  return <span class="font-mono text-neutral-300">{entry.requests_sent}</span>;
+}
+
+function coveragePoints(entry: ScannerCoverageEntry) {
+  if (entry.status === "skipped" && entry.points_total === 0) return <span class="text-neutral-600">—</span>;
+  // Flow-level scanners (cors, authorization-matrix) analyze the whole flow:
+  // there are no per-point parameters to count.
+  if (entry.status === "ran" && entry.points_total === 0) return <span class="text-neutral-400">Flow-level</span>;
+  if (entry.points_truncated > 0) {
+    const cut = entry.points
+      .filter((point) => point.truncated)
+      .map((point) => `${point.name} (${point.location})`)
+      .join(", ");
+    return (
+      <div>
+        <span class="font-mono text-neutral-300">{entry.points_total}</span>
+        <span class="text-yellow-400"> ({entry.points_truncated} cut)</span>
+        {cut && <div class="mt-0.5 text-[11px] text-neutral-500">{cut}</div>}
+      </div>
+    );
+  }
+  return <span class="font-mono text-neutral-300">{entry.points_total}</span>;
+}
+
+function coverageNote(entry: ScannerCoverageEntry): string {
+  if (entry.status === "failed") return entry.error || "Scanner failed";
+  if (entry.status === "skipped") return entry.skip_reason || "Skipped for this request";
+  if (entry.capped || entry.points_truncated > 0) return "Stopped at time/request budget — re-run with Hunt depth for full coverage";
+  return "Completed all applicable stages";
+}
+
+/**
+ * Glass box of a scan: per-scanner coverage — what ran, how many requests it
+ * sent, what was skipped or failed, and what the budget cut. Native
+ * `<details>` (no scripted toggle, no interactive elements inside the
+ * `<summary>`) so the browser owns the disclosure state across the poller's
+ * re-renders; the flex wrapper lives inside the summary so the native
+ * triangle stays visible.
+ */
+export function ScanCoveragePanel({ coverage, defaultOpen }: { coverage: ScannerCoverageEntry[]; defaultOpen: boolean }) {
+  const metrics = coverageMetrics(coverage);
+  const cappedBadge = metrics.truncated > 0 || metrics.capped > 0;
+  return (
+    <details open={defaultOpen} class="rounded-lg border border-neutral-800 bg-neutral-950">
+      <summary class="cursor-pointer select-none px-3 py-2 text-xs text-neutral-400">
+        <span class="inline-flex flex-wrap items-center gap-x-2 gap-y-1 align-middle">
+          <span class="font-semibold text-neutral-200">Scan coverage</span>
+          <span class="text-neutral-600">·</span>
+          <span><span class="font-mono text-neutral-300">{metrics.ran}</span> ran</span>
+          <span class="text-neutral-600">·</span>
+          <span><span class="font-mono text-neutral-300">{metrics.requests}</span> requests</span>
+          {metrics.skipped > 0 && (
+            <>
+              <span class="text-neutral-600">·</span>
+              <span><span class="font-mono text-neutral-300">{metrics.skipped}</span> skipped</span>
+            </>
+          )}
+          {metrics.failed > 0 && (
+            <span class="inline-flex items-center rounded-full bg-red-900/40 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-red-400">
+              {metrics.failed} failed
+            </span>
+          )}
+          {cappedBadge && (
+            <span class="inline-flex items-center rounded-full bg-yellow-900/40 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-yellow-400">
+              Budget capped{metrics.truncated > 0 ? ` · ${metrics.truncated} point${metrics.truncated !== 1 ? "s" : ""} truncated` : ""}
+            </span>
+          )}
+        </span>
+      </summary>
+      <div class="overflow-x-auto border-t border-neutral-800">
+        <table class="w-full text-xs">
+          <thead>
+            <tr class="border-b border-neutral-800 bg-neutral-900">
+              <th scope="col" class="px-3 py-2 text-left font-semibold uppercase tracking-wider text-neutral-400">Scanner</th>
+              <th scope="col" class="px-3 py-2 text-left font-semibold uppercase tracking-wider text-neutral-400">Status</th>
+              <th scope="col" class="px-3 py-2 text-left font-semibold uppercase tracking-wider text-neutral-400">Requests</th>
+              <th scope="col" class="px-3 py-2 text-left font-semibold uppercase tracking-wider text-neutral-400">Points</th>
+              <th scope="col" class="px-3 py-2 text-left font-semibold uppercase tracking-wider text-neutral-400">Notes</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-neutral-800">
+            {coverage.map((entry, i) => {
+              const badge = coverageStatusBadge(entry);
+              return (
+                <tr key={entry.scanner || i} class="bg-neutral-950 hover:bg-neutral-900/50">
+                  <td class="px-3 py-2 font-mono font-semibold uppercase text-neutral-300">{entry.scanner}</td>
+                  <td class="px-3 py-2">
+                    <span class={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider ${badge.className}`}>
+                      {badge.label}
+                    </span>
+                  </td>
+                  <td class="px-3 py-2">{coverageRequests(entry)}</td>
+                  <td class="px-3 py-2 text-neutral-300">{coveragePoints(entry)}</td>
+                  <td class="max-w-[360px] px-3 py-2 text-neutral-400">{coverageNote(entry)}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </details>
   );
 }
 

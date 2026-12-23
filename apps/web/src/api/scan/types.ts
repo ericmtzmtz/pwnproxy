@@ -26,13 +26,15 @@ export interface LaunchResponse {
   status: string;
 }
 
-export type DetectionDepth = "fast" | "standard" | "deep";
+export type DetectionDepth = "fast" | "standard" | "deep" | "hunt";
 
 export interface ScanLaunchOptions {
   method?: string;
   body?: string;
   content_type?: string;
   cookies?: string;
+  /** Application/auth headers forwarded with the scan (sent as the `headers` query param, JSON object of strings). */
+  headers?: Record<string, string>;
   detection_depth?: DetectionDepth;
 }
 

@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import builtins
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -84,6 +84,26 @@ from pwnproxy.shared.scan.finding import Finding  # noqa: F401  (re-exported for
 builtins.datetime = datetime
 
 logger = logging.getLogger(__name__)
+
+
+def _take_replayer_requests(replayer: Any) -> int:
+    """Read + reset a replayer's request counter, defensively.
+
+    Only a real ``int`` at or above zero counts: stubs and ``MagicMock``
+    replayers (whose ``take_requests_sent()`` returns a mock, never an int)
+    contribute ``0`` instead of crashing the coverage report.
+
+    Args:
+        replayer: The plugin's replayer (``None`` when not loaded yet).
+
+    Returns:
+        Requests sent since the last read, or ``0`` for anything unusable.
+    """
+    take = getattr(replayer, "take_requests_sent", None)
+    if not callable(take):
+        return 0
+    val = take()
+    return val if type(val) is int and val >= 0 else 0
 
 
 @dataclass
@@ -178,7 +198,8 @@ class ScannerPlugin(PwnPlugin, FlowConsumer):
         envelope closed — ``_last_truncated_points`` (the cut/skipped point
         keys) and ``_last_flow_budget.truncated`` (the hard envelope cut at
         least once → ``capped``). Missing/mock attributes count as nothing
-        truncated; the points themselves always count.
+        truncated; the points themselves always count. The replayer's request
+        counter is read + reset here too (glass-box ``requests_sent``).
         """
         scanner = getattr(self, "_scanner", None)
         truncated_keys = getattr(scanner, "_last_truncated_points", None)
@@ -186,21 +207,59 @@ class ScannerPlugin(PwnPlugin, FlowConsumer):
             truncated_keys = ()
         budget = getattr(scanner, "_last_flow_budget", None)
         capped = getattr(budget, "truncated", False) is True
-        self.coverage_accumulator.add_flow(len(points), truncated_keys, capped=capped)
+        reqs = _take_replayer_requests(getattr(self, "_replayer", None))
+        self.coverage_accumulator.add_flow(
+            len(points), truncated_keys, capped=capped, requests_sent=reqs,
+        )
 
     def _accumulate_chain_coverage(self, points: list) -> None:
         """Record ``self._scanner.chain``'s truncation state after a whole-flow run.
 
         For lfi/xxe, whose chain is built once and reset at the start of every
         ``run``: ``chain.truncated_points`` holds the cut point keys. These
-        scanners have no flow envelope, so ``capped`` stays False.
+        scanners have no flow envelope, so ``capped`` stays False. The
+        replayer's request counter is read + reset here too.
         """
         scanner = getattr(self, "_scanner", None)
         chain = getattr(scanner, "chain", None)
         truncated_keys = getattr(chain, "truncated_points", None)
         if not isinstance(truncated_keys, (set, frozenset, list, tuple)):
             truncated_keys = ()
-        self.coverage_accumulator.add_flow(len(points), truncated_keys, capped=False)
+        reqs = _take_replayer_requests(getattr(self, "_replayer", None))
+        self.coverage_accumulator.add_flow(
+            len(points), truncated_keys, capped=False, requests_sent=reqs,
+        )
+
+    def _record_skip(self, reason: str) -> None:
+        """Mark the scan as skipped for this flow: nothing was injectable.
+
+        Consumes the replayer's request counter first (a skip should not
+        carry requests from earlier work into the next scan's report) and
+        records ``reason`` as the scanner's ``skip_reason``.
+        """
+        _take_replayer_requests(getattr(self, "_replayer", None))
+        self.coverage_accumulator.add_skip(reason)
+
+    def _record_ran(
+        self,
+        *,
+        points_total: int = 0,
+        capped: bool = False,
+        truncated_keys: Iterable[Any] = (),
+    ) -> None:
+        """Mark the scanner as ran even with zero points (flow-level scanners).
+
+        Flow-level scanners (``cors``, ``authorization-matrix``, ...) have no
+        injection points to count but did run; this reports them as ``"ran"``
+        with whatever they sent, instead of vanishing from the coverage.
+        """
+        reqs = _take_replayer_requests(getattr(self, "_replayer", None))
+        self.coverage_accumulator.add_ran(
+            points_total=points_total,
+            requests_sent=reqs,
+            capped=capped,
+            truncated_keys=truncated_keys,
+        )
 
     def take_coverage(self) -> dict | None:
         """Return this scanner's aggregated coverage and reset the accumulator.

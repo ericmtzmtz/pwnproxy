@@ -996,3 +996,30 @@ def test_every_route_a_tool_uses_exists_in_the_real_routers():
         missing += [row for row in expected if row not in declared]
     assert missing == []
 
+
+def test_hunt_and_coverage_are_documented_in_the_mcp_surface():
+    """Glass-box contract: the MCP surface advertises hunt and the coverage keys.
+
+    ``trigger_scan`` must say ``hunt`` exists (every stage, no time ceiling);
+    ``get_scan_results`` must say results carry per-scanner coverage with
+    ``status`` / ``requests_sent`` / ``skip_reason`` / ``error``. The JSON-RPC
+    descriptions and the FastMCP docstrings tell the same story.
+    """
+    from pwnproxy_mcp import server
+
+    recorder = _ToolRecorder()
+    server._register_tools(recorder)
+
+    trigger_def = next(t for t in server.TOOL_DEFINITIONS if t["name"] == "trigger_scan")
+    results_def = next(t for t in server.TOOL_DEFINITIONS if t["name"] == "get_scan_results")
+
+    assert "hunt" in trigger_def["description"]
+    assert "no time ceiling" in trigger_def["description"]
+    assert "coverage" in results_def["description"]
+    assert "requests_sent" in results_def["description"]
+
+    assert "hunt" in (recorder.tools["trigger_scan"].__doc__ or "")
+    results_doc = recorder.tools["get_scan_results"].__doc__ or ""
+    assert "requests_sent" in results_doc
+    assert "skip_reason" in results_doc
+

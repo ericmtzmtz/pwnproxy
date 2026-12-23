@@ -6,6 +6,7 @@ from pwnproxy.plugins.core.budget import FlowBudgetMixin
 from pwnproxy.plugins.core.chain import BudgetChain, DetectionChain, DetectionDepth
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.params import InjectionPoint
+from pwnproxy.shared.scan.stage import HUNT_DEPTH
 
 logger = logging.getLogger(__name__)
 
@@ -24,8 +25,14 @@ class SQLiScanner(FlowBudgetMixin):
         self._depth = depth
         self._reset_flow_truncation()
 
-    def _tier_ms(self) -> float:
-        """Per-point budget in milliseconds for the configured depth."""
+    def _tier_ms(self) -> float | None:
+        """Per-point budget in milliseconds for the configured depth.
+
+        ``None`` in hunt mode (``openspec/changes/glass-box-hunt-mode``): the
+        flow envelope is removed and every point gets an unlimited slice.
+        """
+        if self._depth == HUNT_DEPTH:
+            return None
         return BudgetChain.BUDGET_MS[DetectionDepth(self._depth)]
 
     async def scan_flow(

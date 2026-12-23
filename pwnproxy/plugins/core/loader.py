@@ -26,6 +26,7 @@ from pwnproxy.plugins.core.config import (
 from pwnproxy.shared.findings.events import publish_stored_finding
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.shared.models import Flow
+from pwnproxy.shared.scan.coverage import ScanCoverage, sanitize_coverage_error
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +123,22 @@ class UniversalPluginLoader:
         # the loader never walks the tree or reads the config on its own.
         self._catalog: list[PluginRecord] = []
         self._activation: dict[str, bool] = {}
+        # Glass-box failure registry (openspec/changes/glass-box-hunt-mode):
+        # ``{plugin_name: sanitized_error}`` for plugins that failed to start
+        # or raised during ``run_scan``. Consumed (read + cleared) by
+        # ``collect_coverage`` so the next scan starts clean.
+        self._plugin_failures: dict[str, str] = {}
+
+    def record_plugin_failure(self, name: str, error: str) -> None:
+        """Register why a scanner could not run in this scan.
+
+        The text is sanitized (:func:`~pwnproxy.shared.scan.coverage.sanitize_coverage_error`:
+        single line, no absolute paths, at most 160 chars) because it reaches
+        the public scan report. :meth:`collect_coverage` consumes the registry:
+        a recorded failure becomes the scanner's ``status="failed"`` coverage
+        entry, whether or not the scanner also reported coverage of its own.
+        """
+        self._plugin_failures[name] = sanitize_coverage_error(error)
 
     async def load(
         self, 
@@ -691,7 +708,11 @@ class UniversalPluginLoader:
 
         Calls ``take_coverage()`` on each loaded :class:`ScannerPlugin` (the
         read resets their accumulators, so one call per scan) and keeps only
-        the scanners that reported something.
+        the scanners that reported something. Then consumes the glass-box
+        failure registry (:meth:`record_plugin_failure`): each recorded
+        failure becomes a ``status="failed"`` entry — upgrading the scanner's
+        own report when it also produced coverage, or standing in for a
+        scanner that never reported at all (it failed before it could run).
 
         Returns:
             ``{plugin_name: ScanCoverage.to_dict()}`` — points counted in
@@ -712,6 +733,17 @@ class UniversalPluginLoader:
                 continue
             if coverage:
                 collected[getattr(plugin.metadata, "name", "?")] = coverage
+
+        # Glass-box failures: read + clear so the next scan starts clean.
+        failures = dict(self._plugin_failures)
+        self._plugin_failures.clear()
+        for name, err in failures.items():
+            if name in collected:
+                collected[name]["status"] = "failed"
+                collected[name]["skip_reason"] = None
+                collected[name]["error"] = err
+            else:
+                collected[name] = ScanCoverage(scanner=name, status="failed", error=err).to_dict()
         return collected
 
 
@@ -736,7 +768,10 @@ class PluginLoader(UniversalPluginLoader):
     async def run_scan(self, flow: Flow) -> list[Finding]:
         """Run a scan across loaded scanner plugins.
 
-        Depth and evasion are load-time properties baked into the chain.
+        Depth and evasion are load-time properties baked into the chain. A
+        scanner that raises is isolated: the error is logged, recorded in the
+        failure registry (surfaced as ``status="failed"`` coverage) and the
+        remaining scanners still run.
         """
         results: list[Finding] = []
         for plugin in self._plugins.values():
@@ -748,4 +783,8 @@ class PluginLoader(UniversalPluginLoader):
                                 results.append(finding)
                 except Exception as e:
                     logger.error("Scan error for %s: %s", plugin.metadata.name, e)
+                    self.record_plugin_failure(
+                        plugin.metadata.name,
+                        f"Scanner failed during execution ({type(e).__name__})",
+                    )
         return results

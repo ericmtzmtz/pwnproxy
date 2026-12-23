@@ -28,3 +28,10 @@ class ScanLog(Base):
     # these columns through the guarded ALTER in ScanLogStore.create_table.
     truncated: Mapped[int] = mapped_column(default=0)
     truncated_points: Mapped[str | None] = mapped_column(nullable=True, default=None)
+    # Glass-box reporting (openspec/changes/glass-box-hunt-mode): how many
+    # HTTP requests the scanner sent, and why it did not run (``skipped``) or
+    # what broke it (``failed``). Pre-existing databases get these columns
+    # through the guarded ALTER in ScanLogStore.create_table.
+    requests_sent: Mapped[int] = mapped_column(default=0)
+    skip_reason: Mapped[str | None] = mapped_column(nullable=True, default=None)
+    error: Mapped[str | None] = mapped_column(nullable=True, default=None)

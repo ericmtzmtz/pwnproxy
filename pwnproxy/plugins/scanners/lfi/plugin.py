@@ -14,6 +14,7 @@ from pwnproxy.plugins.scanners.lfi.signatures import OsSignatureMatcher
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.params import extract as extract_params
 from pwnproxy.shared.scan.replayer import RequestReplayer
+from pwnproxy.shared.scan.stage import AUTO_SCAN_DEPTHS, HUNT_DEPTH, MANUAL_SCAN_DEPTHS
 
 
 class LFIScannerPlugin(ScannerPlugin):
@@ -30,8 +31,16 @@ class LFIScannerPlugin(ScannerPlugin):
     async def on_load(self) -> None:
         depth = self.context.config.get("depth", "fast")
         evasion_level = self.context.config.get("evasion_level", "none")
-        if depth not in ("fast", "standard", "deep"):
+        manual_scan = self.context.config.get("manual_scan") is True
+        if depth == HUNT_DEPTH and not manual_scan:
+            raise ValueError(
+                "invalid depth 'hunt' — hunt mode is only allowed in manual scans "
+                "(expected fast|standard|deep)"
+            )
+        if not manual_scan and depth not in AUTO_SCAN_DEPTHS:
             raise ValueError(f"invalid depth '{depth}' — expected fast|standard|deep")
+        if manual_scan and depth not in MANUAL_SCAN_DEPTHS:
+            raise ValueError(f"invalid depth '{depth}' — expected fast|standard|deep|hunt")
         if evasion_level not in ("none", "light", "aggressive"):
             raise ValueError(f"invalid evasion_level '{evasion_level}'")
         self._replayer = RequestReplayer()
@@ -56,6 +65,7 @@ class LFIScannerPlugin(ScannerPlugin):
             valid_points.append(point)
 
         if not valid_points:
+            self._record_skip("No injectable parameters found in request")
             return
 
         findings = await self._scanner.scan(flow, valid_points)

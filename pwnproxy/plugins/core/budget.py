@@ -19,6 +19,7 @@ injected clock, for deterministic tests).
 """
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -74,24 +75,31 @@ class FlowBudget:
 
     Args:
         tier_ms: Per-point budget in milliseconds for the configured depth
-            (3000 / 15000 / 30000).
+            (3000 / 15000 / 30000), or ``None`` for hunt mode — no flow
+            envelope at all (see below).
         n_points: Number of injection points the flow will test.
         mult: Flow-cap multiplier (default 3): ``flow_cap_ms = tier_ms * mult``.
         min_slice_ms: Minimum slice for one point in milliseconds (default 400).
         clock: Optional clock in monotonic seconds; tests inject a fake one for
             determinism. Defaults to ``time.monotonic``.
+
+    Hunt mode (``tier_ms=None``, ``openspec/changes/glass-box-hunt-mode``):
+    the flow has no time ceiling — ``flow_cap_ms`` / ``flow_deadline`` are
+    ``None``, ``remaining_ms`` is ``math.inf`` and every point gets an
+    unlimited slice (``budget_ms=math.inf``, ``deadline=None``,
+    ``truncated=False``). The only guard left is ``n_points`` itself.
     """
 
     def __init__(
         self,
-        tier_ms: float,
+        tier_ms: float | None,
         n_points: int,
         *,
         mult: float = DEFAULT_FLOW_CAP_MULT,
         min_slice_ms: float = DEFAULT_MIN_SLICE_MS,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        if tier_ms <= 0:
+        if tier_ms is not None and tier_ms <= 0:
             raise ValueError("tier_ms must be positive")
         if n_points < 0:
             raise ValueError("n_points must be non-negative")
@@ -99,14 +107,19 @@ class FlowBudget:
             raise ValueError("mult must be positive")
         if min_slice_ms <= 0:
             raise ValueError("min_slice_ms must be positive")
-        self.tier_ms = float(tier_ms)
+        self.tier_ms = None if tier_ms is None else float(tier_ms)
         self.n_points = n_points
         self.mult = float(mult)
         self.min_slice_ms = float(min_slice_ms)
-        self.flow_cap_ms = self.tier_ms * self.mult
         self._clock = clock if clock is not None else _monotonic
         self._flow_start = self._clock()
-        self.flow_deadline = self._flow_start + self.flow_cap_ms / 1000.0
+        if self.tier_ms is None:
+            # Hunt mode: no envelope, nothing to truncate.
+            self.flow_cap_ms = None
+            self.flow_deadline = None
+        else:
+            self.flow_cap_ms = self.tier_ms * self.mult
+            self.flow_deadline = self._flow_start + self.flow_cap_ms / 1000.0
         self.points_left = n_points
         self._any_truncated = False
 
@@ -117,7 +130,12 @@ class FlowBudget:
 
     @property
     def remaining_ms(self) -> float:
-        """Milliseconds left on the flow envelope right now (never negative)."""
+        """Milliseconds left on the flow envelope right now (never negative).
+
+        ``math.inf`` in hunt mode (no envelope to run out of).
+        """
+        if self.flow_deadline is None:
+            return math.inf
         return max(0.0, round((self.flow_deadline - self._clock()) * 1000.0, 3))
 
     def next_point_budget(self) -> PointBudget:
@@ -126,6 +144,10 @@ class FlowBudget:
         Recomputes the remaining time from the clock on every call, so time a
         previous point did not use is available to the following ones.
         Decrements ``points_left``.
+
+        In hunt mode (``tier_ms=None``) every point gets an unlimited slice
+        (``budget_ms=math.inf``, ``deadline=None``, ``truncated=False``) and
+        only the ``points_left`` guard applies.
 
         Returns:
             The :class:`PointBudget` for the next point. ``fits`` is False when
@@ -138,11 +160,13 @@ class FlowBudget:
         """
         if self.points_left <= 0:
             raise RuntimeError("FlowBudget has no points left")
+        self.points_left -= 1
+        if self.flow_deadline is None:
+            return PointBudget(budget_ms=math.inf, deadline=None, truncated=False, fits=True)
         now = self._clock()
         # Millisecond precision rounded to 1 microsecond: keeps floating-point
         # noise from turning an exact min_slice remainder into "does not fit".
         remaining_ms = round((self.flow_deadline - now) * 1000.0, 3)
-        self.points_left -= 1
         if remaining_ms < self.min_slice_ms:
             self._any_truncated = True
             return PointBudget(budget_ms=0.0, deadline=None, truncated=True, fits=False)
@@ -205,8 +229,11 @@ class FlowBudgetMixin:
             self._last_truncated = True
             self._last_truncated_points.update(points)
 
-    def _start_flow_budget(self, tier_ms: float, n_points: int) -> FlowBudget:
-        """Reset the truncation state and open the flow envelope."""
+    def _start_flow_budget(self, tier_ms: float | None, n_points: int) -> FlowBudget:
+        """Reset the truncation state and open the flow envelope.
+
+        ``tier_ms=None`` opens a hunt-mode envelope (no time ceiling).
+        """
         self._reset_flow_truncation()
         budget = FlowBudget(tier_ms, n_points)
         self._last_flow_budget = budget
