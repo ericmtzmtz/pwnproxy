@@ -191,11 +191,18 @@ class TestKillProcessTreePosix:
             [sys.executable, "-c", _CHILD_CODE, str(port)],
             stdout=subprocess.PIPE,
             text=True,
+            # Own session, exactly like dev_reload._spawn: kill_process_tree
+            # signals the child's process group, and a child sharing the test
+            # runner's group would take the runner down with it (CI run
+            # 51307242547 died here: "The operation was canceled." at ~53%).
+            start_new_session=True,
         )
         try:
             line = child.stdout.readline().split()
             assert line[0] == "GRAND"
             grand_pid = int(line[1])
+            # The guarantee: the kill target group is NOT the runner's group.
+            assert os.getpgid(child.pid) != os.getpgid(0)
             assert dev_reload.kill_process_tree(child, timeout=5.0)
             assert child.poll() is not None
             deadline = time.monotonic() + 5.0
@@ -204,6 +211,25 @@ class TestKillProcessTreePosix:
             assert dev_reload.port_is_free(port), "grandchild still holds the port"
             with pytest.raises(ProcessLookupError):
                 os.kill(grand_pid, 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+    def test_same_group_child_is_terminated_without_signalling_our_group(self, monkeypatch):
+        # Regression for CI run 51307242547: killpg on a child that shares the
+        # test runner's process group killed the whole runner. kill_process_tree
+        # must refuse to signal its own group and terminate the child directly.
+        # os.killpg is stubbed to RECORD calls instead of firing, so a regression
+        # fails this test instead of destroying the test run.
+        import subprocess
+        import sys
+
+        calls: list = []
+        monkeypatch.setattr(dev_reload.os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            assert dev_reload.kill_process_tree(child, timeout=5.0)
+            assert calls == [], "killpg fired on a same-group child: it would kill the test runner"
         finally:
             if child.poll() is None:
                 child.kill()

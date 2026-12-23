@@ -135,12 +135,39 @@ def wait_ports_free(
     return busy
 
 
+def _signal_group(proc: subprocess.Popen, sig: signal.Signals) -> None:
+    """Signal *proc*'s process group with *sig*; fall back to the child alone.
+
+    ``killpg`` on the CALLER'S OWN process group would signal this process
+    too: when a test runner spawns its child without ``start_new_session``
+    and kills the group, the runner dies with it (this exact mistake cancelled
+    CI run 51307242547 at ~53%, right when tests/dev/ started). When the child
+    shares our group — or its group cannot be determined — signal only the
+    child instead.
+    """
+    try:
+        child_pgid = os.getpgid(proc.pid)
+    except OSError:
+        child_pgid = None
+    if child_pgid is not None and child_pgid != os.getpgid(0):
+        try:
+            os.killpg(child_pgid, sig)
+            return
+        except (ProcessLookupError, PermissionError):
+            pass
+    if sig == signal.SIGTERM:
+        proc.terminate()
+    else:
+        proc.kill()
+
+
 def kill_process_tree(proc: subprocess.Popen, timeout: float = 8.0) -> bool:
     """Kill *proc* and its whole tree; True when it is gone afterwards.
 
-    Windows: ``taskkill /T /F /PID``. POSIX: the child was spawned with
-    ``start_new_session=True``, so the process group takes SIGTERM, waits,
-    then SIGKILL.
+    Windows: ``taskkill /T /F /PID``. POSIX: the child should have been spawned
+    with ``start_new_session=True`` (see ``_spawn``), so its process group takes
+    SIGTERM, waits, then SIGKILL; a child sharing our own group is signalled
+    directly instead (see ``_signal_group``).
     """
     pid = proc.pid
     if proc.poll() is not None:
@@ -151,20 +178,14 @@ def kill_process_tree(proc: subprocess.Popen, timeout: float = 8.0) -> bool:
             capture_output=True,
         )
     else:
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            proc.terminate()
+        _signal_group(proc, signal.SIGTERM)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             return True
         time.sleep(0.1)
     if os.name != "nt":
-        try:
-            os.killpg(os.getpgid(pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
+        _signal_group(proc, signal.SIGKILL)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
