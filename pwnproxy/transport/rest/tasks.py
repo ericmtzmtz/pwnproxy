@@ -61,6 +61,8 @@ async def _launch_task_runner(
             await _run_scan(config, task_id, store, request)
         elif task_type == "intruder":
             await _run_intruder(config, task_id, store, request)
+        elif task_type == "cartographer":
+            await _run_cartographer(config, task_id, store, request)
         else:
             await store.update(task_id, status="failed", error=f"Unknown task type: {task_type}")
     except asyncio.CancelledError:
@@ -261,6 +263,106 @@ async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: R
         await store.update(task_id, progress=len(results))
 
     await store.update(task_id, status="completed", progress=total, result={"results": results})
+
+
+async def _run_cartographer(config: dict, task_id: str, store: TaskStore, request: Request) -> None:
+    """Run one JS-application-cartographer pass over the session's traffic.
+
+    Progress is reported through the same ``TaskStore.update`` path as the
+    other task types; cooperative cancellation polls the task row so a
+    ``DELETE /api/v1/tasks/{id}`` (which also drops the row) stops the run
+    between bundles instead of only relying on the asyncio task cancel.
+    """
+    from pwnproxy.services.cartographer.service import (
+        CartographerRunConfig,
+        CartographerService,
+    )
+    from pwnproxy.services.cartographer.storage import CartographerStorage
+
+    mgr = getattr(request.app.state, "session_manager", None)
+    traffic_engine = None
+    if mgr is not None:
+        traffic_engine = mgr.get_traffic_engine()
+    if traffic_engine is None:
+        traffic_engine = getattr(request.app.state, "traffic_engine", None)
+    if traffic_engine is None:
+        await store.update(task_id, status="failed", error="Traffic engine not available")
+        return
+
+    cartographer_engine = None
+    if mgr is not None:
+        cartographer_engine = mgr.get_cartographer_engine()
+    if cartographer_engine is None:
+        cartographer_engine = getattr(request.app.state, "cartographer_engine", None)
+    if cartographer_engine is None:
+        await store.update(task_id, status="failed", error="Cartographer engine not available")
+        return
+
+    scope = mgr.scope if mgr is not None else None
+    session_id = (mgr.active_name if mgr is not None else None) or config.get("session_name") or "default"
+    session_path = mgr.active_path if mgr is not None else None
+    llm_client = getattr(request.app.state, "llm_client", None)
+    hook_bus = getattr(request.app.state, "hook_bus", None)
+
+    run_config = CartographerRunConfig(
+        fetch_static_assets=bool(config.get("fetch_static_assets", False)),
+        use_llm=bool(config.get("use_llm", False)),
+        max_llm_slices=int(config.get("max_llm_slices", 40)),
+        max_static_requests=int(config.get("max_static_requests", 35)),
+        extension_dir=config.get("extension_dir"),
+    )
+
+    service = CartographerService(
+        traffic_engine,
+        CartographerStorage(cartographer_engine),
+        session_id,
+        session_path=session_path,
+        scope=scope,
+        llm_client=llm_client,
+        hook_bus=hook_bus,
+    )
+
+    async def _report_progress(progress: int, total: int, phase: str) -> None:
+        await store.update(task_id, status="running", progress=progress, total=total)
+
+    # Cooperative cancellation: the asyncio-level cancel (``store.cancel``)
+    # interrupts at the next await, but a DELETE that drops the row leaves no
+    # task to cancel — this poller notices the missing/cancelled row and the
+    # service raises ``CancelledError`` at its next bundle checkpoint.
+    cancel_flag = {"value": False}
+
+    async def _poll_cancellation() -> None:
+        while not cancel_flag["value"]:
+            await asyncio.sleep(0.5)
+            try:
+                record = await store.get(task_id)
+            except Exception:
+                return
+            if record is None or record.get("status") in ("cancelled", "failed"):
+                cancel_flag["value"] = True
+                return
+
+    poller = asyncio.create_task(_poll_cancellation())
+    try:
+        await store.update(task_id, status="running", total=100)
+        summary = await service.run(
+            run_config,
+            task_id=task_id,
+            progress_cb=_report_progress,
+            is_cancelled=lambda: cancel_flag["value"],
+        )
+    finally:
+        poller.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await poller
+
+    await store.update(
+        task_id,
+        status="completed",
+        progress=100,
+        total=100,
+        result=summary.to_dict(),
+    )
 
 
 @router.get("/tasks", response_model=TaskListResponse)

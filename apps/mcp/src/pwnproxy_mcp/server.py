@@ -234,6 +234,55 @@ def build_scan_params(
     return params
 
 
+def build_cartographer_run_body(
+    *,
+    fetch_static_assets: bool = False,
+    use_llm: bool = False,
+    max_llm_slices: int = 40,
+    max_static_requests: int = 35,
+) -> dict[str, Any]:
+    """Build the ``POST /cartographer/run`` body shared by both MCP paths.
+
+    ``run_cartographer`` (FastMCP) and ``handle_call`` (JSON-RPC) must send the
+    same body, so both go through this one builder. ``extension_dir`` is never
+    part of it: the MCP token is the ``agent`` one and the API rejects an
+    extension directory from any scope but ``full`` (design D6), so the tool
+    must not even offer it — a human passes it through
+    ``pwnproxy cartographer run --extension-dir``.
+    """
+    return {
+        "fetch_static_assets": fetch_static_assets,
+        "use_llm": use_llm,
+        "max_llm_slices": max_llm_slices,
+        "max_static_requests": max_static_requests,
+    }
+
+
+def build_cartographer_map_params(
+    *,
+    section: str = "all",
+    risk: str = "",
+    host: str = "",
+    limit: int = 100,
+    offset: int = 0,
+    run_id: str = "",
+) -> dict[str, Any]:
+    """Build the ``GET /cartographer/map`` query params shared by both MCP paths.
+
+    ``section``, ``limit`` and ``offset`` are always sent; ``risk``, ``host``
+    and ``run_id`` are omitted when empty (or ``None``), so an unfiltered
+    request carries no empty filter values.
+    """
+    params: dict[str, Any] = {"section": section, "limit": limit, "offset": offset}
+    if risk:
+        params["risk"] = risk
+    if host:
+        params["host"] = host
+    if run_id:
+        params["run_id"] = run_id
+    return params
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
 
@@ -505,6 +554,77 @@ def _register_tools(mcp):
     async def export_results(scan_id: str, format: str = "json") -> str:
         return _ok(await get_client().get(f"/export/{scan_id}", params={"format": format}))
 
+    # -- JS & App Cartographer: the hidden surface of the active session -----
+    # ``run_cartographer`` has no ``extension_dir`` argument on purpose: the
+    # MCP holds the ``agent`` token and the API rejects an extension directory
+    # from any scope but ``full`` (design D6). A human scans a local extension
+    # with ``pwnproxy cartographer run --extension-dir`` instead.
+
+    @mcp.tool()
+    async def run_cartographer(
+        fetch_static_assets: bool = False,
+        use_llm: bool = False,
+        max_llm_slices: int = 40,
+        max_static_requests: int = 35,
+    ) -> str:
+        """Map the hidden application surface of the active session.
+
+        Starts a cartographer run: the JS bundles, extensions and captured
+        traffic are parsed into an app map (hidden endpoints, ghost fields,
+        lazy chunks, WebSocket routes, trust boundaries). Answers
+        ``{"task_id": ..., "status": "queued"}``; poll ``get_task`` until it
+        completes, then read the map with ``get_app_map``. A ``409`` means a
+        run is already queued/running for this session, or the scope gate
+        blocks static fetching; ``401`` means no active session.
+
+        There is no ``extension_dir`` argument on purpose: scanning a local
+        extension directory needs the ``full`` token (Web UI or CLI), and this
+        server only holds the ``agent`` one.
+        """
+        return _ok(
+            await get_client().post(
+                "/cartographer/run",
+                json=build_cartographer_run_body(
+                    fetch_static_assets=fetch_static_assets,
+                    use_llm=use_llm,
+                    max_llm_slices=max_llm_slices,
+                    max_static_requests=max_static_requests,
+                ),
+            )
+        )
+
+    @mcp.tool()
+    async def get_app_map(
+        section: str = "all",
+        risk: str = "",
+        host: str = "",
+        limit: int = 100,
+        offset: int = 0,
+        run_id: str = "",
+    ) -> str:
+        """Read the structured app map recorded for the active session.
+
+        Sections: ``all``, ``summary``, ``endpoints``, ``ghost_fields``,
+        ``chunks``, ``websockets``, ``boundaries``. Optional filters: ``risk``
+        (``high``/``medium``/``low``), ``host``, ``run_id``, ``limit`` and
+        ``offset``. Without a previous run the answer is
+        ``{"has_run": false, "run_id": null, ...}`` with empty lists — never
+        an error.
+        """
+        return _ok(
+            await get_client().get(
+                "/cartographer/map",
+                params=build_cartographer_map_params(
+                    section=section,
+                    risk=risk,
+                    host=host,
+                    limit=limit,
+                    offset=offset,
+                    run_id=run_id,
+                ),
+            )
+        )
+
     @mcp.tool()
     async def health_check() -> str:
         return _ok(await get_client().get("/health"))
@@ -564,6 +684,8 @@ TOOL_DEFINITIONS = [
     {"name": "trigger_scan", "description": "Trigger a scan on a URL (full POST target: method, body, content type, cookies, headers) with detection depth and evasion level", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "scanners": {"type": "string"}, "detection_depth": {"type": "string"}, "evasion_level": {"type": "string"}, "method": {"type": "string"}, "body": {"type": "string"}, "content_type": {"type": "string"}, "cookies": {"type": "string"}, "headers": {"type": "object", "additionalProperties": {"type": "string"}}}, "required": ["url"]}},
     {"name": "get_scan_results", "description": "Get scan task results", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "export_results", "description": "Export scan results (json/sarif/html/pdf)", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}, "format": {"type": "string"}}, "required": ["scan_id"]}},
+    {"name": "run_cartographer", "description": "Start a cartographer run that maps the hidden app surface of the active session (JS bundles, extensions, traffic); poll get_task, then read with get_app_map. No extension_dir here: that needs the full token (Web UI or CLI)", "inputSchema": {"type": "object", "properties": {"fetch_static_assets": {"type": "boolean"}, "use_llm": {"type": "boolean"}, "max_llm_slices": {"type": "integer"}, "max_static_requests": {"type": "integer"}}}},
+    {"name": "get_app_map", "description": "Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) recorded for the active session", "inputSchema": {"type": "object", "properties": {"section": {"type": "string"}, "risk": {"type": "string"}, "host": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
     {"name": "health_check", "description": "Check pwnproxy API health", "inputSchema": {"type": "object", "properties": {}}},
 ]
 
@@ -631,6 +753,28 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
         ),
         "get_scan_results": lambda: c.get(f"/scan/{arguments['scan_id']}"),
         "export_results": lambda: c.get(f"/export/{arguments['scan_id']}", params={"format": arguments.get("format", "json")}),
+        # ``extension_dir`` in ``arguments`` is ignored on purpose: the builders
+        # never include it (design D6 — the MCP token is ``agent``).
+        "run_cartographer": lambda: c.post(
+            "/cartographer/run",
+            json=build_cartographer_run_body(
+                fetch_static_assets=arguments.get("fetch_static_assets", False),
+                use_llm=arguments.get("use_llm", False),
+                max_llm_slices=arguments.get("max_llm_slices", 40),
+                max_static_requests=arguments.get("max_static_requests", 35),
+            ),
+        ),
+        "get_app_map": lambda: c.get(
+            "/cartographer/map",
+            params=build_cartographer_map_params(
+                section=arguments.get("section", "all"),
+                risk=arguments.get("risk") or "",
+                host=arguments.get("host") or "",
+                limit=arguments.get("limit", 100),
+                offset=arguments.get("offset", 0),
+                run_id=arguments.get("run_id") or "",
+            ),
+        ),
         "health_check": lambda: c.get("/health"),
     }
     handler = mapping.get(tool_name)

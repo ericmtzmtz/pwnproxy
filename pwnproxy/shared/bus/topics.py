@@ -50,6 +50,12 @@ BRUTEFORCE_URL = "bruteforce.url"
 SCAN_STARTED = "scan.started"
 SCAN_COMPLETED = "scan.completed"
 
+# Cartographer (JS application mapping)
+#: One cartographer run finished and was persisted. Payload:
+#: ``{task_id, session_id, run_id, summary, timestamp}`` where ``summary`` is
+#: the JSON-safe :class:`CartographerRunSummary.to_dict()`.
+CARTOGRAPHER_COMPLETED = "cartographer.completed"
+
 # Auto-scan (proxy flow path, windowed)
 AUTOSCAN_STARTED = "autoscan.started"
 AUTOSCAN_COMPLETED = "autoscan.completed"
@@ -91,6 +97,7 @@ TOPIC_QOS: dict[str, QoSClass] = {
     BRUTEFORCE_FAILED:     QoSClass.CRITICAL,
     SCAN_STARTED:          QoSClass.CRITICAL,
     SCAN_COMPLETED:        QoSClass.CRITICAL,
+    CARTOGRAPHER_COMPLETED: QoSClass.CRITICAL,
     AUTOSCAN_STARTED:      QoSClass.IMPORTANT,
     AUTOSCAN_COMPLETED:    QoSClass.IMPORTANT,
     FINDING_STORED:        QoSClass.CRITICAL,

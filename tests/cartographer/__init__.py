@@ -1,0 +1,1 @@
+"""Cartographer service tests (Lote 1A: foundation)."""

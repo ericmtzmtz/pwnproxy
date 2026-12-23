@@ -70,8 +70,65 @@ class TaskStore:
         self._running_tasks: dict[str, asyncio.Task] = {}
 
     async def init(self) -> None:
+        was_uninitialized = self._session_factory is None
         await init_task_db(self._engine)
         self._session_factory = async_sessionmaker(self._engine, expire_on_commit=False)
+        if was_uninitialized:
+            await self._sweep_orphans()
+
+    async def _sweep_orphans(self) -> None:
+        """Fail records left non-terminal by a crash or a session close.
+
+        A fresh store has no live asyncio tasks, so every ``queued``/
+        ``running`` row in the database is an orphan of a previous process
+        (or a session that closed mid-run). The stale timeout would only
+        catch them five minutes later, and the duplicate-run guard would
+        block new runs until then; the restart sweep is immediate.
+        """
+        async with self._session_factory() as s:
+            stmt = select(TaskRecord).where(TaskRecord.status.in_(("queued", "running")))
+            rows = (await s.execute(stmt)).scalars().all()
+            for record in rows:
+                record.status = "failed"
+                record.completed_at = datetime.now(UTC).isoformat()
+                record.error = "Interrupted — server restarted or session closed"
+            if rows:
+                await s.commit()
+                logger.info("TaskStore: swept %d orphaned task(s) as failed", len(rows))
+
+    async def cancel_all(self) -> None:
+        """Cancel every live task of this store and mark their records.
+
+        Called before a session's engines are disposed (session switch or
+        shutdown): in-flight coroutines get cancelled and their persisted
+        records move to a terminal state, so nothing is left ``running``
+        against a database that is about to go away.
+        """
+        runners = list(self._running_tasks.items())
+        self._running_tasks.clear()
+        for _task_id, runner in runners:
+            if not runner.done():
+                runner.cancel()
+        if not runners or self._session_factory is None:
+            return
+        async with self._session_factory() as s:
+            for task_id, _runner in runners:
+                record = await s.get(TaskRecord, task_id)
+                if record is None or _task_is_terminal(record.status):
+                    continue
+                record.status = "cancelled"
+                record.completed_at = datetime.now(UTC).isoformat()
+            await s.commit()
+
+    async def dispose(self) -> None:
+        """Cancel live tasks and release the engine (session switch/shutdown).
+
+        The engine stays usable after ``dispose()`` (SQLAlchemy reopens
+        connections on demand), but the pool is closed so no connection
+        outlives the session that owned it.
+        """
+        await self.cancel_all()
+        await self._engine.dispose()
 
     async def _session(self):
         if self._session_factory is None:

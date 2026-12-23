@@ -1,0 +1,206 @@
+"""Data contracts for the JS application cartographer service.
+
+Everything here is JSON-safe by construction: every field is a string, int,
+bool, ``None`` or a list of those primitives, so ``to_dict`` output can go
+straight to the Web UI and ``json.dumps`` without converters. The SQLite
+layer (:mod:`pwnproxy.services.cartographer.storage`) serializes list fields
+into JSON text columns and rebuilds these dataclasses on read.
+
+Versioning contract:
+
+- ``SLICER_VERSION`` bumps whenever the slicing/indexing pipeline changes its
+  output shape; the bundle parse cache keys on it (a stale parse is a miss).
+- ``LLM_PROMPT_VERSION`` bumps whenever the annotation prompt changes; the LLM
+  slice cache keys on it together with the model id.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+#: Parser/cache version — bump when slice output changes shape.
+SLICER_VERSION = "1.0"
+
+#: Prompt/cache version — bump when the annotation prompt changes.
+LLM_PROMPT_VERSION = "1.0"
+
+# ── Vocabulary ───────────────────────────────────────────────────────────────
+
+EndpointKind = Literal["shadow", "blocked"]
+GhostFieldDirection = Literal["unsent_entity_field", "blind_write_field"]
+RiskLevel = Literal["high", "medium", "low"]
+InferredValueType = Literal["boolean", "number", "string", "array", "object", "null", "unknown"]
+LLMStatus = Literal["skipped", "ok", "degraded"]
+BoundaryType = Literal["postmessage", "chrome_runtime_on_message", "shared_worker", "ipc_bridge", "custom_event_bridge"]
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+
+def _known_fields(cls: type) -> dict[str, dataclasses.Field]:
+    """Return the dataclass fields keyed by name (used by ``from_dict``)."""
+    return {f.name: f for f in dataclasses.fields(cls)}
+
+
+# ── Entries ──────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class EndpointEntry:
+    """One discovered HTTP endpoint (route shape + evidence)."""
+
+    kind: EndpointKind
+    method: str
+    host: str
+    path_template: str
+    operation_key: str = ""
+    source_asset: str = ""
+    risk: RiskLevel = "medium"
+    body_keys: list[str] = field(default_factory=list)
+    query_keys: list[str] = field(default_factory=list)
+    required_gates: list[str] = field(default_factory=list)
+    sink_tags: list[str] = field(default_factory=list)
+    observed_statuses: list[int] = field(default_factory=list)
+    hit_count: int = 0
+    slice_snippet: str = ""
+    semantic_notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> EndpointEntry:
+        known = _known_fields(cls)
+        return cls(**{name: data[name] for name in known if name in data})
+
+
+@dataclass
+class GhostFieldEntry:
+    """An entity field written by one endpoint but never sent by another
+    (``unsent_entity_field``), or blindly written — accepted then ignored
+    (``blind_write_field``)."""
+
+    direction: GhostFieldDirection
+    entity_family: str
+    write_method: str
+    write_host: str
+    write_path_template: str
+    read_host: str
+    read_path_template: str
+    field_key: str
+    operation_key: str = ""
+    inferred_value_type: InferredValueType = "unknown"
+    classification: RiskLevel = "medium"
+    sample_write_flow_id: int | None = None
+    sample_read_flow_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GhostFieldEntry:
+        known = _known_fields(cls)
+        return cls(**{name: data[name] for name in known if name in data})
+
+
+@dataclass
+class ChunkManifestEntry:
+    """One candidate JS asset (lazy chunk or source map) discovered in a bundle."""
+
+    chunk_url: str
+    from_asset: str
+    chunk_label: str = ""
+    priority_score: int = 0
+    loaded_in_traffic: bool = False
+    fetched: bool = False
+    truncated_in_traffic: bool = False
+    sourcemap_status: str = "none"
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ChunkManifestEntry:
+        known = _known_fields(cls)
+        return cls(**{name: data[name] for name in known if name in data})
+
+
+@dataclass
+class WebSocketRouteEntry:
+    """One WebSocket route discovered in a bundle (URL shape + inband actions)."""
+
+    scheme: Literal["ws", "wss"]
+    url_template: str
+    source_asset: str
+    inband_actions: list[str] = field(default_factory=list)
+    auth_mode: str = ""
+    slice_snippet: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WebSocketRouteEntry:
+        known = _known_fields(cls)
+        return cls(**{name: data[name] for name in known if name in data})
+
+
+@dataclass
+class BoundaryEntry:
+    """One client/server trust-boundary crossing (postMessage, IPC bridge, ...)."""
+
+    boundary_type: BoundaryType
+    source_asset: str
+    offset: int
+    callback_name: str = ""
+    callback_resolved_hops: int = 0
+    war_exposed: bool = False
+    checks_origin: bool = False
+    forwards_to_ipc: bool = False
+    nullable_strict_equality_risk: bool = False
+    risk: RiskLevel = "medium"
+    slice_snippet: str = ""
+    semantic_notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BoundaryEntry:
+        known = _known_fields(cls)
+        return cls(**{name: data[name] for name in known if name in data})
+
+
+@dataclass
+class CartographerRunSummary:
+    """Aggregate counters + lifecycle of one cartographer run."""
+
+    run_id: str
+    session_id: str
+    status: Literal["running", "completed", "failed"]
+    llm_status: LLMStatus = "skipped"
+    llm_note: str = ""
+    started_at: str = ""
+    finished_at: str | None = None
+    bundles_scanned: int = 0
+    bundles_from_cache: int = 0
+    bundles_truncated: int = 0
+    static_assets_fetched: int = 0
+    slices_total: int = 0
+    shadow_endpoints_count: int = 0
+    blocked_endpoints_count: int = 0
+    unsent_ghost_fields_count: int = 0
+    blind_write_fields_count: int = 0
+    lazy_chunks_hidden_count: int = 0
+    websockets_count: int = 0
+    high_risk_boundaries_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CartographerRunSummary:
+        known = _known_fields(cls)
+        return cls(**{name: data[name] for name in known if name in data})
