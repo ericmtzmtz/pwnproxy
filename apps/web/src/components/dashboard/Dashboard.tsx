@@ -7,7 +7,7 @@ import { listFlows } from "@/api/traffic/calls";
 import { listFindings } from "@/api/findings/calls";
 import { listPlugins } from "@/api/plugins/calls";
 import { getScope } from "@/api/scope/calls";
-import { formatTimeOnly } from "@/utils/formatTimestamp";
+import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import type { FlowRecord } from "@/api/traffic/types";
 import type { Finding } from "@/api/findings/types";
 
@@ -87,7 +87,7 @@ export function Dashboard() {
                 key={f.id}
                 class="flex items-center gap-3 rounded-md border border-neutral-800 bg-neutral-950 px-3 py-2 text-xs"
               >
-                <span class="w-16 shrink-0 text-neutral-500">{formatTimeOnly(f.timestamp)}</span>
+                <span class="w-32 shrink-0 whitespace-nowrap text-neutral-500" title={formatTimestamp(f.timestamp)}>{formatDateTimeShort(f.timestamp)}</span>
                 <span class={`w-12 shrink-0 font-semibold ${
                   f.status_code && f.status_code >= 400 ? "text-danger-500" : f.status_code && f.status_code >= 200 ? "text-success-500" : "text-neutral-400"
                 }`}>

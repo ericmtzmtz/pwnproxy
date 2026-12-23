@@ -1,6 +1,6 @@
 import { useState } from "preact/hooks";
 import { FlowDetail } from "./FlowDetail";
-import { formatTimeOnly } from "@/utils/formatTimestamp";
+import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import type { FlowRecord } from "@/api/traffic/types";
 
 interface FlowRowProps {
@@ -55,8 +55,8 @@ export function FlowRow({ flow, findingCount }: FlowRowProps) {
         <td class={`px-3 py-2 text-xs font-semibold ${statusColor(flow.status_code)}`}>
           {flow.status_code ?? "—"}
         </td>
-        <td class="px-3 py-2 text-xs text-neutral-500">
-          {formatTimeOnly(flow.timestamp)}
+        <td class="whitespace-nowrap px-3 py-2 text-xs text-neutral-500" title={formatTimestamp(flow.timestamp)}>
+          {formatDateTimeShort(flow.timestamp)}
         </td>
         <td class="px-3 py-2 text-xs">
           {findingCount > 0 ? (

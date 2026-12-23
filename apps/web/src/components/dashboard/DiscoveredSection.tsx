@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { listDiscoveredUrls } from "@/api/crawler/calls";
-import { formatTimeOnly } from "@/utils/formatTimestamp";
+import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import type { DiscoveredUrl } from "@/api/crawler/types";
 
 const SOURCE_BADGE: Record<string, string> = {
@@ -84,7 +84,7 @@ export function DiscoveredSection() {
                   : "border-neutral-800 bg-neutral-950"
               }`}
             >
-              <span class="w-14 shrink-0 text-neutral-500">{formatTimeOnly(u.timestamp)}</span>
+              <span class="w-32 shrink-0 whitespace-nowrap text-neutral-500" title={formatTimestamp(u.timestamp)}>{formatDateTimeShort(u.timestamp)}</span>
               <span class="w-10 shrink-0 font-semibold uppercase text-neutral-400">{u.method}</span>
               <SourceBadge source={u.source} />
               <span class="min-w-0 truncate text-neutral-300" title={u.url}>
