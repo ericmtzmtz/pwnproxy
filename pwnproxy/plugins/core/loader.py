@@ -187,7 +187,14 @@ class UniversalPluginLoader:
     async def load_builtin(self, plugin: PwnPlugin, config: dict | None = None) -> None:
         """Load a builtin plugin and call its on_load hook."""
         await self.load(plugin)
-        ctx = PluginContext(config=config or {}, hook_bus=self.hook_bus)
+        # Function-level import: keeps the loader's import graph free of the
+        # cartographer service chain (and any cycle through it) until a plugin
+        # is actually loaded.
+        from pwnproxy.plugins.core.session_reader import SessionReader
+
+        sm = getattr(self, "_session_manager", None)
+        reader = SessionReader(sm) if sm is not None else None
+        ctx = PluginContext(config=config or {}, hook_bus=self.hook_bus, session_reader=reader)
         plugin.context = ctx
         await plugin.on_load()
 
