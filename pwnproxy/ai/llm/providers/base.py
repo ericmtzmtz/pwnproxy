@@ -5,6 +5,7 @@ from typing import ClassVar
 
 import httpx
 
+from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.errors import LLMRateLimited, LLMTimeout, LLMUnavailable
 from pwnproxy.ai.llm.models import LLMRequest, LLMResponse
 
@@ -21,8 +22,13 @@ class Provider(ABC):
         api_key: str | None = None,
         base_url: str | None = None,
         timeout_s: float = 30.0,
+        reasoning_effort: str | None = None,
     ):
-        self.model = model or self.default_model
+        # A ``#effort`` suffix on the configured model is split off and kept as
+        # ``self.reasoning_effort``; ``self.model`` is always the clean id.
+        self.model, self.reasoning_effort = resolve_model_and_effort(model, reasoning_effort)
+        if not self.model:
+            self.model = self.default_model
         self.api_key = api_key
         self.base_url = (base_url or self.default_base_url).rstrip("/")
         self.timeout_s = timeout_s

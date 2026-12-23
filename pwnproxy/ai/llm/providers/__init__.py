@@ -24,6 +24,7 @@ def build_providers(settings: LLMSettings) -> dict[str, Provider]:
             api_key=getattr(settings, name).api_key,
             base_url=getattr(settings, name).base_url,
             timeout_s=settings.timeout_s,
+            reasoning_effort=getattr(settings, name).reasoning_effort,
         )
         for name, cls in PROVIDER_CLASSES.items()
     }

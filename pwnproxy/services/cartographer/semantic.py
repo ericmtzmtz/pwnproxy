@@ -22,6 +22,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from pwnproxy.ai.llm.client import LLMClient, extract_json
+from pwnproxy.ai.llm.config import model_with_effort
 from pwnproxy.ai.llm.errors import LLMError
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest
 from pwnproxy.ai.llm.providers import create_client_from_config
@@ -159,12 +160,16 @@ def _resolve_model_id(llm_client: LLMClient | None, model_id: str) -> str:
     is what actually answers. Keying by the wrong provider's model also leaks
     through ``_build_request`` (``request.model`` is sent verbatim to every
     provider in the chain): OpenRouter answered HTTP 400 to ``model=llama3.2``.
+
+    A provider's ``reasoning_effort`` becomes part of the key (``base#effort``)
+    so switching effort levels invalidates the semantic cache automatically;
+    with no effort configured the key stays the bare model id.
     """
     if model_id:
         return model_id
     explicit = getattr(llm_client, "model", "")
     if isinstance(explicit, str) and explicit:
-        return explicit
+        return model_with_effort(explicit, getattr(llm_client, "reasoning_effort", None))
     providers = getattr(llm_client, "_providers", None)
     if isinstance(providers, dict) and providers:
         chain = getattr(llm_client, "_chain", None)
@@ -175,7 +180,7 @@ def _resolve_model_id(llm_client: LLMClient | None, model_id: str) -> str:
             first = next(iter(providers.values()), None)
         provider_model = getattr(first, "model", "")
         if isinstance(provider_model, str) and provider_model:
-            return provider_model
+            return model_with_effort(provider_model, getattr(first, "reasoning_effort", None))
     return "default"
 
 

@@ -124,6 +124,34 @@ class TestModelIdResolution:
         )
         assert semantic_module._resolve_model_id(client, "") == "llama3.2"
 
+    def test_reasoning_effort_becomes_part_of_cache_key(self):
+        # Same base model, different effort → different key (semantic cache
+        # must invalidate when the user switches effort levels).
+        client = SimpleNamespace(
+            _providers={
+                "openai": SimpleNamespace(model="qwen/qwen4-35b-a3b", reasoning_effort="xhigh"),
+            },
+            _chain=["openai"],
+        )
+        assert semantic_module._resolve_model_id(client, "") == "qwen/qwen4-35b-a3b#xhigh"
+
+    def test_no_effort_keeps_bare_model_key(self):
+        client = SimpleNamespace(
+            _providers={
+                "openai": SimpleNamespace(model="qwen/qwen4-35b-a3b", reasoning_effort=None),
+            },
+            _chain=["openai"],
+        )
+        assert semantic_module._resolve_model_id(client, "") == "qwen/qwen4-35b-a3b"
+
+    def test_provider_without_effort_attribute_stays_bare(self):
+        # Fakes predating the effort field (no attribute at all) must keep working.
+        client = SimpleNamespace(
+            _providers={"ollama": SimpleNamespace(model="llama3.2")},
+            _chain=["ollama"],
+        )
+        assert semantic_module._resolve_model_id(client, "") == "llama3.2"
+
 
 class TestSuccess:
     @pytest.mark.asyncio
