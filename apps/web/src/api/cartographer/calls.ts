@@ -1,0 +1,69 @@
+import { API_BASE } from "@/core";
+import { apiFetch } from "@/api/client";
+import type {
+  CartographerMapResponse,
+  CartographerRunRequest,
+  CartographerRunResponse,
+  CartographerSection,
+} from "./types";
+
+/**
+ * Start-refusal wording, same vocabulary as `api/crawler/calls.ts`: the server
+ * owns it. `detail` may be a plain string (busy slot, validation), a
+ * `TargetBlockedDetail` object (`{reason, message, urls}` — show `message`
+ * verbatim) or a FastAPI 422 list of `{loc, msg}` items.
+ */
+function runErrorMessage(detail: unknown, fallback: string): string {
+  if (typeof detail === "string") return detail || fallback;
+  if (Array.isArray(detail)) {
+    const first = detail[0];
+    if (first && typeof first === "object") {
+      const item = first as { loc?: unknown; msg?: unknown };
+      if (typeof item.msg === "string") {
+        const loc = Array.isArray(item.loc)
+          ? item.loc.filter((part) => part !== "body").join(".")
+          : "";
+        return loc ? `${loc}: ${item.msg}` : item.msg;
+      }
+    }
+    return fallback;
+  }
+  if (detail && typeof detail === "object" && typeof (detail as { message?: unknown }).message === "string") {
+    return (detail as { message: string }).message;
+  }
+  return fallback;
+}
+
+export async function startCartographerRun(req: CartographerRunRequest): Promise<CartographerRunResponse> {
+  const res = await apiFetch(`${API_BASE}/cartographer/run`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(runErrorMessage(err.detail, "Failed to start cartographer run"));
+  }
+  return res.json();
+}
+
+export interface CartographerMapParams {
+  section?: CartographerSection;
+  risk?: string;
+  host?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export async function getCartographerMap(params?: CartographerMapParams): Promise<CartographerMapResponse> {
+  const search = new URLSearchParams();
+  search.set("section", params?.section ?? "all");
+  // Empty risk/host are "no filter", never sent: the server Literal would 422.
+  if (params?.risk && params.risk.trim()) search.set("risk", params.risk.trim());
+  if (params?.host && params.host.trim()) search.set("host", params.host.trim());
+  if (params?.limit !== undefined) search.set("limit", String(params.limit));
+  if (params?.offset !== undefined) search.set("offset", String(params.offset));
+  const res = await apiFetch(`${API_BASE}/cartographer/map?${search}`);
+  if (!res.ok) throw new Error(`Failed to load cartographer map: ${res.statusText}`);
+  return res.json();
+}
