@@ -14,15 +14,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.services.cartographer.schemas import (
     CartographerRunSummary,
+    ChunkManifestEntry,
     EndpointEntry,
 )
 from pwnproxy.services.cartographer.service import (
@@ -30,6 +33,7 @@ from pwnproxy.services.cartographer.service import (
     CartographerService,
 )
 from pwnproxy.services.cartographer.storage import CartographerStorage
+from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.bus.topics import CARTOGRAPHER_COMPLETED
 from pwnproxy.shared.db import Base, FlowRecord
 from pwnproxy.shared.hooks import HookBus
@@ -447,3 +451,220 @@ class TestTaskRunner:
         await mgr._scanner_engine.dispose()
         await mgr.get_cartographer_engine().dispose()
         await token_storage.engine.dispose()
+
+
+class TestStaticAssetFetchFiltering:
+    """Manifest rows the fetcher policy would refuse must never be sent.
+
+    Real arc-bbp cases: ``.css`` chunks from the manifest and truncated
+    ``/api/...`` JSON responses (no JS extension) used to reach
+    ``fetcher.get()``, where ``validate_asset_url`` raised and the service
+    logged a pointless "static asset refused" warning.
+    """
+
+    @pytest.mark.asyncio
+    async def test_css_and_extensionless_api_rows_never_reach_the_fetcher(self, caplog):
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(
+                200,
+                content=b"var x=1;",
+                headers={"content-type": "application/javascript"},
+            )
+
+        manifest = [
+            ChunkManifestEntry(
+                chunk_url="https://app.example.com/assets/theme-abc123.css",
+                from_asset="https://app.example.com/app.js",
+            ),
+            ChunkManifestEntry(
+                chunk_url="https://app.example.com/api/sandbox-file-batch-read",
+                from_asset="https://app.example.com/app.js",
+                truncated_in_traffic=True,
+            ),
+            ChunkManifestEntry(
+                chunk_url="https://app.example.com/_next/static/chunks/app-0f1e2d3.js",
+                from_asset="https://app.example.com/app.js",
+            ),
+        ]
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        service = CartographerService(
+            None,
+            None,
+            "test-session",
+            scope=ScopeConfig(
+                {
+                    "enabled": True,
+                    "in_scope": ["https://app.example.com/*"],
+                    "out_of_scope": [],
+                }
+            ),
+            http_client=client,
+        )
+        with caplog.at_level(logging.WARNING):
+            fetched, _bundle_sources = await service._fetch_static_assets(
+                manifest, [], CartographerRunConfig(), flows=[]
+            )
+        await client.aclose()
+
+        # Only the real JS bundle goes out; .css and /api/... never do.
+        assert [request.url.path for request in calls] == [
+            "/_next/static/chunks/app-0f1e2d3.js"
+        ]
+        assert fetched == 1
+        # Regression (replaced_urls bug): the whole fetched body must reach
+        # the slicer — the final filter used to drop it along with the
+        # partial body it was supposed to replace.
+        assert _bundle_sources == [
+            ("var x=1;", "https://app.example.com/_next/static/chunks/app-0f1e2d3.js")
+        ]
+        refused = [
+            record for record in caplog.records if "static asset refused" in record.getMessage()
+        ]
+        assert refused == []
+
+
+class TestStaticAssetHarvestRegression:
+    """Regression for the ``replaced_urls`` bug in ``_fetch_static_assets``.
+
+    The freshly fetched whole bodies were appended to ``bundle_sources``
+    inside the ``try`` block, and the final ``replaced_urls`` filter — meant
+    to drop the PARTIAL bodies a whole download replaces — dropped them too
+    (same asset URL). Result: with ``fetch_static_assets=True`` the fetcher
+    spent its request budget but no fetched bundle ever reached the slicer,
+    so hidden lazy chunks and whole re-downloads mapped nothing.
+    """
+
+    @pytest.mark.asyncio
+    async def test_hidden_lazy_chunk_is_fetched_and_sliced(self, tmp_path):
+        """HTML references a chunk absent from traffic: the fetched JS must
+        reach the slicer and map its endpoint as a shadow route."""
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        await _seed_traffic(
+            traffic_engine,
+            [
+                {
+                    "method": "GET",
+                    "url": "https://app.example.com/",
+                    "request_headers": {},
+                    "status_code": 200,
+                    "response_headers": {"Content-Type": "text/html"},
+                    "response_body": (
+                        b'<!doctype html><html><body>'
+                        b'<script src="/_next/static/chunks/admin-panel.js"></script>'
+                        b"</body></html>"
+                    ),
+                }
+            ],
+        )
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(
+                200,
+                content=b'fetch("/api/internal/mint-token", {method: "POST"});\n',
+                headers={"content-type": "application/javascript"},
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            scope=ScopeConfig(
+                {
+                    "enabled": True,
+                    "in_scope": ["https://app.example.com/*"],
+                    "out_of_scope": [],
+                }
+            ),
+            http_client=client,
+        )
+
+        summary = await service.run(CartographerRunConfig(fetch_static_assets=True))
+        await client.aclose()
+
+        assert summary.status == "completed"
+        assert summary.static_assets_fetched == 1
+        assert [request.url.path for request in calls] == [
+            "/_next/static/chunks/admin-panel.js"
+        ]
+        # The fetched chunk was sliced: exactly one bundle scanned and its
+        # endpoint reached the map as a shadow route.
+        assert summary.bundles_scanned == 1
+        m = await storage.get_map(section="endpoints")
+        by_path = {ep["path_template"]: ep for ep in m["endpoints"]}
+        assert set(by_path) == {"/api/internal/mint-token"}
+        assert by_path["/api/internal/mint-token"]["kind"] == "shadow"
+
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_truncated_bundle_is_replaced_not_duplicated(self, tmp_path):
+        """A truncated capture re-downloaded whole REPLACES its partial body
+        in the queue: the partial's endpoint disappears, the whole body's
+        appears, and the bundle is sliced exactly once."""
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        await _seed_traffic(
+            traffic_engine,
+            [
+                _js_flow(
+                    "https://app.example.com/static/app.js",
+                    'fetch("/api/partial-only", {method: "GET"});\nconst cut = "trunca',
+                    truncated=True,
+                )
+            ],
+        )
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(
+                200,
+                content=b'fetch("/api/full-only", {method: "GET"});\nconst cut = "truncated";\n',
+                headers={"content-type": "application/javascript"},
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            scope=ScopeConfig(
+                {
+                    "enabled": True,
+                    "in_scope": ["https://app.example.com/*"],
+                    "out_of_scope": [],
+                }
+            ),
+            http_client=client,
+        )
+
+        summary = await service.run(CartographerRunConfig(fetch_static_assets=True))
+        await client.aclose()
+
+        assert summary.status == "completed"
+        assert summary.static_assets_fetched == 1
+        assert [request.url.path for request in calls] == ["/static/app.js"]
+        # Whole body replaced the partial: one slice, only its endpoint.
+        assert summary.bundles_scanned == 1
+        m = await storage.get_map(section="endpoints")
+        by_path = {ep["path_template"]: ep for ep in m["endpoints"]}
+        assert set(by_path) == {"/api/full-only"}
+
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()

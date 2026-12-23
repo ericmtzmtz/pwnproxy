@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from pwnproxy.ai.llm.client import LLMClient
 from pwnproxy.services.cartographer.asset_fetcher import (
+    ALLOWED_EXTENSIONS,
     StaticAssetFetcher,
     StaticAssetPolicyError,
     StaticRequestBudgetExceeded,
@@ -76,6 +77,17 @@ _MAX_BODY_BYTES = 15_000_000
 
 _JS_CONTENT_MARKERS = ("javascript", "ecmascript")
 _JS_PATH_SUFFIXES = (".js", ".mjs")
+
+
+def _is_fetchable_asset(url: str) -> bool:
+    """True when the cleaned URL path ends in a fetcher-allowed extension.
+
+    Keeps manifest rows that are not fetchable bundles — ``.css`` chunks and
+    truncated ``/api/...`` JSON responses without extension — away from
+    ``fetcher.get()``, where ``validate_asset_url`` would refuse them and log
+    a pointless "static asset refused" warning.
+    """
+    return urlsplit(url).path.lower().endswith(ALLOWED_EXTENSIONS)
 
 
 def _utc_now_iso() -> str:
@@ -316,8 +328,18 @@ class CartographerService:
         )
         fetched = 0
         replaced_urls: set[str] = set()
+        # Whole bodies fetched during the loop: kept OUT of ``bundle_sources``
+        # until after the ``replaced_urls`` filter, which drops the partial
+        # bodies they replace. Appending inside the loop let the filter
+        # remove the fresh bodies too (same asset URL), so nothing fetched
+        # ever reached the slicer.
+        fetched_bundles: list[tuple[str, str]] = []
         try:
-            truncated = [e for e in manifest if e.truncated_in_traffic and e.chunk_url]
+            truncated = [
+                e
+                for e in manifest
+                if e.truncated_in_traffic and e.chunk_url and _is_fetchable_asset(e.chunk_url)
+            ]
             lazy_hidden = sorted(
                 (
                     e
@@ -325,6 +347,7 @@ class CartographerService:
                     if not e.loaded_in_traffic
                     and e.chunk_url
                     and not e.chunk_url.lower().endswith(".map")
+                    and _is_fetchable_asset(e.chunk_url)
                 ),
                 key=lambda e: -e.priority_score,
             )
@@ -353,7 +376,7 @@ class CartographerService:
                     continue
                 entry.fetched = True
                 replaced_urls.add(entry.chunk_url)
-                bundle_sources.append(
+                fetched_bundles.append(
                     (result.body.decode("utf-8", errors="replace"), entry.chunk_url)
                 )
         finally:
@@ -363,6 +386,7 @@ class CartographerService:
             bundle_sources = [
                 (text, asset) for (text, asset) in bundle_sources if asset not in replaced_urls
             ]
+        bundle_sources.extend(fetched_bundles)
         return fetched, bundle_sources
 
     def _slice_bundle_cpu(self, source: str, source_asset: str) -> dict[str, Any]:

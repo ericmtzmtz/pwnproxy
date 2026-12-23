@@ -203,6 +203,10 @@ class TestCredentialHygiene:
         assert "cookie" not in headers
         assert "authorization" not in headers
         assert headers["user-agent"] == USER_AGENT
+        # Contract: browser-like UA (Cloudflare 403s the old custom one).
+        # httpx appends transport defaults (accept-encoding/connection/host);
+        # the invariant we own is the mapping sent: User-Agent + Accept only.
+        assert USER_AGENT.startswith("Mozilla/5.0")
         assert headers["accept"] == "*/*"
         assert calls[0].method == "GET"
 
