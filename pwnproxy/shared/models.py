@@ -68,9 +68,24 @@ class Flow:
         res = mflow.response
         err = mflow.error
         
-        # mitmproxy headers are multi-dict, we simplify to dict for json serialization
-        req_headers = {k: v for k, v in req.headers.items(multi=True)} if req else {}
-        res_headers = {k: v for k, v in res.headers.items(multi=True)} if res else None
+        # mitmproxy headers are multi-dict, we simplify to dict for json serialization.
+        # Repeated header fields MUST be merged, not overwritten: Chrome sends cookies
+        # split across several HTTP/2 `cookie` fields, and responses carry multiple
+        # `set-cookie` headers. A plain dict comprehension keeps only the last value
+        # and silently drops those credentials from captured history.
+        def _merge_headers(headers) -> dict[str, str]:
+            merged: dict[str, str] = {}
+            for k, v in headers.items(multi=True):
+                existing = next((e for e in merged if e.lower() == k.lower()), None)
+                if existing is not None:
+                    sep = "; " if k.lower() == "cookie" else ", "
+                    merged[existing] = merged[existing] + sep + v
+                else:
+                    merged[k] = v
+            return merged
+
+        req_headers = _merge_headers(req.headers) if req else {}
+        res_headers = _merge_headers(res.headers) if res else None
         
         duration = None
         if req and req.timestamp_start:
