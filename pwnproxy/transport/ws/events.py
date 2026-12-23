@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
-from pwnproxy.shared.bus.topics import FINDING_STORED, PLUGIN_CONFIG_CHANGED
+from pwnproxy.shared.bus.topics import CARTOGRAPHER_COMPLETED, FINDING_STORED, PLUGIN_CONFIG_CHANGED
 from pwnproxy.transport.rest.auth import authorize_websocket
 
 logger = logging.getLogger(__name__)
@@ -99,6 +99,7 @@ class RoomDispatcher:
         "scan.started",
         "scan.completed",
         "scan.coverage",
+        CARTOGRAPHER_COMPLETED,
         "autoscan.started",
         "autoscan.completed",
         "crawl.started",
@@ -167,8 +168,12 @@ class RoomDispatcher:
         return session_id, job_id
 
     def _room_for(self, channel: str, session_id: str | None, job_id: str | None) -> str | None:
-        if job_id and channel in ("crawl.started", "crawl.progress", "crawl.completed", "crawl.failed", "crawl.blocked", "bruteforce.started", "bruteforce.progress", "bruteforce.completed", "bruteforce.failed", "scan.started", "scan.completed", "scan.coverage", "autoscan.started", "autoscan.completed"):
+        if job_id and channel in ("crawl.started", "crawl.progress", "crawl.completed", "crawl.failed", "crawl.blocked", "bruteforce.started", "bruteforce.progress", "bruteforce.completed", "bruteforce.failed", "scan.started", "scan.completed", "scan.coverage", CARTOGRAPHER_COMPLETED, "autoscan.started", "autoscan.completed"):
             return f"job:{job_id}"
+        # Cartographer runs may finish without a task tag (CLI/MCP origins):
+        # fall back to the session room so the UI still hears about them.
+        if channel == CARTOGRAPHER_COMPLETED and not job_id and session_id:
+            return f"session:{session_id}"
         prefix = self._ROOM_PREFIX.get(channel)
         if prefix and session_id:
             return f"{prefix}:{session_id}"
@@ -329,6 +334,7 @@ async def ws_events(ws: WebSocket):
     scan_started_queue = hook_bus.register("scan.started")
     scan_completed_queue = hook_bus.register("scan.completed")
     scan_coverage_queue = hook_bus.register("scan.coverage")
+    cartographer_completed_queue = hook_bus.register(CARTOGRAPHER_COMPLETED)
     autoscan_started_queue = hook_bus.register("autoscan.started")
     autoscan_completed_queue = hook_bus.register("autoscan.completed")
     triage_queue = hook_bus.register("triage.updated")
@@ -355,6 +361,7 @@ async def ws_events(ws: WebSocket):
             started_task = asyncio.create_task(scan_started_queue.get())
             completed_task = asyncio.create_task(scan_completed_queue.get())
             coverage_task = asyncio.create_task(scan_coverage_queue.get())
+            cartographer_completed_task = asyncio.create_task(cartographer_completed_queue.get())
             autoscan_started_task = asyncio.create_task(autoscan_started_queue.get())
             autoscan_completed_task = asyncio.create_task(autoscan_completed_queue.get())
             triage_task = asyncio.create_task(triage_queue.get())
@@ -372,6 +379,7 @@ async def ws_events(ws: WebSocket):
 
             done, pending = await asyncio.wait(
                 [flow_task, finding_task, started_task, completed_task, coverage_task,
+                 cartographer_completed_task,
                  autoscan_started_task, autoscan_completed_task, triage_task,
                  crawler_task, crawl_started_task, crawl_progress_task,
                  crawl_completed_task, crawl_failed_task, crawl_blocked_task,
@@ -414,6 +422,11 @@ async def ws_events(ws: WebSocket):
                         # scanners: {name: ScanCoverage.to_dict()}, timestamp}.
                         if isinstance(result, dict):
                             payload = json.dumps({"type": "scan.coverage", **result}, default=str)
+                    elif task is cartographer_completed_task:
+                        # One cartographer run finished: {task_id, session_id,
+                        # run_id, summary, timestamp}.
+                        if isinstance(result, dict):
+                            payload = json.dumps({"type": CARTOGRAPHER_COMPLETED, **result}, default=str)
                     elif task is autoscan_started_task:
                         if isinstance(result, dict):
                             payload = json.dumps({"type": "autoscan.started", **result}, default=str)
