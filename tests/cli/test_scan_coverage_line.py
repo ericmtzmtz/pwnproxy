@@ -32,6 +32,34 @@ CLEAN_COVERAGE = {
     },
 }
 
+SKIPPED_COVERAGE = {
+    "sqli": {
+        "scanner": "sqli",
+        "status": "skipped",
+        "points_total": 0,
+        "points_truncated": 0,
+        "requests_sent": 0,
+        "points": [],
+        "capped": False,
+        "skip_reason": "No injectable parameters found in request",
+        "error": None,
+    },
+}
+
+FAILED_COVERAGE = {
+    "lfi": {
+        "scanner": "lfi",
+        "status": "failed",
+        "points_total": 2,
+        "points_truncated": 0,
+        "requests_sent": 5,
+        "points": [],
+        "capped": False,
+        "skip_reason": None,
+        "error": "Scanner failed during execution (RuntimeError)",
+    },
+}
+
 
 class _Loader:
     """PluginLoader stand-in with fixed coverage."""
@@ -101,3 +129,61 @@ def test_no_coverage_line_without_any_coverage(capsys):
 def test_coverage_out_is_filled_for_the_sarif_export(capsys):
     _stdout, out = _run(capsys, TRUNCATED_COVERAGE)
     assert out == TRUNCATED_COVERAGE
+
+
+class TestSkippedAndFailedLines:
+    def test_skipped_scanner_is_reported_with_its_reason(self, capsys):
+        stdout, _ = _run(capsys, SKIPPED_COVERAGE)
+        assert "Skipped: sqli (No injectable parameters found in request)" in stdout
+
+    def test_failed_scanner_is_reported_with_its_error(self, capsys):
+        stdout, _ = _run(capsys, FAILED_COVERAGE)
+        assert "Failed: lfi (Scanner failed during execution (RuntimeError))" in stdout
+
+    def test_both_lines_appear_together(self, capsys):
+        stdout, _ = _run(capsys, {**SKIPPED_COVERAGE, **FAILED_COVERAGE})
+        assert "Skipped: sqli (No injectable parameters found in request)" in stdout
+        assert "Failed: lfi (Scanner failed during execution (RuntimeError))" in stdout
+
+    def test_legacy_dict_without_status_prints_no_extra_line(self, capsys):
+        # CLEAN_COVERAGE has no "status" key: treated as ran, no noise.
+        stdout, _ = _run(capsys, CLEAN_COVERAGE)
+        assert "Skipped:" not in stdout
+        assert "Failed:" not in stdout
+
+    def test_missing_reason_falls_back_to_a_generic_one(self, capsys):
+        stdout, _ = _run(capsys, {
+            "xss": {"scanner": "xss", "status": "skipped", "skip_reason": None},
+        })
+        assert "Skipped: xss (no injectable parameters)" in stdout
+
+    def test_missing_error_falls_back_to_unknown(self, capsys):
+        stdout, _ = _run(capsys, {
+            "xss": {"scanner": "xss", "status": "failed", "error": None},
+        })
+        assert "Failed: xss (unknown error)" in stdout
+
+
+class TestDepthValidation:
+    def test_invalid_depth_exits_with_code_two(self):
+        from typer.testing import CliRunner
+
+        # ``scan.app`` has a single command: typer invokes it without its name.
+        result = CliRunner().invoke(cli_scan.app, ["http://target.local/", "--depth", "turbo"])
+        assert result.exit_code == 2
+        assert "Invalid --depth 'turbo'" in result.output
+        assert "Must be one of: fast, standard, deep, hunt" in result.output
+
+    def test_hunt_depth_is_accepted(self):
+        from unittest.mock import AsyncMock, patch
+
+        from typer.testing import CliRunner
+
+        loader = _Loader(CLEAN_COVERAGE)
+        with patch.object(cli_scan, "build_scan_loader", new=AsyncMock(return_value=loader)), \
+             patch.object(cli_scan, "_scan_target", new=AsyncMock(return_value=[])):
+            result = CliRunner().invoke(
+                cli_scan.app, ["http://target.local/", "--depth", "hunt"],
+            )
+        assert result.exit_code == 0, result.output
+        assert "Invalid --depth" not in result.output

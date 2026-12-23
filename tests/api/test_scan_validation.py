@@ -80,7 +80,7 @@ class TestDepthAndEvasionValidation:
 
         assert (exc.value.status_code, exc.value.detail) == (
             400,
-            "detection_depth must be one of: fast, standard, deep",
+            "detection_depth must be one of: fast, standard, deep, hunt",
         )
         assert await store.count(task_type="scan") == 0
 

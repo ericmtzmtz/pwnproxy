@@ -108,6 +108,7 @@ def test_scan_config_carries_the_callback_port():
         "depth": "deep",
         "evasion_level": "aggressive",
         "callback_port": 19994,
+        "manual_scan": True,
     }
 
 
@@ -116,6 +117,7 @@ def test_scan_config_defaults_to_the_shared_callback_port():
         "depth": "fast",
         "evasion_level": "none",
         "callback_port": DEFAULT_CALLBACK_PORT,
+        "manual_scan": True,
     }
 
 

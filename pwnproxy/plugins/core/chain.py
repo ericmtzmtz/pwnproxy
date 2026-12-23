@@ -21,6 +21,7 @@ from pwnproxy.plugins.core.base import Finding
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.stage import (
+    HUNT_DEPTH,
     DetectionDepth,
     DetectionStage,
     StageResult,  # noqa: F401  (re-exported for plugins)
@@ -183,7 +184,7 @@ class BudgetChain(DetectionChain):
         stages: list[DetectionStage],
         depth: DetectionDepth = DetectionDepth.FAST,
         max_depth: DetectionDepth = DetectionDepth.DEEP,
-        budget_ms: int = 30000,
+        budget_ms: int | None = 30000,
     ):
         super().__init__(stages, depth)
         self._max_depth = max_depth
@@ -211,14 +212,17 @@ class BudgetChain(DetectionChain):
             flow: The HTTP flow to test.
             injection_points: Injection points to test.
             deadline: Optional absolute monotonic deadline; when omitted it is
-                ``now + budget_ms / 1000``.
+                ``now + budget_ms / 1000``. When ``budget_ms`` is also ``None``
+                (hunt mode) the chain runs **without any time ceiling**: every
+                wave executes and stages receive ``deadline=None``.
         """
         confirmed_keys: set[tuple] = set()
         start = time.monotonic()
         # Absolute deadline shared by all stages (start + budget unless the
         # caller supplied one). A stage that supports an intra-stage deadline
-        # stops testing once this is exceeded.
-        if deadline is None:
+        # stops testing once this is exceeded. ``None`` (hunt mode) means no
+        # ceiling at all — every comparison below guards against it.
+        if deadline is None and self._budget_ms is not None:
             deadline = start + (self._budget_ms / 1000.0)
         self.reset()
         waves_order = [DetectionDepth.FAST, DetectionDepth.STANDARD, DetectionDepth.DEEP]
@@ -228,7 +232,7 @@ class BudgetChain(DetectionChain):
             if not self._depth_allows(wave_depth):
                 continue
 
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 logger.info("BudgetChain: budget exhausted at wave %s", wave_depth.value)
                 break
 
@@ -246,7 +250,7 @@ class BudgetChain(DetectionChain):
 
             wave_findings = 0
             for stage in wave_stages:
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     break
                 # Recompute before every stage: a stage earlier in this same
                 # wave may have confirmed points since the wave started.
@@ -279,7 +283,14 @@ def chain_from_depth(stages: list[DetectionStage], depth: str = "fast", budget_m
     Depth is a ceiling: the chain always starts at FAST and escalates
     toward the requested depth. ``budget_ms`` is a single whole-chain
     budget tiered by the requested depth.
+
+    ``depth="hunt"`` (:data:`~pwnproxy.shared.scan.stage.HUNT_DEPTH`) is the
+    manual mode without a time ceiling: the chain runs FAST → STANDARD → DEEP
+    with ``budget_ms=None`` by default, so ``run`` gets ``deadline=None`` and
+    no wave is cut short.
     """
+    if depth == HUNT_DEPTH:
+        return BudgetChain(stages, depth=DetectionDepth.FAST, max_depth=DetectionDepth.DEEP, budget_ms=budget_ms)
     if isinstance(depth, str):
         depth = DetectionDepth(depth)
     if budget_ms is None:

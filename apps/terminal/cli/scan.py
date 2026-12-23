@@ -12,6 +12,7 @@ from pwnproxy.services.findings.engine import ExportEngine
 from pwnproxy.services.scan.runner import scan_target
 from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
 from pwnproxy.shared.scan.coverage import summarize
+from pwnproxy.shared.scan.stage import MANUAL_SCAN_DEPTHS
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -31,9 +32,19 @@ def url(
     method: str = typer.Option("GET", "--method", "-m", help="HTTP method for the target request (GET, POST, PUT, PATCH)"),
     data: str | None = typer.Option(None, "--data", "-d", help="Raw request body (e.g. XML or JSON payload)"),
     content_type: str | None = typer.Option(None, "--content-type", help="Content-Type header for the body (e.g. text/xml, application/json)"),
-    detection_depth: str = typer.Option("fast", "--depth", help="Detection depth: fast, standard, deep"),
+    detection_depth: str = typer.Option(
+        "fast", "--depth",
+        help="Detection depth: fast, standard, deep, hunt (hunt runs every stage with no time ceiling)",
+    ),
     evasion_level: str = typer.Option("none", "--evasion", help="Evasion level: none, light, aggressive"),
 ):
+    if detection_depth not in MANUAL_SCAN_DEPTHS:
+        console.print(
+            f"[red]Invalid --depth '{detection_depth}'.[/red] "
+            f"Must be one of: {', '.join(MANUAL_SCAN_DEPTHS)}"
+        )
+        raise typer.Exit(code=2)
+
     async def _run():
         _cfg = scan_config(detection_depth, evasion_level)
         loader = await build_scan_loader(set(scanners.split(",")) if scanners else None, config=_cfg)
@@ -143,17 +154,33 @@ async def _scan_target(
 
 
 def _print_coverage_note(coverage: dict[str, dict]) -> None:
-    """Print the budget-truncation line when any point was cut short.
+    """Print the glass-box coverage notes after a scan.
 
-    Aggregates every scanner's coverage into one sentence in words
-    (``Coverage: 3 of 12 point(s) truncated by the scan budget``); prints
-    nothing when no point was truncated.
+    * Budget truncation: ``Coverage: 3 of 12 point(s) truncated by the scan
+      budget`` when at least one point was cut (nothing when none was).
+    * Skipped scanners: ``Skipped: <name> (<skip_reason>)`` — one line per
+      scanner that had nothing injectable to test.
+    * Failed scanners: ``Failed: <name> (<error>)`` — one line per scanner
+      that raised during the scan.
+
+    A clean run where every scanner ran (or a legacy dict without ``status``)
+    and nothing was truncated prints nothing extra.
     """
     total, truncated, _capped = summarize(coverage)
     if truncated > 0:
         console.print(
             f"Coverage: {truncated} of {total} point(s) truncated by the scan budget"
         )
+    for name, entry in coverage.items():
+        if not isinstance(entry, dict):
+            continue
+        status = entry.get("status") or "ran"
+        if status == "skipped":
+            reason = entry.get("skip_reason") or "no injectable parameters"
+            console.print(f"Skipped: {name} ({reason})")
+        elif status == "failed":
+            error = entry.get("error") or "unknown error"
+            console.print(f"Failed: {name} ({error})")
 
 
 def _print_xss_scope_note(findings: list[Finding]) -> None:
