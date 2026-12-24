@@ -3,9 +3,11 @@ import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from pwnproxy.services.repeater.engine import RepeaterEngine
 from pwnproxy.services.session.store import TaskStore
 from pwnproxy.shared.db import Base as CoreBase
 from pwnproxy.shared.hooks import HookBus
@@ -77,3 +79,82 @@ class TestRepeater:
         assert body["status_code"] == 200
         assert "Hello World" in body["body_preview"]
         assert body["task_id"]
+
+
+class TestEngineContentLength:
+    """Replayed bodies may be edited after capture; the stale captured
+    ``Content-Length`` must not reach the wire (h11 LocalProtocolError:
+    'Too much data for declared Content-Length')."""
+
+    @staticmethod
+    def _make_engine(captured):
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.append(request)
+            return httpx.Response(200, text="ok")
+
+        engine = RepeaterEngine()
+        engine._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), verify=False)
+        return engine
+
+    @pytest.mark.parametrize("case", ["larger", "smaller", "equal"])
+    def test_stale_content_length_dropped(self, case):
+        original_body = '{"id": 1}'
+        new_bodies = {
+            "larger": '{"id": 1, "isPro": true}',   # longer than declared length
+            "smaller": '{"id": 9}',                  # shorter
+            "equal": '{"id": 5}',                     # same byte length
+        }
+        final_body = new_bodies[case]
+        stale_len = str(len(original_body))
+        captured: list[httpx.Request] = []
+        engine = self._make_engine(captured)
+        parsed = {
+            "method": "POST",
+            "url": "https://example.com/api/item",
+            "path": "/api/item",
+            "headers": {"Host": "example.com", "Content-Length": stale_len},
+            "body": final_body,
+        }
+
+        async def run():
+            try:
+                resp = await engine.send(parsed)
+            finally:
+                await engine.close()
+            return resp
+
+        resp = asyncio.run(run())
+
+        assert resp.status_code == 200
+        assert len(captured) == 1
+        sent = captured[0]
+        sent_bytes = sent.content
+        expected_cl = str(len(sent_bytes)).encode()
+        # Single Content-Length header, equal to the final body size on the wire.
+        cl_values = [v for k, v in sent.headers.raw if k.lower() == b"content-length"]
+        assert cl_values == [expected_cl]
+        assert sent_bytes == final_body.encode("utf-8")
+
+    def test_no_body_gets_no_content_length(self):
+        captured: list[httpx.Request] = []
+        engine = self._make_engine(captured)
+        parsed = {
+            "method": "GET",
+            "url": "https://example.com/",
+            "path": "/",
+            "headers": {"Host": "example.com", "Content-Length": "42"},
+            "body": "",
+        }
+
+        async def run():
+            try:
+                return await engine.send(parsed)
+            finally:
+                await engine.close()
+
+        resp = asyncio.run(run())
+        assert resp.status_code == 200
+        sent = captured[0]
+        cl_values = [v for k, v in sent.headers.raw if k.lower() == b"content-length"]
+        # The stale "42" must not survive; whatever httpx derives is fine.
+        assert b"42" not in cl_values

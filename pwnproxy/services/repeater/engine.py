@@ -37,10 +37,16 @@ class RepeaterEngine:
         method = parsed.get("method", "GET")
         body = parsed.get("body", "")
 
+        # Drop any stale Content-Length: the body may have been edited (or
+        # patched) after capture, and a declared length shorter than the real
+        # body makes h11 fail with "Too much data for declared Content-Length".
+        # Let httpx recompute it from the final bytes instead.
+        send_headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
+
         response = await client.request(
             method=method,
             url=url,
-            headers=headers,
+            headers=send_headers,
             content=body.encode("utf-8") if body else None,
         )
         return response
