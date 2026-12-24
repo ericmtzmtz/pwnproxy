@@ -194,9 +194,45 @@ class UniversalPluginLoader:
 
         sm = getattr(self, "_session_manager", None)
         reader = SessionReader(sm) if sm is not None else None
-        ctx = PluginContext(config=config or {}, hook_bus=self.hook_bus, session_reader=reader)
+        wire_client = self._build_wire_client(plugin, sm)
+        ctx = PluginContext(
+            config=config or {},
+            hook_bus=self.hook_bus,
+            session_reader=reader,
+            wire_client=wire_client,
+        )
         plugin.context = ctx
         await plugin.on_load()
+
+    @staticmethod
+    def _build_wire_client(plugin: PwnPlugin, session_manager: Any):
+        """Build the plugin's ``PluginWireClient`` from the live session.
+
+        ``None`` when no session manager is wired (test/legacy paths). The
+        scope checker reads the scope in force on every call (``get_scope``),
+        so scope changes made after the plugin loaded take effect; the TLS and
+        upstream settings come from the proxy configuration.
+        """
+        if session_manager is None:
+            return None
+        from pwnproxy.plugins.core.wire_bridge import PluginWireClient
+
+        proxy_cfg = getattr(session_manager, "proxy_config", None)
+        get_scope = getattr(session_manager, "get_scope", None)
+        if not callable(get_scope):
+            return None
+
+        name = (
+            plugin.metadata.name
+            if plugin.metadata is not None
+            else plugin.__class__.__name__
+        )
+        return PluginWireClient(
+            scope_checker=lambda url: get_scope().is_in_scope(url),
+            plugin_name=name,
+            ssl_insecure=bool(getattr(proxy_cfg, "ssl_insecure", False)),
+            upstream_proxy=getattr(proxy_cfg, "upstream", None),
+        )
 
     async def _run_consumer(
         self, 
