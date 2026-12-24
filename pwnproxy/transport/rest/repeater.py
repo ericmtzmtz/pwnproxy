@@ -8,8 +8,34 @@ from pydantic import BaseModel
 
 from pwnproxy.services.repeater.engine import RepeaterEngine
 from pwnproxy.services.repeater.parser import parse_raw_request
+from pwnproxy.services.repeater.raw_transport import (
+    RepeaterSendRequest,
+    RepeaterSendResponse,
+    dry_run_plan,
+    failed_evidence,
+    raw_response_fields,
+    redacted_request_text,
+    session_scope_checker,
+    validate_raw_payload,
+)
+from pwnproxy.services.session.target_policy import (
+    TARGET_OUT_OF_SCOPE,
+    build_target_blocked_message,
+)
+from pwnproxy.shared.api_token import SCOPE_FULL
+from pwnproxy.shared.wire import ScopeViolationError
+from pwnproxy.transport.rest.auth import WWW_AUTHENTICATE
+from pwnproxy.transport.rest.crawler import TargetBlockedDetail
+from pwnproxy.transport.rest.plugin_config import _scope
 
 router = APIRouter(prefix="/api/v1", tags=["repeater"])
+
+#: The ``403`` of the raw-sending token gate (design D7 parity): real raw
+#: sending needs a ``full`` token; ``dry_run`` is open to ``agent`` tokens too.
+RAW_SEND_SCOPE_REQUIRED_DETAIL = (
+    "Real raw sending requires a token of scope 'full'; "
+    "dry_run=true returns the validated plan without sending anything."
+)
 
 
 # --- Tab models ---
@@ -133,19 +159,89 @@ async def delete_tab(request: Request, tab_id: int):
     _save_tabs(session, tabs)
 
 
-# --- Send endpoint (unchanged) ---
+# --- Send endpoint ---
+# (The request/response models live in services/repeater/raw_transport.py.)
 
-class RepeaterSendRequest(BaseModel):
-    raw_request: str
-    tab_id: int | None = None
+def _target_blocked_detail(url: str) -> dict:
+    """The structured ``409`` detail, verbatim same format as ``/crawler/start``."""
+    message = build_target_blocked_message(TARGET_OUT_OF_SCOPE, urls=[url])
+    return TargetBlockedDetail(
+        reason=TARGET_OUT_OF_SCOPE, message=message, urls=[url]
+    ).model_dump()
 
 
-class RepeaterSendResponse(BaseModel):
-    task_id: str
-    status_code: int
-    headers: dict
-    body_preview: str
-    timing_ms: float
+async def _send_raw(
+    request: Request,
+    body: RepeaterSendRequest,
+    store,
+    session_name: str,
+) -> RepeaterSendResponse:
+    """Handle ``wire_mode="raw_http1"`` (change ``raw-wire-transport``, lote C).
+
+    Gates, all before any socket opens: token scope (``403``), payload/target
+    validation (``400``), session scope (``409``, checked for ``dry_run`` too);
+    ``dry_run=True`` stops at the validated plan.
+    """
+    if not body.dry_run and _scope(request) != SCOPE_FULL:
+        raise HTTPException(
+            status_code=403,
+            detail=RAW_SEND_SCOPE_REQUIRED_DETAIL,
+            headers={"WWW-Authenticate": WWW_AUTHENTICATE},
+        )
+    try:
+        target, first, follow_up = validate_raw_payload(
+            body.raw_request,
+            body.follow_up_raw_request,
+            body.url,
+            pause_offset=body.pause_offset,
+            pause_ms=body.pause_ms,
+            detect_early_response=body.detect_early_response,
+            abort_on_early_response=body.abort_on_early_response,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Session scope gate (design D3/D7): the verdict runs BEFORE any socket opens.
+    session_mgr = getattr(request.app.state, "session_manager", None)
+    scope_checker = session_scope_checker(getattr(session_mgr, "scope", None))
+    if not scope_checker(target.url):
+        raise HTTPException(status_code=409, detail=_target_blocked_detail(target.url))
+
+    if body.dry_run:
+        return RepeaterSendResponse(
+            wire_mode="raw_http1", dry_run=True, **dry_run_plan(target, first, follow_up)
+        )
+
+    task_id = await store.create(
+        "repeater",
+        {"raw_request": redacted_request_text(first, limit=4000), "wire_mode": "raw_http1"},
+        session_name=session_name,
+    )
+    if body.tab_id is not None:
+        session = _get_session_name(request)
+        tabs = _load_tabs(session)
+        if body.tab_id in tabs:
+            tabs[body.tab_id]["last_task_id"] = task_id
+            tabs[body.tab_id]["updated_at"] = datetime.now().isoformat()
+            _save_tabs(session, tabs)
+
+    await store.update(task_id, status="running", total=1)
+    engine = RepeaterEngine()
+    try:
+        evidence = await engine.send_raw(
+            target, first, follow_up=follow_up, scope_checker=scope_checker
+        )
+    except Exception as exc:
+        await store.update(task_id, status="completed", progress=1, result=failed_evidence(str(exc)))
+        if isinstance(exc, ScopeViolationError):
+            # The client's own gate fired (defence in depth): same 409 wording.
+            raise HTTPException(status_code=409, detail=_target_blocked_detail(exc.target_url)) from exc
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        await engine.close()
+
+    await store.update(task_id, status="completed", progress=1, result=evidence)
+    return RepeaterSendResponse(task_id=task_id, **raw_response_fields(evidence))
 
 
 @router.post("/repeater/send", response_model=RepeaterSendResponse)
@@ -155,6 +251,9 @@ async def repeater_send(request: Request, body: RepeaterSendRequest):
 
     session_mgr = getattr(request.app.state, "session_manager", None)
     session_name = session_mgr.active_name if session_mgr else ""
+
+    if body.wire_mode == "raw_http1":
+        return await _send_raw(request, body, store, session_name)
 
     config = {"raw_request": body.raw_request}
     task_id = await store.create("repeater", config, session_name=session_name)
@@ -172,7 +271,7 @@ async def repeater_send(request: Request, body: RepeaterSendRequest):
     engine = RepeaterEngine()
     try:
         parsed = parse_raw_request(body.raw_request)
-        resp = await engine.send(parsed)
+        resp = await engine.send(parsed, keep_content_length=body.keep_content_length)
         elapsed = (time.monotonic() - start) * 1000
         result = {
             "status_code": resp.status_code,

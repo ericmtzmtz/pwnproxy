@@ -48,11 +48,16 @@ def build_replay_flow_body(
     body: str | None = None,
     save_tab: bool = False,
     tab_name: str | None = None,
+    keep_content_length: bool = False,
 ) -> dict[str, Any]:
     """Build the ``POST /repeater/replay-flow`` body shared by both MCP paths.
 
     Only the mutations the agent actually sent travel on the wire: every
     other key is omitted, so the API replays the captured flow untouched.
+    ``keep_content_length`` is additive (change ``raw-wire-transport``):
+    the default ``False`` leaves the payload byte-identical to the
+    pre-change contract (the API drops or recomputes the Content-Length);
+    the flag rides only when opted into.
     """
     payload: dict[str, Any] = {"flow_id": flow_id}
     for key, value in (
@@ -68,6 +73,8 @@ def build_replay_flow_body(
             payload[key] = value
     if save_tab:
         payload["save_tab"] = True
+    if keep_content_length:
+        payload["keep_content_length"] = True
     return payload
 
 
@@ -130,6 +137,7 @@ async def call_replay_flow(client, arguments: dict) -> Any:
             body=arguments.get("body"),
             save_tab=arguments.get("save_tab", False),
             tab_name=arguments.get("tab_name"),
+            keep_content_length=arguments.get("keep_content_length", False),
         )
     )
 
@@ -192,6 +200,7 @@ def register_flow_tools(mcp, *, get_client, ok) -> None:
         body: str | None = None,
         save_tab: bool = False,
         tab_name: str | None = None,
+        keep_content_length: bool = False,
     ) -> str:
         """Re-send a captured flow with surgical mutations — the exploitation workhorse.
 
@@ -215,7 +224,10 @@ def register_flow_tools(mcp, *, get_client, ok) -> None:
         ``json_patch`` clones the captured JSON body and applies dotted keys
         ("data.urlId"); it is mutually exclusive with ``body`` (422).
         ``save_tab=True`` also stores the request in a Repeater tab so the
-        user sees the evidence in the Web UI. 404 = unknown ``flow_id``.
+        user sees the evidence in the Web UI. ``keep_content_length=True``
+        lets the captured Content-Length travel as written instead of being
+        dropped or recomputed (additive flag, default keeps today's
+        behaviour). 404 = unknown ``flow_id``.
         """
         return ok(
             await call_replay_flow(
@@ -230,6 +242,7 @@ def register_flow_tools(mcp, *, get_client, ok) -> None:
                     "body": body,
                     "save_tab": save_tab,
                     "tab_name": tab_name,
+                    "keep_content_length": keep_content_length,
                 },
             )
         )
