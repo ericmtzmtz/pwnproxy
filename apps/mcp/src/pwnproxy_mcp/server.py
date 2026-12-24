@@ -323,11 +323,28 @@ def _register_tools(mcp):
 
     @mcp.tool()
     async def proxy_status() -> str:
+        """Get proxy engine state (running) and capture status."""
         return _ok(await get_client().get("/proxy/status"))
 
     @mcp.tool()
     async def proxy_toggle() -> str:
+        """Toggle traffic capture on/off (does NOT start the proxy engine; use proxy_start)."""
         return _ok(await get_client().put("/proxy/toggle"))
+
+    @mcp.tool()
+    async def proxy_start() -> str:
+        """Start the proxy engine (listener) with the active session's config and scope."""
+        return _ok(await get_client().post("/proxy/start"))
+
+    @mcp.tool()
+    async def proxy_stop() -> str:
+        """Stop the proxy engine (listener)."""
+        return _ok(await get_client().post("/proxy/stop"))
+
+    @mcp.tool()
+    async def proxy_restart() -> str:
+        """Restart the proxy engine (listener) with the active session's config and scope."""
+        return _ok(await get_client().post("/proxy/restart"))
 
     @mcp.tool()
     async def list_flows(
@@ -690,8 +707,11 @@ def _register_resources(mcp):
 
 TOOL_DEFINITIONS = [
     {"name": "configure", "description": "Configure MCP client API base and session", "inputSchema": {"type": "object", "properties": {"api_base": {"type": "string"}, "session": {"type": "string"}}}},
-    {"name": "proxy_status", "description": "Get proxy capture status", "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "proxy_toggle", "description": "Toggle proxy capture on/off", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "proxy_status", "description": "Get proxy engine state (running) and capture status", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "proxy_toggle", "description": "Toggle traffic capture on/off (does NOT start the proxy engine; use proxy_start)", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "proxy_start", "description": "Start the proxy engine (listener) with the active session's config and scope", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "proxy_stop", "description": "Stop the proxy engine (listener)", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "proxy_restart", "description": "Restart the proxy engine (listener) with the active session's config and scope", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "list_flows", "description": "List proxied flows from DB (full detail); optional filters host, path_contains, method, status_code", "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}, "offset": {"type": "integer"}, "host": {"type": "string"}, "path_contains": {"type": "string"}, "method": {"type": "string"}, "status_code": {"type": "integer"}}}},
     {"name": "get_flow", "description": "Get flow by ID", "inputSchema": {"type": "object", "properties": {"flow_id": {"type": "integer"}}, "required": ["flow_id"]}},
     {"name": "delete_flow", "description": "Delete a flow", "inputSchema": {"type": "object", "properties": {"flow_id": {"type": "integer"}}, "required": ["flow_id"]}},
@@ -751,6 +771,9 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
         "configure": lambda: _handle_configure(arguments),
         "proxy_status": lambda: c.get("/proxy/status"),
         "proxy_toggle": lambda: c.put("/proxy/toggle"),
+        "proxy_start": lambda: c.post("/proxy/start"),
+        "proxy_stop": lambda: c.post("/proxy/stop"),
+        "proxy_restart": lambda: c.post("/proxy/restart"),
         "list_flows": lambda: c.get("/flows", params=build_flow_search_params(host=arguments.get("host"), path_contains=arguments.get("path_contains"), method=arguments.get("method"), status_code=arguments.get("status_code"), limit=arguments.get("limit", 50), offset=arguments.get("offset", 0))),
         "get_flow": lambda: c.get(f"/flows/{arguments['flow_id']}"),
         "delete_flow": lambda: c.delete(f"/flows/{arguments['flow_id']}"),

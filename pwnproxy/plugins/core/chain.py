@@ -18,10 +18,14 @@ import time
 from collections.abc import AsyncGenerator
 
 from pwnproxy.plugins.core.base import Finding
+from pwnproxy.plugins.core.chain_support import (  # noqa: F401  (factories re-exported: plugins.core.chain stays the import surface)
+    chain_from_depth,
+    create_chain,
+    format_stage_failure,
+)
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.stage import (
-    HUNT_DEPTH,
     DetectionDepth,
     DetectionStage,
     StageResult,  # noqa: F401  (re-exported for plugins)
@@ -65,6 +69,10 @@ class DetectionChain:
     ):
         self.stages = sorted(stages, key=lambda s: (getattr(s, "order", 0), id(s)))
         self.depth = depth
+        #: One entry per stage execution that raised: ``"StageClass: ExcType: message"``.
+        self.stage_failures: list[str] = []
+        #: How many stage executions completed normally in this run.
+        self.stages_executed = 0
     
     async def run(
         self,
@@ -82,6 +90,8 @@ class DetectionChain:
         """
         # Track which points have been confirmed
         confirmed_keys: set[tuple] = set()
+        self.stage_failures = []
+        self.stages_executed = 0
         
         for stage in self.stages:
             # Skip stages that require deeper depth
@@ -112,40 +122,30 @@ class DetectionChain:
                 )
                 
                 result = await stage.execute(flow, remaining_points)
-                
-                # Yield findings
-                for finding in result.findings:
-                    yield finding
-                
-                # Track confirmed points
-                confirmed_keys.update(result.confirmed_points)
-                
             except Exception as e:
+                # Resilience contract: keep going, but leave a trace so the
+                # glass-box coverage can report the failure instead of a mute
+                # "ran" with zero findings.
+                self.stage_failures.append(format_stage_failure(stage, e))
                 logger.warning(
                     "Stage %s failed: %s",
                     stage.__class__.__name__,
                     e,
                 )
                 continue
+            
+            # Yield OUTSIDE the protected block: an exception the consumer
+            # raises at ``yield`` must not be recorded as a stage failure.
+            for finding in result.findings:
+                yield finding
+            
+            # Track confirmed points
+            confirmed_keys.update(result.confirmed_points)
+            self.stages_executed += 1
 
 
-# Convenience function for creating chains
-def create_chain(
-    stages: list[DetectionStage],
-    depth: str | DetectionDepth = "fast",
-) -> DetectionChain:
-    """Create a detection chain from stages.
-    
-    Args:
-        stages: List of detection stages
-        depth: Detection depth ("fast", "standard", "deep")
-        
-    Returns:
-        Configured DetectionChain
-    """
-    if isinstance(depth, str):
-        depth = DetectionDepth(depth)
-    return DetectionChain(stages, depth)
+# Convenience function for creating chains: ``create_chain`` /
+# ``chain_from_depth`` live in ``chain_support`` (re-exported above).
 
 
 class BudgetChain(DetectionChain):
@@ -169,6 +169,10 @@ class BudgetChain(DetectionChain):
     ``truncated_points``), the chain accumulates it in ``truncated`` /
     ``truncated_points``; ``reset()`` clears that state (and every stage's
     per-run state) at the start of each ``run``.
+
+    Stages that raise are recorded in ``stage_failures`` (one entry per failed
+    execution) and completed executions counted in ``stages_executed``, so the
+    scanner coverage channel can report the failure instead of a mute ``ran``.
     """
 
     BUDGET_MS = {
@@ -193,9 +197,11 @@ class BudgetChain(DetectionChain):
         self.truncated_points: set[tuple] = set()
 
     def reset(self) -> None:
-        """Clear the chain's truncation state and every stage's per-run state."""
+        """Clear the chain's truncation/failure state and every stage's per-run state."""
         self.truncated = False
         self.truncated_points = set()
+        self.stage_failures = []
+        self.stages_executed = 0
         for stage in self.stages:
             stage.reset()
 
@@ -249,6 +255,7 @@ class BudgetChain(DetectionChain):
                 continue
 
             wave_findings = 0
+            failures_before = len(self.stage_failures)
             for stage in wave_stages:
                 if deadline is not None and time.monotonic() >= deadline:
                     break
@@ -262,38 +269,32 @@ class BudgetChain(DetectionChain):
                     result = await stage.execute(flow, remaining)
                     self.truncated = self.truncated or getattr(result, "truncated", False)
                     self.truncated_points.update(getattr(result, "truncated_points", set()))
-                    for finding in result.findings:
-                        wave_findings += 1
-                        yield finding
-                    confirmed_keys.update(result.confirmed_points)
                 except Exception as e:
+                    # Resilience contract: keep going, but leave a trace (see
+                    # DetectionChain.run) so coverage does not report a mute
+                    # "ran" when the stages actually raised.
+                    self.stage_failures.append(format_stage_failure(stage, e))
                     logger.warning("BudgetChain: stage %s failed: %s", stage.__class__.__name__, e)
+                    continue
 
-            # If wave found nothing and no points confirmed, escalate
+                # Yield OUTSIDE the protected block (consumer errors are not
+                # stage failures).
+                for finding in result.findings:
+                    wave_findings += 1
+                    yield finding
+                confirmed_keys.update(result.confirmed_points)
+                self.stages_executed += 1
+
+            # If wave found nothing and no points confirmed, escalate. The
+            # escalation itself is unchanged — but a wave that found nothing
+            # *because every stage failed* leaves that trace in the log.
             if wave_findings == 0 and not confirmed_keys:
-                logger.debug("BudgetChain: escalating to next wave (%s)", wave_depth.value)
+                logger.debug(
+                    "BudgetChain: escalating to next wave (%s)%s",
+                    wave_depth.value,
+                    " [every wave stage failed]" if len(self.stage_failures) > failures_before else "",
+                )
 
     def _depth_allows(self, wave_depth: DetectionDepth) -> bool:
         return _depth_order(self.depth) <= _depth_order(wave_depth) <= _depth_order(self._max_depth)
-
-
-def chain_from_depth(stages: list[DetectionStage], depth: str = "fast", budget_ms: int | None = None) -> BudgetChain:
-    """Create a BudgetChain from depth string.
-
-    Depth is a ceiling: the chain always starts at FAST and escalates
-    toward the requested depth. ``budget_ms`` is a single whole-chain
-    budget tiered by the requested depth.
-
-    ``depth="hunt"`` (:data:`~pwnproxy.shared.scan.stage.HUNT_DEPTH`) is the
-    manual mode without a time ceiling: the chain runs FAST → STANDARD → DEEP
-    with ``budget_ms=None`` by default, so ``run`` gets ``deadline=None`` and
-    no wave is cut short.
-    """
-    if depth == HUNT_DEPTH:
-        return BudgetChain(stages, depth=DetectionDepth.FAST, max_depth=DetectionDepth.DEEP, budget_ms=budget_ms)
-    if isinstance(depth, str):
-        depth = DetectionDepth(depth)
-    if budget_ms is None:
-        budget_ms = BudgetChain.BUDGET_MS.get(depth, 30000)
-    return BudgetChain(stages, depth=DetectionDepth.FAST, max_depth=depth, budget_ms=budget_ms)
 

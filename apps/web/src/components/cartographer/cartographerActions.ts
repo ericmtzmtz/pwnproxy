@@ -58,7 +58,8 @@ function actionErrorMessage(err: unknown, fallback: string): string {
 
 function buildRawRequest(req: BuiltRequest): string {
   const urlObj = new URL(req.url);
-  const lines: string[] = [`${req.method} ${urlObj.pathname + urlObj.search} HTTP/1.1`, `Host: ${urlObj.host}`];
+  // Absolute-form target: keeps the scheme so the Repeater does not fall back to http.
+  const lines: string[] = [`${req.method} ${req.url} HTTP/1.1`, `Host: ${urlObj.host}`];
   for (const [key, value] of Object.entries(req.headers)) {
     if (key.toLowerCase() !== "host") lines.push(`${key}: ${value}`);
   }

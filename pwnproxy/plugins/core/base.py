@@ -64,6 +64,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from pwnproxy.plugins.core.chain_support import reflect_chain_failures
 from pwnproxy.plugins.core.config_schema import (  # noqa: F401  (configuration contract, re-exported for plugins)
     SCHEMA_VERSION,
     ActionSpec,
@@ -232,6 +233,13 @@ class ScannerPlugin(PwnPlugin, FlowConsumer):
         self.coverage_accumulator.add_flow(
             len(points), truncated_keys, capped=capped, requests_sent=reqs,
         )
+        # Glass-box truth: stages that raised during the flow are reported
+        # (failed when every stage failed, ran + error when some completed).
+        reflect_chain_failures(
+            self.coverage_accumulator,
+            getattr(scanner, "_last_stage_failures", None),
+            getattr(scanner, "_last_stages_completed", 0),
+        )
 
     def _accumulate_chain_coverage(self, points: list) -> None:
         """Record ``self._scanner.chain``'s truncation state after a whole-flow run.
@@ -249,6 +257,14 @@ class ScannerPlugin(PwnPlugin, FlowConsumer):
         reqs = _take_replayer_requests(getattr(self, "_replayer", None))
         self.coverage_accumulator.add_flow(
             len(points), truncated_keys, capped=False, requests_sent=reqs,
+        )
+        # Glass-box truth from the whole-flow chain (lfi/xxe): same rule as
+        # the envelope family — failed when every stage failed, ran + error
+        # when at least one stage completed.
+        reflect_chain_failures(
+            self.coverage_accumulator,
+            getattr(chain, "stage_failures", None),
+            getattr(chain, "stages_executed", 0),
         )
 
     def _record_skip(self, reason: str) -> None:

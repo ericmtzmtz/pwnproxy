@@ -142,3 +142,4 @@ class XSSScanner(FlowBudgetMixin):
         async for finding in runner:
             yield finding
         self._accumulate_chain_truncation(chain)
+        self._merge_chain_stage_failures(chain)

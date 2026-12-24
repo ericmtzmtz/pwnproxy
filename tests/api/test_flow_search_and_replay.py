@@ -294,6 +294,6 @@ class TestReplayFlow:
         assert r.status_code == 200
         tab = next(iter(saved.values()))
         assert tab["name"] == "idor-proof"
-        assert tab["raw_request"].startswith("GET /api/orders/11 HTTP/1.1")
+        assert tab["raw_request"].startswith("GET http://studio.arc.io/api/orders/11 HTTP/1.1")
         assert "Host: studio.arc.io" in tab["raw_request"]
         assert SECRET_COOKIE in tab["raw_request"]  # the tab is for the human, on the wire

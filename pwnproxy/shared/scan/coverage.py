@@ -103,7 +103,10 @@ class ScanCoverage:
             payload replays and clean baseline requests).
         skip_reason: Why the scanner skipped (``status == "skipped"``), else
             ``None``.
-        error: Sanitized failure text (``status == "failed"``), else ``None``.
+        error: Sanitized failure text (``status == "failed"``), or — when the
+            scanner ran but some detection stages raised while others
+            completed — the sanitized summary of those stage failures.
+            ``None`` when nothing failed.
     """
 
     scanner: str
@@ -193,6 +196,7 @@ class CoverageAccumulator:
         self._ran = False
         self._skip_reason: str | None = None
         self._error: str | None = None
+        self._partial_error: str | None = None
 
     def add_flow(
         self,
@@ -286,6 +290,18 @@ class CoverageAccumulator:
         """Record that the scanner failed with ``error`` (sanitized)."""
         self._error = sanitize_coverage_error(error)
 
+    def add_partial_error(self, error: str) -> None:
+        """Record degraded work: some stages failed while others completed.
+
+        Unlike :meth:`add_failure` this does **not** force ``failed`` status:
+        the sanitized text is reported as ``error`` while the scanner keeps
+        its ``ran`` status (precedence ``failed > ran``: a later
+        :meth:`add_failure` wins and overrides it).
+        """
+        text = sanitize_coverage_error(error)
+        if text:
+            self._partial_error = text
+
     def take(self) -> dict | None:
         """Read the aggregated coverage and reset the accumulator.
 
@@ -322,6 +338,7 @@ class CoverageAccumulator:
                 capped=self._capped,
                 status="ran",
                 requests_sent=self._requests_sent,
+                error=self._partial_error,
             )
             self._reset()
             return coverage.to_dict()
@@ -345,6 +362,7 @@ class CoverageAccumulator:
         self._ran = False
         self._skip_reason = None
         self._error = None
+        self._partial_error = None
 
 
 @dataclass

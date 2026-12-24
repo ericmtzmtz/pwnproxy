@@ -438,6 +438,9 @@ EXPECTED_TOOLS = frozenset(
         "configure",
         "proxy_status",
         "proxy_toggle",
+        "proxy_start",
+        "proxy_stop",
+        "proxy_restart",
         "list_flows",
         "get_flow",
         "delete_flow",
@@ -801,6 +804,82 @@ class TestToolDeclarations:
         ] == []
 
 
+#: The proxy-engine control tools as section of the API declares them:
+#: (tool, route path under ``/api/v1``, the body the REST answers on success).
+#: ``proxy_start``/``proxy_restart`` answer a status; ``proxy_stop`` an ack.
+PROXY_ENGINE_TOOLS = [
+    (
+        "proxy_start",
+        "/api/v1/proxy/start",
+        {
+            "capture_enabled": True,
+            "running": True,
+            "host": "127.0.0.1",
+            "port": 8080,
+            "ssl_insecure": False,
+            "upstream": None,
+        },
+    ),
+    ("proxy_stop", "/api/v1/proxy/stop", {"success": True, "running": False}),
+    (
+        "proxy_restart",
+        "/api/v1/proxy/restart",
+        {
+            "capture_enabled": True,
+            "running": True,
+            "host": "127.0.0.1",
+            "port": 8080,
+            "ssl_insecure": False,
+            "upstream": None,
+        },
+    ),
+]
+
+
+class TestProxyEngineTools:
+    """``proxy_start``/``proxy_stop``/``proxy_restart`` drive the engine itself.
+
+    Both MCP paths — the FastMCP tool and the JSON-RPC ``handle_call`` — send
+    one POST to the exact route with **no body** (the REST routes take no
+    arguments), and answer/error exactly like their neighbours.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool,path,reply", PROXY_ENGINE_TOOLS)
+    async def test_both_paths_post_no_body_and_pass_the_reply_through(self, api, tool, path, reply):
+        from pwnproxy_mcp import server
+
+        api.replies[("POST", path)] = (200, reply)
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+
+        fastmcp_result = json.loads(await recorder.tools[tool]())
+        rpc_result = await server.handle_call(tool, {})
+
+        assert [(r["method"], r["url"], r["body"]) for r in api.seen] == [
+            ("POST", f"http://api.test{path}", None),
+            ("POST", f"http://api.test{path}", None),
+        ]
+        assert (fastmcp_result, rpc_result) == (reply, reply)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool,path,_reply", PROXY_ENGINE_TOOLS)
+    async def test_rest_error_is_reported_as_an_error(self, api, tool, path, _reply):
+        """A REST error (e.g. 503 "Proxy not available") reaches the agent as an error."""
+        from pwnproxy_mcp import server
+
+        detail = "Proxy not available"
+        api.replies[("POST", path)] = (503, {"detail": detail})
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+
+        fastmcp_result = json.loads(await recorder.tools[tool]())
+        rpc_result = await server.handle_call(tool, {})
+
+        assert fastmcp_result == {"error": detail, "status_code": 503}
+        assert rpc_result == {"error": detail, "status_code": 503}
+
+
 class TestConfigureAppliesToEveryHandler:
     """Scenario «configure aplica a todas las herramientas» (design §1).
 
@@ -983,6 +1062,11 @@ TOOL_ROUTES = {
         ("POST", "/api/v1/plugins/{name}/actions/{action}"),
     ],
     "plugins": [("POST", "/api/v1/plugins/{name}/toggle")],
+    "proxy": [
+        ("POST", "/api/v1/proxy/start"),
+        ("POST", "/api/v1/proxy/stop"),
+        ("POST", "/api/v1/proxy/restart"),
+    ],
 }
 
 

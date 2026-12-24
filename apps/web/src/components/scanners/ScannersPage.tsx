@@ -11,6 +11,7 @@ import type { TaskStatus, TaskSummary } from "@/api/task/types";
 import { ScanCoveragePanel } from "@/components/task/TaskPoller";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { wsUrl } from "@/api/client";
+import { readScanTargetFromCurrentLocation } from "@/utils/scanTarget";
 
 const PER_PAGE = 10;
 const POLL_INTERVAL = 2000;
@@ -78,57 +79,12 @@ export function parseHeadersInput(raw: string): Record<string, string> {
   return result;
 }
 
-/** Render a `headers` JSON query param (from Send to Scanner) as `Name: value` lines. */
-function headersParamToText(raw: string | null): string {
-  if (!raw) return "";
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return "";
-    const lines: string[] = [];
-    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-        lines.push(`${key}: ${String(value)}`);
-      }
-    }
-    return lines.join("\n");
-  } catch {
-    return "";
-  }
-}
-
-function readScanParams(): {
-  url: string;
-  method: string;
-  body: string;
-  content_type: string;
-  cookies: string;
-  headersText: string;
-  scanners: string;
-  detection_depth: DetectionDepth;
-} {
-  if (typeof window === "undefined") {
-    return { url: "", method: "GET", body: "", content_type: "", cookies: "", headersText: "", scanners: "", detection_depth: "fast" };
-  }
-  const p = new URLSearchParams(location.search);
-  const method = (p.get("method") ?? "GET").toUpperCase();
-  const depth = p.get("detection_depth");
-  return {
-    url: p.get("url") ?? "",
-    method: HTTP_METHODS.includes(method) ? method : "GET",
-    body: p.get("body") ?? "",
-    content_type: p.get("content_type") ?? "",
-    cookies: p.get("cookies") ?? "",
-    headersText: headersParamToText(p.get("headers")),
-    // Not validated against a name list: the catalog decides what exists (it
-    // arrives after mount) and the server rejects an unknown name with a clear error.
-    scanners: p.get("scanners") ?? "",
-    // Validated against the four values the server accepts; anything else falls back to "fast".
-    detection_depth: (DETECTION_DEPTHS as string[]).includes(depth ?? "") ? (depth as DetectionDepth) : "fast",
-  };
-}
+// The New Scan form prefill lives in utils/scanTarget.ts: `?seed=<id>` payloads
+// travel through sessionStorage (large bodies/cookies no longer hit the dev
+// server's request-header limit) with legacy query params as fallback.
 
 export function ScannersPage() {
-  const init = useRef(readScanParams());
+  const init = useRef(readScanTargetFromCurrentLocation());
   const [targetUrl, setTargetUrl] = useState(init.current.url || "https://httpbin.org/get");
   const [method, setMethod] = useState(init.current.method);
   const [body, setBody] = useState(init.current.body);
@@ -648,7 +604,7 @@ export function ScannersPage() {
                                                     .map(([k, v]) => `${k}: ${v}`)
                                                     .join("\n");
                                                   const body = rd.body ? `\n\n${rd.body}` : "\n\n";
-                                                  rawRequest = `${rd.method || "GET"} ${path} HTTP/1.1\n${headers}${body}`;
+                                                  rawRequest = `${rd.method || "GET"} ${rd.url} HTTP/1.1\n${headers}${body}`;
                                                   tabName = `${rd.method || "GET"} ${path.slice(0, 30)}`;
                                                 } else {
                                                   const u = new URL(f.url);
@@ -659,7 +615,7 @@ export function ScannersPage() {
                                                   if (f.param_location === "header" && f.param_name && f.payload) {
                                                     headers = `Host: ${u.host}\n${f.param_name}: ${f.payload}\nAccept: */*`;
                                                   }
-                                                  rawRequest = `${method} ${path} HTTP/1.1\n${headers}\n\n`;
+                                                  rawRequest = `${method} ${f.url} HTTP/1.1\n${headers}\n\n`;
                                                   tabName = `${method} ${path.slice(0, 30)}`;
                                                 }
                                                 const tab = await createTab({ name: tabName, raw_request: rawRequest });

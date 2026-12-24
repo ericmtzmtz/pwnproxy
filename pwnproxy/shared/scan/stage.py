@@ -48,11 +48,17 @@ class StageResult:
     ``truncated`` is True when the stage stopped before testing everything
     assigned to it because the wave budget ran out; ``truncated_points``
     holds the keys of the injection points that were left untested.
+
+    ``errors`` is an additive list of short error notes the stage itself wants
+    reported (stage/class names + exception type + short message — never
+    tracebacks or request data). It has a default, so every existing
+    positional/keyword construction keeps working.
     """
     findings: list[Finding] = field(default_factory=list)
     confirmed_points: set[tuple] = field(default_factory=set)
     truncated: bool = False
     truncated_points: set[tuple] = field(default_factory=set)
+    errors: list[str] = field(default_factory=list)
 
 
 class DetectionStage(ABC):

@@ -5,6 +5,7 @@ import pytest
 
 from pwnproxy.plugins.core.chain import (
     BudgetChain,
+    DetectionChain,
     DetectionDepth,
     DetectionStage,
     StageResult,
@@ -533,3 +534,144 @@ async def test_budget_chain_resets_stages_at_start_of_run(flow, points):
         pass
 
     stage.reset.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Stage-failure bookkeeping: a raising stage must leave a trace instead of
+# vanishing behind the resilience ``continue`` (glass-box coverage contract).
+# ---------------------------------------------------------------------------
+
+
+def _make_finding():
+    from pwnproxy.plugins.core.base import Finding
+
+    return Finding(
+        scanner="test",
+        url="http://test.com",
+        method="GET",
+        param_name="q",
+        param_location="query",
+        technique="test",
+        severity="low",
+        confidence="tentative",
+        payload="",
+        evidence="",
+    )
+
+
+class _BoomStage(DetectionStage):
+    """Test stage whose ``execute`` always raises."""
+
+    order = 0
+    min_depth = DetectionDepth.FAST
+
+    async def execute(self, flow, injection_points):
+        raise RuntimeError("boom")
+
+
+class _TieredBoomStage(_BoomStage):
+    """Boom stage that opts into per-wave re-runs (runs in every wave)."""
+
+    tiered = True
+
+
+class _HealthyStage(DetectionStage):
+    """Test stage that yields one fixed finding and confirms nothing."""
+
+    order = 1
+    min_depth = DetectionDepth.FAST
+
+    def __init__(self, finding):
+        self._finding = finding
+
+    async def execute(self, flow, injection_points):
+        return StageResult(findings=[self._finding], confirmed_points=set())
+
+
+@pytest.mark.asyncio
+async def test_detection_chain_records_stage_failure_and_keeps_healthy_findings(flow, points):
+    """Prueba A (DetectionChain): el boom se registra Y los findings de la etapa sana se preservan."""
+    healthy = _HealthyStage(_make_finding())
+    chain = DetectionChain([_BoomStage(), healthy])
+    results = []
+    async for finding in chain.run(flow, points):
+        results.append(finding)
+
+    assert len(results) == 1
+    assert chain.stage_failures == ["_BoomStage: RuntimeError: boom"]
+    assert chain.stages_executed == 1
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_records_every_failed_wave_execution(flow, points):
+    """Prueba A (BudgetChain): una ola que falla entero deja rastro y escalada intacta."""
+    chain = BudgetChain(
+        [_TieredBoomStage()],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.STANDARD,
+        budget_ms=30000,
+    )
+    results = []
+    async for finding in chain.run(flow, points):
+        results.append(finding)
+
+    assert results == []
+    # Tiered stage: FAST fails -> escalate -> STANDARD fails again: one entry
+    # per failed execution, and the escalation still happens.
+    assert chain.stage_failures == ["_TieredBoomStage: RuntimeError: boom"] * 2
+    assert chain.stages_executed == 0
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_counts_completed_stages_beside_failures(flow, points):
+    """Mix: la etapa sana produce su finding y cuenta como ejecución completada."""
+    healthy = _HealthyStage(_make_finding())
+    chain = BudgetChain(
+        [_BoomStage(), healthy],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.FAST,
+        budget_ms=30000,
+    )
+    results = []
+    async for finding in chain.run(flow, points):
+        results.append(finding)
+
+    assert len(results) == 1
+    assert chain.stage_failures == ["_BoomStage: RuntimeError: boom"]
+    assert chain.stages_executed == 1
+
+
+@pytest.mark.asyncio
+async def test_detection_chain_consumer_exception_at_yield_is_not_a_stage_failure(flow, points):
+    """Prueba C: un error lanzado por el consumidor en el ``yield`` no es falla de etapa."""
+    finding = _make_finding()
+    chain = DetectionChain([_HealthyStage(finding)])
+    agen = chain.run(flow, points)
+    first = await agen.__anext__()
+    assert first is finding
+
+    with pytest.raises(ValueError):
+        await agen.athrow(ValueError("consumer broke"))
+
+    assert chain.stage_failures == []
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_consumer_exception_at_yield_is_not_a_stage_failure(flow, points):
+    """Prueba C (BudgetChain): ídem con la escalada por olas."""
+    finding = _make_finding()
+    chain = BudgetChain(
+        [_HealthyStage(finding)],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.FAST,
+        budget_ms=30000,
+    )
+    agen = chain.run(flow, points)
+    first = await agen.__anext__()
+    assert first is finding
+
+    with pytest.raises(ValueError):
+        await agen.athrow(ValueError("consumer broke"))
+
+    assert chain.stage_failures == []
+

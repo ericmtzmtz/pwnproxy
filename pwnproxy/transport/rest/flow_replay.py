@@ -160,12 +160,14 @@ def _resolve_body(
 
 
 def _build_raw_request(method: str, url: str, headers: dict[str, str], body: str) -> str:
-    """Serialize the sent request to raw HTTP (what a Repeater tab stores)."""
+    """Serialize the sent request to raw HTTP (what a Repeater tab stores).
+
+    Absolute-form target: the tab must keep the scheme of the URL that was
+    replayed, otherwise re-sending it from the Repeater would fall back to
+    http and get a 301 from the https origin.
+    """
     parsed = urlparse(url)
-    target = parsed.path or "/"
-    if parsed.query:
-        target = f"{target}?{parsed.query}"
-    lines = [f"{method} {target} HTTP/1.1"]
+    lines = [f"{method} {url} HTTP/1.1"]
     has_host = False
     for name, value in headers.items():
         if name.lower() == "host":

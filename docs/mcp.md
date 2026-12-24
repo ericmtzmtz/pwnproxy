@@ -261,8 +261,11 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 | Tool |
 |------| 
 | `configure` | Set custom API base URL and session |
-| `proxy_status` | Get proxy capture status |
-| `proxy_toggle` | Toggle capture on/off |
+| `proxy_status` | Get proxy engine state (running) and capture status |
+| `proxy_start` | Start the proxy engine (listener) with the active session's config and scope |
+| `proxy_stop` | Stop the proxy engine (listener) |
+| `proxy_restart` | Restart the proxy engine (listener) with the active session's config and scope |
+| `proxy_toggle` | Toggle traffic capture on/off (does NOT start the proxy engine; use `proxy_start`) |
 | `list_flows` | List proxied flows |
 | `get_flow` | Get flow by ID |
 | `delete_flow` | Delete a flow |
