@@ -477,6 +477,7 @@ EXPECTED_TOOLS = frozenset(
         "run_cartographer",
         "get_app_map",
         "health_check",
+        "raw_send",
     }
 )
 
