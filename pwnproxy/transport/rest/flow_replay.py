@@ -55,6 +55,10 @@ class ReplayFlowRequest(BaseModel):
     body: str | None = None
     save_tab: bool = False
     tab_name: str | None = None
+    #: Additive flag (change ``raw-wire-transport``): ``True`` lets the
+    #: declared ``Content-Length`` travel as written; the default ``False``
+    #: keeps today's behaviour of dropping it so httpx recomputes it.
+    keep_content_length: bool = False
 
 
 class ReplayFlowResponse(BaseModel):
@@ -115,11 +119,18 @@ def _apply_json_patch(original_body: str | None, patch: dict[str, Any]) -> str:
     return json.dumps(patched)
 
 
-def _build_headers(flow: FlowRecord, overrides: dict[str, str | None] | None) -> dict[str, str]:
+def _build_headers(
+    flow: FlowRecord,
+    overrides: dict[str, str | None] | None,
+    keep_content_length: bool = False,
+) -> dict[str, str]:
     """Clone the captured request headers, apply overrides, drop Host/Content-Length.
 
     Overrides are case-insensitive: a ``str`` value adds or replaces the
     header, a ``None`` value removes it (auth bypass: ``{"Authorization": None}``).
+    ``keep_content_length`` (additive flag, change ``raw-wire-transport``)
+    keeps the captured ``Content-Length`` so httpx/h11 send it as written; the
+    default drops it so httpx recomputes it from the final body.
     """
     headers = dict(flow.request_headers or {})
     for name, value in (overrides or {}).items():
@@ -131,7 +142,8 @@ def _build_headers(flow: FlowRecord, overrides: dict[str, str | None] | None) ->
             headers[existing] = value
         else:
             headers[name] = value
-    for special in _RECOMPUTED_HEADERS:
+    recomputed = ("host",) if keep_content_length else _RECOMPUTED_HEADERS
+    for special in recomputed:
         for key in [k for k in headers if k.lower() == special]:
             del headers[key]
     return headers
@@ -203,7 +215,7 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
 
     url_sent = _resolve_url(flow.url, payload.url, payload.path)
     method_sent = (payload.method or flow.method or "GET").upper()
-    headers = _build_headers(flow, payload.header_overrides)
+    headers = _build_headers(flow, payload.header_overrides, payload.keep_content_length)
     body_text, json_patched = _resolve_body(payload, flow.request_body)
     if json_patched:
         _set_header(headers, "Content-Type", "application/json")
@@ -232,6 +244,10 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
     start = time.monotonic()
     engine = RepeaterEngine()
     try:
+        # Default path keeps the pre-change call shape exactly (the flag is
+        # only forwarded when opted into; ``test_flow_search_and_replay.py``
+        # pins the single-argument ``engine.send`` signature).
+        send_kwargs = {"keep_content_length": True} if payload.keep_content_length else {}
         resp = await engine.send(
             {
                 "method": method_sent,
@@ -239,7 +255,8 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
                 "path": urlparse(url_sent).path or "/",
                 "headers": headers,
                 "body": body_text,
-            }
+            },
+            **send_kwargs,
         )
         elapsed = (time.monotonic() - start) * 1000
         resp_text = resp.text or ""
