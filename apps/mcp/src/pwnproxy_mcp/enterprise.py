@@ -43,7 +43,9 @@ Features beyond community edition:
 - Audit logging of all scan operations
 
 Available tools:
-- proxy_status / proxy_toggle: Control proxy capture
+- proxy_status: engine state (running) and capture status
+- proxy_start / proxy_stop / proxy_restart: start, stop or restart the proxy engine
+- proxy_toggle: toggle traffic capture on/off (does NOT start the engine; use proxy_start)
 - list_flows / get_flow / delete_flow: Manage traffic
 - list_findings / delete_finding: Manage findings
 - list_sessions / create_session / switch_session: Session management
@@ -88,7 +90,7 @@ Available tools:
 
 1. Call create_session to create a new session for this engagement
 2. Call update_scope to set {target} as in-scope
-3. Call proxy_toggle to enable capture
+3. Call proxy_status: if running is false call proxy_start; call proxy_toggle only when capture_enabled is false (toggle never starts the engine)
 4. Call trigger_scan to scan the target
 5. Call list_findings to review all findings
 6. Call export_results to generate a report
