@@ -111,3 +111,4 @@ class SQLiScanner(FlowBudgetMixin):
         async for finding in runner:
             yield finding
         self._accumulate_chain_truncation(self._chain)
+        self._merge_chain_stage_failures(self._chain)

@@ -204,10 +204,12 @@ class FlowBudgetMixin:
     _last_flow_budget: FlowBudget | None = None
 
     def _reset_flow_truncation(self) -> None:
-        """Clear the flow truncation state (also initializes it on the instance)."""
+        """Clear the flow truncation and stage-failure state (also initializes it)."""
         self._last_truncated = False
         self._last_truncated_points: set[tuple] = set()
         self._last_flow_budget = None
+        self._last_stage_failures: list[str] = []
+        self._last_stages_completed = 0
 
     def _mark_point_truncated(self, point: InjectionPoint) -> None:
         """Record that ``point`` was cut short (partially tested or not sent)."""
@@ -228,6 +230,23 @@ class FlowBudgetMixin:
         if isinstance(points, (set, frozenset, list, tuple)) and points:
             self._last_truncated = True
             self._last_truncated_points.update(points)
+
+    def _merge_chain_stage_failures(self, chain: object) -> None:
+        """Merge the chain's stage failures/completions into the flow state.
+
+        Called right after each per-point chain run (like
+        :meth:`_accumulate_chain_truncation`). ``BudgetChain.run`` resets the
+        chain's failure log at the start of every run, so merging after each
+        run keeps one entry per failed execution for the whole flow. The
+        reporting channel reads ``_last_stage_failures`` /
+        ``_last_stages_completed`` (see ``ScannerPlugin`` in core/base.py).
+        """
+        failures = getattr(chain, "stage_failures", None)
+        if isinstance(failures, (list, tuple)) and failures:
+            self._last_stage_failures.extend(failures)
+        completed = getattr(chain, "stages_executed", 0)
+        if type(completed) is int:
+            self._last_stages_completed += completed
 
     def _start_flow_budget(self, tier_ms: float | None, n_points: int) -> FlowBudget:
         """Reset the truncation state and open the flow envelope.
