@@ -57,4 +57,5 @@ class OllamaProvider(Provider):
             input_tokens=int(data.get("prompt_eval_count") or 0),
             output_tokens=int(data.get("eval_count") or 0),
             latency_ms=getattr(self, "last_latency_ms", 0),
+            finish_reason=str(data.get("done_reason") or ""),
         )

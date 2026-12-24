@@ -24,3 +24,23 @@ class LLMResponse(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     latency_ms: int = 0
+    #: Wire-level stop signal, normalized to ``"length"`` when the answer died
+    #: at the output-token cap (Anthropic's ``max_tokens`` maps to it). Empty
+    #: when the provider reports nothing.
+    finish_reason: str = ""
+
+
+def response_hit_cap(resp: LLMResponse, max_tokens: int) -> bool:
+    """True when *resp* stopped because of the output-token cap.
+
+    The reported ``finish_reason`` is authoritative; the token-count heuristic
+    fires ONLY when the provider reported no finish reason, so a natural stop
+    exactly at the cap is never misread as a truncation.
+    """
+    if resp.finish_reason == "length":
+        return True
+    return (
+        not resp.finish_reason
+        and resp.output_tokens > 0
+        and resp.output_tokens >= max_tokens
+    )

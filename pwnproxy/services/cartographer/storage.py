@@ -25,11 +25,19 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Boolean, Integer, String, Text, case, select
+from sqlalchemy import Boolean, Integer, String, Text, select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import text
 
+from pwnproxy.services.cartographer.merge import (
+    MergeRecord,
+    merge_boundaries,
+    merge_chunks,
+    merge_endpoints,
+    merge_ghost_fields,
+    merge_websockets,
+)
 from pwnproxy.services.cartographer.schemas import (
     LLM_PROMPT_VERSION,
     SLICER_VERSION,
@@ -491,7 +499,14 @@ class CartographerStorage:
         run_id: str | None = None,
         session_id: str | None = None,
     ) -> dict[str, Any]:
-        """Read-side projection of one run: summary plus selected sections.
+        """Read-side projection: summary of one run plus COALESCED sections.
+
+        Without an explicit ``run_id`` the list sections fuse every run of the
+        session by stable entity keys (latest non-empty wins, collections
+        union — see :mod:`pwnproxy.services.cartographer.merge`), so re-running
+        any phase never hides previously stored annotations; when more than one
+        run contributes, the additive envelope key ``merged_run_ids`` lists
+        them oldest-first. ``summary`` always describes the latest run.
 
         Args:
             section: ``"all"`` or exactly one of the other
@@ -502,9 +517,9 @@ class CartographerStorage:
                 ``ghost_fields.write_host``/``read_host`` and the hostname of
                 every ``chunks``/``websockets`` URL.
             limit/offset: Pagination applied to each list section.
-            run_id: Explicit run; an unknown id yields the empty envelope
-                (``has_run: False``), never an error.
-            session_id: Restricts the implicit "latest run" lookup.
+            run_id: Explicit run anchored view (no coalescing); an unknown id
+                yields the empty envelope (``has_run: False``), never an error.
+            session_id: Restricts the runs considered for the coalesced view.
 
         Returns:
             Envelope dict; ``has_run`` is ``False`` when there is no run at
@@ -524,160 +539,105 @@ class CartographerStorage:
             "boundaries": [],
         }
         async with self._factory() as session:
+            # Runs are collected oldest-first. The summary keeps describing the
+            # LATEST run honestly, while every section coalesces across all of
+            # them by stable entity keys (monotonicity: a degraded re-run never
+            # destroys previously stored data — see :mod:`...cartographer.merge`).
             if run_id is not None:
-                run_row = await session.get(RunORM, run_id)
+                anchor = await session.get(RunORM, run_id)
+                if anchor is None:
+                    return empty_envelope
+                run_rows = [anchor]
             else:
-                query = select(RunORM).order_by(RunORM.started_at.desc())
+                query = select(RunORM).order_by(RunORM.started_at, RunORM.run_id)
                 if session_id is not None:
                     query = query.where(RunORM.session_id == session_id)
-                run_row = (await session.execute(query)).scalars().first()
-            if run_row is None:
+                run_rows = list((await session.execute(query)).scalars().all())
+            if not run_rows:
                 return empty_envelope
+            ordinals = {row.run_id: index for index, row in enumerate(run_rows)}
+            run_ids = [row.run_id for row in run_rows]
+            latest_row = run_rows[-1]
 
             def include(name: str) -> bool:
                 return section == "all" or section == name
             envelope: dict[str, Any] = {
                 "has_run": True,
-                "run_id": run_row.run_id,
-                "summary": _row_to_summary(run_row).to_dict() if include("summary") else None,
+                "run_id": latest_row.run_id,
+                "summary": _row_to_summary(latest_row).to_dict() if include("summary") else None,
                 "endpoints": [],
                 "ghost_fields": [],
                 "chunks": [],
                 "websockets": [],
                 "boundaries": [],
             }
-            rid = run_row.run_id
+            if len(run_rows) > 1:
+                # Additive provenance of the coalesced view; single-run reads
+                # keep the classic envelope shape untouched.
+                envelope["merged_run_ids"] = list(run_ids)
+
+            async def records_for(model, mapper):
+                rows = (
+                    await session.execute(select(model).where(model.run_id.in_(run_ids)))
+                ).scalars().all()
+                return [
+                    MergeRecord(data=mapper(row), row_id=row.id, run_ordinal=ordinals[row.run_id])
+                    for row in rows
+                ]
 
             if include("endpoints"):
                 # Risk-first ordering: the map is consumed top-down, so the
                 # most dangerous endpoints must survive pagination and reach
                 # the top of the list. Tiers: high < medium < everything else
                 # (low/unknown); within a tier, blocked (observed in traffic)
-                # before shadow; then most-hit first; id keeps it stable.
-                risk_rank = case(
-                    (EndpointORM.risk == "high", 0),
-                    (EndpointORM.risk == "medium", 1),
-                    else_=2,
-                )
-                kind_rank = case((EndpointORM.kind == "blocked", 0), else_=1)
-                stmt = (
-                    select(EndpointORM)
-                    .where(EndpointORM.run_id == rid)
-                    .order_by(risk_rank, kind_rank, EndpointORM.hit_count.desc(), EndpointORM.id)
-                )
+                # before shadow; then most-hit first; row id keeps it stable.
+                merged = merge_endpoints(await records_for(EndpointORM, _endpoint_dict))
                 if risk is not None:
-                    stmt = stmt.where(EndpointORM.risk == risk)
+                    merged = [m for m in merged if m.data.get("risk") == risk]
                 if host is not None:
-                    stmt = stmt.where(EndpointORM.host == host)
-                rows = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
-                envelope["endpoints"] = [_endpoint_dict(row) for row in rows]
+                    merged = [m for m in merged if m.data.get("host") == host]
+                envelope["endpoints"] = [m.data for m in merged[offset : offset + limit]]
 
             if include("ghost_fields"):
-                stmt = select(GhostFieldORM).where(GhostFieldORM.run_id == rid).order_by(GhostFieldORM.id)
+                merged = merge_ghost_fields(await records_for(GhostFieldORM, _ghost_dict))
                 if risk is not None:
-                    stmt = stmt.where(GhostFieldORM.classification == risk)
+                    merged = [m for m in merged if m.data.get("classification") == risk]
                 if host is not None:
-                    stmt = stmt.where(
-                        (GhostFieldORM.write_host == host) | (GhostFieldORM.read_host == host)
-                    )
-                rows = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
-                envelope["ghost_fields"] = [
-                    GhostFieldEntry(
-                        direction=row.direction,
-                        entity_family=row.entity_family,
-                        write_method=row.write_method,
-                        write_host=row.write_host,
-                        write_path_template=row.write_path_template,
-                        read_host=row.read_host,
-                        read_path_template=row.read_path_template,
-                        field_key=row.field_key,
-                        operation_key=row.operation_key,
-                        inferred_value_type=row.inferred_value_type,
-                        classification=row.classification,
-                        sample_write_flow_id=row.sample_write_flow_id,
-                        sample_read_flow_id=row.sample_read_flow_id,
-                    ).to_dict()
-                    for row in rows
-                ]
+                    merged = [
+                        m for m in merged
+                        if m.data.get("write_host") == host or m.data.get("read_host") == host
+                    ]
+                envelope["ghost_fields"] = [m.data for m in merged[offset : offset + limit]]
 
             if include("chunks"):
-                stmt = (
-                    select(ChunkORM)
-                    .where(ChunkORM.run_id == rid)
-                    .order_by(ChunkORM.priority_score.desc(), ChunkORM.id)
-                )
+                merged = merge_chunks(await records_for(ChunkORM, _chunk_dict))
                 if host is not None:
-                    rows_all = (await session.execute(stmt)).scalars().all()
-                    filtered = [row for row in rows_all if _url_hostname(row.chunk_url) == host.lower()]
-                    page = filtered[offset : offset + limit]
-                else:
-                    page = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
-                envelope["chunks"] = [_chunk_dict(row) for row in page]
+                    merged = [
+                        m for m in merged
+                        if _url_hostname(str(m.data.get("chunk_url", ""))) == host.lower()
+                    ]
+                envelope["chunks"] = [m.data for m in merged[offset : offset + limit]]
 
             if include("websockets"):
-                stmt = select(WebsocketORM).where(WebsocketORM.run_id == rid).order_by(WebsocketORM.id)
+                merged = merge_websockets(await records_for(WebsocketORM, _websocket_dict))
                 if host is not None:
-                    rows_all = (await session.execute(stmt)).scalars().all()
-                    filtered = [row for row in rows_all if _url_hostname(row.url_template) == host.lower()]
-                    page = filtered[offset : offset + limit]
-                else:
-                    page = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
-                envelope["websockets"] = [
-                    WebSocketRouteEntry(
-                        scheme=row.scheme,
-                        url_template=row.url_template,
-                        source_asset=row.source_asset,
-                        inband_actions=_load_json_list(row.inband_actions),
-                        auth_mode=row.auth_mode,
-                        slice_snippet=row.slice_snippet,
-                    ).to_dict()
-                    for row in page
-                ]
+                    merged = [
+                        m for m in merged
+                        if _url_hostname(str(m.data.get("url_template", ""))) == host.lower()
+                    ]
+                envelope["websockets"] = [m.data for m in merged[offset : offset + limit]]
 
             if include("boundaries"):
                 # Risk-first ordering, same idea as endpoints: the map is
                 # consumed top-down, so the most dangerous boundaries must
                 # survive pagination. Within the risk tier: web-exposed first,
-                # then origin-unchecked (False/0 sorts first in ASC), then
-                # IPC-forwarding, then nullable-equality risk; id keeps it
+                # then origin-unchecked (False/0 sorts first), then
+                # IPC-forwarding, then nullable-equality risk; row id keeps it
                 # stable.
-                risk_rank = case(
-                    (BoundaryORM.risk == "high", 0),
-                    (BoundaryORM.risk == "medium", 1),
-                    else_=2,
-                )
-                stmt = (
-                    select(BoundaryORM)
-                    .where(BoundaryORM.run_id == rid)
-                    .order_by(
-                        risk_rank,
-                        BoundaryORM.war_exposed.desc(),
-                        BoundaryORM.checks_origin.asc(),
-                        BoundaryORM.forwards_to_ipc.desc(),
-                        BoundaryORM.nullable_strict_equality_risk.desc(),
-                        BoundaryORM.id.asc(),
-                    )
-                )
+                merged = merge_boundaries(await records_for(BoundaryORM, _boundary_dict))
                 if risk is not None:
-                    stmt = stmt.where(BoundaryORM.risk == risk)
-                rows = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
-                envelope["boundaries"] = [
-                    BoundaryEntry(
-                        boundary_type=row.boundary_type,
-                        source_asset=row.source_asset,
-                        offset=row.offset,
-                        callback_name=row.callback_name,
-                        callback_resolved_hops=row.callback_resolved_hops,
-                        war_exposed=row.war_exposed,
-                        checks_origin=row.checks_origin,
-                        forwards_to_ipc=row.forwards_to_ipc,
-                        nullable_strict_equality_risk=row.nullable_strict_equality_risk,
-                        risk=row.risk,
-                        slice_snippet=row.slice_snippet,
-                        semantic_notes=row.semantic_notes,
-                    ).to_dict()
-                    for row in rows
-                ]
+                    merged = [m for m in merged if m.data.get("risk") == risk]
+                envelope["boundaries"] = [m.data for m in merged[offset : offset + limit]]
             return envelope
 
 
@@ -747,4 +707,50 @@ def _chunk_dict(row: ChunkORM) -> dict[str, Any]:
         fetched=bool(row.fetched),
         truncated_in_traffic=bool(row.truncated_in_traffic),
         sourcemap_status=row.sourcemap_status,
+    ).to_dict()
+
+
+def _ghost_dict(row: GhostFieldORM) -> dict[str, Any]:
+    return GhostFieldEntry(
+        direction=row.direction,
+        entity_family=row.entity_family,
+        write_method=row.write_method,
+        write_host=row.write_host,
+        write_path_template=row.write_path_template,
+        read_host=row.read_host,
+        read_path_template=row.read_path_template,
+        field_key=row.field_key,
+        operation_key=row.operation_key,
+        inferred_value_type=row.inferred_value_type,
+        classification=row.classification,
+        sample_write_flow_id=row.sample_write_flow_id,
+        sample_read_flow_id=row.sample_read_flow_id,
+    ).to_dict()
+
+
+def _websocket_dict(row: WebsocketORM) -> dict[str, Any]:
+    return WebSocketRouteEntry(
+        scheme=row.scheme,
+        url_template=row.url_template,
+        source_asset=row.source_asset,
+        inband_actions=_load_json_list(row.inband_actions),
+        auth_mode=row.auth_mode,
+        slice_snippet=row.slice_snippet,
+    ).to_dict()
+
+
+def _boundary_dict(row: BoundaryORM) -> dict[str, Any]:
+    return BoundaryEntry(
+        boundary_type=row.boundary_type,
+        source_asset=row.source_asset,
+        offset=row.offset,
+        callback_name=row.callback_name,
+        callback_resolved_hops=row.callback_resolved_hops,
+        war_exposed=row.war_exposed,
+        checks_origin=row.checks_origin,
+        forwards_to_ipc=row.forwards_to_ipc,
+        nullable_strict_equality_risk=row.nullable_strict_equality_risk,
+        risk=row.risk,
+        slice_snippet=row.slice_snippet,
+        semantic_notes=row.semantic_notes,
     ).to_dict()

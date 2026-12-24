@@ -19,12 +19,13 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from pwnproxy.ai.llm.errors import (
+    LLMOutputTruncated,
     LLMRateLimited,
     LLMSchemaError,
     LLMTimeout,
     LLMUnavailable,
 )
-from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse
+from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse, response_hit_cap
 from pwnproxy.ai.llm.usage import UsageLedger
 
 logger = logging.getLogger(__name__)
@@ -347,6 +348,16 @@ class UnifiedLLMClient:
         parsed = self._validate(resp.text, schema)
         if parsed is not None:
             return parsed, resp
+        if response_hit_cap(resp, first.max_tokens):
+            # A capped answer can never grow into valid JSON: raising HERE
+            # saves the schema-retry round trip (zero wasted tokens for this
+            # call). Consumers skip the unit of work instead of retrying.
+            raise LLMOutputTruncated(
+                message=(
+                    f"output hit the token cap ({resp.output_tokens}/{first.max_tokens} "
+                    f"tokens, finish_reason={resp.finish_reason or 'unknown'})"
+                )
+            )
 
         feedback = LLMSchemaError("invalid JSON/schema", raw_text=resp.text)
         # The retry re-sends the full message list (original context + injected
@@ -374,6 +385,13 @@ class UnifiedLLMClient:
         parsed2 = self._validate(resp2.text, schema)
         if parsed2 is not None:
             return parsed2, resp2
+        if response_hit_cap(resp2, first.max_tokens):
+            raise LLMOutputTruncated(
+                message=(
+                    f"retry output hit the token cap ({resp2.output_tokens}/{first.max_tokens} "
+                    f"tokens, finish_reason={resp2.finish_reason or 'unknown'})"
+                )
+            )
         raise LLMSchemaError(
             f"structured generation failed schema validation after retry: {parsed2 is None and parsed is None}",
             raw_text=resp2.text,

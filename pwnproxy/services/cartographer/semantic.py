@@ -8,6 +8,11 @@ and every application to the map is strictly **additive** — gates and sink
 tags are merged, notes are appended, and ``risk`` only ever moves up. A
 provider failure degrades the run (``llm_status="degraded"`` with a readable
 note); it never fails the run and never removes a deterministic finding.
+
+An answer that terminated at the OUTPUT CAP (``finish_reason=length``) is an
+explicit per-slice **skip**, not a degradation and never a schema retry: the
+slice is negative-cached (see :mod:`...cartographer.enhancement_cache`) so
+future runs stop paying for it, and the count lands in the run summary note.
 """
 
 from __future__ import annotations
@@ -23,9 +28,13 @@ from pydantic import BaseModel, Field, ValidationError
 
 from pwnproxy.ai.llm.client import LLMClient, extract_json
 from pwnproxy.ai.llm.config import model_with_effort
-from pwnproxy.ai.llm.errors import LLMError
-from pwnproxy.ai.llm.models import LLMMessage, LLMRequest
+from pwnproxy.ai.llm.errors import LLMError, LLMOutputTruncated
+from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, response_hit_cap
 from pwnproxy.ai.llm.providers import create_client_from_config
+from pwnproxy.services.cartographer.enhancement_cache import (
+    is_len_skip_payload,
+    len_skip_payload,
+)
 from pwnproxy.services.cartographer.js_slicer import SliceRecord
 from pwnproxy.services.cartographer.schemas import (
     LLM_PROMPT_VERSION,
@@ -139,6 +148,9 @@ class SemanticPassResult:
     slices_considered: int = 0
     slices_from_cache: int = 0
     slices_queried: int = 0
+    #: Slices explicitly skipped because the provider died at the output cap
+    #: (negative-cached under the same key family; never schema-retried).
+    slices_len_skipped: int = 0
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -349,6 +361,11 @@ async def enrich_with_llm(
             slice_record.slice_sha1, effective_model_id, LLM_PROMPT_VERSION
         )
         if cached is not None:
+            if is_len_skip_payload(cached):
+                # Negative cache: this slice+model already died at the output
+                # cap — never burn tokens on it again in this key generation.
+                result.slices_len_skipped += 1
+                continue
             try:
                 annotation = SliceSemanticAnnotation.model_validate(cached)
             except ValidationError:
@@ -374,12 +391,34 @@ async def enrich_with_llm(
                 fallback = await client.generate(
                     request.model_copy(update={"json_mode": False})
                 )
+                if response_hit_cap(fallback, request.max_tokens):
+                    # The plain-text fallback died at the cap too: same skip.
+                    raise LLMOutputTruncated(
+                        message=(
+                            f"fallback output hit the token cap "
+                            f"({fallback.output_tokens}/{request.max_tokens} tokens)"
+                        )
+                    ) from exc
                 try:
                     annotation = _annotation_from_text(fallback.text)
                 except ValidationError as parse_exc:
                     raise LLMError(
                         f"json_mode fallback answer was not valid annotation JSON: {parse_exc}"
                     ) from parse_exc
+        except LLMOutputTruncated as exc:
+            # Explicit skip, NOT a degradation: the cap (not the schema or an
+            # outage) is the ceiling. Record the negative cache under the same
+            # ``(slice, prompt, model#effort)`` key family and move to the next
+            # slice; previous annotations stay untouched (read-side monotonicity).
+            logger.debug("slice %s skipped: %s", slice_record.slice_sha1, exc)
+            await storage.put_cached_slice_annotation(
+                slice_record.slice_sha1,
+                effective_model_id,
+                len_skip_payload(),
+                LLM_PROMPT_VERSION,
+            )
+            result.slices_len_skipped += 1
+            continue
         except LLMError as exc:
             # Degrade gracefully: stop calling the provider, keep Paso A and
             # everything already enriched, and report in plain words.
@@ -404,4 +443,12 @@ async def enrich_with_llm(
         # carrying a huge body cannot bloat the database. The FIRST reason is
         # the one that matters; the tail is dropped.
         result.llm_note = degraded_note[:240]
+    elif result.slices_len_skipped:
+        # Honest state for cap-skipped slices: they are NOT a degradation (the
+        # deterministic map and every previous annotation are intact), but the
+        # run must not claim full enrichment either.
+        result.llm_note = (
+            f"{result.slices_len_skipped} slice(s) skipped: provider hit the output "
+            f"cap; earlier annotations were kept."
+        )[:240]
     return result

@@ -45,6 +45,7 @@ class AnthropicProvider(Provider):
         )
         text = "".join(block.get("text", "") for block in data.get("content", []) if isinstance(block, dict))
         usage = data.get("usage") or {}
+        stop_reason = str(data.get("stop_reason") or "")
         return LLMResponse(
             text=text,
             provider=self.name,
@@ -52,4 +53,6 @@ class AnthropicProvider(Provider):
             input_tokens=int(usage.get("input_tokens") or 0),
             output_tokens=int(usage.get("output_tokens") or 0),
             latency_ms=getattr(self, "last_latency_ms", 0),
+            # Anthropic spells the cap "max_tokens"; normalize to "length".
+            finish_reason="length" if stop_reason == "max_tokens" else stop_reason,
         )

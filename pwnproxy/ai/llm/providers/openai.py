@@ -57,4 +57,5 @@ class OpenAIProvider(Provider):
             input_tokens=int(usage.get("prompt_tokens") or 0),
             output_tokens=int(usage.get("completion_tokens") or 0),
             latency_ms=getattr(self, "last_latency_ms", 0),
+            finish_reason=str(choice.get("finish_reason") or ""),
         )
