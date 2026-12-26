@@ -12,8 +12,8 @@ mitmproxy = "^12.2"
 textual = "^8.2.7"
 typer = ">=0.25,<0.30"
 httpx = ">=0.28,<0.30"
-fastapi = ">=0.136,<0.166"
-uvicorn = {extras = ["standard"], version = ">=0.47,<0.56"}
+fastapi = ">=0.136,<0.169"
+uvicorn = {extras = ["standard"], version = ">=0.47,<0.59"}
 # greenlet is required by SQLAlchemy's asyncio support (aiosqlite engine).
 # Declared explicitly so the dependency never depends on transitive luck.
 sqlalchemy = {version = "^2.0", extras = ["asyncio"]}
