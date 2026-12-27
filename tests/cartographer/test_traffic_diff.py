@@ -820,3 +820,37 @@ class TestCatalogLoading:
         assert normalize_path_template("/blob/0123456789abcdef") == "/blob/{id}"
         # Only WHOLE segments are dynamic: filenames survive.
         assert normalize_path_template("/assets/app.abc123.js") == "/assets/app.abc123.js"
+
+class TestEncodedUrlPathSegment:
+    """Rule 2: a percent-encoded http(s) URL inside a path segment is ``{url}``."""
+
+    def test_normalize_path_template_collapses_encoded_url_segment(self):
+        cases = {
+            "/img/fetch/http%3A%2F%2Fexample.com%2F": "/img/fetch/{url}",
+            "/img/fetch/https%3A%2F%2Fexample.com%2Fpath%3Fq%3D1": "/img/fetch/{url}",
+            "/img/fetch/HTTP%3a%2f%2fEXAMPLE.COM%2F": "/img/fetch/{url}",
+            "/img/fetch/http%253A%252F%252Fexample.com%252F": "/img/fetch/{url}",
+            "/img/fetch/https%253a%252f%252fexample.com%252fa": "/img/fetch/{url}",
+            "/proxy/https%3A%2F%2Fexample.com%2F%3Furl%3Dhttp%253A%252F%252Fother.example%2F": "/proxy/{url}",
+            "/img/fetch/https://example.com/": "/img/fetch/https://example.com/",
+            "/img/fetch/http%3Aplain": "/img/fetch/http%3Aplain",
+            "/%3E%3Cpath fill=": "/%3E%3Cpath fill=",
+            "/,greedy:http%3A": "/,greedy:http%3A",
+            "/http/http": "/http/http",
+            "/users/123/http%3A%2F%2Fexample.com%2F": "/users/{id}/{url}",
+        }
+        assert {path: normalize_path_template(path) for path in cases} == cases
+
+    def test_extract_operation_key_never_derived_from_encoded_url_segment(self):
+        cases = {
+            "/img/fetch/http%3A%2F%2Fexample.com%2F": "",
+            "/img/fetch/http%3A%2F%2F127.0.0.1%3A80%2F": "",
+            "/img/fetch/http%3A%2F%2Fadmin.example.com%2F": "",
+            "/img/fetch/https%3A%2F%2Fexample.com%2Fstatus%2F404": "",
+            "/img/fetch/http%253A%252F%252Fexample.com%252Fsessions.signIn": "",
+            "/img/fetch/http%3A%2F%2Fexample.com%2F/": "",
+            "/~backend/v3/sessions.signInWithAuthCode": "signInWithAuthCode",
+            "/api/users": "",
+            "/assets/app.js": "",
+        }
+        assert {path: extract_operation_key(path, None) for path in cases} == cases

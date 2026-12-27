@@ -17,8 +17,10 @@ from pwnproxy.services.cartographer.classification import (
     MULTI_TENANT_PLATFORMS,
     build_classification_context,
     classify_endpoint,
+    is_dynamic_host,
     is_malformed_host,
     is_route_noise,
+    is_targetable_host,
     normalize_host,
 )
 from pwnproxy.services.cartographer.schemas import EndpointEntry
@@ -352,10 +354,10 @@ class TestHostNormalizationAndValidation:
             "localhost",
             "capi",
             "gateway.",
-            "www.{param}",
             "a..b",
             "api$(x).acme.example",
-            "api{param}.acme.example",
+            "www.{param}${Object.}",
+            "{param}{param}",
         ]
         actual = {host: classify_endpoint(host, "/api/v1/users", "", context) for host in malformed}
         actual[""] = classify_endpoint("", "/api/internal", "", context)
@@ -363,6 +365,102 @@ class TestHostNormalizationAndValidation:
             **{host: "noise" for host in malformed},
             "": "unknown",
         }
+
+    def test_is_dynamic_host_table(self):
+        dynamic = [
+            "{param}",
+            "{param}.{param}",
+            "www.{param}",
+            "api{param}.acme.example",
+            "gateway{param}",
+            "www.{env}acme.example",
+            "api.{param}:8443",
+        ]
+        not_dynamic = [
+            "",
+            "app.acme.example",
+            "{param}.app.acme.example",
+            "localhost",
+            "gateway.",
+            "a..b",
+            "www.{param}${Object.}",
+            "{param}{param}",
+            "*.acme.example",
+            "127.0.0.1",
+        ]
+        assert {
+            "dynamic": {host: is_dynamic_host(host) for host in dynamic},
+            "not_dynamic": {host: is_dynamic_host(host) for host in not_dynamic},
+        } == {
+            "dynamic": {host: True for host in dynamic},
+            "not_dynamic": {host: False for host in not_dynamic},
+        }
+
+    def test_dynamic_host_is_unknown_never_a_scope_category(self):
+        context = _main_context()
+        wildcard = build_classification_context(_scope(in_scope=("*",), out_of_scope=()), None, [])
+        excluded = build_classification_context(
+            _scope(in_scope=("*.other.test",), out_of_scope=("*",)), None, []
+        )
+        dynamic = [
+            "www.{param}",
+            "api{param}.acme.example",
+            "acme.{param}",
+            "api.{param}",
+            "{param}",
+            "{param}.{param}",
+            "gateway{param}",
+            "www.{env}acme.example",
+        ]
+        assert {
+            "main": {host: classify_endpoint(host, "/api/v1/users", "", context) for host in dynamic},
+            "wildcard_in_scope": {
+                host: classify_endpoint(host, "/api/v1/users", "", wildcard) for host in dynamic
+            },
+            "out_of_scope": {
+                host: classify_endpoint(host, "/api/v1/users", "", excluded) for host in dynamic
+            },
+        } == {
+            "main": {host: "unknown" for host in dynamic},
+            "wildcard_in_scope": {host: "unknown" for host in dynamic},
+            "out_of_scope": {host: "unknown" for host in dynamic},
+        }
+
+    def test_is_targetable_host_table(self):
+        expected = {
+            "app.acme.example": True,
+            "api.acme.example:8443": True,
+            "": False,
+            "localhost": False,
+            "a..b": False,
+            "api$(x).acme.example": False,
+            "www.{param}": False,
+            "api{param}.acme.example": False,
+            "{param}.acme.example": False,
+            "gateway{param}": False,
+        }
+        assert {host: is_targetable_host(host) for host in expected} == expected
+
+    def test_dynamic_host_path_rules(self):
+        context = _main_context()
+        cases = {
+            ("api.{param}", "/widget/latest/index.js"): "static",
+            ("api.{param}", "/assets/app.css"): "static",
+            ("api.{param}", "/users/123/export"): "unknown",
+            ("api.{param}", "/a"): "unknown",
+            ("api.{param}", "/users/{param}"): "unknown",
+            ("api.{param}", "/connect/callback/{param}"): "unknown",
+            ("api.{param}", "/a;b"): "noise",
+            ("api.{param}", r"/(\d+)/([^/]+)/x"): "noise",
+            ("api.{param}", ""): "noise",
+            ("api.{param}", "/"): "noise",
+            ("api.{param}", "/{param}"): "noise",
+            ("api.{param}", "/{param}/"): "noise",
+            ("api.{param}", "/{param}/{id}"): "noise",
+        }
+        assert {
+            key: classify_endpoint(key[0], key[1], "", context) for key in cases
+        } == cases
 
     def test_placeholder_left_of_registrable_domain_is_valid(self):
         context = _main_context()

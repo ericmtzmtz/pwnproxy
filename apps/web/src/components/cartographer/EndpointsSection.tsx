@@ -2,9 +2,11 @@ import { useState } from "preact/hooks";
 import type { EndpointEntry } from "@/api/cartographer/types";
 import {
   NO_HOST_MESSAGE,
+  NOT_TARGETABLE_MESSAGE,
   effectiveHost,
   sendEndpointToRepeater,
   sendEndpointToScanner,
+  targetUnavailableMessage,
 } from "./cartographerActions";
 import { shortAsset } from "./cartographerLabels";
 import { CategoryBadge, DataTable, EmptySection, Notes, RiskBadge, Snippet } from "./cartographerBits";
@@ -53,6 +55,9 @@ export function EndpointsSection({ entries }: { entries: EndpointEntry[] }) {
       {entries.map((entry, index) => {
         const rowKey = `${entry.host}${entry.path_template}:${index}`;
         const host = effectiveHost(entry);
+        // Server rule (`can_target`): rows without a concrete host stay readable
+        // but never build a URL nor trigger active actions.
+        const unavailable = targetUnavailableMessage(entry);
         const candidates = Array.isArray(entry.candidate_hosts)
           ? entry.candidate_hosts.filter((candidate) => Boolean(candidate))
           : [];
@@ -84,6 +89,14 @@ export function EndpointsSection({ entries }: { entries: EndpointEntry[] }) {
               {!host && (
                 <span class="mt-0.5 block text-[10px] text-warning-300" title={NO_HOST_MESSAGE}>
                   No host resolved — cannot build a URL
+                </span>
+              )}
+              {host && unavailable !== null && (
+                <span
+                  class="mt-0.5 block text-[10px] text-warning-300"
+                  title={NOT_TARGETABLE_MESSAGE}
+                >
+                  Not a concrete destination
                 </span>
               )}
               {otherCandidates.length > 0 && (
@@ -132,8 +145,8 @@ export function EndpointsSection({ entries }: { entries: EndpointEntry[] }) {
                 <button
                   type="button"
                   class={buttonCls}
-                  title={host ? undefined : NO_HOST_MESSAGE}
-                  disabled={!host || busyKey === `${rowKey}:repeater`}
+                  title={unavailable ?? undefined}
+                  disabled={unavailable !== null || busyKey === `${rowKey}:repeater`}
                   onClick={() => send(entry, "repeater", `${rowKey}:repeater`)}
                 >
                   Repeater
@@ -141,8 +154,8 @@ export function EndpointsSection({ entries }: { entries: EndpointEntry[] }) {
                 <button
                   type="button"
                   class={buttonCls}
-                  title={host ? undefined : NO_HOST_MESSAGE}
-                  disabled={!host || busyKey === `${rowKey}:scanner`}
+                  title={unavailable ?? undefined}
+                  disabled={unavailable !== null || busyKey === `${rowKey}:scanner`}
                   onClick={() => send(entry, "scanner", `${rowKey}:scanner`)}
                 >
                   Scan

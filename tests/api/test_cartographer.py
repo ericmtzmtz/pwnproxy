@@ -501,3 +501,54 @@ class TestEngineAvailability:
             asyncio.run(engine.dispose())
             del app.state.cartographer_engine
             app.state.session_manager = cartographer_app.sm
+
+class TestCanTargetContract:
+    """`can_target` is published by REST for concrete and placeholder hosts alike."""
+
+    def test_rows_publish_can_target(self, cartographer_app):
+        storage = CartographerStorage(cartographer_app.cartographer_engine)
+
+        async def _seed() -> None:
+            await storage.create_table()
+            await storage.save_run(
+                CartographerRunSummary(
+                    run_id="run-1", session_id="demo", status="completed"
+                ),
+                endpoints=[
+                    _categorized_endpoint("/api/a", "in_scope", host="app.acme.example"),
+                    _categorized_endpoint(
+                        "/api/b", "in_scope", host="api.acme.example:8443"
+                    ),
+                    _categorized_endpoint("/api/c", "unknown", host="www.{param}"),
+                    _categorized_endpoint(
+                        "/api/d", "unknown", host="api{param}.acme.example"
+                    ),
+                    _categorized_endpoint(
+                        "/api/e", "in_scope", host="{param}.app.acme.example"
+                    ),
+                    EndpointEntry(
+                        kind="shadow",
+                        method="GET",
+                        host="",
+                        path_template="/api/f",
+                        category="unknown",
+                        host_source="",
+                    ),
+                ],
+            )
+
+        asyncio.run(_seed())
+        body = cartographer_app.client.get(
+            "/api/v1/cartographer/map",
+            params={"section": "endpoints", "include_hidden": "true"},
+        ).json()
+        assert body["endpoints"] and {
+            row["host"]: row["can_target"] for row in body["endpoints"]
+        } == {
+            "app.acme.example": True,
+            "api.acme.example:8443": True,
+            "www.{param}": False,
+            "api{param}.acme.example": False,
+            "{param}.app.acme.example": False,
+            "": False,
+        }

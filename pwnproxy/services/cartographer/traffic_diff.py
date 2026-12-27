@@ -64,6 +64,9 @@ _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 _BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _GRAPHQL_NAME_RE = re.compile(r"\b(?:mutation|query)\s+([A-Za-z_][A-Za-z0-9_]*)")
+#: Percent-encoded ``http(s)://`` scheme inside a path segment, 1x
+#: (``%3A%2F%2F``) or 2x (``%253A%252F%252F``), case-insensitive.
+_ENCODED_URL_SCHEME_RE = re.compile(r"https?%(?:25)?3a%(?:25)?2f%(?:25)?2f", re.IGNORECASE)
 
 #: Keys whose (lowercased) form contains one of these markers are high risk.
 _HIGH_RISK_MARKERS = (
@@ -221,11 +224,13 @@ def extract_json_schema_keys(payload: Any, max_depth: int = MAX_SCHEMA_DEPTH) ->
 
 
 def normalize_path_template(path: str) -> str:
-    """Replace whole dynamic path segments with ``{id}``.
+    """Replace whole dynamic path segments with ``{id}`` / ``{url}``.
 
     A segment is dynamic when it is a pure integer, a raw UUID or a hex hash
-    of 12+ hex characters. Only WHOLE segments are replaced, so filenames
-    like ``app.abc123.js`` survive untouched.
+    of 12+ hex characters; a segment carrying a percent-encoded ``http(s)://``
+    URL scheme (1x or 2x encoded, case-insensitive) becomes ``{url}``. Only
+    WHOLE segments are replaced, so filenames like ``app.abc123.js`` survive
+    untouched, and an unencoded URL (``https://example.com/``) is unchanged.
     """
     segments = path.split("/")
     normalized: list[str] = []
@@ -233,11 +238,27 @@ def normalize_path_template(path: str) -> str:
         if not segment:
             normalized.append(segment)
             continue
-        if segment.isdigit() or _UUID_RE.match(segment) or (len(segment) >= 12 and _HEX_RE.match(segment)):
+        if _ENCODED_URL_SCHEME_RE.search(segment):
+            normalized.append("{url}")
+        elif segment.isdigit() or _UUID_RE.match(segment) or (len(segment) >= 12 and _HEX_RE.match(segment)):
             normalized.append("{id}")
         else:
             normalized.append(segment)
     return "/".join(normalized)
+
+
+def normalize_stored_path_template(path: str) -> str:
+    """Re-normalise a persisted ``path_template`` on read (cheap prefilter).
+
+    Only paths that may carry an encoded URL scheme are normalised, so reading
+    thousands of stored rows stays as cheap as before.
+    """
+    if "%" not in path:
+        return path
+    lowered = path.lower()
+    if "%3a" not in lowered and "%253a" not in lowered:
+        return path
+    return normalize_path_template(path)
 
 
 def extract_operation_key(path: str, body_json: Any | None) -> str:
@@ -275,6 +296,8 @@ def extract_operation_key(path: str, body_json: Any | None) -> str:
         return ""
 
     last_segment = path.rsplit("/", 1)[-1]
+    if _ENCODED_URL_SCHEME_RE.search(last_segment):
+        return ""
     if "." in last_segment:
         suffix = last_segment.rsplit(".", 1)[-1].lower()
         if suffix in NON_RPC_SUFFIXES:

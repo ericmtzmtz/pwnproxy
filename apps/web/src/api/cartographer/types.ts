@@ -89,6 +89,8 @@ export interface EndpointEntry {
   host_source?: string;
   /** Hosts of the inferred-host group, best candidate first (never null). */
   candidate_hosts?: string[];
+  /** Server rule: true only for a concrete host (no placeholder) a URL can be built for. */
+  can_target?: boolean;
 }
 
 export interface GhostFieldEntry {

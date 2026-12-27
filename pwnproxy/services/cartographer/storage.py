@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import text
 
+from pwnproxy.services.cartographer.classification import is_targetable_host
 from pwnproxy.services.cartographer.merge import (
     MergeRecord,
     group_inferred_hosts,
@@ -56,6 +57,7 @@ from pwnproxy.services.cartographer.schemas import (
     GhostFieldEntry,
     WebSocketRouteEntry,
 )
+from pwnproxy.services.cartographer.traffic_diff import normalize_stored_path_template
 
 logger = logging.getLogger(__name__)
 
@@ -666,7 +668,8 @@ class CartographerStorage:
         Endpoint view (D9/D12/D13), in this order: persisted classification →
         normal merge over the UNION of every run → grouping of inferred-host
         duplicates (skipped for an explicit ``run_id``, which is raw history)
-        → ``category``/``include_hidden`` filter → host/kind/risk filter →
+        → ``can_target`` computed per row from its final host (view-only, never
+        persisted) → ``category``/``include_hidden`` filter → host/kind/risk filter →
         D12 order (rarity computed over the visible, already grouped set) →
         ``limit``/``offset``. ``category_counts`` carries the seven category
         counts of the endpoint section after grouping, respecting host (by
@@ -880,6 +883,13 @@ class CartographerStorage:
         else:
             pipeline = group_inferred_hosts(merged)
 
+        # View-only flag computed on the final host of every row (after merge
+        # and grouping), never persisted: old stored rows publish it too.
+        for record in pipeline:
+            record.data["can_target"] = is_targetable_host(
+                str(record.data.get("host") or "")
+            )
+
         counts = _zero_category_counts()
         frequencies = signal_frequencies(
             [record.data for record in pipeline if is_visible_category(record.data.get("category"))]
@@ -1034,6 +1044,21 @@ def _ensure_candidate_hosts(data: dict[str, Any]) -> dict[str, Any]:
     return output
 
 
+def _collapse_endpoint_path(path_template: str, operation_key: str) -> tuple[str, str]:
+    """Read-side collapse of an encoded-URL path (no history rewrite).
+
+    A persisted path carrying a percent-encoded http(s) URL segment is
+    re-normalised to ``{url}`` and its derived ``operation_key`` is cleared
+    when the template changes; every other row keeps its stored values. The
+    cheap prefilter lives in :func:`normalize_stored_path_template`.
+    """
+    path = path_template or ""
+    normalized = normalize_stored_path_template(path)
+    if normalized == path:
+        return path, operation_key
+    return normalized, ""
+
+
 def _endpoint_key_of(data: dict[str, Any]) -> tuple[str, str, str, str]:
     """Stable endpoint identity, matching :func:`merge_sections.endpoint_key`."""
     return (
@@ -1046,22 +1071,28 @@ def _endpoint_key_of(data: dict[str, Any]) -> tuple[str, str, str, str]:
 
 def _row_endpoint_key(row: Any) -> tuple[str, str, str, str]:
     """Endpoint key of a light-read row (same shape as :func:`_endpoint_key_of`)."""
+    path_template, operation_key = _collapse_endpoint_path(
+        str(row.path_template or ""), str(row.operation_key or "")
+    )
     return (
         str(row.method or ""),
         str(row.host or ""),
-        str(row.operation_key or ""),
-        str(row.path_template or ""),
+        operation_key,
+        path_template,
     )
 
 
 def _endpoint_data_light(row: Any) -> dict[str, Any]:
     """Endpoint row as a merge dict WITHOUT ``slice_snippet`` (never loaded)."""
+    path_template, operation_key = _collapse_endpoint_path(
+        row.path_template, row.operation_key
+    )
     return {
         "kind": row.kind,
         "method": row.method,
         "host": row.host,
-        "path_template": row.path_template,
-        "operation_key": row.operation_key,
+        "path_template": path_template,
+        "operation_key": operation_key,
         "source_asset": row.source_asset,
         "risk": row.risk,
         "body_keys": _load_json_list(row.body_keys),
@@ -1080,12 +1111,15 @@ def _endpoint_data_light(row: Any) -> dict[str, Any]:
 
 def _endpoint_entry_light(row: Any) -> EndpointEntry:
     """Endpoint row as an :class:`EndpointEntry` without ``slice_snippet``."""
+    path_template, operation_key = _collapse_endpoint_path(
+        row.path_template, row.operation_key
+    )
     return EndpointEntry(
         kind=row.kind,
         method=row.method,
         host=row.host,
-        path_template=row.path_template,
-        operation_key=row.operation_key,
+        path_template=path_template,
+        operation_key=operation_key,
         source_asset=row.source_asset,
         risk=row.risk,
         body_keys=_load_json_list(row.body_keys),
