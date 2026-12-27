@@ -21,10 +21,28 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 #: Parser/cache version — bump when slice output changes shape.
+#: The jump to "2.0" belongs to the slicer extraction change (task B1): while
+#: the slicer still produces the old shape, a run would cache old results under
+#: the new version and the new logic would never apply.
 SLICER_VERSION = "1.0"
 
 #: Prompt/cache version — bump when the annotation prompt changes.
 LLM_PROMPT_VERSION = "1.0"
+
+#: View-classification rules version. The service writes it to
+#: ``cartographer_runs.rules_version`` (and the summary gains the field) in
+#: task F2, together with the additive column; the merged view uses it to
+#: decide whether legacy rows keep their LLM notes/risk upgrades
+#: (see ``merge_sections`` / ``storage``).
+CART_RULES_VERSION = "2.0"
+
+#: Maximum endpoint entries that receive one slice annotation (deterministic
+#: selection: hit_count desc, bundle_offset asc, endpoint key).
+MAX_ENTRIES_PER_SLICE = 3
+
+#: Maximum LLM slices per ``source_asset`` within the run's slice budget
+#: (documented and confirmed cap; keeps one giant bundle from eating the pass).
+MAX_SLICES_PER_ASSET = 4
 
 # ── Vocabulary ───────────────────────────────────────────────────────────────
 
@@ -34,6 +52,87 @@ RiskLevel = Literal["high", "medium", "low"]
 InferredValueType = Literal["boolean", "number", "string", "array", "object", "null", "unknown"]
 LLMStatus = Literal["skipped", "ok", "degraded"]
 BoundaryType = Literal["postmessage", "chrome_runtime_on_message", "shared_worker", "ipc_bridge", "custom_event_bridge"]
+
+#: Exhaustive, mutually-exclusive view category of one endpoint.
+EndpointCategory = Literal[
+    "in_scope",
+    "related",
+    "unknown",
+    "third_party",
+    "static",
+    "noise",
+    "out_of_scope",
+]
+
+#: Categories hidden from the default map response (counted in
+#: ``category_counts``, never deleted).
+HIDDEN_CATEGORIES = frozenset({"third_party", "static", "noise", "out_of_scope"})
+
+#: Categories shown by default.
+VISIBLE_CATEGORIES = frozenset({"in_scope", "related", "unknown"})
+
+#: Which step of the host-resolution chain produced a host.
+HostSource = Literal["literal", "config", "page", "asset", ""]
+
+#: Host-resolution precedence, strongest first (first source with a host wins).
+HOST_SOURCE_PRECEDENCE: tuple[str, ...] = ("literal", "config", "page", "asset", "")
+
+#: Single server-side list of interest words (lowercase substrings matched over
+#: ``path_template + host + operation_key``) used to rank signals by rarity.
+INTEREST_WORDS: tuple[str, ...] = (
+    "admin",
+    "internal",
+    "oauth",
+    "token",
+    "mcp",
+    "export",
+    "debug",
+    "sandbox",
+    "webhook",
+)
+
+#: Extensions (no leading dot, lowercase) classified ``static`` by path.
+#: ``.json``, ``.xml`` and ``.html`` are deliberately NOT static: they can be
+#: API schema/route signal.
+STATIC_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        # styles
+        "css",
+        # fonts
+        "woff",
+        "woff2",
+        "ttf",
+        "otf",
+        "eot",
+        # images
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "svg",
+        "webp",
+        "avif",
+        "ico",
+        "bmp",
+        "tiff",
+        # media
+        "mp4",
+        "webm",
+        "mkv",
+        "mov",
+        "avi",
+        "mp3",
+        "wav",
+        "ogg",
+        "m4a",
+        "flac",
+        # scripts / maps
+        "js",
+        "mjs",
+        "cjs",
+        "map",
+    }
+)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -66,6 +165,9 @@ class EndpointEntry:
     hit_count: int = 0
     slice_snippet: str = ""
     semantic_notes: str = ""
+    category: str = "unknown"
+    host_source: str = ""
+    bundle_offset: int = -1
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
