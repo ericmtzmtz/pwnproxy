@@ -399,9 +399,15 @@ class TestPathRules:
             "/media/demo.mp4": "static",
             "/static/app.js": "static",
             "/static/app.js.map": "static",
+            # Build-machine source paths embedded in bundles are static too.
+            "/__w/repo/repo/apps/x/src/app/app.tsx": "static",
+            "/src/components/App.vue": "static",
+            "/styles/theme.scss": "static",
             "/api/v1/openapi.json": "in_scope",
             "/sitemap.xml": "in_scope",
             "/index.html": "in_scope",
+            # `.md` is NOT static: it can be signal.
+            "/docs/notes.md": "in_scope",
             "/users/{param}/export": "in_scope",
             "/": "in_scope",
             "": "in_scope",
@@ -410,6 +416,22 @@ class TestPathRules:
             path: classify_endpoint("app.acme.example", path, "", context) for path in paths
         }
         assert actual == paths
+
+    def test_source_file_paths_are_static_even_without_host(self):
+        # Real build-machine source paths arrive host-less; static wins over
+        # the unknown/no-host bucket and stays hidden (never deleted).
+        context = _main_context()
+        paths = [
+            "/__w/repo/repo/apps/x/src/app/app.tsx",
+            "/src/main.ts",
+            "/src/App.jsx",
+            "/src/Widget.svelte",
+            "/styles/base.sass",
+            "/styles/mixins.less",
+        ]
+        assert {path: classify_endpoint("", path, "", context) for path in paths} == {
+            path: "static" for path in paths
+        }
 
     def test_framework_patterns_are_not_noise(self):
         context = _main_context()

@@ -2,7 +2,7 @@
 
 Covers the frozen vocabulary (endpoint categories, hidden/visible split, host
 sources, interest words, static extensions), the versions (``SLICER_VERSION``
-stays ``"1.0"`` until the slicer changes in task B1), the new defaults on
+is ``"2.0"`` since the extraction change of task B1), the new defaults on
 ``EndpointEntry`` — including the negative case of reading an old persisted
 payload with no new fields — and the invariant that every summary field has a
 column in the run ORM (``save_run`` does ``RunORM(**summary.to_dict())``).
@@ -20,6 +20,7 @@ from pwnproxy.services.cartographer.schemas import (
     LLM_PROMPT_VERSION,
     MAX_ENTRIES_PER_SLICE,
     MAX_SLICES_PER_ASSET,
+    NON_RPC_SUFFIXES,
     SLICER_VERSION,
     STATIC_EXTENSIONS,
     VISIBLE_CATEGORIES,
@@ -33,6 +34,9 @@ from pwnproxy.services.cartographer.storage import RunORM
 _EXPECTED_STATIC_EXTENSIONS = frozenset(
     {
         "css",
+        "scss",
+        "sass",
+        "less",
         "woff",
         "woff2",
         "ttf",
@@ -62,6 +66,11 @@ _EXPECTED_STATIC_EXTENSIONS = frozenset(
         "mjs",
         "cjs",
         "map",
+        "ts",
+        "tsx",
+        "jsx",
+        "vue",
+        "svelte",
     }
 )
 
@@ -100,11 +109,12 @@ def _summary() -> CartographerRunSummary:
 
 
 class TestVersions:
-    def test_slicer_version_stays_1_0_until_the_slicer_changes(self):
-        # The bump to "2.0" belongs to task B1: the bundle cache is keyed by
-        # (sha256, SLICER_VERSION), so bumping now would cache old slicer
-        # output under the new version and the new logic would never apply.
-        assert SLICER_VERSION == "1.0"
+    def test_slicer_version_is_2_0_with_the_extraction_change(self):
+        # The bump lands WITH the slicer extraction change (task B1): the
+        # bundle cache is keyed by (sha256, SLICER_VERSION), so bumping before
+        # the extraction change would cache old output under "2.0" and the new
+        # logic would never apply.
+        assert SLICER_VERSION == "2.0"
 
     def test_llm_prompt_version_unchanged(self):
         # The slice text did not change; the LLM cache must survive the slicer bump.
@@ -159,9 +169,62 @@ class TestStaticExtensions:
 
     def test_json_xml_html_are_not_static(self):
         assert {"json", "xml", "html"}.isdisjoint(STATIC_EXTENSIONS)
+        # `.md` can be signal (docs/agent endpoints): never static.
+        assert {"md", "pdf", "exe", "zip"}.isdisjoint(STATIC_EXTENSIONS)
 
     def test_scripts_and_maps_are_static(self):
         assert {"js", "mjs", "cjs", "map"} <= STATIC_EXTENSIONS
+
+    def test_source_files_are_static(self):
+        # Bundles embed build-machine paths to their own sources
+        # (`/__w/repo/…/src/app/app.tsx`): static, hidden, never deleted.
+        assert {"ts", "tsx", "jsx", "vue", "svelte", "scss", "sass", "less"} <= STATIC_EXTENSIONS
+
+    def test_non_rpc_suffixes_are_static_plus_non_static_files(self):
+        # One single definition shared by the traffic extractor and the slicer.
+        assert STATIC_EXTENSIONS <= NON_RPC_SUFFIXES
+        extra = NON_RPC_SUFFIXES - STATIC_EXTENSIONS
+        assert extra == {
+            "json",
+            "xml",
+            "html",
+            "htm",
+            "txt",
+            "md",
+            "pdf",
+            "exe",
+            "msi",
+            "dmg",
+            "pkg",
+            "deb",
+            "rpm",
+            "apk",
+            "zip",
+            "gz",
+        }
+
+    def test_non_rpc_only_suffixes_stay_visible_not_static(self):
+        # Installers, archives, documents and data files keep their endpoint
+        # visible: they are NOT static, only disqualified as RPC methods.
+        not_static = {
+            "json",
+            "xml",
+            "html",
+            "htm",
+            "txt",
+            "md",
+            "pdf",
+            "exe",
+            "msi",
+            "dmg",
+            "pkg",
+            "deb",
+            "rpm",
+            "apk",
+            "zip",
+            "gz",
+        }
+        assert not_static.isdisjoint(STATIC_EXTENSIONS)
 
 
 class TestEndpointEntryDefaultsAndRoundTrip:

@@ -1740,14 +1740,6 @@
                     "endColumn": 81,
                     "lineCount": 1
                 }
-            },
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 37,
-                    "endColumn": 80,
-                    "lineCount": 1
-                }
             }
         ],
         "./pwnproxy/services/crawler/crawler_worker.py": [

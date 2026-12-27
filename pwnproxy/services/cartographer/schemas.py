@@ -21,10 +21,13 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 #: Parser/cache version — bump when slice output changes shape.
-#: The jump to "2.0" belongs to the slicer extraction change (task B1): while
-#: the slicer still produces the old shape, a run would cache old results under
-#: the new version and the new logic would never apply.
-SLICER_VERSION = "1.0"
+#: "2.0" landed together with the extraction change (task B1): the extraction
+#: rejects XML namespace values and source-map comment fragments, normalizes
+#: the literal host and records ``bundle_offset``/``host_source``. The bundle
+#: cache keys on ``(sha256, SLICER_VERSION)``, so the bump invalidates every
+#: cached bundle payload (the LLM slice cache keys on ``slice_sha1`` and
+#: survives). Never bump it before the extraction change that justifies it.
+SLICER_VERSION = "2.0"
 
 #: Prompt/cache version — bump when the annotation prompt changes.
 LLM_PROMPT_VERSION = "1.0"
@@ -93,11 +96,17 @@ INTEREST_WORDS: tuple[str, ...] = (
 
 #: Extensions (no leading dot, lowercase) classified ``static`` by path.
 #: ``.json``, ``.xml`` and ``.html`` are deliberately NOT static: they can be
-#: API schema/route signal.
+#: API schema/route signal (``.md`` is not static either for the same reason).
+#: Source files (``ts``, ``tsx``, ``jsx``, ``vue``, ``svelte``, ``scss``,
+#: ``sass``, ``less``) belong here too: bundles embed build-machine paths to
+#: them (``/__w/repo/…/src/app/app.tsx``) that are not routes.
 STATIC_EXTENSIONS: frozenset[str] = frozenset(
     {
         # styles
         "css",
+        "scss",
+        "sass",
+        "less",
         # fonts
         "woff",
         "woff2",
@@ -126,11 +135,46 @@ STATIC_EXTENSIONS: frozenset[str] = frozenset(
         "ogg",
         "m4a",
         "flac",
-        # scripts / maps
+        # scripts / maps / sources
         "js",
         "mjs",
         "cjs",
         "map",
+        "ts",
+        "tsx",
+        "jsx",
+        "vue",
+        "svelte",
+    }
+)
+
+#: File suffixes that can never be an RPC method name: ``STATIC_EXTENSIONS``
+#: plus the non-static ones (data/markup, installers, archives, documents).
+#: Single definition shared by the traffic operation-key extractor and the
+#: slicer's RPC-suffix heuristic. The ``static`` category keeps using ONLY
+#: ``STATIC_EXTENSIONS``: ``json``/``xml``/``html``/``md``/archives stay
+#: VISIBLE endpoints, they just get no ``operation_key``.
+NON_RPC_SUFFIXES: frozenset[str] = STATIC_EXTENSIONS | frozenset(
+    {
+        # data / markup / documents
+        "json",
+        "xml",
+        "html",
+        "htm",
+        "txt",
+        "md",
+        "pdf",
+        # installers
+        "exe",
+        "msi",
+        "dmg",
+        "pkg",
+        "deb",
+        "rpm",
+        "apk",
+        # archives
+        "zip",
+        "gz",
     }
 )
 
