@@ -38,6 +38,11 @@ from pwnproxy.services.cartographer.js_slicer import (
     SliceRecord,
     slice_js_bundle,
 )
+from pwnproxy.services.cartographer.route_match import (
+    ConcreteRoute,
+    RoutePattern,
+    match_routes,
+)
 from pwnproxy.services.cartographer.schemas import (
     LLM_PROMPT_VERSION,
     SLICER_VERSION,
@@ -67,6 +72,16 @@ from pwnproxy.services.cartographer.traffic_diff import (
     load_traffic_catalog_from_sqlite,
     normalize_path_template,
 )
+from pwnproxy.services.cartographer.traffic_routes import (
+    MAX_NAMES_PER_ROW,
+    MAX_TRAFFIC_ROWS,
+    MIN_BLOCK_PAGE_ROUTES,
+    RouteEvidence,
+    RouteKind,
+    RouteRow,
+    TrafficRoutes,
+    build_traffic_routes,
+)
 
 __all__ = [
     "AssetTooLarge",
@@ -79,11 +94,19 @@ __all__ = [
     "CartographerStorage",
     "CatalogFlow",
     "ChunkManifestEntry",
+    "ConcreteRoute",
     "EndpointEntry",
     "ExtensionScanError",
     "ExtensionScanResult",
     "GhostFieldEntry",
     "LLM_PROMPT_VERSION",
+    "MAX_NAMES_PER_ROW",
+    "MAX_TRAFFIC_ROWS",
+    "MIN_BLOCK_PAGE_ROUTES",
+    "RouteEvidence",
+    "RouteKind",
+    "RoutePattern",
+    "RouteRow",
     "SLICER_VERSION",
     "SemanticPassResult",
     "SliceRecord",
@@ -94,14 +117,17 @@ __all__ = [
     "StaticRequestBudgetExceeded",
     "TrafficCatalog",
     "TrafficDiffResult",
+    "TrafficRoutes",
     "WebSocketRouteEntry",
     "balanced_window",
+    "build_traffic_routes",
     "compute_traffic_diff",
     "enrich_with_llm",
     "extract_manifest_entries",
     "index_bundle",
     "load_traffic_catalog_from_engine",
     "load_traffic_catalog_from_sqlite",
+    "match_routes",
     "normalize_path_template",
     "resolve_callback_hops",
     "scan_extension_dir",

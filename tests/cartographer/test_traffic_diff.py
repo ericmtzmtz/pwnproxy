@@ -21,18 +21,25 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
+import time
 from dataclasses import asdict
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
+from pwnproxy.services.cartographer.classification import normalize_host
 from pwnproxy.services.cartographer.schemas import EndpointEntry
 from pwnproxy.services.cartographer.traffic_diff import (
+    MAX_BLOCK_PAGE_BYTES,
     CatalogFlow,
     TrafficCatalog,
+    _build_catalog_flow,
+    _remove_url_occurrences,
     compute_traffic_diff,
     extract_json_schema_keys,
     extract_operation_key,
@@ -854,3 +861,366 @@ class TestEncodedUrlPathSegment:
             "/assets/app.js": "",
         }
         assert {path: extract_operation_key(path, None) for path in cases} == cases
+
+
+# ── J3b: CatalogFlow run signals (authority, page_requested, block_page) ─────
+# Synthetic hosts only (*.acme.example scope); the pre-existing fixtures above
+# are untouched. These tests append only — nothing above them changed.
+
+_SIGNAL_URL = "https://app.acme.example/api/x?a=1&b=2"
+_HTML_HEADERS = {"Content-Type": "text/html"}
+_BASE_PAGE = b"<html><body><p>Access denied</p></body></html>"
+
+
+def _signal_flow(
+    url: str = _SIGNAL_URL,
+    *,
+    status: int | None = 200,
+    request_headers: dict[str, str] | None = None,
+    response_headers: dict[str, str] | None = None,
+    response_body: bytes | None = None,
+) -> CatalogFlow:
+    """One catalog flow through the real builder (end to end wiring)."""
+    return _build_catalog_flow(
+        1, "get", url, request_headers or {}, None, status, response_headers or {}, response_body
+    )
+
+
+def _fingerprint(
+    body: bytes,
+    *,
+    url: str = _SIGNAL_URL,
+    status: int = 403,
+    headers: dict[str, str] | None = None,
+) -> str:
+    """The ``block_page`` fingerprint the builder gives one 401/403 response."""
+    if headers is None:
+        headers = _HTML_HEADERS
+    return _signal_flow(
+        url, status=status, response_headers=headers, response_body=body
+    ).block_page
+
+
+class TestAuthorityField:
+    def test_new_fields_default_so_old_constructors_keep_working(self):
+        minimal = CatalogFlow(
+            flow_id=9, method="GET", host="app.acme.example", path="/x", status_code=None, operation_key=""
+        )
+        assert (minimal.authority, minimal.page_requested, minimal.block_page) == ("", False, "")
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://App.Acme.Example/api", "app.acme.example"),
+            ("https://app.acme.example:443/api", "app.acme.example"),
+            ("http://app.acme.example:80/api", "app.acme.example"),
+            ("http://app.acme.example/api", "app.acme.example"),
+            ("https://app.acme.example:8443/api", "app.acme.example:8443"),
+            ("http://user:pass@app.acme.example:8080/x?y=1#f", "app.acme.example:8080"),
+            ("https://[2001:db8::1]/x", "2001:db8::1"),
+            ("https://[2001:db8::1]:8443/x", "2001:db8::1:8443"),
+            ("", ""),
+        ],
+    )
+    def test_authority_is_the_persisted_host_form(self, url: str, expected: str):
+        # ONE definition of the host shape: identical to normalize_host on
+        # well-formed URLs (traffic_diff may not import classification at
+        # load time — cycle — so it computes the same form with urlsplit).
+        assert _signal_flow(url).authority == expected
+        assert _signal_flow(url).authority == normalize_host(url)
+
+    def test_unreadable_port_leaves_the_host_alone_and_never_raises(self):
+        # A weird URL must not take the run down; a port that CANNOT BE READ
+        # leaves the HOST ALONE (no cache: whole URLs as keys would hold
+        # their tokens long after the session closed).
+        assert _signal_flow("https://app.acme.example:999999999999/x").authority == "app.acme.example"
+        assert _signal_flow("https://app.acme.example:abc/x").authority == "app.acme.example"
+        flow = _signal_flow("https://app.acme.example:999999999999/x")
+        assert flow.host == "app.acme.example"
+
+
+class TestPageRequestedField:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("same-origin", True),
+            (" Same-Origin ", True),
+            ("CROSS-SITE", True),
+            ("same-site", True),
+            ("none", False),
+            ("", False),
+            ("nested", False),
+        ],
+    )
+    def test_sec_fetch_site_values(self, value: str, expected: bool):
+        flow = _signal_flow(request_headers={"Sec-Fetch-Site": value})
+        assert flow.page_requested is expected
+
+    def test_header_name_case_and_missing_header(self):
+        assert _signal_flow(request_headers={"sec-fetch-site": "same-site"}).page_requested is True
+        assert _signal_flow().page_requested is False
+
+
+class TestBlockPageGates:
+    @pytest.mark.parametrize("status", [200, 400, 404, 500])
+    def test_only_401_and_403_get_a_fingerprint(self, status: int):
+        assert _fingerprint(_BASE_PAGE, status=status) == ""
+
+    def test_401_and_charset_variants_and_hex_shape(self):
+        plain = _fingerprint(_BASE_PAGE)
+        assert plain == _fingerprint(_BASE_PAGE, headers={"Content-Type": "text/html; charset=utf-8"})
+        assert plain == _fingerprint(_BASE_PAGE, status=401)
+        assert re.fullmatch(r"[0-9a-f]{64}", plain)  # sha256 hex, never the body
+
+    @pytest.mark.parametrize(
+        "headers",
+        [{}, {"Content-Type": "application/json"}, {"Content-Type": "text/plain"}],
+    )
+    def test_non_html_never_fingerprints(self, headers: dict[str, str]):
+        assert _fingerprint(_BASE_PAGE, headers=headers) == ""
+
+    @pytest.mark.parametrize("body", [b"", None])
+    def test_empty_decompressed_body_never_fingerprints(self, body: bytes | None):
+        assert _fingerprint(body) == ""
+
+
+class TestBlockPageScrub:
+    @pytest.mark.parametrize(
+        ("tail_a", "tail_b"),
+        [
+            (b" 2026-12-27T10:00:00Z", b" 2025-01-02T03:04:05Z"),  # ISO datetimes, T-separated
+            (b" 2026-12-27 10:00", b" 2025-01-02 03:04"),  # ISO date + space-separated time
+            (
+                b" 123e4567-e89b-12d3-a456-426614174000",
+                b" 00000000-aaaa-bbbb-cccc-000000000000",
+            ),  # UUIDs
+            (
+                b" d41d8cd98f00b204e9800998ecf8427e",
+                b" 000000000000000000000000deadbeef",
+            ),  # 32-char hex digests
+            (b" 4032", b" 987654"),  # hit-counter numbers of different lengths
+            (
+                b" abcdef1234567890abcdef1234",
+                b" aaaaaaaaaa1111111111222222",
+            ),  # identifier-shaped values carrying digits
+        ],
+    )
+    def test_volatile_markers_collapse_to_one_token(self, tail_a: bytes, tail_b: bytes):
+        assert _fingerprint(_BASE_PAGE + tail_a) == _fingerprint(_BASE_PAGE + tail_b)
+
+    def test_digit_runs_of_any_length_collapse(self):
+        # D20: ONE digit anywhere in a maximal strip collapses it WHOLE,
+        # whatever its length — measured: hit counters made block pages
+        # fingerprint once per value.
+        assert _fingerprint(_BASE_PAGE + b" 4032") == _fingerprint(_BASE_PAGE + b" 403")
+
+    def test_short_hex_words_with_a_digit_collapse(self):
+        # Short hex-shaped values collapse too when they carry a digit: both
+        # strips become the single marker.
+        assert _fingerprint(_BASE_PAGE + b" cafe12") == _fingerprint(_BASE_PAGE + b" dead12")
+
+    def test_identifier_runs_without_a_digit_survive(self):
+        assert _fingerprint(_BASE_PAGE + b" abcdefghijklmnopqrst") != _fingerprint(
+            _BASE_PAGE + b" abcdefghijklmnopqrst1"
+        )
+
+    def test_glued_neighbours_collapse_with_their_strip(self):
+        # Adjacent characters belong to the MAXIMAL strip, so glued runs
+        # collapse WHOLE ("x-deadbeef1" is one strip carrying digits,
+        # "q-cafe12" another).
+        assert _fingerprint(_BASE_PAGE + b" x-deadbeef1") == _fingerprint(_BASE_PAGE + b" q-cafe12")
+
+    def test_cloudflare_style_r_and_t_tokens_collapse(self):
+        # Measured motivation (D20): the Cloudflare page carries a fresh
+        # r:'...' nonce (16 hex chars) and the hour as base64 in t:'...'
+        # (16 chars incl. "=="); left visible they fingerprinted the page
+        # once PER SECOND (105 routes, 31 fingerprints).
+        tail_a = b" r:'0123456789abcdef'; t:'MTc5Njk5OTE2Nw=='"
+        tail_b = b" r:'fedcba9876543210'; t:'4tC5Njk5OTE2Nw=='"
+        assert _fingerprint(_BASE_PAGE + tail_a) == _fingerprint(_BASE_PAGE + tail_b)
+
+    def test_measured_volatile_forms_collapse(self):
+        # The remaining volatile forms D20 names must collapse: dotted
+        # references, short numbers, dates, UUIDs and IPs alike.
+        assert _fingerprint(_BASE_PAGE + b" 18.9f0a3117.1700000000.12ab34c") == _fingerprint(
+            _BASE_PAGE + b" 18.9f0a3117.1700000450.9ffe01"
+        )  # Akamai-style reference: dots ARE strip characters
+        assert _fingerprint(_BASE_PAGE + b" RT(3)") == _fingerprint(_BASE_PAGE + b" RT(17)")  # 1-3-digit numbers
+        assert _fingerprint(_BASE_PAGE + b" 2026-12-27") == _fingerprint(_BASE_PAGE + b" 2025-01-02")  # ISO date
+        assert _fingerprint(_BASE_PAGE + b" 123e4567-e89b-12d3-a456-426614174000") == _fingerprint(
+            _BASE_PAGE + b" d41d8cd9-e89b-12d3-a456-426614174000"
+        )  # UUID
+        assert _fingerprint(_BASE_PAGE + b" 172.16.254.3") == _fingerprint(_BASE_PAGE + b" 10.0.0.1")  # IPv4
+        # The guard: text WITHOUT digits is stable page content and must stay
+        # distinguishable (the rule never over-scrubs).
+        assert _fingerprint(_BASE_PAGE + b" zone alpha") != _fingerprint(_BASE_PAGE + b" zone beta")
+
+
+class TestBlockPageUrlRemoval:
+    def test_raw_url_occurrence_removed(self):
+        wrapped_clean = _fingerprint(_BASE_PAGE + b" ")
+        assert _fingerprint(_BASE_PAGE + b" " + _SIGNAL_URL.encode()) == wrapped_clean
+
+    @pytest.mark.parametrize(
+        "variant",
+        [
+            quote(_SIGNAL_URL, safe=""),  # percent-encoded whole URL
+            "/api/x?a=1&b=2",  # path + query
+            "/api/x",  # path only
+        ],
+    )
+    def test_path_variants_removed(self, variant: str):
+        wrapped_clean = _fingerprint(_BASE_PAGE + b" ")
+        assert _fingerprint(_BASE_PAGE + b" " + variant.encode()) == wrapped_clean
+
+    def test_entity_encoded_url_removed_akamai_style(self):
+        # Akamai writes the URL with HTML entities (&#47;, &#63;).
+        entity_url = _SIGNAL_URL.replace("/", "&#47;").replace("?", "&#63;")
+        wrapped_clean = _fingerprint(_BASE_PAGE + b" ")
+        assert _fingerprint(_BASE_PAGE + b" " + entity_url.encode()) == wrapped_clean
+
+    def test_backslash_slash_url_removed_cloudflare_style(self):
+        # Cloudflare writes JSON-in-HTML URLs with \/ separators.
+        escaped = _SIGNAL_URL.replace("/", "\\/")
+        wrapped_clean = _fingerprint(_BASE_PAGE + b" ")
+        assert _fingerprint(_BASE_PAGE + b" " + escaped.encode()) == wrapped_clean
+
+    def test_substring_occurrences_survive(self):
+        # "/apiary" and "/api/v1" are NOT the requested "/api/x": whole tokens only.
+        base_fp = _fingerprint(_BASE_PAGE)
+        assert _fingerprint(_BASE_PAGE + b" /apiary") != base_fp
+        assert _fingerprint(_BASE_PAGE + b" /api/v1") != base_fp
+
+    def test_whole_token_rule_for_short_paths(self):
+        api_url = "https://app.acme.example/api"
+        control = _fingerprint(_BASE_PAGE + b" see  ok", url=api_url)
+        assert _fingerprint(_BASE_PAGE + b" see /api ok", url=api_url) == control
+        # "/apifoo": the occurrence is followed by a letter -> KEPT whole.
+        # The kept body must stay distinguishable from the one where the
+        # needle WAS removed leaving "foo" behind.
+        kept = _fingerprint(_BASE_PAGE + b" see /apifoo ok", url=api_url)
+        assert kept != control
+        assert kept != _fingerprint(_BASE_PAGE + b" see foo ok", url=api_url)
+
+    def test_tag_context_is_not_the_requested_path(self):
+        # With route /h1, "</h1>" is markup behind a "<", never the path.
+        # Dropping ONLY the "/h1" needle from the tag would leave "<>": the
+        # guarded body and the "<>" body must keep different fingerprints.
+        h1_url = "https://app.acme.example/h1"
+        assert _fingerprint(b"before </h1> after", url=h1_url) != _fingerprint(
+            b"before <> after", url=h1_url
+        )
+
+    def test_gives_up_after_a_thousand_rejections_but_removes_bulk_hits(self):
+        # Measured: an 8,000-char route against 256 KB of "/a" took 3.6 s
+        # because EVERY rejected occurrence advanced the scan one character.
+        # After 1,000 rejections of ONE variant the search stops for it —
+        # nothing is removable here (every candidate is followed by "/"), so
+        # the text stays whole. The cap counts REJECTIONS, not occurrences:
+        # 5,000 stray hits of "/x1" are still removed ENTIRE.
+        needle = "/a" * 4_000
+        haystack = "/a" * (MAX_BLOCK_PAGE_BYTES // 2)
+        started = time.perf_counter()
+        result = _remove_url_occurrences(haystack, needle)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 1.0
+        assert result == haystack
+        scattered = " ".join(["/x1"] * 5_000)
+        assert _remove_url_occurrences(scattered, "/x1") == " " * 4_999
+
+
+class TestBlockPageCapAndLinearity:
+    def test_only_the_first_256kib_are_read(self):
+        chunk = b"<p>denied</p>" * 20_000  # ~254 KiB, under the cap
+        big = chunk + b"y" * 400_000
+        assert _fingerprint(big) == _fingerprint(big[:MAX_BLOCK_PAGE_BYTES])
+
+    def test_hostile_256kib_stays_linear(self):
+        # The HTML is written by the site being probed: a full strip of
+        # identifier-shaped characters (or of one single letter) must not hang
+        # the run. Linear scrubbing answers in milliseconds; any quadratic
+        # scanning of 262,144 characters would take minutes.
+        hostile_runs = b"a1" * (MAX_BLOCK_PAGE_BYTES // 2)
+        flat = b"q" * MAX_BLOCK_PAGE_BYTES
+        for body in (hostile_runs, flat):
+            started = time.perf_counter()
+            digest = _fingerprint(body)
+            elapsed = time.perf_counter() - started
+            assert re.fullmatch(r"[0-9a-f]{64}", digest)
+            assert elapsed < 5.0
+
+
+class TestBlockPageRootPath:
+    def test_root_path_never_eats_markup_slashes(self):
+        # The path-with-query base exists only when there IS a query; the
+        # bare path only when it is not "/". Removing "/" as a base would eat
+        # EVERY slash of the markup and make the SAME page under "/" and
+        # under "/zz" fingerprint differently.
+        body = b"<html><body><br />see /api</body></html>"
+        assert _fingerprint(body, url="https://app.acme.example/") == _fingerprint(
+            body, url="https://app.acme.example/zz"
+        )
+
+    def test_bare_path_removed_when_it_is_not_root(self):
+        # No query anywhere: the bare path still goes (it is the request's
+        # own path), so the page fingerprints like one without it.
+        foo_url = "https://app.acme.example/foo"
+        assert _fingerprint(b"denied at /foo here", url=foo_url) == _fingerprint(
+            b"denied at  here", url=foo_url
+        )
+
+
+class TestBlockPageHostileEntities:
+    def test_huge_numeric_entity_does_not_crash_the_run(self):
+        # html.unescape() trips Python's int() limit (4,300 digits) on
+        # "&#999...;" — and this HTML is written by the site being probed.
+        # On failure the RAW text is kept and the scrubbing carries on.
+        body = b"<p>&#" + b"9" * 5_000 + b";after</p>"
+        digest = _fingerprint(body)
+        assert re.fullmatch(r"[0-9a-f]{64}", digest)
+        # The raw entity survived; everything around it still processes, so
+        # two bodies differing ONLY after the entity stay distinguishable.
+        assert digest != _fingerprint(b"<p>&#" + b"9" * 5_000 + b";X</p>")
+
+
+class TestUnparsableUrlsStayOutOfCatalog:
+    """A URL ``urlsplit`` cannot split stays OUT of the catalog (D20).
+
+    All three raise inside ``urlsplit`` itself on every supported Python
+    (mismatched IPv6 brackets, bad bracketed host, NFKC-invalid netloc —
+    checked against the 3.12 sources and the local 3.14 runtime). The request
+    is dropped and the rest of the load goes on; ONLY the parse is guarded,
+    so a real bug anywhere else keeps raising.
+    """
+
+    @pytest.mark.parametrize(
+        "url",
+        ["https://[zz]/q", "https://[::1/x", "https://\u2100.test/x"],
+    )
+    def test_builder_returns_none_instead_of_raising(self, url: str):
+        assert _build_catalog_flow(1, "GET", url, {}, None, 200, {}, None) is None
+
+    @pytest.mark.asyncio
+    async def test_weird_url_in_the_middle_leaves_the_other_requests_alone(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        await _init_db(engine)
+        await _seed(
+            engine,
+            [
+                {"method": "GET", "url": "https://app.acme.example/api/one", "status_code": 200},
+                {"method": "GET", "url": "https://[zz]/q", "status_code": 200},
+                {"method": "POST", "url": "https://app.acme.example/api/three", "status_code": 200},
+            ],
+        )
+        catalog_engine = await load_traffic_catalog_from_engine(engine)
+        # Checkpoint the WAL so the read-only sqlite3 connection sees the data.
+        async with engine.begin() as conn:
+            await conn.execute(text("PRAGMA wal_checkpoint(TRUNCATE)"))
+        await engine.dispose()
+        catalog_sqlite = load_traffic_catalog_from_sqlite(tmp_path / "traffic.db")
+
+        for catalog in (catalog_engine, catalog_sqlite):
+            assert [(f.method, f.host, f.path) for f in catalog.flows] == [
+                ("GET", "app.acme.example", "/api/one"),
+                ("POST", "app.acme.example", "/api/three"),
+            ]

@@ -7,27 +7,33 @@ endpoint candidates produced by the slicers.
 
 PII-safe by construction (rule D8): scalar values are never extracted or
 returned, request/response headers (including ``Authorization``) are never
-read except for ``Content-Type`` sniffing and the ``Origin``/``Referer`` host
-(the only header data kept is ``host[:port]`` lowercase), cookies are never
-parsed, and any key that looks dynamic or PII-shaped is discarded before it
-can be persisted.
+read except for ``Content-Type`` sniffing, the ``Origin``/``Referer`` host
+(the only header data kept is ``host[:port]`` lowercase), ``Sec-Fetch-Site``
+(a page-requested flag) and the response ``Content-Type`` of a 401/403 HTML
+error page (whose body is reduced to a sha256 fingerprint, never the body
+itself), cookies are never parsed, and any key that looks dynamic or PII-shaped
+is discarded before it can be persisted.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
+import hashlib
+import html as html_lib
 import io
 import json
 import re
 import sqlite3
+import string
 import zlib
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -92,6 +98,40 @@ _LOW_RISK_KEYS = frozenset({"id", "createdat", "updatedat", "timestamp", "etag"}
 _ENTITY_ALIASES = ({"user", "userinfo"},)
 
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+#: Bytes of a 401/403 HTML body read for the block-page fingerprint (cap).
+MAX_BLOCK_PAGE_BYTES = 262_144
+
+#: Occurrences of ONE URL variant rejected before its search stops (D20): a
+#: rejected occurrence advances the scan ONE character — quadratic on hostile
+#: pages (an 8,000-char route against 256 KB of "/a" costed 3.6 s). Accepted
+#: removals are NOT capped; each variant gets its own budget (the remover is
+#: called once per variant).
+_MAX_URL_REMOVAL_REJECTIONS = 1_000
+
+#: ``Sec-Fetch-Site`` values meaning a page asked for the request (D20).
+_PAGE_REQUESTED_VALUES = frozenset({"same-origin", "same-site", "cross-site"})
+
+#: The ONE marker substituted into block-page text before hashing: every
+#: maximal identifier-shaped strip carrying ANY digit collapses into it whole.
+#: Measured: Cloudflare's base64 hour token (16 chars) escaped grouping and
+#: gave one fingerprint per second (105 routes, 31 fingerprints). Private-use
+#: character: can never collide with page content.
+_SCRUB_VOLATILE = "\ue000"
+
+#: Identifier-shaped characters — letters, digits and the URL/base64
+#: punctuation ``+/=_.-`` (dots make IPs and Akamai references one strip).
+#: Each MAXIMAL run between other characters is one strip; replaced by
+#: FUNCTION (never a lookahead): a hostile 256 KB strip must stay linear, the
+#: HTML is written by the site being probed.
+_VOLATILE_STRIP_RE = re.compile(r"[A-Za-z0-9+/=_.\-]+")
+
+#: A strip collapses only when it carries a digit: text WITHOUT digits is
+#: stable page content and must stay distinguishable.
+_HAS_DIGIT_RE = re.compile(r"[0-9]")
+#: Characters that may not FOLLOW a removed URL/path occurrence (whole token
+#: only: ``/api`` inside ``/apiary`` or ``/api/v1`` is left alone).
+_NOT_FOLLOWING = frozenset(string.ascii_letters + string.digits + "_-/")
 
 
 # ── PII sanitizer ────────────────────────────────────────────────────────────
@@ -383,6 +423,165 @@ def _header_host(headers: Any, name: str) -> str:
     return f"{host}:{port}" if port is not None else host
 
 
+def _normalized_authority(url: str) -> str:
+    """``host[:port]`` lowercase of ``url``, in the persisted-host form.
+
+    Same shape as ``classification.normalize_host(url)`` (which this module
+    must NOT import at load time: ``classification`` imports THIS module, a
+    cycle), computed here with ``urlsplit``: credentials/scheme/path are
+    dropped, ONLY the default port of the scheme is removed, IPv6 comes back
+    without brackets. Contracted divergence: a port that CANNOT BE READ
+    (``https://a.test:abc/x``, ``:99999`` out of range) leaves the HOST ALONE
+    — a weird URL never takes the run down. No cache on purpose: the key would
+    be whole URLs (with their tokens) held in memory long after the session
+    closed, and almost every URL is distinct anyway.
+    """
+    parts = urlsplit(url or "")
+    try:
+        host = parts.hostname or ""
+    except ValueError:
+        return ""  # malformed authority (bad IPv6 brackets): nothing usable
+    try:
+        port: int | None = parts.port
+    except ValueError:
+        port = None  # unreadable port: host alone, never crash the run
+    if not host:
+        return ""
+    if port is not None and _DEFAULT_PORTS.get((parts.scheme or "").lower()) == port:
+        return host
+    return f"{host}:{port}" if port is not None else host
+
+
+def _page_requested(headers: Any) -> bool:
+    """Whether ``Sec-Fetch-Site`` says a page asked for the request (D20).
+
+    Case-insensitive, surrounding whitespace ignored; the values
+    ``same-origin``, ``same-site`` and ``cross-site`` count as page-requested.
+    A person typing or a script send ``none`` (or no header): those are False.
+    """
+    value = _named_header(headers, "Sec-Fetch-Site").strip().lower()
+    return value in _PAGE_REQUESTED_VALUES
+
+
+def _remove_url_occurrences(text: str, needle: str) -> str:
+    """Drop every occurrence of ``needle`` that stands alone as a token.
+
+    An occurrence is removed unless it sits directly behind a ``<`` (with the
+    route ``/h1``, ``</h1>`` is markup, not the requested path) or is directly
+    followed by a letter, digit, ``_``, ``-`` or ``/`` (whole tokens only, so
+    ``/api`` inside ``/apiary`` or ``/api/v1`` survives). After
+    :data:`_MAX_URL_REMOVAL_REJECTIONS` occurrences of ONE variant cannot be
+    removed, that variant stops being searched: rejected candidates advance
+    the scan one character at a time, which is quadratic on hostile pages
+    (D20). What was already removed stays removed, and every call (one
+    per variant) gets its own budget. Linear scan otherwise.
+    """
+    if not needle:
+        return text
+    pieces: list[str] = []
+    cursor = 0
+    search_from = 0
+    rejections = 0
+    while True:
+        index = text.find(needle, search_from)
+        if index == -1:
+            break
+        end = index + len(needle)
+        preceded_by_tag = index > 0 and text[index - 1] == "<"
+        next_char = text[end] if end < len(text) else ""
+        whole_token = not next_char or next_char not in _NOT_FOLLOWING
+        if not preceded_by_tag and whole_token:
+            pieces.append(text[cursor:index])
+            cursor = end
+            search_from = end
+        else:
+            rejections += 1
+            if rejections >= _MAX_URL_REMOVAL_REJECTIONS:
+                break  # give up on this variant; the rest of the page stays
+            search_from = index + 1
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _scrub_volatile_strip(match: re.Match[str]) -> str:
+    """Replace a maximal identifier-shaped strip WHOLE when it has a digit."""
+    run = match.group(0)
+    return _SCRUB_VOLATILE if _HAS_DIGIT_RE.search(run) else run
+
+
+def _scrub_block_page_text(text: str, url: str) -> str:
+    """Reduce a 401/403 HTML body to its stable skeleton (D20 fingerprints).
+
+    Order (contract): HTML-entity unescape and ``\\/`` -> ``/`` (Akamai writes
+    the URL with entities, Cloudflare with ``\\/``); then the requested URL,
+    its path+query (ONLY when there is a query) and its bare path (only when
+    it is not ``/`` — removing ``/`` would eat every slash of the markup and
+    ``/`` vs ``/zz`` pages would fingerprint differently) are removed, each
+    as-is, percent-encoded with ``quote(safe="")`` and ``quote(safe="/")``,
+    longest first; then ONE volatility rule: every maximal run of
+    ``[A-Za-z0-9+/=_.-]`` carrying any digit ``0-9`` is replaced WHOLE by the
+    same private-use marker — dates, UUIDs, hex, numbers, IPs and base64 with
+    no per-class rule and no minimum length (measured: Cloudflare's base64
+    hour token escaped grouping and fingerprinted that page once per
+    second). Everything runs in linear time: the HTML is written by the site
+    being probed and must never hang the run.
+    """
+    with contextlib.suppress(ValueError):
+        # A hostile numeric entity (&# followed by 4,300+ digits) trips
+        # Python's int() limit inside unescape. Keep the RAW text: this HTML
+        # is written by the site being probed and must never crash the run.
+        text = html_lib.unescape(text)
+    scrubbed = text.replace("\\/", "/")
+
+    parts = urlsplit(url or "")
+    query = parts.query
+    path = parts.path
+    bases: list[str] = [url]
+    if query:
+        bases.append(f"{path}?{query}")
+    if path and path != "/":
+        bases.append(path)
+    variants: set[str] = set()
+    for base in bases:
+        if not base:
+            continue
+        variants.add(base)
+        variants.add(quote(base, safe=""))
+        variants.add(quote(base, safe="/"))
+    for variant in sorted(variants, key=len, reverse=True):
+        scrubbed = _remove_url_occurrences(scrubbed, variant)
+
+    scrubbed = _VOLATILE_STRIP_RE.sub(_scrub_volatile_strip, scrubbed)
+    return scrubbed
+
+
+def _block_page_fingerprint(
+    url: str,
+    status_code: int | None,
+    response_headers: Any,
+    response_body: bytes | None,
+) -> str:
+    """sha256 fingerprint of a repeated block page, else ``""`` (D20).
+
+    Only 401/403 responses whose ``Content-Type`` (up to ``;``) is
+    ``text/html`` with a non-empty decompressed body get a fingerprint; the
+    first :data:`MAX_BLOCK_PAGE_BYTES` bytes are read as UTF-8 with
+    ``errors="replace"`` and reduced by :func:`_scrub_block_page_text`. The
+    hash is all that is kept — never the body.
+    """
+    if status_code not in (401, 403):
+        return ""
+    content_type = (_content_type(response_headers) or "").split(";", 1)[0].strip().lower()
+    if content_type != "text/html":
+        return ""
+    data = _decompress(response_body)
+    if not data:
+        return ""
+    sample = data[:MAX_BLOCK_PAGE_BYTES].decode("utf-8", errors="replace")
+    skeleton = _scrub_block_page_text(sample, url or "")
+    return hashlib.sha256(skeleton.encode("utf-8")).hexdigest()
+
+
 def _json_body(raw: bytes | None, content_type: str | None) -> Any | None:
     """Decode a (possibly gzipped) body to JSON when it is JSON.
 
@@ -422,6 +621,14 @@ class CatalogFlow:
     ``origin_host``/``referer_host`` carry ONLY the ``host[:port]`` lowercase
     of the request's ``Origin``/``Referer`` headers (used to resolve the page
     that loaded an asset); cookies and ``Authorization`` are never read.
+
+    D20 run signals (J3b), computed from data already read: ``authority`` is
+    the persisted host form of the request URL (``normalize_host``, default
+    port dropped, IPv6 without brackets — http and https stay together);
+    ``page_requested`` says a page asked for the request (``Sec-Fetch-Site``
+    ``same-origin``/``same-site``/``cross-site``) rather than a person or a
+    script; ``block_page`` is the sha256 fingerprint of a 401/403 HTML error
+    body (never the body itself), used to spot repeated block pages.
     """
 
     flow_id: int
@@ -435,6 +642,9 @@ class CatalogFlow:
     query_keys: list[str] = field(default_factory=list)
     origin_host: str = ""
     referer_host: str = ""
+    authority: str = ""
+    page_requested: bool = False
+    block_page: str = ""
 
 
 @dataclass
@@ -453,9 +663,16 @@ def _build_catalog_flow(
     status_code: int | None,
     response_headers: Any,
     response_body: bytes | None,
-) -> CatalogFlow:
-    parts = urlsplit(url or "")
-    host = (parts.hostname or "").lower()
+) -> CatalogFlow | None:
+    """One catalog row; ``None`` when ``urlsplit`` cannot split ``url`` (bad
+    IPv6 brackets, NFKC-invalid netloc — D20): such a request stays OUT
+    of the catalog and the rest of the load goes on. ONLY the parse is guarded
+    — a real bug anywhere else in here must keep raising."""
+    try:
+        parts = urlsplit(url or "")
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
     path = parts.path or "/"
     request_json = _json_body(request_body, _content_type(request_headers))
     response_json = _json_body(response_body, _content_type(response_headers))
@@ -471,6 +688,9 @@ def _build_catalog_flow(
         query_keys=_query_keys(url),
         origin_host=_header_host(request_headers, "Origin"),
         referer_host=_header_host(request_headers, "Referer"),
+        authority=_normalized_authority(url or ""),
+        page_requested=_page_requested(request_headers),
+        block_page=_block_page_fingerprint(url, status_code, response_headers, response_body),
     )
 
 
@@ -483,18 +703,18 @@ def _catalog_from_rows(rows: Sequence[Any]) -> TrafficCatalog:
     """
     flows: list[CatalogFlow] = []
     for row in rows:
-        flows.append(
-            _build_catalog_flow(
-                row.id,
-                row.method,
-                row.url,
-                row.request_headers,
-                row.request_body,
-                row.status_code,
-                row.response_headers,
-                row.response_body,
-            )
+        flow = _build_catalog_flow(
+            row.id,
+            row.method,
+            row.url,
+            row.request_headers,
+            row.request_body,
+            row.status_code,
+            row.response_headers,
+            row.response_body,
         )
+        if flow is not None:
+            flows.append(flow)  # unparsable URL: out of the catalog, run goes on
     return TrafficCatalog(flows=flows)
 
 
@@ -538,18 +758,18 @@ def load_traffic_catalog_from_sqlite(db_path: str | Path) -> TrafficCatalog:
 
     flows: list[CatalogFlow] = []
     for row in rows:
-        flows.append(
-            _build_catalog_flow(
-                row[0],
-                row[1],
-                row[2],
-                _loads_headers(row[3]),
-                row[4],
-                row[5],
-                _loads_headers(row[6]),
-                row[7],
-            )
+        flow = _build_catalog_flow(
+            row[0],
+            row[1],
+            row[2],
+            _loads_headers(row[3]),
+            row[4],
+            row[5],
+            _loads_headers(row[6]),
+            row[7],
         )
+        if flow is not None:
+            flows.append(flow)  # unparsable URL: out of the catalog, run goes on
     return TrafficCatalog(flows=flows)
 
 
