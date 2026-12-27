@@ -413,6 +413,44 @@ reason a setting that must not be changed by an agent is a secret or moves behin
 bound of the scope is in §3.2 and has not changed: an agent with a shell on the same machine reads
 `~/.pwnproxy/api-token` and gets `full`.
 
+### 3.5 Raw wire transport bridge (`PluginContext.wire_client`)
+
+`PluginContext.wire_client` is a `PluginWireClient`
+(`pwnproxy/plugins/core/wire_bridge.py`), injected by the loader when a session
+manager is wired (never `None` in a live session; `None` in test/legacy paths).
+It is the **only** sanctioned way for a plugin to reach the raw-wire transport:
+plugins never import `pwnproxy.shared.wire` internals directly.
+
+**Public surface (stable for consumers, including `pwnproxy-pro` /
+`pro-http-desync`):**
+
+| Method | Quota | What it does |
+|---|---|---|
+| `send_single(target, request)` | 1 | One raw request on its own dedicated socket (`RawHttp1Client`). |
+| `send_pair(target, first, second, pause_ms=0)` | 2 | Keep-alive pair over ONE dedicated socket (`RawWirePairResult`). |
+| `send_h2(target, headers, data)` | 1 | One raw HTTP/2 probe on its own connection/stream (`RawH2Client`). |
+| `check_framing(target, *, path)` | 2 | Benign framing-acceptance comparison (`FramingComparisonResult`). |
+
+Plus the read-only attribute `sent_count` (requests that passed both gates and
+left; rejected ones never count). Data contracts (`RawWireTarget`,
+`RawWireRequest`, `RawWireResponse`, …) come from the `pwnproxy.shared.wire`
+facade and are public; the underlying clients are reached only through the
+bridge.
+
+**The two gates, in order, before any socket opens:**
+
+1. **Scope** — the active session's target scope (read live on every call).
+   Out of scope raises `ScopeViolationError` and consumes **no** rate quota.
+2. **Rate limit** — per-plugin sliding window (`max_requests` per
+   `window_seconds`, default 20 req/s, set when the loader builds the client).
+   A burst beyond it raises `WireRateLimitError` naming the limit and the
+   plugin — never a silent drop.
+
+**What is NOT here:** desync scoring, severity, dedup and the hunt policy. The
+bridge is transport + gates; all scoring/desync logic lives in the private
+`pwnproxy-pro` (change `raw-wire-transport`, design D9). The `shared/` layer
+never imports `plugins/` (architecture guard unchanged).
+
 ---
 
 ## 4. Lifecycle
@@ -917,6 +955,7 @@ pwnproxy/plugins/core/          plugin framework
   config_service.py             PluginConfigService (schema, settings, collections, actions) + the error → HTTP status table in its docstring
   contracts.py                  consumer mixins (Flow/Finding/Surface/Evidence)
   loader.py                     UniversalPluginLoader, PluginLoader (refresh_catalog, toggle, run_scan)
+  wire_bridge.py                PluginWireClient, WireRateLimitError (scope gate + per-plugin rate limit over shared/wire)
   chain.py                      DetectionChain, BudgetChain, chain_from_depth (+ re-exports from shared/scan/stage.py)
   discovery.py / watchdog.py    PyPI discovery / hot-reload
 

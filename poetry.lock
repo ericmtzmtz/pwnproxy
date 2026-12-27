@@ -3865,4 +3865,4 @@ reports-pdf = ["weasyprint"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.12"
-content-hash = "6491da3f53582536c7de3d0413bed6a7cb62225adf8778c95ef7886e9ea9500d"
+content-hash = "691832f81b20446dfa42585cf9e7e206a626c6a9420ffd7dd787be4178a2486b"

@@ -62,7 +62,7 @@ import logging
 from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pwnproxy.plugins.core.chain_support import reflect_chain_failures
 from pwnproxy.plugins.core.config_schema import (  # noqa: F401  (configuration contract, re-exported for plugins)
@@ -85,6 +85,9 @@ from pwnproxy.shared.scan.finding import Finding  # noqa: F401  (re-exported for
 builtins.datetime = datetime
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:  # annotation only; avoids the import at module load
+    from pwnproxy.plugins.core.wire_bridge import PluginWireClient
 
 
 def _take_replayer_requests(replayer: Any) -> int:
@@ -130,6 +133,11 @@ class PluginContext:
     #: Read-only session window (:class:`~pwnproxy.plugins.core.session_reader.SessionReader`)
     #: wired by the loader when a session manager is available; ``None`` otherwise.
     session_reader: Any = None
+    #: Raw-wire client (``pwnproxy.shared.wire`` facade) with the active session's
+    #: scope gate and a per-plugin rate limit
+    #: (:class:`~pwnproxy.plugins.core.wire_bridge.PluginWireClient`); ``None``
+    #: when the loader has no session manager to wire it from.
+    wire_client: PluginWireClient | None = None
 
     def update(self, **overrides) -> None:
         self.config = {**self.config, **overrides}

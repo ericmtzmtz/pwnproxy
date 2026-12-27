@@ -277,6 +277,8 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 | `get_scope` | Get current scope config |
 | `update_scope` | Update scope rules |
 | `repeater_send` | Send raw HTTP request via repeater |
+| `raw_send` | Send a raw HTTP/1.1 request byte for byte (desync probes); real send needs `full`, the `agent` token only `dry_run=true` |
+| `replay_flow` | Re-send a captured flow with surgical mutations; `keep_content_length=true` lets the captured `Content-Length` travel as written |
 | `list_repeater_tabs` | List repeater tabs |
 | `intruder_run` | Launch intruder attack |
 | `get_intruder_results` | Get intruder results |
@@ -324,6 +326,45 @@ trigger_scan(url="http://bwapp.local/login", method="POST", body="u=a&password=b
 
 The API validates `detection_depth`, `evasion_level` and `headers` and answers `400` with the exact
 list of valid values (see [`api.md`](api.md)).
+
+### `raw_send` — raw HTTP/1.1 wire probe
+
+`raw_send` delivers the exact bytes of a raw request to the server — no header rewriting, no
+`Content-Length` recomputation — through the Repeater's `raw_http1` mode (change
+`raw-wire-transport`). The target comes from `url` when given, else the absolute-form request
+line, else the `Host` header.
+
+| Param | Default | Notes |
+|---|---|---|
+| `raw_request` | — (required) | The exact bytes of the request |
+| `url` | — | Absolute target (`http`/`https`) |
+| `pause_offset` | — | Byte offset at which the body is withheld |
+| `pause_ms` | `0` | Length of the withhold window (the early-response CL.0 canary) |
+| `detect_early_response` | `false` | Marks a server answering before the promised body |
+| `abort_on_early_response` | `true` | Closes the socket with zero extra bytes on early response |
+| `follow_up_raw_request` | — | Second request over the SAME dedicated socket (keep-alive pair) |
+| `dry_run` | `false` | Validates the plan WITHOUT sending anything |
+
+**Scopes.** Real sending (`dry_run=false`) requires a `full`-scope token. The MCP holds an
+`agent` token, so the API refuses a real send with a `403` that names `full` and points at
+`dry_run=true`, which returns the validated plan — bytes, `pause_offset`/`pause_ms`,
+early-response detection, Host/scheme parsing — checked against the session scope and returned
+WITHOUT sending anything. That is the `agent` scope's safe output:
+
+```
+raw_send(raw_request=raw, dry_run=True)
+```
+
+**Target gate.** An out-of-scope target answers `409` with the structured `TargetBlockedDetail`
+(`reason`, `message`, `urls`) verbatim — the same wording as `trigger_scan` or `run_cartographer`
+— and opens no socket. `dry_run=true` is validated against the session scope too, so the same
+`409` comes back in both modes. A malformed request answers `400`.
+
+### `replay_flow`'s `keep_content_length`
+
+Additive flag (default `false`): with the default, `replay_flow` keeps today's behaviour of
+dropping or recomputing the captured `Content-Length`. `keep_content_length=True` lets the
+captured value travel as written — the desync probe over a captured flow.
 
 ### Plugin configuration tools
 

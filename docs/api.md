@@ -684,6 +684,64 @@ curl -X POST http://127.0.0.1:17171/api/v1/repeater/send \
   }'
 ```
 
+By default (`wire_mode="standard"`) the request travels the httpx path with the
+stale `Content-Length` dropped and recomputed — identical to the pre-change
+contract. The endpoint also accepts these **additive** fields (change
+`raw-wire-transport`); nothing changes unless you send them:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `wire_mode` | `"standard"` | `"raw_http1"` sends the exact bytes over a dedicated socket (`RawHttp1Client`, no httpx/h11). |
+| `url` | `null` | Absolute target for `raw_http1`; when absent the target comes from the absolute-form request line or the `Host` header. |
+| `keep_content_length` | `false` | `standard` only: the declared `Content-Length` travels as written (httpx/h11 still enforce body coherence — use `raw_http1` for a deliberately mismatched length). |
+| `pause_offset` | `null` | `raw_http1`: byte offset to flush before holding the rest (CL.0 canary). |
+| `pause_ms` | `0` | `raw_http1`: hold window in milliseconds while the body is withheld. |
+| `detect_early_response` | `false` | `raw_http1`: mark `early_response_detected` when the server answers before the withheld body arrives. |
+| `abort_on_early_response` | `true` | `raw_http1`: close our socket immediately on an early response — zero orphan bytes. |
+| `follow_up_raw_request` | `null` | `raw_http1`: a second request sent over the SAME socket (keep-alive pair). |
+| `dry_run` | `false` | Validate the byte plan AND the session scope gate WITHOUT sending anything (out-of-scope targets answer `409`, no socket). |
+
+Raw mode errors, all before any socket opens:
+
+- `400` — malformed request line, unresolvable target (no absolute form, no `Host`), or malformed `url`/follow-up.
+- `403` — real raw sending requires a `full`-scope token; with an `agent`-scope token only `dry_run=true` is allowed (it returns the validated plan).
+- `409` — target outside the session scope: structured `detail` in the same format as `/crawler/start` (`reason: "out_of_scope"`, display-ready `message`, offending `urls`). The gate validates `dry_run=true` plans too (design D7) — still without opening a socket.
+
+```bash
+# Raw probe with a mismatched Content-Length and a dry run first:
+curl -X POST http://127.0.0.1:17171/api/v1/repeater/send \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "raw_request": "POST / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 99\r\n\r\nabc",
+    "wire_mode": "raw_http1",
+    "dry_run": true
+  }'
+```
+
+The `dry_run` answer carries the validated plan (`target_url`, `byte_length`,
+`pause_offset`, `pause_ms`, `detect_early_response`, `abort_on_early_response`,
+`has_follow_up`, `redacted_preview`) and sends zero requests. A real raw send
+answers with the server's real reaction (`status_code`, `headers`, `body_preview`,
+`ttfb_ms`, `total_ms`, `early_response_detected`, `timed_out_stage`, `protocol`,
+`bytes_written`, plus `follow_up`/`connection_reused` for a pair). Everything
+that leaves the process — API payload and persisted task evidence — passes
+through `redact_wire()`: `Cookie`, `Set-Cookie`, `Authorization` and
+`Proxy-Authorization` values arrive as `[redacted]` (auth schemes stay visible).
+
+#### Replay a captured flow
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/repeater/replay-flow \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "flow_id": 42 }'
+```
+
+Additive flag `keep_content_length` (default `false`): with the default the
+captured `Content-Length` is dropped so httpx recomputes it; with `true` the
+captured value travels as written.
+
 ## Intruder
 
 #### Run fuzzing attack

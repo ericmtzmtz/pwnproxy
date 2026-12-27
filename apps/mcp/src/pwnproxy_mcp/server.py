@@ -44,6 +44,7 @@ import httpx
 
 from .flow_tools import build_flow_search_params, call_replay_flow, call_search_flows, register_flow_tools
 from .instructions import MCP_INSTRUCTIONS
+from .raw_tools import call_raw_send, register_raw_tools
 
 logger = logging.getLogger(__name__)
 
@@ -381,6 +382,12 @@ def _register_tools(mcp):
     # -- Tactical flow search & replay (flow_tools.py): one registration call
     # keeps server.py lean; both tools share their builders with handle_call.
     register_flow_tools(mcp, get_client=get_client, ok=_ok)
+
+    # -- Raw wire probe (raw_tools.py): same pattern, the ``raw_send`` tool
+    # posts to /repeater/send with wire_mode="raw_http1"; the API answers the
+    # scope gate (403) and the target gate (409) and this tool passes them
+    # through verbatim, like every other active tool.
+    register_raw_tools(mcp, get_client=get_client, ok=_ok)
 
     @mcp.tool()
     async def list_findings(scanner: str = "", severity: str = "", limit: int = 50, offset: int = 0) -> str:
@@ -725,7 +732,8 @@ TOOL_DEFINITIONS = [
     {"name": "get_scope", "description": "Get current scope config", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "update_scope", "description": "Update scope rules", "inputSchema": {"type": "object", "properties": {"in_scope": {"type": "array", "items": {"type": "string"}}, "out_of_scope": {"type": "array", "items": {"type": "string"}}, "enabled": {"type": "boolean"}}}},
     {"name": "repeater_send", "description": "Send raw HTTP request via repeater", "inputSchema": {"type": "object", "properties": {"raw_request": {"type": "string"}, "tab_id": {"type": "integer"}}, "required": ["raw_request"]}},
-    {"name": "replay_flow", "description": "Re-send a captured flow with surgical mutations (path override, header deletion, JSON patch) reusing its real session; request cookies/Authorization never appear in the answer", "inputSchema": {"type": "object", "properties": {"flow_id": {"type": "integer"}, "method": {"type": "string"}, "url": {"type": "string"}, "path": {"type": "string"}, "header_overrides": {"type": "object"}, "json_patch": {"type": "object"}, "body": {"type": "string"}, "save_tab": {"type": "boolean"}, "tab_name": {"type": "string"}}, "required": ["flow_id"]}},
+    {"name": "replay_flow", "description": "Re-send a captured flow with surgical mutations (path override, header deletion, JSON patch) reusing its real session; request cookies/Authorization never appear in the answer; keep_content_length=true lets the captured Content-Length travel as written (default drops/recomputes it)", "inputSchema": {"type": "object", "properties": {"flow_id": {"type": "integer"}, "method": {"type": "string"}, "url": {"type": "string"}, "path": {"type": "string"}, "header_overrides": {"type": "object"}, "json_patch": {"type": "object"}, "body": {"type": "string"}, "save_tab": {"type": "boolean"}, "tab_name": {"type": "string"}, "keep_content_length": {"type": "boolean"}}, "required": ["flow_id"]}},
+    {"name": "raw_send", "description": "Send a raw HTTP/1.1 request byte for byte (wire_mode raw_http1: no header rewriting, no Content-Length recomputation). Real sending requires a full-scope token; the agent token only accepts dry_run=true, which returns the validated byte/pause plan without sending. Out-of-scope targets answer 409 (target gate) without opening a socket; malformed requests answer 400", "inputSchema": {"type": "object", "properties": {"raw_request": {"type": "string"}, "url": {"type": "string"}, "pause_offset": {"type": "integer"}, "pause_ms": {"type": "integer"}, "detect_early_response": {"type": "boolean"}, "abort_on_early_response": {"type": "boolean"}, "follow_up_raw_request": {"type": "string"}, "dry_run": {"type": "boolean"}}, "required": ["raw_request"]}},
     {"name": "list_repeater_tabs", "description": "List repeater tabs", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "intruder_run", "description": "Launch intruder attack", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "payload_positions": {"type": "array", "items": {"type": "string"}}, "wordlist": {"type": "array", "items": {"type": "string"}}, "mode": {"type": "string"}, "concurrency": {"type": "integer"}}, "required": ["url"]}},
     {"name": "get_intruder_results", "description": "Get intruder attack results", "inputSchema": {"type": "object", "properties": {"attack_id": {"type": "string"}}, "required": ["attack_id"]}},
@@ -779,6 +787,7 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
         "delete_flow": lambda: c.delete(f"/flows/{arguments['flow_id']}"),
         "search_flows": lambda: call_search_flows(c, arguments),
         "replay_flow": lambda: call_replay_flow(c, arguments),
+        "raw_send": lambda: call_raw_send(c, arguments),
         "get_active_session": lambda: c.get("/sessions/active"),
         "list_findings": lambda: c.get(f"/findings/{arguments.get('scanner', '')}", params={"severity": arguments.get("severity", ""), "limit": arguments.get("limit", 50), "offset": arguments.get("offset", 0)}) if arguments.get("scanner") else c.get("/findings", params={"severity": arguments.get("severity", ""), "limit": arguments.get("limit", 50), "offset": arguments.get("offset", 0)}),
         "delete_finding": lambda: c.delete(f"/findings/{arguments['scanner']}/{arguments['finding_id']}"),

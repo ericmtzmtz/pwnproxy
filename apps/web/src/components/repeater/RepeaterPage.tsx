@@ -1,8 +1,10 @@
 import { useState, useEffect, useCallback, useRef } from "preact/hooks";
 import { sendRequest, listTabs, createTab, updateTab, deleteTab } from "@/api/repeater/calls";
-import type { RepeaterTab } from "@/api/repeater/types";
+import type { RepeaterRequest, RepeaterTab } from "@/api/repeater/types";
 import { pollTask, listTasks } from "@/api/task/calls";
 import { repeaterResult } from "@/api/task/result";
+import { AdvancedRawPanel, DEFAULT_RAW_OPTIONS } from "./AdvancedRawPanel";
+import type { RawOptions } from "./AdvancedRawPanel";
 import { RequestEditor } from "./RequestEditor";
 import { ResponseViewer } from "./ResponseViewer";
 import type { HttpResponse } from "./ResponseViewer";
@@ -42,6 +44,28 @@ function endpointFromRaw(raw: string): string {
   }
 }
 
+/**
+ * Additive raw-wire fields for the send payload (change ``raw-wire-transport``).
+ * Standard mode keeps the pre-change contract byte for byte: nothing is added
+ * unless the operator opted into ``keep_content_length``. In raw mode a pause
+ * arms the CL.0 early-response canary, so ``detect_early_response`` rides along.
+ */
+function rawPayloadExtras(opts: RawOptions): Partial<RepeaterRequest> {
+  if (opts.wireMode !== "raw_http1") {
+    return opts.keepContentLength ? { keep_content_length: true } : {};
+  }
+  const pauseActive = opts.pauseOffset !== null || opts.pauseMs > 0;
+  return {
+    wire_mode: "raw_http1",
+    keep_content_length: opts.keepContentLength,
+    pause_offset: opts.pauseOffset,
+    pause_ms: opts.pauseMs,
+    detect_early_response: pauseActive,
+    abort_on_early_response: true,
+    follow_up_raw_request: opts.followUpRawRequest.trim() || null,
+  };
+}
+
 function statusColor(code: number | null): string {
   if (code === null || code === 0) return "text-neutral-600";
   if (code >= 500) return "text-red-400";
@@ -70,6 +94,7 @@ export function RepeaterPage() {
   const [dragging, setDragging] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [rawOpts, setRawOpts] = useState<RawOptions>(DEFAULT_RAW_OPTIONS);
   const [loading, setLoading] = useState(true);
   const loadedRef = useRef(false);
 
@@ -177,17 +202,23 @@ export function RepeaterPage() {
     setSending((prev) => ({ ...prev, [id]: true }));
     setTabs((prev) => prev.map((t) => (t.meta.id === id ? { ...t, loading: true } : t)));
     try {
-      const data = await sendRequest({ raw_request: tab.meta.raw_request, tab_id: id });
-      await updateTab(id, { last_task_id: data.task_id });
+      const data = await sendRequest({
+        raw_request: tab.meta.raw_request,
+        tab_id: id,
+        ...rawPayloadExtras(rawOpts),
+      });
+      // dry_run responses carry no task; the UI never sends one, but the type allows it.
+      const taskId = data.task_id ?? "";
+      await updateTab(id, { last_task_id: taskId || undefined });
       // poll for full body
       let full: HttpResponse = {
-        status_code: data.status_code,
+        status_code: data.status_code ?? 0,
         headers: data.headers,
         body: data.body_preview,
-        timing_ms: data.timing_ms,
+        timing_ms: data.timing_ms ?? 0,
       };
       try {
-        const task = await pollTask(data.task_id);
+        const task = await pollTask(taskId);
         const r = repeaterResult(task.result);
         if (r) {
           full = { status_code: r.status_code, headers: r.headers, body: r.body, timing_ms: r.duration_ms };
@@ -196,7 +227,7 @@ export function RepeaterPage() {
       setTabs((prev) =>
         prev.map((t) =>
           t.meta.id === id
-            ? { ...t, meta: { ...t.meta, last_task_id: data.task_id }, response: full, loading: false, modified: false }
+            ? { ...t, meta: { ...t.meta, last_task_id: taskId || undefined }, response: full, loading: false, modified: false }
             : t,
         ),
       );
@@ -378,6 +409,9 @@ export function RepeaterPage() {
           ))}
         </div>
       )}
+
+      {/* Advanced raw wire controls (collapsed by default; additive) */}
+      {activeTab && <AdvancedRawPanel value={rawOpts} onChange={setRawOpts} />}
 
       {/* Main layout */}
       {activeTab && (
