@@ -44,6 +44,9 @@ class MappedEndpoint:
     query_keys: tuple[str, ...] = ()
     required_gates: tuple[str, ...] = ()
     sink_tags: tuple[str, ...] = ()
+    category: str = "unknown"
+    host_source: str = ""
+    candidate_hosts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -130,9 +133,16 @@ class SessionReader:
         kind: str | None = None,
         host: str | None = None,
         risk: str | None = None,
+        category: str | None = None,
+        include_hidden: bool = False,
         limit: int = 200,
     ) -> list[MappedEndpoint]:
-        """Mapped endpoints of the latest run (``kind`` filtered in Python)."""
+        """Mapped endpoints of the latest run (``kind`` filtered in Python).
+
+        ``category`` and ``include_hidden`` pass through to ``get_map``: hidden
+        categories (third-party, static, noise, out-of-scope) stay out of the
+        default answer and come back only when requested explicitly.
+        """
         engine = self._cartographer_engine() if self.has_active_session else None
         if engine is None:
             return []
@@ -144,6 +154,8 @@ class SessionReader:
             section="endpoints",
             risk=risk,
             host=host,
+            category=category,
+            include_hidden=include_hidden,
             limit=fetch_limit,
         )
         if not envelope.get("has_run"):
@@ -152,16 +164,11 @@ class SessionReader:
         for row in envelope.get("endpoints", []):
             if kind is not None and row.get("kind") != kind:
                 continue
-            host = row.get("host", "")
-            if not host:
-                # Relative routes (fetch('/api/...')) carry no host: derive it
-                # from the source asset so probes can actually hit them.
-                host = _url_hostname(row.get("source_asset", ""))
             endpoints.append(
                 MappedEndpoint(
                     kind=row.get("kind", ""),
                     method=row.get("method", ""),
-                    host=host,
+                    host=row.get("host", ""),
                     path_template=row.get("path_template", ""),
                     operation_key=row.get("operation_key", ""),
                     risk=row.get("risk", "medium"),
@@ -169,6 +176,9 @@ class SessionReader:
                     query_keys=tuple(row.get("query_keys") or ()),
                     required_gates=tuple(row.get("required_gates") or ()),
                     sink_tags=tuple(row.get("sink_tags") or ()),
+                    category=row.get("category", "unknown"),
+                    host_source=row.get("host_source", ""),
+                    candidate_hosts=tuple(row.get("candidate_hosts") or ()),
                 )
             )
         return endpoints[:capped_limit]
@@ -235,8 +245,14 @@ class SessionReader:
         """Most recent flows (``ORDER BY id DESC``); ``method`` matches in SQL
         (upper-cased), ``host`` gets a SQL substring pre-filter plus the exact
         hostname check in Python (newer unrelated flows cannot starve it).
+
+        ``host=""`` returns ``[]`` (never "any host"): an active probe that
+        received flows for an empty host would otherwise be aimed at a foreign
+        host. ``host=None`` still means any host.
         """
         if not self.has_active_session:
+            return []
+        if host == "":
             return []
         engine = self._traffic_engine()
         if engine is None:

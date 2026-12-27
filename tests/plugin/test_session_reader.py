@@ -126,10 +126,12 @@ SHADOW_SNAPSHOT = MappedEndpoint(
     path_template="/api/admin/users/{id}", operation_key="adminUserWrite",
     risk="high", body_keys=("role", "email"), query_keys=("verbose",),
     required_gates=("isAdmin",), sink_tags=("admin",),
+    category="unknown", host_source="", candidate_hosts=("app.example.com",),
 )
 BLOCKED_SNAPSHOT = MappedEndpoint(
     kind="blocked", method="GET", host="api.example.com",
     path_template="/public/health", risk="low", query_keys=("debug",),
+    category="unknown", host_source="", candidate_hosts=("api.example.com",),
 )
 GHOST_SNAPSHOT = MappedGhostField(
     direction="unsent_entity_field", entity_family="user",
@@ -251,13 +253,13 @@ class TestListEndpoints:
         assert await reader.list_endpoints(limit=0) == [SHADOW_SNAPSHOT]
 
     @pytest.mark.asyncio
-    async def test_relative_host_falls_back_to_source_asset(self, tmp_path):
-        # Relative routes (fetch('/api/...')) arrive with host="" — the reader
-        # must derive the host from the source asset so probes can hit them.
+    async def test_host_is_never_derived_from_source_asset(self, tmp_path):
+        # D7: a persisted ``host=""`` stays empty — the reader never derives
+        # it from ``source_asset`` (that rule lives in the service, D6).
         relative = EndpointEntry(
             kind="shadow", method="UNKNOWN", host="",
             path_template="/api/sandbox-file-delete",
-            source_asset="https://studio.arc.io/assets/Chat.client.js",
+            source_asset="https://cdn.globex.test/assets/Chat.client.js",
         )
         non_http = EndpointEntry(
             kind="shadow", method="GET", host="",
@@ -270,9 +272,156 @@ class TestListEndpoints:
         reader = SessionReader(FakeSessionManager(name="sess-a", cartographer_engine=engine))
         try:
             endpoints = await reader.list_endpoints()
-            assert sorted((e.host, e.path_template) for e in endpoints) == [
-                ("", "/local/thing"),  # non-HTTP asset: no host to derive
-                ("studio.arc.io", "/api/sandbox-file-delete"),
+            assert sorted(
+                (e.host, e.path_template, e.candidate_hosts) for e in endpoints
+            ) == [
+                # Even an in-scope-looking asset URL never fills the host.
+                ("", "/api/sandbox-file-delete", ()),
+                ("", "/local/thing", ()),
+            ]
+        finally:
+            await engine.dispose()
+
+
+VISIBLE_ENDPOINT = EndpointEntry(
+    kind="shadow", method="GET", host="app.acme.example",
+    path_template="/api/panel", category="in_scope", host_source="page",
+)
+THIRD_PARTY_ENDPOINT = EndpointEntry(
+    kind="shadow", method="GET", host="cdn.globex.test",
+    path_template="/api/track", category="third_party", host_source="literal",
+)
+STATIC_ENDPOINT = EndpointEntry(
+    kind="shadow", method="GET", host="cdn.globex.test",
+    path_template="/app.css", category="static", host_source="literal",
+)
+NOISE_ENDPOINT = EndpointEntry(
+    kind="shadow", method="GET", host="",
+    path_template="/api/not a path", category="noise",
+)
+OUT_OF_SCOPE_ENDPOINT = EndpointEntry(
+    kind="blocked", method="GET", host="status.acme.example",
+    path_template="/health", category="out_of_scope", host_source="asset",
+)
+
+
+@pytest_asyncio.fixture
+async def categorized_manager(tmp_path):
+    engine = await _make_cartographer_engine(
+        tmp_path, "cart-cat.db", "run-1",
+        endpoints=[
+            VISIBLE_ENDPOINT,
+            THIRD_PARTY_ENDPOINT,
+            STATIC_ENDPOINT,
+            NOISE_ENDPOINT,
+            OUT_OF_SCOPE_ENDPOINT,
+        ],
+    )
+    manager = FakeSessionManager(name="sess-a", cartographer_engine=engine)
+    try:
+        yield manager
+    finally:
+        await engine.dispose()
+
+
+class TestCategoriesAndCandidateHosts:
+    @pytest.mark.asyncio
+    async def test_hidden_categories_are_excluded_by_default(self, categorized_manager):
+        reader = SessionReader(categorized_manager)
+        assert await reader.list_endpoints() == [
+            MappedEndpoint(
+                kind="shadow", method="GET", host="app.acme.example",
+                path_template="/api/panel", risk="medium",
+                category="in_scope", host_source="page",
+                candidate_hosts=("app.acme.example",),
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_explicit_category_returns_hidden_rows(self, categorized_manager):
+        reader = SessionReader(categorized_manager)
+        assert await reader.list_endpoints(category="third_party") == [
+            MappedEndpoint(
+                kind="shadow", method="GET", host="cdn.globex.test",
+                path_template="/api/track", risk="medium",
+                category="third_party", host_source="literal",
+                candidate_hosts=("cdn.globex.test",),
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_include_hidden_returns_every_category(self, categorized_manager):
+        reader = SessionReader(categorized_manager)
+        rows = await reader.list_endpoints(include_hidden=True)
+        assert [
+            (e.path_template, e.category, e.host, e.host_source, e.candidate_hosts)
+            for e in rows
+        ] == [
+            ("/api/panel", "in_scope", "app.acme.example", "page", ("app.acme.example",)),
+            ("/api/track", "third_party", "cdn.globex.test", "literal", ("cdn.globex.test",)),
+            ("/health", "out_of_scope", "status.acme.example", "asset", ("status.acme.example",)),
+            ("/app.css", "static", "cdn.globex.test", "literal", ("cdn.globex.test",)),
+            ("/api/not a path", "noise", "", "", ()),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_grouped_row_exposes_ordered_candidate_hosts(self, tmp_path):
+        grouped = [
+            EndpointEntry(
+                kind="shadow", method="GET", host="app.acme.example",
+                path_template="/api/items", category="in_scope", host_source="page",
+            ),
+            EndpointEntry(
+                kind="shadow", method="GET", host="acme.saashost.test",
+                path_template="/api/items", category="related", host_source="asset",
+            ),
+            EndpointEntry(
+                kind="shadow", method="GET", host="",
+                path_template="/api/items", category="unknown",
+            ),
+        ]
+        engine = await _make_cartographer_engine(
+            tmp_path, "cart-group.db", "run-1", endpoints=grouped,
+        )
+        reader = SessionReader(FakeSessionManager(name="sess-a", cartographer_engine=engine))
+        try:
+            assert await reader.list_endpoints() == [
+                MappedEndpoint(
+                    kind="shadow", method="GET", host="app.acme.example",
+                    path_template="/api/items", risk="medium",
+                    category="in_scope", host_source="page",
+                    candidate_hosts=("app.acme.example", "acme.saashost.test"),
+                )
+            ]
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_literal_row_is_not_grouped(self, tmp_path):
+        # Negative: a literal row with the same route stays a separate row.
+        rows = [
+            EndpointEntry(
+                kind="shadow", method="GET", host="app.acme.example",
+                path_template="/api/items", category="in_scope",
+                host_source="literal",
+            ),
+            EndpointEntry(
+                kind="shadow", method="GET", host="acme.saashost.test",
+                path_template="/api/items", category="related",
+                host_source="asset",
+            ),
+        ]
+        engine = await _make_cartographer_engine(
+            tmp_path, "cart-literal.db", "run-1", endpoints=rows,
+        )
+        reader = SessionReader(FakeSessionManager(name="sess-a", cartographer_engine=engine))
+        try:
+            endpoints = await reader.list_endpoints()
+            assert [
+                (e.host, e.category, sorted(e.candidate_hosts)) for e in endpoints
+            ] == [
+                ("app.acme.example", "in_scope", ["app.acme.example"]),
+                ("acme.saashost.test", "related", ["acme.saashost.test"]),
             ]
         finally:
             await engine.dispose()
@@ -388,6 +537,16 @@ class TestListRecentFlows:
         reader = SessionReader(FakeSessionManager(name=None, traffic_engine=engine))
         assert await reader.list_recent_flows() == []
         await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_empty_host_returns_nothing_while_none_returns_recent(self, traffic_manager):
+        # D7: host="" must never mean "any host" (an active probe would be
+        # aimed at a foreign host); host=None keeps meaning any host.
+        reader = SessionReader(traffic_manager)
+        assert (
+            await reader.list_recent_flows(host=""),
+            [f.id for f in await reader.list_recent_flows(host=None)],
+        ) == ([], ["3", "2", "1"])
 
 
 # ---------------------------------------------------------------------------
@@ -671,6 +830,7 @@ class TestContractShape:
             kind="shadow", method="GET", host="h", path_template="/p",
             operation_key="", risk="medium", body_keys=(), query_keys=(),
             required_gates=(), sink_tags=(),
+            category="unknown", host_source="", candidate_hosts=(),
         )
         ghost = MappedGhostField(
             direction="blind_write_field", entity_family="org",
