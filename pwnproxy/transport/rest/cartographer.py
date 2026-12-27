@@ -13,15 +13,19 @@ Two endpoints, the contract frozen with the MCP server and the CLI (D11):
   run of the active session (or an explicit ``run_id``), with section, risk,
   host and pagination filters. Before any run it answers ``200`` with
   ``has_run: false`` and empty lists — never an error.
+- ``GET /api/v1/cartographer/tree`` (``200``, D17): ONE level of the endpoint
+  tree over the same view as ``/map`` (``node`` is an opaque id, absent for
+  the root). A malformed ``node`` is ``400``; a well-formed ``node`` with no
+  rows under the request filters is ``404``.
 
-The auth middleware protects both routes; ``extension_dir`` additionally
+The auth middleware protects every route; ``extension_dir`` additionally
 requires the ``full`` token scope (an ``agent`` token — the MCP's — may not
 point the server at arbitrary filesystem paths).
 """
 
 from __future__ import annotations
 
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -32,6 +36,7 @@ from pwnproxy.services.cartographer.extension_scanner import (
 )
 from pwnproxy.services.cartographer.schemas import EndpointCategory
 from pwnproxy.services.cartographer.storage import CartographerStorage
+from pwnproxy.services.cartographer.tree import InvalidNodeId, NodeNotFound
 from pwnproxy.services.session.target_policy import (
     TARGET_SCOPE_OFF,
     build_target_blocked_message,
@@ -98,6 +103,31 @@ def _resolve_engines(request: Request, mgr: object) -> tuple[object | None, obje
     if cartographer_engine is None or traffic_engine is None:
         raise HTTPException(status_code=503, detail=_NO_ENGINE_DETAIL)
     return cartographer_engine, traffic_engine
+
+
+def _resolve_cartographer_storage(
+    request: Request,
+) -> tuple[CartographerStorage, str]:
+    """Cartographer storage of the active session plus its name.
+
+    ONE helper for ``GET /map`` and ``GET /tree`` (D17.6): session-scoped
+    engine first, ``app.state.cartographer_engine`` when there is no session
+    manager.
+
+    Raises:
+        HTTPException: ``409`` when there is no active session; ``503`` when
+            the cartographer engine is missing.
+    """
+    mgr, session_name = _resolve_session(request)
+    get_engine = getattr(mgr, "get_cartographer_engine", None)
+    engine: Any = (
+        get_engine()
+        if callable(get_engine)
+        else getattr(request.app.state, "cartographer_engine", None)
+    )
+    if engine is None:
+        raise HTTPException(status_code=503, detail=_NO_ENGINE_DETAIL)
+    return CartographerStorage(engine), session_name
 
 
 @router.post("/run", status_code=202)
@@ -211,16 +241,7 @@ async def get_cartographer_map(
             status_code=400,
             detail=f"category must be one of: {', '.join(_VALID_CATEGORIES)}",
         )
-    mgr, session_name = _resolve_session(request)
-    cartographer_engine = (
-        mgr.get_cartographer_engine()
-        if mgr is not None
-        else getattr(request.app.state, "cartographer_engine", None)
-    )
-    if cartographer_engine is None:
-        raise HTTPException(status_code=503, detail=_NO_ENGINE_DETAIL)
-
-    storage = CartographerStorage(cartographer_engine)
+    storage, session_name = _resolve_cartographer_storage(request)
     await storage.create_table()
     return await storage.get_map(
         section=section,
@@ -233,3 +254,54 @@ async def get_cartographer_map(
         run_id=run_id,
         session_id=session_name,
     )
+
+
+@router.get("/tree")
+async def get_cartographer_tree(
+    request: Request,
+    node: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    include_hidden: bool = Query(default=False),
+    risk: Literal["high", "medium", "low"] | None = Query(default=None),
+    host: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    run_id: str | None = Query(default=None),
+):
+    """Return ONE level of the endpoint tree over the same view as ``/map``.
+
+    ``node`` is the opaque id returned by a previous call (absent = root).
+    The tree runs over the exact pipeline of ``/map``: merge, inferred-host
+    grouping, ``can_target`` and the same filters, so the sum of the root's
+    ``endpoint_count`` equals the total rows of ``/map?section=endpoints``.
+    Opening a hidden-category node is the explicit request: it reads the same
+    rows as ``include_hidden=true``; the other filters still apply and an
+    explicit ``category`` that differs from the node's is ``404``. No run (or
+    an unknown ``run_id``) is ``200`` with ``has_run: false`` and empty lists
+    — never an error. An unknown ``category`` or a malformed ``node``
+    (including a path prefix deeper than 32 segments) is ``400``; a
+    well-formed ``node`` with no row under these filters is ``404``.
+    """
+    if category is not None and category not in _VALID_CATEGORIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"category must be one of: {', '.join(_VALID_CATEGORIES)}",
+        )
+    storage, session_name = _resolve_cartographer_storage(request)
+    await storage.create_table()
+    try:
+        return await storage.get_tree(
+            node=node,
+            risk=risk,
+            host=host,
+            category=category,
+            include_hidden=include_hidden,
+            limit=limit,
+            offset=offset,
+            run_id=run_id,
+            session_id=session_name,
+        )
+    except InvalidNodeId as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except NodeNotFound as exc:
+        raise HTTPException(status_code=404, detail="node not found") from exc

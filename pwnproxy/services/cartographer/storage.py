@@ -19,14 +19,16 @@ columns to pre-existing databases instead of recreating them.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, get_args
 
-from sqlalchemy import Boolean, Integer, String, Text, select
+from sqlalchemy import Boolean, Integer, String, Text, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import text
@@ -40,13 +42,14 @@ from pwnproxy.services.cartographer.merge import (
     merge_endpoints,
     merge_ghost_fields,
     merge_websockets,
-    sort_endpoints,
 )
 from pwnproxy.services.cartographer.merge_sections import (
+    endpoint_sort_key,
     is_visible_category,
     signal_frequencies,
 )
 from pwnproxy.services.cartographer.schemas import (
+    HIDDEN_CATEGORIES,
     LLM_PROMPT_VERSION,
     SLICER_VERSION,
     BoundaryEntry,
@@ -58,6 +61,23 @@ from pwnproxy.services.cartographer.schemas import (
     WebSocketRouteEntry,
 )
 from pwnproxy.services.cartographer.traffic_diff import normalize_stored_path_template
+from pwnproxy.services.cartographer.tree import (
+    build_tree_level,
+    canonical_segments,
+    chunk_loaded_from_map,
+    empty_tree_envelope,
+    parse_node_id,
+)
+from pwnproxy.services.cartographer.view_cache import (
+    EndpointKey,
+    EndpointView,
+    bump_generation,
+    cache_generation,
+    engine_build_lock,
+    get_cached_view,
+    make_view_key,
+    put_cached_view,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -294,6 +314,99 @@ _LIGHT_ENDPOINT_COLUMNS = (
     EndpointORM.bundle_offset,
 )
 
+#: Field names of ``_LIGHT_ENDPOINT_COLUMNS`` in the same order: the light read
+#: materializes each row as a plain tuple in the event loop and rebuilds the
+#: merge dicts inside ``asyncio.to_thread`` (no SQLAlchemy object crosses
+#: threads).
+_LIGHT_ROW_FIELDS = (
+    "id",
+    "run_id",
+    "kind",
+    "method",
+    "host",
+    "path_template",
+    "operation_key",
+    "source_asset",
+    "risk",
+    "body_keys",
+    "query_keys",
+    "required_gates",
+    "sink_tags",
+    "observed_statuses",
+    "hit_count",
+    "semantic_notes",
+    "category",
+    "host_source",
+    "bundle_offset",
+)
+
+#: Ghost-field and chunk columns read with the view (D17.5): the connection
+#: evidence travels inside the cached ``EndpointView``, read once per build as
+#: plain tuples that are merged in the worker thread.
+_LIGHT_GHOST_COLUMNS = (
+    GhostFieldORM.id,
+    GhostFieldORM.run_id,
+    GhostFieldORM.direction,
+    GhostFieldORM.entity_family,
+    GhostFieldORM.write_method,
+    GhostFieldORM.write_host,
+    GhostFieldORM.write_path_template,
+    GhostFieldORM.read_host,
+    GhostFieldORM.read_path_template,
+    GhostFieldORM.field_key,
+    GhostFieldORM.operation_key,
+    GhostFieldORM.inferred_value_type,
+    GhostFieldORM.classification,
+    GhostFieldORM.sample_write_flow_id,
+    GhostFieldORM.sample_read_flow_id,
+)
+
+#: Field names of ``_LIGHT_GHOST_COLUMNS`` in the same order.
+_LIGHT_GHOST_FIELDS = (
+    "id",
+    "run_id",
+    "direction",
+    "entity_family",
+    "write_method",
+    "write_host",
+    "write_path_template",
+    "read_host",
+    "read_path_template",
+    "field_key",
+    "operation_key",
+    "inferred_value_type",
+    "classification",
+    "sample_write_flow_id",
+    "sample_read_flow_id",
+)
+
+_LIGHT_CHUNK_COLUMNS = (
+    ChunkORM.id,
+    ChunkORM.run_id,
+    ChunkORM.chunk_url,
+    ChunkORM.from_asset,
+    ChunkORM.chunk_label,
+    ChunkORM.priority_score,
+    ChunkORM.loaded_in_traffic,
+    ChunkORM.fetched,
+    ChunkORM.truncated_in_traffic,
+    ChunkORM.sourcemap_status,
+)
+
+#: Field names of ``_LIGHT_CHUNK_COLUMNS`` in the same order.
+_LIGHT_CHUNK_FIELDS = (
+    "id",
+    "run_id",
+    "chunk_url",
+    "from_asset",
+    "chunk_label",
+    "priority_score",
+    "loaded_in_traffic",
+    "fetched",
+    "truncated_in_traffic",
+    "sourcemap_status",
+)
+
 
 #: Every cartographer table, in creation order.
 _ALL_TABLES = (
@@ -350,6 +463,44 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+@dataclass(frozen=True)
+class _RunSelection:
+    """Runs of one map/tree read, oldest first (D17.6)."""
+
+    run_rows: list[RunORM]
+    ordinals: dict[str, int]
+    run_ids: list[str]
+
+
+async def _select_runs(
+    session: AsyncSession,
+    *,
+    run_id: str | None,
+    session_id: str | None,
+) -> _RunSelection | None:
+    """Runs to read: an explicit ``run_id`` or every run of the session.
+
+    ONE function decides this for ``get_map`` and ``get_tree`` (D17.6). Returns
+    ``None`` when there is nothing to read (unknown ``run_id`` or no run at
+    all); every section coalesces over the returned runs, oldest first.
+    """
+    if run_id is not None:
+        anchor = await session.get(RunORM, run_id)
+        if anchor is None:
+            return None
+        run_rows = [anchor]
+    else:
+        query = select(RunORM).order_by(RunORM.started_at, RunORM.run_id)
+        if session_id is not None:
+            query = query.where(RunORM.session_id == session_id)
+        run_rows = list((await session.execute(query)).scalars().all())
+    if not run_rows:
+        return None
+    ordinals = {row.run_id: index for index, row in enumerate(run_rows)}
+    run_ids = [row.run_id for row in run_rows]
+    return _RunSelection(run_rows=run_rows, ordinals=ordinals, run_ids=run_ids)
+
+
 # ── Storage ──────────────────────────────────────────────────────────────────
 
 
@@ -380,10 +531,18 @@ class CartographerStorage:
                 await conn.execute(text("PRAGMA journal_mode=WAL"))
         except Exception:  # pragma: no cover - platform dependent
             logger.debug("could not enable WAL on cartographer db", exc_info=True)
-        await self._additive_migration()
+        if await self._additive_migration():
+            # A migration rewrites existing rows' values (new column defaults):
+            # any cached view built before it is stale.
+            bump_generation(self._engine)
 
-    async def _additive_migration(self) -> None:
-        """Add columns missing from pre-existing tables (never recreates them)."""
+    async def _additive_migration(self) -> int:
+        """Add columns missing from pre-existing tables (never recreates them).
+
+        Returns:
+            How many columns were added (0 when the schema was already current).
+        """
+        added = 0
         async with self._engine.begin() as conn:
             for table in _ALL_TABLES:
                 result = await conn.execute(
@@ -398,7 +557,9 @@ class CartographerStorage:
                         continue
                     ddl = _column_ddl(column)
                     await conn.execute(text(f"ALTER TABLE {table.name} ADD COLUMN {name} {ddl}"))
+                    added += 1
                     logger.info("Migrated %s table: added %s column", table.name, name)
+        return added
 
     # -- write ------------------------------------------------------------------
 
@@ -530,6 +691,10 @@ class CartographerStorage:
                             for rewrite in endpoint_rewrites
                         ],
                     )
+        # New run rows and the D9 write-back (which rewrites rows of older
+        # runs in the same transaction) both invalidate every cached view of
+        # this engine.
+        bump_generation(self._engine)
 
     # -- caches ---------------------------------------------------------------
 
@@ -723,24 +888,23 @@ class CartographerStorage:
             "category_counts": _zero_category_counts(),
         }
         async with self._factory() as session:
-            # Runs are collected oldest-first. The summary keeps describing the
-            # LATEST run honestly, while every section coalesces across all of
-            # them by stable entity keys (monotonicity: a degraded re-run never
-            # destroys previously stored data — see :mod:`...cartographer.merge`).
-            if run_id is not None:
-                anchor = await session.get(RunORM, run_id)
-                if anchor is None:
-                    return empty_envelope
-                run_rows = [anchor]
-            else:
-                query = select(RunORM).order_by(RunORM.started_at, RunORM.run_id)
-                if session_id is not None:
-                    query = query.where(RunORM.session_id == session_id)
-                run_rows = list((await session.execute(query)).scalars().all())
-            if not run_rows:
+            # Captured BEFORE the run set is read: a write landing while this
+            # read runs must never leave a view cached under the newer
+            # generation (see :mod:`...cartographer.view_cache`).
+            generation = cache_generation(self._engine)
+            # Runs are collected oldest-first by the shared selection helper
+            # (D17.6). The summary keeps describing the LATEST run honestly,
+            # while every section coalesces across all of them by stable entity
+            # keys (monotonicity: a degraded re-run never destroys previously
+            # stored data — see :mod:`...cartographer.merge`).
+            selection = await _select_runs(
+                session, run_id=run_id, session_id=session_id
+            )
+            if selection is None:
                 return empty_envelope
-            ordinals = {row.run_id: index for index, row in enumerate(run_rows)}
-            run_ids = [row.run_id for row in run_rows]
+            run_rows = selection.run_rows
+            ordinals = selection.ordinals
+            run_ids = selection.run_ids
             latest_row = run_rows[-1]
 
             def include(name: str) -> bool:
@@ -778,7 +942,8 @@ class CartographerStorage:
                     run_rows=run_rows,
                     ordinals=ordinals,
                     run_ids=run_ids,
-                    explicit_run=run_id is not None,
+                    explicit_run_id=run_id,
+                    generation=generation,
                     risk=risk,
                     kind=kind,
                     host=host,
@@ -832,6 +997,145 @@ class CartographerStorage:
                 envelope["boundaries"] = [m.data for m in merged[offset : offset + limit]]
             return envelope
 
+    async def get_tree(
+        self,
+        *,
+        node: str | None = None,
+        risk: str | None = None,
+        host: str | None = None,
+        category: str | None = None,
+        include_hidden: bool = False,
+        limit: int = 100,
+        offset: int = 0,
+        run_id: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """One level of the endpoint tree over the SAME view as :meth:`get_map`.
+
+        Contract D17: root (``node is None``) -> categories -> hosts -> path
+        trie, one level per call. Uses the shared merged view (cached per
+        engine) and the same filter/count rules as ``get_map``; the CPU part
+        runs in a worker thread. Connections (source assets, ghost-field
+        entities, shared identifier key names) are built only for ``host`` and
+        ``path`` nodes, from the connection evidence cached in the view of the
+        same run set. Opening a hidden-category node is the explicit request:
+        it reads the same rows as ``include_hidden=True`` (D17.2); every other
+        filter still applies, and an explicit ``category`` that differs from
+        the node's still answers not-found.
+
+        Raises:
+            InvalidNodeId: malformed ``node`` id (a ``ValueError`` subclass).
+            NodeNotFound: well-formed ``node`` with no row under the filters.
+        """
+        node_ref = parse_node_id(node) if node is not None else None
+        if node_ref is not None and node_ref.category in HIDDEN_CATEGORIES:
+            include_hidden = True
+        async with self._factory() as session:
+            generation = cache_generation(self._engine)
+            selection = await _select_runs(
+                session, run_id=run_id, session_id=session_id
+            )
+            if selection is None:
+                return empty_tree_envelope()
+            view = await self._load_endpoint_view(
+                session,
+                run_rows=selection.run_rows,
+                ordinals=selection.ordinals,
+                run_ids=selection.run_ids,
+                explicit_run_id=run_id,
+                generation=generation,
+            )
+            ordered, counts = _filter_endpoint_rows(
+                view.rows,
+                sort_keys=view.sort_keys,
+                risk=risk,
+                kind=None,
+                host=host,
+                category=category,
+                include_hidden=include_hidden,
+            )
+            level = await asyncio.to_thread(
+                build_tree_level,
+                ordered,
+                node=node_ref,
+                sort_keys=view.sort_keys,
+                segments=view.segments,
+                ghost_fields=view.ghost_fields,
+                chunk_loaded_from=view.chunk_loaded_from,
+                limit=limit,
+                offset=offset,
+            )
+            return {
+                "has_run": True,
+                "run_id": selection.run_rows[-1].run_id,
+                "category_counts": counts,
+                "node": level["node"],
+                "children": level["children"],
+                "total_children": level["total_children"],
+                "endpoints": level["endpoints"],
+                "total_endpoints": level["total_endpoints"],
+                "connections": level["connections"],
+            }
+
+    async def _load_endpoint_view(
+        self,
+        session: AsyncSession,
+        *,
+        run_rows: Sequence[RunORM],
+        ordinals: dict[str, int],
+        run_ids: list[str],
+        explicit_run_id: str | None,
+        generation: int,
+    ) -> EndpointView:
+        """Merged endpoint pipeline of *run_ids*, through the per-engine cache.
+
+        The light rows (endpoints, ghost fields, chunks) are read here, in the
+        event loop; the merge, grouping, ``can_target`` computation and the
+        connection evidence run in a worker thread over plain tuples (no
+        SQLAlchemy object crosses threads) and only on a cache miss. One build
+        at a time per engine (D17.4): a reader that waited re-checks the cache
+        before building. See :mod:`...cartographer.view_cache` for the key and
+        invalidation rules.
+        """
+        run_versions_list = [(row.run_id, row.rules_version) for row in run_rows]
+        run_total = (await session.execute(select(func.count()).select_from(RunORM))).scalar_one()
+        key = make_view_key(
+            generation=generation,
+            run_total=int(run_total),
+            explicit_run_id=explicit_run_id,
+            run_versions=run_versions_list,
+        )
+        cached = get_cached_view(self._engine, key)
+        if cached is not None:
+            return cached
+        async with engine_build_lock(self._engine):
+            cached = get_cached_view(self._engine, key)
+            if cached is not None:
+                return cached
+            result = await session.execute(
+                select(*_LIGHT_ENDPOINT_COLUMNS).where(EndpointORM.run_id.in_(run_ids))
+            )
+            raw_rows = [tuple(row) for row in result.all()]
+            ghost_result = await session.execute(
+                select(*_LIGHT_GHOST_COLUMNS).where(GhostFieldORM.run_id.in_(run_ids))
+            )
+            ghost_rows = [tuple(row) for row in ghost_result.all()]
+            chunk_result = await session.execute(
+                select(*_LIGHT_CHUNK_COLUMNS).where(ChunkORM.run_id.in_(run_ids))
+            )
+            chunk_rows = [tuple(row) for row in chunk_result.all()]
+            view = await asyncio.to_thread(
+                _build_endpoint_view,
+                raw_rows,
+                ghost_rows,
+                chunk_rows,
+                {run_id: version for run_id, version in run_versions_list},
+                ordinals,
+                explicit_run_id is not None,
+            )
+            put_cached_view(self._engine, key, view)
+            return view
+
     async def _read_endpoints(
         self,
         session: AsyncSession,
@@ -839,7 +1143,8 @@ class CartographerStorage:
         run_rows: Sequence[RunORM],
         ordinals: dict[str, int],
         run_ids: list[str],
-        explicit_run: bool,
+        explicit_run_id: str | None,
+        generation: int,
         risk: str | None,
         kind: str | None,
         host: str | None,
@@ -850,65 +1155,29 @@ class CartographerStorage:
     ) -> tuple[list[dict[str, Any]], dict[str, int]]:
         """Endpoint section of :meth:`get_map` plus its ``category_counts``.
 
-        Rows are read WITHOUT ``slice_snippet``; only the returned page gets
-        its winning snippet resolved afterwards (API output is unchanged).
+        Shares the cached merged view and the filter/count helper with
+        :meth:`get_tree` (D17). Rows are read WITHOUT ``slice_snippet``; only
+        the returned page gets its winning snippet resolved afterwards (API
+        output is unchanged).
         """
-        rows = (
-            await session.execute(
-                select(*_LIGHT_ENDPOINT_COLUMNS).where(EndpointORM.run_id.in_(run_ids))
-            )
-        ).all()
-        run_versions = {row.run_id: row.rules_version for row in run_rows}
-        records = [
-            MergeRecord(
-                data=_endpoint_data_light(row),
-                row_id=row.id,
-                run_ordinal=ordinals[row.run_id],
-                run_rules_version=run_versions.get(row.run_id, ""),
-            )
-            for row in rows
-        ]
-        merged = merge_endpoints(records)
-        if explicit_run:
-            # Raw run history: read as stored, never grouped (D9).
-            pipeline = [
-                MergeRecord(
-                    data=_ensure_candidate_hosts(record.data),
-                    row_id=record.row_id,
-                    run_ordinal=record.run_ordinal,
-                    run_rules_version=record.run_rules_version,
-                )
-                for record in merged
-            ]
-        else:
-            pipeline = group_inferred_hosts(merged)
-
-        # View-only flag computed on the final host of every row (after merge
-        # and grouping), never persisted: old stored rows publish it too.
-        for record in pipeline:
-            record.data["can_target"] = is_targetable_host(
-                str(record.data.get("host") or "")
-            )
-
-        counts = _zero_category_counts()
-        frequencies = signal_frequencies(
-            [record.data for record in pipeline if is_visible_category(record.data.get("category"))]
+        view = await self._load_endpoint_view(
+            session,
+            run_rows=run_rows,
+            ordinals=ordinals,
+            run_ids=run_ids,
+            explicit_run_id=explicit_run_id,
+            generation=generation,
         )
-        scoped = [
-            record
-            for record in pipeline
-            if (risk is None or record.data.get("risk") == risk)
-            and (kind is None or record.data.get("kind") == kind)
-            and (host is None or _matches_endpoint_host(record.data, host))
-        ]
-        for record in scoped:
-            name = _category_of(record.data)
-            counts[name] += 1
-        if category is not None:
-            scoped = [r for r in scoped if _category_of(r.data) == category]
-        elif not include_hidden:
-            scoped = [r for r in scoped if is_visible_category(r.data.get("category"))]
-        ordered = sort_endpoints(scoped, frequencies)
+        pipeline = view.rows
+        ordered, counts = _filter_endpoint_rows(
+            pipeline,
+            sort_keys=view.sort_keys,
+            risk=risk,
+            kind=kind,
+            host=host,
+            category=category,
+            include_hidden=include_hidden,
+        )
         page = ordered[offset : offset + limit]
         if not page:
             return [], counts
@@ -916,15 +1185,13 @@ class CartographerStorage:
         # so the candidate rows of each page key are known without touching
         # the table again (no per-batch full scan).
         page_keys = {_endpoint_key_of(record.data) for record in page}
-        candidates: dict[tuple[str, str, str, str], list[tuple[int, int]]] = {}
-        for row in rows:
-            key = _row_endpoint_key(row)
-            if key in page_keys:
-                candidates.setdefault(key, []).append((ordinals[row.run_id], row.id))
+        candidates = {
+            key: list(view.key_rows[key]) for key in page_keys if key in view.key_rows
+        }
         snippets = await self._snippets_for_page(session, candidates)
         endpoints: list[dict[str, Any]] = []
         for record in page:
-            data = dict(record.data)
+            data = _copy_row_data(record.data)
             data["slice_snippet"] = snippets.get(_endpoint_key_of(data), "")
             data.pop("bundle_offset", None)
             endpoints.append(data)
@@ -1082,6 +1349,141 @@ def _row_endpoint_key(row: Any) -> tuple[str, str, str, str]:
     )
 
 
+def _build_endpoint_view(
+    raw_rows: Sequence[tuple[Any, ...]],
+    ghost_rows: Sequence[tuple[Any, ...]],
+    chunk_rows: Sequence[tuple[Any, ...]],
+    run_versions: Mapping[str, str],
+    ordinals: Mapping[str, int],
+    explicit_run: bool,
+) -> EndpointView:
+    """Merge, group and annotate the light rows (pure CPU, runs in a thread).
+
+    Recipient of the D17 shared pipeline: normal merge over the union of the
+    runs, grouping of inferred-host duplicates (skipped for an explicit
+    ``run_id``, which is raw history), then ``can_target`` computed per row
+    from its final host (view-only, never persisted), plus the merged
+    ghost fields and the ``chunk_url -> from_asset`` map that tree connections
+    read (D17.5). *raw_rows*, *ghost_rows* and *chunk_rows* are plain tuples
+    in ``_LIGHT_*_FIELDS`` order: no SQLAlchemy object or session ever crosses
+    the thread boundary.
+    """
+    records: list[MergeRecord] = []
+    key_rows: dict[EndpointKey, list[tuple[int, int]]] = {}
+    for raw in raw_rows:
+        row = SimpleNamespace(**dict(zip(_LIGHT_ROW_FIELDS, raw, strict=True)))
+        ordinal = ordinals[row.run_id]
+        records.append(
+            MergeRecord(
+                data=_endpoint_data_light(row),
+                row_id=row.id,
+                run_ordinal=ordinal,
+                run_rules_version=run_versions.get(row.run_id, ""),
+            )
+        )
+        key_rows.setdefault(_row_endpoint_key(row), []).append((ordinal, row.id))
+    ghost_records: list[MergeRecord] = []
+    for raw in ghost_rows:
+        row = SimpleNamespace(**dict(zip(_LIGHT_GHOST_FIELDS, raw, strict=True)))
+        ghost_records.append(
+            MergeRecord(
+                data=_ghost_dict(row),
+                row_id=row.id,
+                run_ordinal=ordinals[row.run_id],
+            )
+        )
+    chunk_records: list[MergeRecord] = []
+    for raw in chunk_rows:
+        row = SimpleNamespace(**dict(zip(_LIGHT_CHUNK_FIELDS, raw, strict=True)))
+        chunk_records.append(
+            MergeRecord(
+                data=_chunk_dict(row),
+                row_id=row.id,
+                run_ordinal=ordinals[row.run_id],
+            )
+        )
+    merged = merge_endpoints(records)
+    if explicit_run:
+        # Raw run history: read as stored, never grouped (D9).
+        pipeline = [
+            MergeRecord(
+                data=_ensure_candidate_hosts(record.data),
+                row_id=record.row_id,
+                run_ordinal=record.run_ordinal,
+                run_rules_version=record.run_rules_version,
+            )
+            for record in merged
+        ]
+    else:
+        pipeline = group_inferred_hosts(merged)
+    for record in pipeline:
+        record.data["can_target"] = is_targetable_host(
+            str(record.data.get("host") or "")
+        )
+    frequencies = signal_frequencies(
+        [record.data for record in pipeline if is_visible_category(record.data.get("category"))]
+    )
+    return EndpointView(
+        rows=tuple(pipeline),
+        key_rows={key: tuple(entries) for key, entries in key_rows.items()},
+        frequencies=frequencies,
+        sort_keys={id(record): endpoint_sort_key(record, frequencies) for record in pipeline},
+        segments={
+            id(record): canonical_segments(str(record.data.get("path_template") or ""))
+            for record in pipeline
+        },
+        ghost_fields=tuple(
+            record.data for record in merge_ghost_fields(ghost_records)
+        ),
+        chunk_loaded_from=chunk_loaded_from_map(
+            record.data for record in merge_chunks(chunk_records)
+        ),
+    )
+
+
+def _filter_endpoint_rows(
+    pipeline: Sequence[MergeRecord],
+    *,
+    sort_keys: Mapping[int, tuple],
+    risk: str | None,
+    kind: str | None,
+    host: str | None,
+    category: str | None,
+    include_hidden: bool,
+) -> tuple[list[MergeRecord], dict[str, int]]:
+    """Shared filters, ``category_counts`` and D12 order of map and tree (D17).
+
+    ``category_counts`` carries the seven category counters after grouping,
+    respecting host (by host or ``candidate_hosts``), kind and risk, and
+    ignoring ``category``, ``include_hidden``, ``limit`` and ``offset``.
+    """
+    counts = _zero_category_counts()
+    scoped = [
+        record
+        for record in pipeline
+        if (risk is None or record.data.get("risk") == risk)
+        and (kind is None or record.data.get("kind") == kind)
+        and (host is None or _matches_endpoint_host(record.data, host))
+    ]
+    for record in scoped:
+        name = _category_of(record.data)
+        counts[name] += 1
+    if category is not None:
+        scoped = [r for r in scoped if _category_of(r.data) == category]
+    elif not include_hidden:
+        scoped = [r for r in scoped if is_visible_category(r.data.get("category"))]
+    ordered = sorted(scoped, key=lambda record: sort_keys[id(record)])
+    return ordered, counts
+
+
+def _copy_row_data(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Caller-owned copy of a cached row dict (list fields copied too)."""
+    return {
+        name: list(value) if isinstance(value, list) else value
+        for name, value in data.items()
+    }
+
+
 def _endpoint_data_light(row: Any) -> dict[str, Any]:
     """Endpoint row as a merge dict WITHOUT ``slice_snippet`` (never loaded)."""
     path_template, operation_key = _collapse_endpoint_path(
@@ -1135,7 +1537,7 @@ def _endpoint_entry_light(row: Any) -> EndpointEntry:
     )
 
 
-def _chunk_dict(row: ChunkORM) -> dict[str, Any]:
+def _chunk_dict(row: Any) -> dict[str, Any]:
     return ChunkManifestEntry(
         chunk_url=row.chunk_url,
         from_asset=row.from_asset,
@@ -1148,7 +1550,7 @@ def _chunk_dict(row: ChunkORM) -> dict[str, Any]:
     ).to_dict()
 
 
-def _ghost_dict(row: GhostFieldORM) -> dict[str, Any]:
+def _ghost_dict(row: Any) -> dict[str, Any]:
     return GhostFieldEntry(
         direction=row.direction,
         entity_family=row.entity_family,

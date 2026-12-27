@@ -26,7 +26,9 @@ gate).
 
 Step 2 — App & JS Surface Map (Cartographer):
 run_cartographer(fetch_static_assets=False, use_llm=True) -> poll
-get_task(task_id) until completed -> get_app_map(section=...):
+get_task(task_id) until completed -> get_app_tree() first (one level per
+call: categories -> hosts -> paths, with connections on host/path nodes),
+then get_app_map(section=...) for detail:
 - boundaries: postMessage/IPC without checks_origin (forwards_to_ipc=True)
   -> DOM XSS / token theft.
 - endpoints: shadow (paths seen in JS, never in traffic) and blocked (401/403

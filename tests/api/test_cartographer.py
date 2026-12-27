@@ -552,3 +552,535 @@ class TestCanTargetContract:
             "{param}.app.acme.example": False,
             "": False,
         }
+
+
+# ── D17 (J1): GET /api/v1/cartographer/tree ─────────────────────────────────
+
+
+def _tree_entry(
+    path: str,
+    category: str = "in_scope",
+    *,
+    host: str = "app.acme.example",
+    risk: str = "medium",
+    kind: str = "shadow",
+    method: str = "GET",
+    host_source: str = "literal",
+    statuses: list[int] | None = None,
+    hit_count: int = 0,
+    source_asset: str = "",
+    query_keys: list[str] | None = None,
+    operation_key: str = "",
+) -> EndpointEntry:
+    return EndpointEntry(
+        kind=kind,  # type: ignore[arg-type]
+        method=method,
+        host=host,
+        path_template=path,
+        operation_key=operation_key,
+        source_asset=source_asset,
+        risk=risk,  # type: ignore[arg-type]
+        query_keys=list(query_keys or []),
+        observed_statuses=list(statuses or []),
+        hit_count=hit_count,
+        category=category,
+        host_source=host_source,
+    )
+
+
+def _seed_tree_map(engine) -> None:
+    entries = [
+        _tree_entry(
+            "/api/v1/users",
+            risk="high",
+            method="POST",
+            operation_key="createUser",
+            statuses=[200],
+            hit_count=3,
+            source_asset="https://app.acme.example/main.js",
+            query_keys=["user_id"],
+        ),
+        _tree_entry(
+            "/api/v1/users/{id}",
+            query_keys=["user_id"],
+        ),
+        _tree_entry(
+            "/api/secret",
+            risk="high",
+            kind="blocked",
+            statuses=[404],
+        ),
+        _tree_entry("/embed", "related", host="www.{param}.acme.example"),
+        _tree_entry("/bare", "unknown", host="", risk="low"),
+        _tree_entry("/vendor/x", "third_party", host="cdn.globex.test", risk="low"),
+    ]
+    storage = CartographerStorage(engine)
+
+    async def _seed() -> None:
+        await storage.create_table()
+        await storage.save_run(
+            CartographerRunSummary(run_id="run-1", session_id="demo", status="completed"),
+            endpoints=entries,
+        )
+
+    asyncio.run(_seed())
+
+
+EMPTY_TREE_CONNECTIONS = {
+    "source_assets": [],
+    "entities": [],
+    "shared_id_keys": [],
+    "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
+}
+
+
+class TestTreeEndpoint:
+    def test_empty_tree_before_any_run_is_200(self, cartographer_app):
+        resp = cartographer_app.client.get("/api/v1/cartographer/tree")
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "has_run": False,
+            "run_id": None,
+            "category_counts": {
+                "in_scope": 0,
+                "related": 0,
+                "unknown": 0,
+                "third_party": 0,
+                "static": 0,
+                "noise": 0,
+                "out_of_scope": 0,
+            },
+            "node": None,
+            "children": [],
+            "total_children": 0,
+            "endpoints": [],
+            "total_endpoints": 0,
+            "connections": EMPTY_TREE_CONNECTIONS,
+        }
+
+    def test_unknown_run_id_is_the_empty_tree(self, cartographer_app):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/tree", params={"run_id": "no-such-run"}
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert (body["has_run"], body["run_id"]) == (False, None)
+        assert body["children"] == []
+        assert body["category_counts"]["in_scope"] == 0
+
+    def test_root_level_categories_hidden_and_counts(self, cartographer_app):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        client = cartographer_app.client
+
+        resp = client.get("/api/v1/cartographer/tree")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["has_run"] is True
+        assert body["run_id"] == "run-1"
+        assert body["node"] is None
+        assert body["endpoints"] == []
+        assert body["total_endpoints"] == 0
+        assert body["connections"] == EMPTY_TREE_CONNECTIONS
+        assert body["category_counts"] == {
+            "in_scope": 3,
+            "related": 1,
+            "unknown": 1,
+            "third_party": 1,
+            "static": 0,
+            "noise": 0,
+            "out_of_scope": 0,
+        }
+        assert [child["id"] for child in body["children"]] == [
+            "in_scope",
+            "related",
+            "unknown",
+        ]
+        assert body["total_children"] == 3
+        in_scope = body["children"][0]
+        assert in_scope == {
+            "id": "in_scope",
+            "level": "category",
+            "label": "in_scope",
+            "category": "in_scope",
+            "host": "",
+            "path_prefix": "",
+            "endpoint_count": 3,
+            "not_found_only_count": 1,
+            "kind_counts": {"shadow": 2, "blocked": 1},
+            "risk_counts": {"high": 2, "medium": 1, "low": 0},
+            "expandable": True,
+        }
+
+        hidden = client.get(
+            "/api/v1/cartographer/tree", params={"include_hidden": "true"}
+        ).json()
+        assert [child["id"] for child in hidden["children"]] == [
+            "in_scope",
+            "related",
+            "unknown",
+            "third_party",
+        ]
+        assert hidden["category_counts"] == body["category_counts"]
+
+    def test_root_sum_equals_the_map_endpoint_total_with_filters(self, cartographer_app):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        client = cartographer_app.client
+
+        for params in (
+            {},
+            {"risk": "high"},
+            {"host": "www.{param}.acme.example"},
+            {"include_hidden": "true"},
+            {"category": "third_party"},
+            {"risk": "low", "include_hidden": "true"},
+        ):
+            tree = client.get(
+                "/api/v1/cartographer/tree", params={"limit": 1000, **params}
+            ).json()
+            mapped = client.get(
+                "/api/v1/cartographer/map",
+                params={"section": "endpoints", "limit": 1000, **params},
+            ).json()
+            assert (
+                sum(child["endpoint_count"] for child in tree["children"])
+                == len(mapped["endpoints"])
+            ), params
+            assert tree["category_counts"] == mapped["category_counts"], params
+
+    def test_walks_the_returned_ids_down_to_the_endpoint_rows(self, cartographer_app):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        client = cartographer_app.client
+
+        def _get(**params):
+            resp = client.get("/api/v1/cartographer/tree", params=params)
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        category = _get(node="in_scope")
+        assert category["node"]["id"] == "in_scope"
+        assert [child["label"] for child in category["children"]] == ["app.acme.example"]
+
+        host = _get(node=category["children"][0]["id"])
+        assert host["node"]["label"] == "app.acme.example"
+        assert host["node"]["level"] == "host"
+        assert [child["label"] for child in host["children"]] == ["/api"]
+        assert host["connections"]["source_assets"] == [
+            {
+                "asset": "https://app.acme.example/main.js",
+                "loaded_from": None,
+                "endpoint_count": 1,
+            }
+        ]
+        assert host["connections"]["totals"] == {
+            "source_assets": 1,
+            "entities": 0,
+            "shared_id_keys": 0,
+        }
+
+        api = _get(node=host["children"][0]["id"])
+        assert api["node"]["level"] == "path"
+        assert api["node"]["path_prefix"] == "/api"
+        # The single-row /api/secret branch is exposed here; /api/v1 has one
+        # child (/users) and no own rows, so the chain compresses to it.
+        assert [ep["path_template"] for ep in api["endpoints"]] == ["/api/secret"]
+        assert api["endpoints"][0]["observed_statuses"] == [404]
+        assert [child["label"] for child in api["children"]] == ["/api/v1/users"]
+
+        users = _get(node=api["children"][0]["id"])
+        assert users["node"]["path_prefix"] == "/api/v1/users"
+        assert users["children"] == []
+        assert [ep["path_template"] for ep in users["endpoints"]] == [
+            "/api/v1/users",
+            "/api/v1/users/{id}",
+        ]
+        assert users["endpoints"][0] == {
+            "kind": "shadow",
+            "risk": "high",
+            "category": "in_scope",
+            "method": "POST",
+            "host": "app.acme.example",
+            "path_template": "/api/v1/users",
+            "operation_key": "createUser",
+            "observed_statuses": [200],
+            "hit_count": 3,
+            "can_target": True,
+            "source_asset": "https://app.acme.example/main.js",
+            "candidate_hosts": ["app.acme.example"],
+        }
+
+    def test_param_host_and_empty_host_nodes_round_trip(self, cartographer_app):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        client = cartographer_app.client
+
+        related = client.get("/api/v1/cartographer/tree", params={"node": "related"}).json()
+        param_child = related["children"][0]
+        assert param_child["host"] == "www.{param}.acme.example"
+        opened = client.get(
+            "/api/v1/cartographer/tree", params={"node": param_child["id"]}
+        ).json()
+        assert opened["node"]["host"] == "www.{param}.acme.example"
+        assert [ep["path_template"] for ep in opened["endpoints"]] == ["/embed"]
+        assert opened["endpoints"][0]["can_target"] is False
+
+        unknown = client.get(
+            "/api/v1/cartographer/tree", params={"node": "unknown"}
+        ).json()
+        empty_child = unknown["children"][0]
+        assert (empty_child["label"], empty_child["host"]) == ("(no host)", "")
+        bare = client.get(
+            "/api/v1/cartographer/tree", params={"node": empty_child["id"]}
+        ).json()
+        assert bare["node"]["label"] == "(no host)"
+        assert [ep["path_template"] for ep in bare["endpoints"]] == ["/bare"]
+
+    def test_explicit_run_id_tree(self, cartographer_app):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        body = cartographer_app.client.get(
+            "/api/v1/cartographer/tree", params={"run_id": "run-1"}
+        ).json()
+        assert (body["has_run"], body["run_id"]) == (True, "run-1")
+        assert body["category_counts"]["in_scope"] == 3
+
+    def test_well_formed_missing_node_is_404(self, cartographer_app):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        client = cartographer_app.client
+        for node in (
+            "in_scope|nowhere.acme.example",
+            "in_scope|app.acme.example|/nope",
+            "related|app.acme.example",
+            # Syntactically valid, at the depth cap (32 segments): 404, never 500.
+            "in_scope|app.acme.example|/" + "/".join(["x"] * 32),
+        ):
+            resp = client.get("/api/v1/cartographer/tree", params={"node": node})
+            assert resp.status_code == 404, node
+            assert resp.json() == {"detail": "node not found"}
+
+    @pytest.mark.parametrize(
+        "node",
+        [
+            "banana",
+            "in_scope|app.acme.example|/api|extra",
+            "in_scope|app.acme.example|api",
+            "in_scope|app.acme.example|/api/",
+            "in_scope' OR 1=1",
+            "<script>alert(1)</script>",
+            "in_scope|app.acme.example|" + "x" * 5000,
+            # One segment past the D17.1 depth cap: malformed, never 404/500.
+            "in_scope|app.acme.example|/" + "/".join(["x"] * 33),
+        ],
+    )
+    def test_malformed_node_is_400_never_500(self, cartographer_app, node):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/tree", params={"node": node}
+        )
+        assert resp.status_code == 400, node
+        assert "Traceback" not in resp.text
+        assert "banana" not in resp.text
+        assert "OR 1=1" not in resp.text
+
+    def test_invalid_category_is_400_in_words(self, cartographer_app):
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/tree", params={"category": "banana"}
+        )
+        assert resp.status_code == 400
+        assert resp.json() == {
+            "detail": (
+                "category must be one of: in_scope, related, unknown, "
+                "third_party, static, noise, out_of_scope"
+            )
+        }
+
+    def test_pagination_bounds_and_risk_validation_are_422(self, cartographer_app):
+        client = cartographer_app.client
+        assert client.get("/api/v1/cartographer/tree", params={"limit": 0}).status_code == 422
+        assert client.get("/api/v1/cartographer/tree", params={"limit": 1001}).status_code == 422
+        assert client.get("/api/v1/cartographer/tree", params={"offset": -1}).status_code == 422
+        assert client.get("/api/v1/cartographer/tree", params={"risk": "critical"}).status_code == 422
+
+    def test_pagination_returns_totals_before_paging(self, cartographer_app):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        body = cartographer_app.client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "in_scope|app.acme.example|/api/v1/users", "limit": 1},
+        ).json()
+        assert body["total_endpoints"] == 2
+        assert len(body["endpoints"]) == 1
+        assert body["endpoints"][0]["path_template"] == "/api/v1/users"
+
+    def test_hidden_category_node_opens_with_only_its_returned_id(self, cartographer_app):
+        """D17.2: opening a hidden-category node is the explicit request."""
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        client = cartographer_app.client
+
+        root = client.get("/api/v1/cartographer/tree")
+        assert root.status_code == 200
+        body = root.json()
+        assert [child["id"] for child in body["children"]] == [
+            "in_scope",
+            "related",
+            "unknown",
+        ]
+        assert body["category_counts"]["third_party"] == 1
+
+        opened = client.get("/api/v1/cartographer/tree", params={"node": "third_party"})
+        assert opened.status_code == 200
+        category = opened.json()
+        assert (category["node"]["id"], category["node"]["level"]) == (
+            "third_party",
+            "category",
+        )
+        assert [child["host"] for child in category["children"]] == ["cdn.globex.test"]
+
+        host = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": category["children"][0]["id"]},
+        )
+        assert host.status_code == 200
+        assert [ep["path_template"] for ep in host.json()["endpoints"]] == [
+            "/vendor/x"
+        ]
+
+        explicit = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "third_party", "include_hidden": "true"},
+        )
+        assert explicit.status_code == 200
+        assert explicit.json() == category
+
+    def test_hidden_node_keeps_filters_and_conflicting_category_is_404(
+        self, cartographer_app
+    ):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        client = cartographer_app.client
+
+        conflict = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "third_party", "category": "in_scope"},
+        )
+        assert conflict.status_code == 404
+        assert conflict.json() == {"detail": "node not found"}
+
+        low = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "third_party", "risk": "low"},
+        )
+        assert low.status_code == 200
+        assert [child["host"] for child in low.json()["children"]] == [
+            "cdn.globex.test"
+        ]
+
+        high = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "third_party", "risk": "high"},
+        )
+        assert high.status_code == 404
+        assert high.json() == {"detail": "node not found"}
+
+        wrong_host = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "third_party", "host": "app.acme.example"},
+        )
+        assert wrong_host.status_code == 404
+        assert wrong_host.json() == {"detail": "node not found"}
+
+
+def _deep_segments(count: int) -> list[str]:
+    return [f"s{index}" for index in range(1, count + 1)]
+
+
+def _deep_path(segments: list[str]) -> str:
+    return "/" + "/".join(segments)
+
+
+def _seed_deep_tree_map(engine) -> None:
+    shared = _deep_segments(1199)
+    entries = [
+        _tree_entry(_deep_path(shared + ["tail_a"])),
+        _tree_entry(_deep_path(shared + ["tail_b"])),
+    ]
+    storage = CartographerStorage(engine)
+
+    async def _seed() -> None:
+        await storage.create_table()
+        await storage.save_run(
+            CartographerRunSummary(run_id="run-1", session_id="demo", status="completed"),
+            endpoints=entries,
+        )
+
+    asyncio.run(_seed())
+
+
+class TestTreeDepthCap:
+    def test_deep_rows_walk_at_the_cap_and_a_33_segment_node_is_400(
+        self, cartographer_app
+    ):
+        _seed_deep_tree_map(cartographer_app.cartographer_engine)
+        client = cartographer_app.client
+        shared = _deep_segments(1199)
+        cap_prefix = _deep_path(shared[:32])
+
+        def _get(**params):
+            resp = client.get("/api/v1/cartographer/tree", params=params)
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        root = _get()
+        assert [(child["id"], child["endpoint_count"]) for child in root["children"]] == [
+            ("in_scope", 2)
+        ]
+        category = _get(node="in_scope")
+        assert [child["host"] for child in category["children"]] == [
+            "app.acme.example"
+        ]
+        host = _get(node=category["children"][0]["id"])
+        assert [child["path_prefix"] for child in host["children"]] == [cap_prefix]
+        node = host["children"][0]
+        assert (node["endpoint_count"], node["expandable"]) == (2, False)
+
+        opened = _get(node=node["id"])
+        assert opened["node"]["path_prefix"] == cap_prefix
+        assert opened["children"] == []
+        assert opened["total_endpoints"] == 2
+        assert [ep["path_template"] for ep in opened["endpoints"]] == [
+            _deep_path(shared + ["tail_a"]),
+            _deep_path(shared + ["tail_b"]),
+        ]
+
+        too_deep = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "in_scope|app.acme.example|" + _deep_path(shared[:33])},
+        )
+        assert too_deep.status_code == 400
+        assert too_deep.json() == {"detail": "node path prefix is invalid"}
+
+
+class TestSharedCartographerReading:
+    def test_map_and_tree_resolve_the_engine_through_the_same_helper(
+        self, cartographer_app, monkeypatch
+    ):
+        import importlib
+
+        rest_module = importlib.import_module("pwnproxy.transport.rest.cartographer")
+
+        calls: list[int] = []
+        original = rest_module._resolve_cartographer_storage
+
+        def _spy(request):
+            calls.append(1)
+            return original(request)
+
+        monkeypatch.setattr(rest_module, "_resolve_cartographer_storage", _spy)
+        client = cartographer_app.client
+        assert client.get("/api/v1/cartographer/map").status_code == 200
+        assert client.get("/api/v1/cartographer/tree").status_code == 200
+        assert calls == [1, 1]
+
+
+class TestTreeEngineAvailability:
+    def test_missing_cartographer_engine_is_503_for_tree(self, cartographer_app):
+        cartographer_app.sm.get_cartographer_engine.return_value = None
+        resp = cartographer_app.client.get("/api/v1/cartographer/tree")
+        assert resp.status_code == 503
+        assert resp.json() == {"detail": "Cartographer storage engine not available"}

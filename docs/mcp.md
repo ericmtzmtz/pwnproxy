@@ -298,6 +298,9 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 | `trigger_scan` | Trigger scan on a URL |
 | `get_scan_results` | Get scan results |
 | `export_results` | Export scan results (json/sarif/html/pdf) |
+| `run_cartographer` | Start a cartographer run (no `extension_dir`: needs `full`) |
+| `get_app_map` | Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) |
+| `get_app_tree` | Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view |
 | `health_check` | Check API health |
 
 ### `trigger_scan` parameters
@@ -365,6 +368,43 @@ raw_send(raw_request=raw, dry_run=True)
 Additive flag (default `false`): with the default, `replay_flow` keeps today's behaviour of
 dropping or recomputing the captured `Content-Length`. `keep_content_length=True` lets the
 captured value travel as written — the desync probe over a captured flow.
+
+### `get_app_tree` — one level of the app map tree
+
+`get_app_tree` calls `GET /api/v1/cartographer/tree` and returns the answer verbatim. It reads the
+same view as `get_app_map` (merge, inferred-host grouping, `can_target`, same filters), so no
+number differs between the two. One level per call: root (no `node`) → categories → hosts → path
+prefixes under a host.
+
+| Param | Default | Notes |
+|---|---|---|
+| `node` | `""` | Opaque id of a level returned by a previous call; absent = root |
+| `category` | `""` | One of the seven categories; explicit `category` wins over `include_hidden` |
+| `include_hidden` | `false` | Include hidden categories (sent only when `true`) |
+| `risk` | `""` | `high`, `medium` or `low` |
+| `host` | `""` | Row host or any of its `candidate_hosts` |
+| `limit` | `100` | Paginates `children` and `endpoints` separately |
+| `offset` | `0` | Offset of both lists (`total_children`/`total_endpoints` are pre-pagination) |
+| `run_id` | `""` | Explicit run (raw history, no grouping), same semantics as `get_app_map` |
+
+Each level carries `node` (`null` at the root), `children`, the compact `endpoints` exposed at
+that node, `total_children`, `total_endpoints`, `category_counts` and `connections`. `node` ids
+are percent-encoded components joined by `|` and resolve by path-segment prefix, so an id stays
+valid after the tree's compression changes; do not build or parse one yourself. Connections
+(`source_assets`, ghost-field `entities`, `shared_id_keys` by key NAME) exist only on `host` and
+`path` nodes, from persisted evidence, each list capped at 20 with its total in
+`connections.totals`.
+
+Reading the fields:
+
+- `expandable: false` means no child nodes, not that the node is empty: open it and read `endpoints`.
+- `not_found_only_count` counts rows whose only observed status is 404; they sort last and are never hidden.
+- Filters repeat on every call: pass the same `risk`, `host`, `category` and `run_id` when opening a child node.
+- A hidden-category node opens without `include_hidden` (the node id is the explicit request; other filters still apply).
+
+A malformed `node` (including a path prefix deeper than 32 segments) answers `400`; a well-formed
+`node` with no row under these filters answers `404`. Before any run the answer is `200` with
+`has_run: false`.
 
 ### Plugin configuration tools
 
