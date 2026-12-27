@@ -572,3 +572,38 @@ class TestZeroSecrets:
         db_text = _dump_db_text(cartographer_app.tmp_path / "cartographer.db")
         for secret in ALL_SECRETS:
             assert secret not in db_text, f"secret {secret!r} leaked into cartographer.db"
+
+
+# ── 400: category validation never reaches storage (D13) ───────────────────
+
+
+class TestMapCategoryValidation:
+    """An unknown ``category`` is a worded 400 before any storage read."""
+
+    @pytest.mark.parametrize(
+        "value",
+        ["banana", "", "in_scope' OR 1=1", "<script>alert(1)</script>"],
+    )
+    def test_invalid_category_is_400_and_never_touches_storage(
+        self, cartographer_app, monkeypatch, value
+    ):
+        from pwnproxy.services.cartographer.storage import CartographerStorage
+
+        async def _must_not_read(self, **kwargs):
+            raise AssertionError(f"storage.get_map called for invalid category: {kwargs}")
+
+        monkeypatch.setattr(CartographerStorage, "get_map", _must_not_read)
+
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/map", params={"category": value}
+        )
+
+        assert resp.status_code == 400
+        assert resp.json() == {
+            "detail": (
+                "category must be one of: in_scope, related, unknown, "
+                "third_party, static, noise, out_of_scope"
+            )
+        }
+        assert "Traceback" not in resp.text
+        assert "banana" not in resp.text and "OR 1=1" not in resp.text

@@ -28,6 +28,8 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
+from pwnproxy.services.cartographer.schemas import CartographerRunSummary, EndpointEntry
+from pwnproxy.services.cartographer.storage import CartographerStorage
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.services.session.store import TaskStore
 from pwnproxy.shared.db import Base as CoreBase
@@ -165,6 +167,7 @@ def cartographer_app(api_client, tmp_path):
             task_store=task_store,
             hook_bus=app.state.hook_bus,
             traffic_engine=traffic_engine,
+            cartographer_engine=cartographer_engine,
         )
 
     asyncio.run(traffic_engine.dispose())
@@ -186,6 +189,17 @@ class TestMapBeforeAnyRun:
         assert body["summary"] is None
         for section in ("endpoints", "ghost_fields", "chunks", "websockets", "boundaries"):
             assert body[section] == []
+        # D13: no run -> the seven counters exist at zero; the legacy flag is gone.
+        assert body["category_counts"] == {
+            "in_scope": 0,
+            "related": 0,
+            "unknown": 0,
+            "third_party": 0,
+            "static": 0,
+            "noise": 0,
+            "out_of_scope": 0,
+        }
+        assert "excluded_legacy_runs" not in body
 
 
 class TestRunEndToEnd:
@@ -264,6 +278,158 @@ class TestRunEndToEnd:
         m = client.get("/api/v1/cartographer/map", params={"run_id": "no-such-run"}).json()
         assert m["has_run"] is False
         assert m["run_id"] is None
+
+
+def _categorized_endpoint(path: str, category: str, *, host: str = "app.example.com") -> EndpointEntry:
+    return EndpointEntry(
+        kind="shadow",
+        method="GET",
+        host=host,
+        path_template=path,
+        risk="medium",
+        category=category,
+        host_source="literal",
+    )
+
+
+def _seed_categorized_map(engine) -> None:
+    """4 in_scope + 2 third_party + 1 static + 1 noise (D13 fixture)."""
+    entries = [
+        *[_categorized_endpoint(f"/api/scope-{index}", "in_scope") for index in range(4)],
+        *[_categorized_endpoint(f"/api/ext-{index}", "third_party", host="other.test") for index in range(2)],
+        _categorized_endpoint("/static/app.js", "static"),
+        _categorized_endpoint("/api/bad path", "noise"),
+    ]
+    storage = CartographerStorage(engine)
+
+    async def _seed() -> None:
+        await storage.create_table()
+        await storage.save_run(
+            CartographerRunSummary(run_id="run-1", session_id="demo", status="completed"),
+            endpoints=entries,
+        )
+
+    asyncio.run(_seed())
+
+
+class TestCategoryContract:
+    """D13: ``category`` / ``include_hidden`` / ``category_counts`` over REST."""
+
+    def test_category_and_include_hidden_reach_the_storage(self, cartographer_app, monkeypatch):
+        captured: list[dict] = []
+        original = CartographerStorage.get_map
+
+        async def _spy(self, **kwargs):
+            captured.append(kwargs)
+            return await original(self, **kwargs)
+
+        monkeypatch.setattr(CartographerStorage, "get_map", _spy)
+
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/map",
+            params={
+                "section": "endpoints",
+                "category": "third_party",
+                "include_hidden": "true",
+                "host": "other.test",
+                "limit": 5,
+            },
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert captured == [
+            {
+                "section": "endpoints",
+                "risk": None,
+                "host": "other.test",
+                "category": "third_party",
+                "include_hidden": True,
+                "limit": 5,
+                "offset": 0,
+                "run_id": None,
+                "session_id": "demo",
+            }
+        ]
+
+    def test_invalid_category_is_400_in_words_not_500(self, cartographer_app):
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/map", params={"category": "banana"}
+        )
+        assert resp.status_code == 400
+        assert resp.json() == {
+            "detail": (
+                "category must be one of: in_scope, related, unknown, "
+                "third_party, static, noise, out_of_scope"
+            )
+        }
+
+    def test_hidden_excluded_by_default_and_counted(self, cartographer_app):
+        _seed_categorized_map(cartographer_app.cartographer_engine)
+        client = cartographer_app.client
+
+        default = client.get("/api/v1/cartographer/map", params={"section": "endpoints"})
+        assert default.status_code == 200
+        body = default.json()
+        assert len(body["endpoints"]) == 4
+        assert {ep["category"] for ep in body["endpoints"]} == {"in_scope"}
+        assert body["category_counts"] == {
+            "in_scope": 4,
+            "related": 0,
+            "unknown": 0,
+            "third_party": 2,
+            "static": 1,
+            "noise": 1,
+            "out_of_scope": 0,
+        }
+
+        all_rows = client.get(
+            "/api/v1/cartographer/map",
+            params={"section": "endpoints", "include_hidden": "true"},
+        ).json()
+        assert len(all_rows["endpoints"]) == 8
+        assert all_rows["category_counts"] == body["category_counts"]
+
+        explicit = client.get(
+            "/api/v1/cartographer/map",
+            params={"section": "endpoints", "category": "third_party"},
+        ).json()
+        assert [ep["category"] for ep in explicit["endpoints"]] == ["third_party", "third_party"]
+        # Explicit category still counts every row (category/include_hidden
+        # never alter category_counts).
+        assert explicit["category_counts"] == body["category_counts"]
+
+        limited = client.get(
+            "/api/v1/cartographer/map",
+            params={"section": "endpoints", "limit": 2},
+        ).json()
+        assert len(limited["endpoints"]) == 2
+        assert {ep["category"] for ep in limited["endpoints"]} == {"in_scope"}
+
+    def test_rows_carry_new_fields_without_bundle_offset(self, cartographer_app):
+        _seed_categorized_map(cartographer_app.cartographer_engine)
+
+        body = cartographer_app.client.get(
+            "/api/v1/cartographer/map",
+            params={"section": "endpoints", "include_hidden": "true"},
+        ).json()
+
+        assert "excluded_legacy_runs" not in body
+        for row in body["endpoints"]:
+            assert row["category"] in {
+                "in_scope",
+                "related",
+                "unknown",
+                "third_party",
+                "static",
+                "noise",
+                "out_of_scope",
+            }
+            assert isinstance(row["host_source"], str)
+            assert isinstance(row["candidate_hosts"], list)
+            assert "bundle_offset" not in row
+        assert next(ep for ep in body["endpoints"] if ep["category"] == "in_scope")[
+            "candidate_hosts"
+        ] == ["app.example.com"]
 
 
 class TestValidation:

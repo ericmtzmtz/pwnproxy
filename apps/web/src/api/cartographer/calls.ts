@@ -51,6 +51,8 @@ export interface CartographerMapParams {
   section?: CartographerSection;
   risk?: string;
   host?: string;
+  category?: string;
+  includeHidden?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -58,12 +60,20 @@ export interface CartographerMapParams {
 export async function getCartographerMap(params?: CartographerMapParams): Promise<CartographerMapResponse> {
   const search = new URLSearchParams();
   search.set("section", params?.section ?? "all");
-  // Empty risk/host are "no filter", never sent: the server Literal would 422.
+  // Empty risk/host/category are "no filter", never sent: an empty category
+  // would be an invalid value (the server answers 400) and the host would
+  // match nothing.
   if (params?.risk && params.risk.trim()) search.set("risk", params.risk.trim());
   if (params?.host && params.host.trim()) search.set("host", params.host.trim());
+  if (params?.category && params.category.trim()) search.set("category", params.category.trim());
+  // Hidden categories are excluded by default; the flag is only sent when on.
+  if (params?.includeHidden) search.set("include_hidden", "true");
   if (params?.limit !== undefined) search.set("limit", String(params.limit));
   if (params?.offset !== undefined) search.set("offset", String(params.offset));
   const res = await apiFetch(`${API_BASE}/cartographer/map?${search}`);
-  if (!res.ok) throw new Error(`Failed to load cartographer map: ${res.statusText}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(runErrorMessage(err.detail, `Failed to load cartographer map: ${res.statusText}`));
+  }
   return res.json();
 }

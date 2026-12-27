@@ -86,31 +86,32 @@ async function openRepeaterTab(req: BuiltRequest, successMessage: string): Promi
   }
 }
 
+/** Shown when an endpoint has no resolved host: no URL is ever assembled. */
+export const NO_HOST_MESSAGE = "No host resolved for this endpoint — no URL can be built";
+
 /**
- * Host for a (possibly relative) endpoint: falls back to the source asset's
- * host when the entry itself carries none (relative `/api/...` calls).
+ * Host for an endpoint: the server-resolved `entry.host` only (rule D7).
+ * It is never derived from `source_asset`; an empty host stays empty and the
+ * caller warns instead of guessing a destination.
  */
-export function effectiveHost(host: string, sourceAsset: string): string {
-  if (host) return host;
-  try {
-    const url = new URL(sourceAsset);
-    if (url.protocol === "http:" || url.protocol === "https:") return url.host;
-  } catch {
-    // Not a URL: no host to derive.
-  }
-  return "";
+export function effectiveHost(entry: Pick<EndpointEntry, "host">): string {
+  return (entry.host ?? "").trim();
 }
 
-/** https://host + path (leading slash enforced), sample query when keys exist. */
-function endpointUrl(entry: EndpointEntry): string {
+/** https://host + path, or null when the entry carries no host. */
+function endpointUrl(entry: EndpointEntry): string | null {
+  const host = effectiveHost(entry);
+  if (!host) return null;
   let path = entry.path_template || "/";
   if (!path.startsWith("/")) path = `/${path}`;
-  let url = `https://${effectiveHost(entry.host, entry.source_asset)}${path}`;
+  let url = `https://${host}${path}`;
   if (entry.query_keys.length > 0 && !path.includes("?")) url += "?key=test";
   return url;
 }
 
 export function buildEndpointRequest(entry: EndpointEntry): BuiltRequest {
+  const url = endpointUrl(entry);
+  if (!url) throw new Error(NO_HOST_MESSAGE);
   // "UNKNOWN" (or missing) method: infer from the observed body keys.
   const method =
     !entry.method || entry.method.toUpperCase() === "UNKNOWN"
@@ -118,7 +119,6 @@ export function buildEndpointRequest(entry: EndpointEntry): BuiltRequest {
         ? "POST"
         : "GET"
       : entry.method.toUpperCase();
-  const url = endpointUrl(entry);
   const headers: Record<string, string> = {};
   let body: string | null = null;
   if (!NO_BODY_METHODS.has(method) && entry.body_keys.length > 0) {
@@ -134,11 +134,24 @@ export function buildEndpointRequest(entry: EndpointEntry): BuiltRequest {
 }
 
 export async function sendEndpointToRepeater(entry: EndpointEntry): Promise<void> {
-  await openRepeaterTab(buildEndpointRequest(entry), "endpoint sent to Repeater");
+  let request: BuiltRequest;
+  try {
+    request = buildEndpointRequest(entry);
+  } catch (err) {
+    toast("error", actionErrorMessage(err, NO_HOST_MESSAGE));
+    return;
+  }
+  await openRepeaterTab(request, "endpoint sent to Repeater");
 }
 
 export function sendEndpointToScanner(entry: EndpointEntry): void {
-  const req = buildEndpointRequest(entry);
+  let req: BuiltRequest;
+  try {
+    req = buildEndpointRequest(entry);
+  } catch (err) {
+    toast("error", actionErrorMessage(err, NO_HOST_MESSAGE));
+    return;
+  }
   window.location.href = buildScanTargetQuery({
     method: req.method,
     url: req.url,

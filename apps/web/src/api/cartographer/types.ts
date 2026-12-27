@@ -15,6 +15,24 @@ export type CartographerSection =
 
 export type CartographerRisk = "high" | "medium" | "low";
 
+/**
+ * Exhaustive, mutually-exclusive view category of one endpoint (mirrors
+ * `EndpointCategory` in `schemas.py`). Visible by default: `in_scope`,
+ * `related`, `unknown`; hidden by default and counted in `category_counts`:
+ * `third_party`, `static`, `noise`, `out_of_scope`.
+ */
+export type CartographerCategory =
+  | "in_scope"
+  | "related"
+  | "unknown"
+  | "third_party"
+  | "static"
+  | "noise"
+  | "out_of_scope";
+
+/** The seven per-category endpoint counts of the server's `category_counts`. */
+export type CartographerCategoryCounts = Record<string, number>;
+
 export interface CartographerRunRequest {
   fetch_static_assets?: boolean;
   use_llm?: boolean;
@@ -66,6 +84,11 @@ export interface EndpointEntry {
   hit_count: number;
   slice_snippet: string;
   semantic_notes: string;
+  /** New contract fields; optional so an older server response still renders. */
+  category?: CartographerCategory | string;
+  host_source?: string;
+  /** Hosts of the inferred-host group, best candidate first (never null). */
+  candidate_hosts?: string[];
 }
 
 export interface GhostFieldEntry {
@@ -136,4 +159,10 @@ export interface CartographerMapResponse {
   chunks: ChunkManifestEntry[];
   websockets: WebSocketRouteEntry[];
   boundaries: BoundaryEntry[];
+  /**
+   * Seven endpoint category counts (after grouping, respecting host/kind/risk,
+   * ignoring category/include_hidden/limit/offset). `null` when the server has
+   * no data for the section and absent on older servers.
+   */
+  category_counts?: CartographerCategoryCounts | null;
 }
