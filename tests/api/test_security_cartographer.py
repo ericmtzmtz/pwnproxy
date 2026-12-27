@@ -607,3 +607,131 @@ class TestMapCategoryValidation:
         }
         assert "Traceback" not in resp.text
         assert "banana" not in resp.text and "OR 1=1" not in resp.text
+
+
+# ── D17 (J1): /cartographer/tree keeps the same gates ───────────────────────
+
+
+def _seed_tree_run(cartographer_app) -> None:
+    """One in_scope endpoint on app.acme.example in the cartographer engine."""
+    from pwnproxy.services.cartographer.schemas import CartographerRunSummary, EndpointEntry
+    from pwnproxy.services.cartographer.storage import CartographerStorage
+
+    engine = cartographer_app.sm.get_cartographer_engine.return_value
+    storage = CartographerStorage(engine)
+
+    async def _seed() -> None:
+        await storage.create_table()
+        await storage.save_run(
+            CartographerRunSummary(run_id="run-1", session_id="demo", status="completed"),
+            endpoints=[
+                EndpointEntry(
+                    kind="shadow",
+                    method="GET",
+                    host="app.acme.example",
+                    path_template="/api/v1/users",
+                    risk="high",
+                    category="in_scope",
+                    host_source="literal",
+                )
+            ],
+        )
+
+    asyncio.run(_seed())
+
+
+class TestTreeSecurity:
+    def test_tree_without_token_is_401(self):
+        with TestClient(app) as client:
+            resp = client.get("/api/v1/cartographer/tree")
+            assert resp.status_code == 401
+            assert resp.json() == {"detail": MISSING_TOKEN_DETAIL}
+            assert resp.headers["www-authenticate"] == WWW_AUTHENTICATE
+
+    def test_agent_token_can_read_the_tree(self, cartographer_app, agent_client):
+        _seed_tree_run(cartographer_app)
+
+        agent_client.__enter__()
+        try:
+            resp = agent_client.get("/api/v1/cartographer/tree")
+        finally:
+            agent_client.__exit__(None, None, None)
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["has_run"] is True
+        assert [child["id"] for child in body["children"]] == ["in_scope"]
+
+    def test_tree_without_active_session_is_409(self, cartographer_app):
+        cartographer_app.sm.has_active_session = False
+        resp = cartographer_app.client.get("/api/v1/cartographer/tree")
+        assert resp.status_code == 409
+        assert resp.json() == {"detail": _NO_SESSION_DETAIL}
+
+    @pytest.mark.parametrize(
+        "value",
+        ["banana", "", "in_scope' OR 1=1", "<script>alert(1)</script>"],
+    )
+    def test_invalid_category_is_400_and_never_touches_storage(
+        self, cartographer_app, monkeypatch, value
+    ):
+        from pwnproxy.services.cartographer.storage import CartographerStorage
+
+        async def _must_not_read(self, **kwargs):
+            raise AssertionError(f"storage.get_tree called for invalid category: {kwargs}")
+
+        monkeypatch.setattr(CartographerStorage, "get_tree", _must_not_read)
+
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/tree", params={"category": value}
+        )
+        assert resp.status_code == 400
+        assert resp.json() == {
+            "detail": (
+                "category must be one of: in_scope, related, unknown, "
+                "third_party, static, noise, out_of_scope"
+            )
+        }
+        assert "Traceback" not in resp.text
+        assert "banana" not in resp.text and "OR 1=1" not in resp.text
+
+    def test_malformed_node_answers_400_without_echoing_the_payload(self, cartographer_app):
+        payload = "in_scope|app.acme.example|/api|" + "x" * 64 + "<script>alert(1)</script>"
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/tree", params={"node": payload}
+        )
+        assert resp.status_code == 400
+        body = resp.json()
+        assert body == {"detail": "node must be a tree node id"}
+        assert "script" not in resp.text and "x" * 64 not in resp.text
+
+    def test_node_deeper_than_the_cap_is_400_without_echoing_the_prefix(
+        self, cartographer_app
+    ):
+        prefix = "/" + "/".join(f"secret{index}" for index in range(33))
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": f"in_scope|app.acme.example|{prefix}"},
+        )
+        assert resp.status_code == 400
+        assert resp.json() == {"detail": "node path prefix is invalid"}
+        assert "secret0" not in resp.text
+
+    def test_unknown_node_is_404_with_a_fixed_detail(self, cartographer_app):
+        _seed_tree_run(cartographer_app)
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "in_scope|secret.acme.example"},
+        )
+        assert resp.status_code == 404
+        assert resp.json() == {"detail": "node not found"}
+        assert "secret.acme.example" not in resp.text
+
+    def test_well_formed_node_before_any_run_is_the_empty_tree(self, cartographer_app):
+        resp = cartographer_app.client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "in_scope|app.acme.example"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["has_run"] is False
+        assert resp.json()["children"] == []

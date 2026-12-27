@@ -10,10 +10,12 @@ behaviour.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -1525,4 +1527,1120 @@ class TestCanTargetFlag:
             },
             "persisted_column": False,
         }
+        await engine.dispose()
+
+# ── D17 (J1): the read-side tree over the same view ─────────────────────────
+
+
+def _tree_ep(
+    *,
+    host: str,
+    path: str,
+    category: str = "in_scope",
+    risk: str = "medium",
+    kind: str = "shadow",
+    method: str = "GET",
+    host_source: str = "literal",
+    source_asset: str = "",
+    operation_key: str = "",
+    observed_statuses: list[int] | None = None,
+    hit_count: int = 0,
+    body_keys: list[str] | None = None,
+    query_keys: list[str] | None = None,
+) -> EndpointEntry:
+    return EndpointEntry(
+        kind=kind,  # type: ignore[arg-type]
+        method=method,
+        host=host,
+        path_template=path,
+        operation_key=operation_key,
+        source_asset=source_asset,
+        risk=risk,  # type: ignore[arg-type]
+        body_keys=list(body_keys or []),
+        query_keys=list(query_keys or []),
+        observed_statuses=list(observed_statuses or []),
+        hit_count=hit_count,
+        category=category,
+        host_source=host_source,
+    )
+
+
+def _tree_scenario_entries() -> list[EndpointEntry]:
+    return [
+        _tree_ep(
+            host="app.acme.example",
+            path="/api/v1/users",
+            risk="high",
+            source_asset="https://app.acme.example/main.js",
+            query_keys=["user_id"],
+            body_keys=["email"],
+            hit_count=3,
+            observed_statuses=[200],
+            method="POST",
+            operation_key="createUser",
+        ),
+        _tree_ep(
+            host="app.acme.example",
+            path="/api/v1/users/{id}",
+            risk="medium",
+            source_asset="https://app.acme.example/main.js",
+            query_keys=["user_id"],
+        ),
+        _tree_ep(
+            host="app.acme.example",
+            path="/api/v1/orders/crt_aaaaaaaaaaaa",
+            risk="low",
+            source_asset="https://app.acme.example/lazy.js",
+        ),
+        _tree_ep(
+            host="app.acme.example",
+            path="/api/v1/orders/crt_bbbbbbbbbbbb",
+            risk="low",
+            source_asset="https://app.acme.example/lazy.js",
+        ),
+        _tree_ep(
+            host="app.acme.example",
+            path="/api/secret",
+            kind="blocked",
+            risk="high",
+            observed_statuses=[404],
+        ),
+        _tree_ep(
+            host="app.acme.example",
+            path="/api/me",
+            risk="medium",
+            query_keys=["user_id"],
+        ),
+        _tree_ep(
+            host="www.{param}.acme.example",
+            path="/embed",
+            category="related",
+            risk="medium",
+        ),
+        _tree_ep(
+            host="",
+            path="/bare",
+            category="unknown",
+            risk="low",
+        ),
+        _tree_ep(
+            host="cdn.globex.test",
+            path="/vendor/lib.js",
+            category="third_party",
+            risk="low",
+        ),
+        _tree_ep(
+            host="app.acme.example",
+            path="/static/app.css",
+            category="static",
+            risk="low",
+        ),
+    ]
+
+
+async def _seed_tree_scenario(storage: CartographerStorage, *, run_id: str = "run-1") -> None:
+    await storage.save_run(
+        _sample_summary(run_id=run_id, session_id="sess-a"),
+        endpoints=_tree_scenario_entries(),
+        ghost_fields=[
+            GhostFieldEntry(
+                direction="unsent_entity_field",
+                entity_family="user",
+                write_method="PUT",
+                write_host="app.acme.example",
+                write_path_template="/api/v1/users/{id}",
+                read_host="other.acme.example",
+                read_path_template="/me",
+                field_key="approval_state",
+                classification="high",
+            )
+        ],
+        chunks=[
+            ChunkManifestEntry(
+                chunk_url="https://app.acme.example/lazy.js",
+                from_asset="https://app.acme.example/main.js",
+            )
+        ],
+    )
+
+
+class TestGetTree:
+    @pytest.mark.asyncio
+    async def test_no_run_returns_the_empty_tree_envelope(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        assert await storage.get_tree() == {
+            "has_run": False,
+            "run_id": None,
+            "category_counts": _counts(),
+            "node": None,
+            "children": [],
+            "total_children": 0,
+            "endpoints": [],
+            "total_endpoints": 0,
+            "connections": {
+                "source_assets": [],
+                "entities": [],
+                "shared_id_keys": [],
+                "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
+            },
+        }
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("map_filters", "tree_filters"),
+        [
+            ({}, {}),
+            ({"risk": "high"}, {"risk": "high"}),
+            ({"host": "app.acme.example"}, {"host": "app.acme.example"}),
+            ({"include_hidden": True}, {"include_hidden": True}),
+            ({"category": "third_party"}, {"category": "third_party"}),
+            (
+                {"include_hidden": True, "risk": "low", "host": "app.acme.example"},
+                {"include_hidden": True, "risk": "low", "host": "app.acme.example"},
+            ),
+        ],
+    )
+    async def test_root_count_sum_equals_the_map_endpoint_rows(
+        self, tmp_path, map_filters, tree_filters
+    ):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        mapped = await storage.get_map(section="endpoints", limit=1000, **map_filters)
+        tree = await storage.get_tree(limit=1000, **tree_filters)
+
+        assert tree["has_run"] is True
+        assert tree["run_id"] == mapped["run_id"] == "run-1"
+        # D17 invariant: sum of the root's children counts == map total rows.
+        assert sum(child["endpoint_count"] for child in tree["children"]) == len(
+            mapped["endpoints"]
+        )
+        assert tree["total_children"] == len(tree["children"])
+        assert tree["node"] is None
+        assert tree["category_counts"] == mapped["category_counts"]
+        assert tree["endpoints"] == []
+        assert tree["total_endpoints"] == 0
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_walks_root_category_host_path_using_returned_ids(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        root = await storage.get_tree()
+        assert [child["id"] for child in root["children"]] == [
+            "in_scope",
+            "related",
+            "unknown",
+        ]
+        assert root["children"][0] == {
+            "id": "in_scope",
+            "level": "category",
+            "label": "in_scope",
+            "category": "in_scope",
+            "host": "",
+            "path_prefix": "",
+            "endpoint_count": 6,
+            "not_found_only_count": 1,
+            "kind_counts": {"shadow": 5, "blocked": 1},
+            "risk_counts": {"high": 2, "medium": 2, "low": 2},
+            "expandable": True,
+        }
+
+        category = await storage.get_tree(node=root["children"][0]["id"])
+        assert category["node"]["id"] == "in_scope"
+        assert [child["label"] for child in category["children"]] == ["app.acme.example"]
+        assert category["connections"] == {
+            "source_assets": [],
+            "entities": [],
+            "shared_id_keys": [],
+            "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
+        }
+
+        app = await storage.get_tree(node=category["children"][0]["id"])
+        # /api branches into /api/v1 (4 rows) plus two single-row branches
+        # (/api/me, /api/secret) exposed in /api's endpoints, so the host's
+        # only child node is /api.
+        assert [child["label"] for child in app["children"]] == ["/api"]
+        assert app["endpoints"] == []
+        assert app["total_endpoints"] == 0
+        assert app["connections"]["totals"] == {
+            "source_assets": 2,
+            "entities": 1,
+            "shared_id_keys": 0,
+        }
+        assert app["connections"]["source_assets"] == [
+            {
+                "asset": "https://app.acme.example/lazy.js",
+                "loaded_from": "https://app.acme.example/main.js",
+                "endpoint_count": 2,
+            },
+            {
+                "asset": "https://app.acme.example/main.js",
+                "loaded_from": None,
+                "endpoint_count": 2,
+            },
+        ]
+        expected_entity = {
+            "entity_family": "user",
+            "field_key": "approval_state",
+            "direction": "unsent_entity_field",
+            "write": {
+                "method": "PUT",
+                "host": "app.acme.example",
+                "path_template": "/api/v1/users/{id}",
+            },
+            "read": {"host": "other.acme.example", "path_template": "/me"},
+        }
+        assert app["connections"]["entities"] == [expected_entity]
+
+        api = await storage.get_tree(node=app["children"][0]["id"])
+        assert [child["label"] for child in api["children"]] == ["/api/v1"]
+        # 404-only row (/api/secret) last, then D12.
+        assert [ep["path_template"] for ep in api["endpoints"]] == [
+            "/api/me",
+            "/api/secret",
+        ]
+        assert api["connections"]["entities"] == [expected_entity]
+        assert api["connections"]["shared_id_keys"] == []
+
+        v1 = await storage.get_tree(node=api["children"][0]["id"])
+        assert v1["node"]["label"] == "/api/v1"
+        assert [child["label"] for child in v1["children"]] == [
+            "/api/v1/users",
+            "/api/v1/orders/{id}",
+        ]
+        assert v1["endpoints"] == []
+        # user_id is in two routes inside /api/v1 and one route outside it.
+        assert v1["connections"]["shared_id_keys"] == [
+            {
+                "key": "user_id",
+                "inside_count": 2,
+                "outside": [{"host": "app.acme.example", "path_template": "/api/me"}],
+            }
+        ]
+        children = {child["label"]: child for child in v1["children"]}
+
+        users = await storage.get_tree(node=children["/api/v1/users"]["id"])
+        assert [ep["path_template"] for ep in users["endpoints"]] == [
+            "/api/v1/users",
+            "/api/v1/users/{id}",
+        ]
+        assert users["endpoints"][0]["operation_key"] == "createUser"
+        assert users["endpoints"][0]["observed_statuses"] == [200]
+
+        orders = await storage.get_tree(node=children["/api/v1/orders/{id}"]["id"])
+        assert orders["node"]["endpoint_count"] == 2
+        assert [ep["path_template"] for ep in orders["endpoints"]] == [
+            "/api/v1/orders/crt_aaaaaaaaaaaa",
+            "/api/v1/orders/crt_bbbbbbbbbbbb",
+        ]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_empty_host_and_parameter_host_nodes_open(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        category = await storage.get_tree(node="unknown")
+        assert category["children"][0]["label"] == "(no host)"
+        empty_host = await storage.get_tree(node=category["children"][0]["id"])
+        assert empty_host["node"]["host"] == ""
+        assert empty_host["node"]["label"] == "(no host)"
+        assert [ep["path_template"] for ep in empty_host["endpoints"]] == ["/bare"]
+
+        related = await storage.get_tree(node="related")
+        param_child = related["children"][0]
+        assert param_child["host"] == "www.{param}.acme.example"
+        opened = await storage.get_tree(node=param_child["id"])
+        assert opened["node"]["host"] == "www.{param}.acme.example"
+        assert [ep["can_target"] for ep in opened["endpoints"]] == [False]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_invalid_and_unknown_nodes(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        with pytest.raises(ValueError):
+            await storage.get_tree(node="banana")
+        with pytest.raises(ValueError):
+            await storage.get_tree(node="in_scope|app.acme.example|/api|extra")
+        from pwnproxy.services.cartographer.tree import NodeNotFound
+
+        with pytest.raises(NodeNotFound):
+            await storage.get_tree(node="in_scope|nowhere.acme.example")
+        with pytest.raises(NodeNotFound):
+            await storage.get_tree(node="in_scope|app.acme.example|/nope")
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_explicit_run_id_tree_and_unknown_run_id(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[_tree_ep(host="a.acme.example", path="/one", category="in_scope")],
+        )
+        await storage.save_run(
+            _sample_summary(run_id="run-2", session_id="sess-a"),
+            endpoints=[_tree_ep(host="b.acme.example", path="/two", category="in_scope")],
+        )
+
+        merged_root = await storage.get_tree()
+        assert [child["endpoint_count"] for child in merged_root["children"]] == [2]
+
+        first = await storage.get_tree(run_id="run-1")
+        assert first["has_run"] is True
+        assert first["run_id"] == "run-1"
+        assert [child["endpoint_count"] for child in first["children"]] == [1]
+        host = await storage.get_tree(run_id="run-1", node="in_scope")
+        assert [child["host"] for child in host["children"]] == ["a.acme.example"]
+
+        unknown = await storage.get_tree(run_id="no-such-run")
+        assert unknown["has_run"] is False
+        assert unknown["run_id"] is None
+        assert unknown["children"] == []
+        await engine.dispose()
+
+
+class TestSharedViewCache:
+    @pytest.mark.asyncio
+    async def test_map_and_tree_share_one_view_build(self, tmp_path, monkeypatch):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        calls = {"count": 0}
+        original = storage_module._build_endpoint_view
+
+        def _counting(*args, **kwargs):
+            calls["count"] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(storage_module, "_build_endpoint_view", _counting)
+
+        root = await storage.get_tree()
+        await storage.get_map(section="endpoints")
+        await storage.get_tree(node=root["children"][0]["id"])
+        assert calls["count"] == 1
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_returned_response_cannot_pollute_the_cache(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        node_id = "in_scope|app.acme.example|/api"
+        first = await storage.get_tree(node=node_id)
+        assert first["endpoints"] and first["children"] and first["connections"]["source_assets"]
+        snapshot = json.loads(json.dumps(first))
+
+        # A caller mutating every nested container it received...
+        first["endpoints"][0]["candidate_hosts"].append("evil.test")
+        first["endpoints"][0]["method"] = "DELETE"
+        first["children"].append({"id": "bogus"})
+        first["connections"]["source_assets"].append({"asset": "x"})
+        first["node"]["risk_counts"]["high"] = 999
+        map_rows = await storage.get_map(section="endpoints", limit=1000)
+        map_rows["endpoints"][0]["candidate_hosts"].append("mutation.test")
+
+        again = await storage.get_tree(node=node_id)
+        assert again == snapshot
+
+        map_again = await storage.get_map(section="endpoints", limit=1000)
+        assert "mutation.test" not in json.dumps(map_again["endpoints"])
+        assert "evil.test" not in json.dumps(map_again["endpoints"])
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_two_engines_do_not_share_data(self, tmp_path):
+        engine_a = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'a.db').as_posix()}"
+        )
+        engine_b = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'b.db').as_posix()}"
+        )
+        storage_a = CartographerStorage(engine_a)
+        storage_b = CartographerStorage(engine_b)
+        await storage_a.create_table()
+        await storage_b.create_table()
+        await storage_a.save_run(
+            _sample_summary(run_id="run-a", session_id="sess-a"),
+            endpoints=[_tree_ep(host="a.acme.example", path="/one")],
+        )
+        await storage_b.save_run(
+            _sample_summary(run_id="run-b", session_id="sess-b"),
+            endpoints=[_tree_ep(host="b.acme.example", path="/two")],
+        )
+
+        tree_a = await storage_a.get_tree()
+        tree_b = await storage_b.get_tree()
+        assert tree_a["run_id"] == "run-a"
+        assert tree_b["run_id"] == "run-b"
+        host_a = await storage_a.get_tree(node="in_scope")
+        host_b = await storage_b.get_tree(node="in_scope")
+        assert [child["host"] for child in host_a["children"]] == ["a.acme.example"]
+        assert [child["host"] for child in host_b["children"]] == ["b.acme.example"]
+        await engine_a.dispose()
+        await engine_b.dispose()
+
+    @pytest.mark.asyncio
+    async def test_same_process_save_run_invalidates_the_cache(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _tree_ep(
+                    host="",
+                    path="/api/legacy",
+                    category="unknown",
+                    body_keys=["user_id"],
+                )
+            ],
+        )
+
+        before = await storage.get_tree()
+        assert before["category_counts"] == _counts(unknown=1)
+
+        rows = await storage.read_session_endpoints()
+        assert len(rows) == 1
+        await storage.save_run(
+            _sample_summary(run_id="run-2", session_id="sess-a"),
+            endpoints=[_tree_ep(host="app.acme.example", path="/api/v1/users")],
+            endpoint_rewrites=[
+                EndpointRewrite(
+                    row_id=rows[0].row_id,
+                    category="in_scope",
+                    host="app.acme.example",
+                    host_source="page",
+                )
+            ],
+        )
+
+        after = await storage.get_tree()
+        assert after["category_counts"] == _counts(in_scope=2)
+        explicit = await storage.get_tree(run_id="run-1")
+        assert explicit["category_counts"] == _counts(in_scope=1)
+        # The write-back filled the old row's host: the tree groups it there.
+        category = await storage.get_tree(run_id="run-1", node="in_scope")
+        assert [child["host"] for child in category["children"]] == ["app.acme.example"]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_write_from_another_engine_over_the_same_file_is_seen(
+        self, tmp_path
+    ):
+        """Simulates the worker process: its save_run cannot bump our engine's
+        generation, so the run set / run count in the key must do it."""
+        db_path = (tmp_path / "shared.db").as_posix()
+        reader_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        writer_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        reader = CartographerStorage(reader_engine)
+        writer = CartographerStorage(writer_engine)
+        await reader.create_table()
+        await writer.create_table()
+        await writer.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[_tree_ep(host="app.acme.example", path="/api/a", category="unknown")],
+        )
+
+        # Prime the explicit-run and coalesced caches of the reader engine.
+        assert (await reader.get_tree(run_id="run-1"))["category_counts"] == _counts(
+            unknown=1
+        )
+        assert (await reader.get_tree())["category_counts"] == _counts(unknown=1)
+        assert (await reader.get_map(section="endpoints", run_id="run-1"))[
+            "category_counts"
+        ] == _counts(unknown=1)
+        rows = await writer.read_session_endpoints()
+        assert [row.row_id for row in rows] == [1]
+
+        await writer.save_run(
+            _sample_summary(run_id="run-2", session_id="sess-a"),
+            endpoints=[_tree_ep(host="app.acme.example", path="/api/b", category="in_scope")],
+            endpoint_rewrites=[
+                EndpointRewrite(
+                    row_id=1, category="in_scope", host="", host_source=""
+                )
+            ],
+        )
+
+        # Explicit run_id read of the OLD run must see the rewritten category;
+        # the coalesced read must see the new run too.
+        explicit_tree = await reader.get_tree(run_id="run-1")
+        explicit_map = await reader.get_map(section="endpoints", run_id="run-1")
+        coalesced = await reader.get_tree()
+        assert explicit_tree["category_counts"] == _counts(in_scope=1)
+        assert explicit_map["category_counts"] == _counts(in_scope=1)
+        assert coalesced["run_id"] == "run-2"
+        assert coalesced["category_counts"] == _counts(in_scope=2)
+        assert [ep["category"] for ep in explicit_map["endpoints"]] == ["in_scope"]
+        await reader_engine.dispose()
+        await writer_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_closed_engine_is_not_retained_by_the_cache(self, tmp_path):
+        import gc
+        import weakref
+
+        from pwnproxy.services.cartographer import view_cache
+
+        baseline = view_cache.cached_engine_count()
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(),
+            endpoints=[_tree_ep(host="app.acme.example", path="/api/v1/users")],
+        )
+        await storage.get_tree()
+        await storage.get_map(section="endpoints")
+        ref = weakref.ref(engine)
+
+        await engine.dispose()
+        del storage
+        del engine
+        gc.collect()
+
+        assert ref() is None
+        assert view_cache.cached_engine_count() <= baseline
+
+    @pytest.mark.asyncio
+    async def test_additive_migration_bumps_the_generation_once(self, tmp_path):
+        """A migration that adds columns invalidates views; a no-op one does not."""
+        from pwnproxy.services.cartographer import view_cache
+
+        db_path = (tmp_path / "legacy.db").as_posix()
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE cartographer_endpoints (
+                        id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                        run_id VARCHAR(64) NOT NULL,
+                        kind VARCHAR(20) NOT NULL DEFAULT 'shadow',
+                        method VARCHAR(10) NOT NULL DEFAULT 'GET',
+                        host VARCHAR(255) NOT NULL DEFAULT '',
+                        path_template TEXT NOT NULL DEFAULT '',
+                        operation_key VARCHAR(255) NOT NULL DEFAULT '',
+                        source_asset TEXT NOT NULL DEFAULT '',
+                        risk VARCHAR(10) NOT NULL DEFAULT 'medium',
+                        body_keys TEXT NOT NULL DEFAULT '[]',
+                        query_keys TEXT NOT NULL DEFAULT '[]',
+                        required_gates TEXT NOT NULL DEFAULT '[]',
+                        sink_tags TEXT NOT NULL DEFAULT '[]',
+                        observed_statuses TEXT NOT NULL DEFAULT '[]',
+                        hit_count INTEGER NOT NULL DEFAULT 0,
+                        slice_snippet TEXT NOT NULL DEFAULT '',
+                        semantic_notes TEXT NOT NULL DEFAULT ''
+                    )
+                    """
+                )
+            )
+        storage = CartographerStorage(engine)
+        baseline = view_cache.cache_generation(engine)
+
+        await storage.create_table()
+        migrated = view_cache.cache_generation(engine)
+        await storage.create_table()
+
+        assert (migrated, view_cache.cache_generation(engine)) == (
+            baseline + 1,
+            migrated,
+        )
+        await engine.dispose()
+
+
+class TestViewCacheModule:
+    def test_key_separates_generation_run_total_explicit_run_and_versions(self):
+        from pwnproxy.services.cartographer import view_cache
+
+        def _key(
+            *,
+            generation: int = 0,
+            run_total: int = 1,
+            explicit_run_id: str | None = None,
+            run_versions: list[tuple[str, str]] | None = None,
+        ) -> tuple:
+            return view_cache.make_view_key(
+                generation=generation,
+                run_total=run_total,
+                explicit_run_id=explicit_run_id,
+                run_versions=run_versions or [("run-1", "1")],
+            )
+
+        base = _key()
+        assert base == _key()
+        assert len(
+            {
+                base,
+                _key(generation=1),
+                _key(run_total=2),
+                _key(explicit_run_id="run-1"),
+                _key(explicit_run_id="run-2"),
+                _key(run_versions=[("run-1", "2")]),
+                _key(run_versions=[("run-1", "1"), ("run-2", "1")]),
+            }
+        ) == 7
+
+    def test_cache_is_bounded_and_a_bump_drops_stale_views(self):
+        from pwnproxy.services.cartographer import view_cache
+
+        class _Engine:
+            pass
+
+        engine = _Engine()
+        view = view_cache.EndpointView(
+            rows=(),
+            key_rows={},
+            frequencies={},
+            sort_keys={},
+            segments={},
+            ghost_fields=(),
+            chunk_loaded_from={},
+        )
+
+        def _key(run_total: int, generation: int = 0) -> tuple:
+            return view_cache.make_view_key(
+                generation=generation,
+                run_total=run_total,
+                explicit_run_id=None,
+                run_versions=[],
+            )
+
+        keys = [_key(n) for n in range(view_cache.MAX_ENTRIES_PER_ENGINE + 2)]
+        for key in keys:
+            view_cache.put_cached_view(engine, key, view)
+        # Oldest two evicted; touching the oldest survivor refreshes its place.
+        assert view_cache.get_cached_view(engine, keys[0]) is None
+        assert view_cache.get_cached_view(engine, keys[1]) is None
+        assert view_cache.get_cached_view(engine, keys[2]) is view
+        extra = _key(100)
+        view_cache.put_cached_view(engine, extra, view)
+        assert view_cache.get_cached_view(engine, keys[3]) is None
+        assert view_cache.get_cached_view(engine, keys[2]) is view
+        assert view_cache.get_cached_view(engine, extra) is view
+
+        view_cache.bump_generation(engine)
+        assert view_cache.get_cached_view(engine, extra) is None
+        # A view built before the bump can never be stored after it.
+        stale = _key(200, generation=view_cache.cache_generation(engine) - 1)
+        view_cache.put_cached_view(engine, stale, view)
+        assert view_cache.get_cached_view(engine, stale) is None
+        fresh = _key(200, generation=view_cache.cache_generation(engine))
+        view_cache.put_cached_view(engine, fresh, view)
+        assert view_cache.get_cached_view(engine, fresh) is view
+        view_cache.clear_engine_cache(engine)
+        assert view_cache.get_cached_view(engine, fresh) is None
+
+
+# ── D17.2: opening a hidden-category node is the explicit request ────────────
+
+
+class TestHiddenCategoryNodes:
+    @pytest.mark.asyncio
+    async def test_root_without_node_still_hides_hidden_categories(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        root = await storage.get_tree()
+
+        assert [child["id"] for child in root["children"]] == [
+            "in_scope",
+            "related",
+            "unknown",
+        ]
+        assert root["category_counts"]["third_party"] == 1
+        assert root["category_counts"]["static"] == 1
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_hidden_category_and_host_nodes_open_with_only_returned_ids(
+        self, tmp_path
+    ):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        opened = await storage.get_tree(node="third_party")
+        explicit = await storage.get_tree(node="third_party", include_hidden=True)
+
+        assert opened == explicit
+        assert (opened["node"]["id"], opened["node"]["level"]) == (
+            "third_party",
+            "category",
+        )
+        assert [child["host"] for child in opened["children"]] == ["cdn.globex.test"]
+
+        host = await storage.get_tree(node=opened["children"][0]["id"])
+        assert host["node"]["id"] == "third_party|cdn.globex.test"
+        assert [ep["path_template"] for ep in host["endpoints"]] == ["/vendor/lib.js"]
+
+        static_node = await storage.get_tree(node="static")
+        static_host = await storage.get_tree(node=static_node["children"][0]["id"])
+        assert [ep["path_template"] for ep in static_host["endpoints"]] == [
+            "/static/app.css"
+        ]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_hidden_node_keeps_filters_and_conflicting_category_is_not_found(
+        self, tmp_path
+    ):
+        from pwnproxy.services.cartographer.tree import NodeNotFound
+
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        with pytest.raises(NodeNotFound):
+            await storage.get_tree(node="third_party", category="in_scope")
+        own = await storage.get_tree(node="third_party", category="third_party")
+        assert own["node"]["id"] == "third_party"
+        low = await storage.get_tree(node="third_party", risk="low")
+        assert [child["host"] for child in low["children"]] == ["cdn.globex.test"]
+        with pytest.raises(NodeNotFound):
+            await storage.get_tree(node="third_party", risk="high")
+        with pytest.raises(NodeNotFound):
+            await storage.get_tree(node="third_party", host="app.acme.example")
+        await engine.dispose()
+
+
+# ── D17.4: one build at a time per engine ────────────────────────────────────
+
+
+class TestConcurrentViewBuild:
+    @pytest.mark.asyncio
+    async def test_five_simultaneous_cold_reads_build_the_view_once(
+        self, tmp_path, monkeypatch
+    ):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        calls = {"count": 0}
+        original = storage_module._build_endpoint_view
+
+        def _slow_counting(*args, **kwargs):
+            calls["count"] += 1
+            time.sleep(0.05)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(storage_module, "_build_endpoint_view", _slow_counting)
+
+        responses = await asyncio.gather(
+            *[
+                storage.get_tree(node="in_scope|app.acme.example")
+                for _ in range(5)
+            ]
+        )
+
+        assert calls["count"] == 1
+        assert all(response == responses[0] for response in responses)
+        assert responses[0]["node"]["host"] == "app.acme.example"
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_build_releases_the_lock_for_the_next_read(
+        self, tmp_path, monkeypatch
+    ):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        calls = {"count": 0}
+        original = storage_module._build_endpoint_view
+
+        def _flaky(*args, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                raise RuntimeError("build failed")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(storage_module, "_build_endpoint_view", _flaky)
+
+        with pytest.raises(RuntimeError, match="build failed"):
+            await storage.get_tree(node="in_scope|app.acme.example")
+        retry = await storage.get_tree(node="in_scope|app.acme.example")
+
+        assert calls["count"] == 2
+        assert retry["node"]["id"] == "in_scope|app.acme.example"
+        await engine.dispose()
+
+
+# ── D17.5: connection evidence travels in the cached view ────────────────────
+
+
+class TestCachedConnectionEvidence:
+    @pytest.mark.asyncio
+    async def test_cached_host_and_path_nodes_do_not_query_ghost_or_chunk_tables(
+        self, tmp_path
+    ):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        host = await storage.get_tree(node="in_scope|app.acme.example")
+        assert [entity["field_key"] for entity in host["connections"]["entities"]] == [
+            "approval_state"
+        ]
+        assert host["connections"]["source_assets"] == [
+            {
+                "asset": "https://app.acme.example/lazy.js",
+                "loaded_from": "https://app.acme.example/main.js",
+                "endpoint_count": 2,
+            },
+            {
+                "asset": "https://app.acme.example/main.js",
+                "loaded_from": None,
+                "endpoint_count": 2,
+            },
+        ]
+
+        statements: list[str] = []
+
+        def _record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _record)
+        try:
+            warm_host = await storage.get_tree(node="in_scope|app.acme.example")
+            warm_path = await storage.get_tree(
+                node="in_scope|app.acme.example|/api/v1"
+            )
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _record)
+
+        assert not [
+            statement
+            for statement in statements
+            if "cartographer_ghost_fields" in statement
+            or "cartographer_chunks" in statement
+        ]
+        assert warm_host["connections"] == host["connections"]
+        assert [
+            entity["field_key"] for entity in warm_path["connections"]["entities"]
+        ] == ["approval_state"]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_ghost_field_from_another_engine_run_appears(self, tmp_path):
+        db_path = (tmp_path / "shared.db").as_posix()
+        reader_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        writer_engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+        reader = CartographerStorage(reader_engine)
+        writer = CartographerStorage(writer_engine)
+        await reader.create_table()
+        await writer.create_table()
+
+        def _ghost(field_key: str) -> GhostFieldEntry:
+            return GhostFieldEntry(
+                direction="unsent_entity_field",
+                entity_family="user",
+                write_method="PUT",
+                write_host="app.acme.example",
+                write_path_template="/api/v1/users/{id}",
+                read_host="other.acme.example",
+                read_path_template="/me",
+                field_key=field_key,
+                classification="high",
+            )
+
+        await writer.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[_tree_ep(host="app.acme.example", path="/api/v1/users/{id}")],
+            ghost_fields=[_ghost("old_field")],
+        )
+        first = await reader.get_tree(node="in_scope|app.acme.example")
+        assert [e["field_key"] for e in first["connections"]["entities"]] == [
+            "old_field"
+        ]
+
+        await writer.save_run(
+            _sample_summary(run_id="run-2", session_id="sess-a"),
+            endpoints=[_tree_ep(host="app.acme.example", path="/api/v1/users/{id}")],
+            ghost_fields=[_ghost("new_field")],
+        )
+        second = await reader.get_tree(node="in_scope|app.acme.example")
+
+        assert sorted(e["field_key"] for e in second["connections"]["entities"]) == [
+            "new_field",
+            "old_field",
+        ]
+        await reader_engine.dispose()
+        await writer_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_explicit_run_id_carries_only_its_own_ghost_and_chunk_evidence(
+        self, tmp_path
+    ):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+
+        def _ghost(field_key: str) -> GhostFieldEntry:
+            return GhostFieldEntry(
+                direction="unsent_entity_field",
+                entity_family="user",
+                write_method="PUT",
+                write_host="app.acme.example",
+                write_path_template="/api/v1/users",
+                read_host="other.acme.example",
+                read_path_template="/me",
+                field_key=field_key,
+                classification="high",
+            )
+
+        lazy_asset = "https://app.acme.example/lazy.js"
+        endpoints = [
+            _tree_ep(
+                host="app.acme.example",
+                path="/api/v1/users",
+                source_asset=lazy_asset,
+            )
+        ]
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=endpoints,
+            ghost_fields=[_ghost("old_field")],
+            chunks=[
+                ChunkManifestEntry(
+                    chunk_url=lazy_asset,
+                    from_asset="https://app.acme.example/old-main.js",
+                )
+            ],
+        )
+        await storage.save_run(
+            _sample_summary(run_id="run-2", session_id="sess-a"),
+            endpoints=endpoints,
+            ghost_fields=[_ghost("new_field")],
+        )
+
+        def _entity(field_key: str) -> dict:
+            return {
+                "entity_family": "user",
+                "field_key": field_key,
+                "direction": "unsent_entity_field",
+                "write": {
+                    "method": "PUT",
+                    "host": "app.acme.example",
+                    "path_template": "/api/v1/users",
+                },
+                "read": {"host": "other.acme.example", "path_template": "/me"},
+            }
+
+        def _connections(field_keys: list[str], loaded_from: str | None) -> dict:
+            return {
+                "source_assets": [
+                    {
+                        "asset": lazy_asset,
+                        "loaded_from": loaded_from,
+                        "endpoint_count": 1,
+                    }
+                ],
+                "entities": [_entity(key) for key in field_keys],
+                "shared_id_keys": [],
+                "totals": {
+                    "source_assets": 1,
+                    "entities": len(field_keys),
+                    "shared_id_keys": 0,
+                },
+            }
+
+        host_node = "in_scope|app.acme.example"
+        assert (await storage.get_tree(node=host_node, run_id="run-2"))[
+            "connections"
+        ] == _connections(["new_field"], None)
+        assert (await storage.get_tree(node=host_node, run_id="run-1"))[
+            "connections"
+        ] == _connections(["old_field"], "https://app.acme.example/old-main.js")
+        assert (await storage.get_tree(node=host_node))["connections"] == _connections(
+            ["new_field", "old_field"], "https://app.acme.example/old-main.js"
+        )
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_caller_mutation_cannot_pollute_cached_connection_evidence(
+        self, tmp_path
+    ):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        first = await storage.get_tree(node="in_scope|app.acme.example")
+        assert first["connections"]["entities"]
+        assert first["connections"]["source_assets"]
+        snapshot = json.loads(json.dumps(first))
+
+        first["connections"]["entities"][0]["write"]["path_template"] = "/pwned"
+        first["connections"]["entities"].append({"entity_family": "evil"})
+        first["connections"]["source_assets"][0]["loaded_from"] = "https://evil.test/x"
+        first["connections"]["totals"]["entities"] = 99
+        first["node"]["host"] = "evil.test"
+
+        again = await storage.get_tree(node="in_scope|app.acme.example")
+        assert again == snapshot
+        await engine.dispose()
+
+
+# ── D17.6: one run-selection helper for get_map and get_tree ─────────────────
+
+
+class TestSharedRunSelection:
+    @pytest.mark.asyncio
+    async def test_map_and_tree_select_runs_through_the_same_function(
+        self, tmp_path, monkeypatch
+    ):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+
+        calls: list[tuple[str | None, str | None]] = []
+        original = storage_module._select_runs
+
+        async def _spy(session, *, run_id, session_id):
+            calls.append((run_id, session_id))
+            return await original(session, run_id=run_id, session_id=session_id)
+
+        monkeypatch.setattr(storage_module, "_select_runs", _spy)
+
+        await storage.get_tree(run_id="run-1", session_id="sess-a")
+        await storage.get_map(section="endpoints", run_id="run-1", session_id="sess-a")
+        await storage.get_tree()
+        await storage.get_map(section="endpoints")
+
+        assert calls == [
+            ("run-1", "sess-a"),
+            ("run-1", "sess-a"),
+            (None, None),
+            (None, None),
+        ]
         await engine.dispose()

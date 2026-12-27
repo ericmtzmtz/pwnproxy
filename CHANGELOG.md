@@ -7,6 +7,60 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 
 ## Unreleased (0.2.0-dev)
 
+### JS Application Cartographer (PR #73, #75, #77, #82, #83)
+
+#### Added
+- **Cartographer engine** (`pwnproxy/services/cartographer/`): pure-Python JS lexer and slicer over captured traffic and bundles. Produces endpoints (`shadow` — in JS, never in traffic; `blocked` — observed with every status in `401`/`403`/`404`), ghost fields (`unsent_entity_field` / `blind_write_field` between a paired write route and read route), lazy chunks and source maps (`chunks`), WebSocket routes (`websockets`) and trust boundaries (`boundaries`: `postmessage`, `chrome_runtime_on_message`, `shared_worker`, `ipc_bridge`, `custom_event_bridge`, with `checks_origin`, `forwards_to_ipc`, `war_exposed`, `nullable_strict_equality_risk`).
+- **REST**: `POST /api/v1/cartographer/run` (`202`, task type `cartographer`) and `GET /api/v1/cartographer/map` with `section`, `risk`, `host`, `category`, `include_hidden`, `limit`, `offset` and `run_id`; progress through `GET /api/v1/tasks/{task_id}`.
+- **Tree read** (`GET /api/v1/cartographer/tree`, MCP `get_app_tree`): one level per call (category → host → path) over the same view and filters as `/map`; each node reports `endpoint_count`, `kind_counts`, `risk_counts`, `not_found_only_count` and `expandable`, and host/path nodes carry `connections` (source assets, ghost-field entities, shared identifier key names) from persisted evidence.
+- **Merged view cache** (`pwnproxy/services/cartographer/view_cache.py`): the merged endpoint view is kept per open session's engine (small LRU, keyed by the exact run set and rules versions) and invalidated when a run is saved; `get_map` and `get_tree` share it.
+- **Interfaces**: MCP `run_cartographer` / `get_app_map` / `get_app_tree`, CLI `pwnproxy cartographer run|map`, Web UI page `/cartographer` with live map tabs and Repeater/Scanner actions.
+- **Signal map (PR #82, #83)**: seven view categories (`in_scope`, `related`, `unknown`, `third_party`, `static`, `noise`, `out_of_scope`), `category` and `include_hidden` filters in API, MCP, CLI and Web UI, `category_counts` in the envelope, endpoints ordered by risk and signal rarity. Runs are merged on read (`merged_run_ids`) so annotations from earlier runs are kept. Endpoint hosts are resolved from the loading page and classified; the server computes `can_target` and publishes `candidate_hosts`, inferred-host duplicates collapse into one row, percent-encoded URL path segments become `{url}`, and dynamic-host rows with a real route path stay visible as `unknown`.
+- **Storage**: per-session `cartographer.db` (eight tables, additive schema) and `cartographer_cache/`; bundle parse cache keyed by `(sha256, SLICER_VERSION)`.
+- LLM annotation (`use_llm`) is opt-in and degrades gracefully (`llm_status`: `skipped`, `ok`, `degraded`).
+
+### Raw HTTP/1.1 Wire Transport (PR #78)
+
+#### Added
+- `pwnproxy/shared/wire/`: raw HTTP/1.1 client over a dedicated socket (CONNECT tunnel, scope gate raising `ScopeViolationError` → `409`), raw HTTP/2 client, keep-alive request pairs, early-response canary (`pause_offset` / `pause_ms`, `detect_early_response`, `abort_on_early_response`) and mandatory redaction.
+- `POST /api/v1/repeater/send` accepts `wire_mode="raw_http1"` with `url`, `pause_offset`, `pause_ms`, `detect_early_response`, `abort_on_early_response`, `follow_up_raw_request` and `dry_run` (additive; `standard` unchanged). Real raw sending needs the `full` token — an `agent` token gets `403` unless `dry_run=true` — and an out-of-scope target answers `409` before any socket opens.
+- `keep_content_length` for `POST /api/v1/repeater/send` (`standard`) and `POST /api/v1/repeater/replay-flow`.
+- `PluginContext.wire_client` (scope-gated, rate-limited) and MCP `raw_send`.
+- Web UI Repeater: collapsed **Advanced raw** panel.
+
+### Glass-Box Hunt Mode and Scan Coverage (PR #72, #74)
+
+#### Added
+- **Per-scan coverage** (`pwnproxy/shared/scan/coverage.py`): each scanner reports `status` (`ran` / `skipped` / `failed`), `points_total`, `points_truncated`, `requests_sent`, `capped`, `skip_reason` and a sanitized `error`. Exposed in the scan task result and `GET /api/v1/scan/{scan_id}` (`coverage`), in SARIF exports, in `pwnproxy scan url` output and in the Web UI (`ScanCoveragePanel`).
+- **`hunt` detection depth** (`fast`, `standard`, `deep`, `hunt`): manual-only depth accepted by `pwnproxy scan url --depth`, `POST /api/v1/scan`, MCP and the Web UI scan form; runs every wave with no time ceiling.
+
+#### Fixed
+- Detection-stage failures are reported in coverage instead of a silent green result.
+
+### MCP, Scope and Web Fixes (PR #71, #75, #76, #81)
+
+#### Added
+- MCP: `proxy_start`, `proxy_stop`, `proxy_restart`, `search_flows`, `replay_flow` and the 6-step tactical playbook; `PWNPROXY_MCP_TOKEN` accepted as the `agent` token; scan target sent in full.
+- Plugin `SessionReader` bridge (read-only session window) and `emit_finding` helper.
+- `dev.ps1` / `dev.sh`: opt-in backend hot-reload and session prompt; POSIX child process group isolation in `dev_reload`.
+- AI client: `#effort` model suffix and `reasoning_effort` for OpenRouter and OpenAI.
+- CI: basedpyright with a frozen debt baseline (`.basedpyright/baseline.json`) and a `types` job; path filters skip unaffected jobs; `web` and `architecture` jobs.
+- Web UI scan form: detection depth selector.
+
+#### Fixed
+- Scope include rules match by URL component.
+- Repeater drops a stale `Content-Length` before sending edited bodies and keeps the URL scheme in tabs.
+- Repeated HTTP/2 headers are merged instead of overwritten.
+- `POST /api/v1/scan` validates `detection_depth`, `evasion_level` and `headers` before creating the task.
+- Web UI: scan targets passed by `sessionStorage` seed (avoids HTTP 431); dates shown in flow and finding timestamps.
+- Message bus: in-process subscribers are unregistered when their iterator ends.
+
+### Dependency and security snapshot
+
+#### Changed
+- `poetry.lock`: `mitmproxy 12.3.1`, `h2 4.4.1`, `cryptography 50.0.2`, `weasyprint 70.0` and `pillow 13.0.0` (optional `reports-pdf` extra only).
+- README security section rewritten: pinned versions, open advisories (`tornado` capped by `mitmproxy`; `pillow` in the optional extra; `weasyprint` `GHSA-jhhc-3hcp-qhm5` listed for `<= 68.1` with no fixed version and the lock on `70.0`) and the `npm audit` status of `apps/web`.
+
 ### SQLi Status Differential
 
 - **Detección de errores SQL mudos**: si un payload de error induce HTTP 5xx sobre un baseline 2xx (sin firma en el body — el error va a stderr, ej. bWAPP low `sqli_1.php`), el scanner emite `error-based`. Complementa la firma textual (que sigue dando `confirmed`).

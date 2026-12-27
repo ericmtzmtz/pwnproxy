@@ -183,7 +183,7 @@ pwnproxy scan url https://example.com --output sarif --output-file report.sarif
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--scanners`, `-s` | all | Comma-separated scanner filter (`sqli`, `xss`, `lfi`, `xxe`, `ssrf`) |
+| `--scanners`, `-s` | all active | Comma-separated scanner filter. Built-in names: `sqli`, `xss`, `lfi`, `xxe`, `ssrf`, `command-injection`; installed plugins use their plugin name (`pwnproxy plugin list`) |
 | `--timeout`, `-t` | `60` | Scan timeout per URL in seconds |
 | `--output`, `-o` | `json` | Output format: `json`, `sarif`, `html`, `pdf` |
 | `--output-file`, `-f` | stdout | Write output to file |
@@ -192,10 +192,103 @@ pwnproxy scan url https://example.com --output sarif --output-file report.sarif
 | `--method`, `-m` | `GET` | HTTP method for the target request (GET, POST, PUT, PATCH) |
 | `--data`, `-d` | — | Raw request body (XML, JSON, form) |
 | `--content-type` | — | Content-Type header for the body (e.g. `text/xml`) |
+| `--depth` | `fast` | Detection depth: `fast`, `standard`, `deep`, `hunt`. `hunt` runs every stage with no time ceiling and is accepted only by manual scans (`pwnproxy scan url` and `POST /api/v1/scan`) |
+| `--evasion` | `none` | Evasion level: `none`, `light`, `aggressive` |
+
+Depth selects the stages: `fast` is error-based only, `standard` adds boolean-blind and
+time-based, `deep` runs every stage including OOB, and `hunt` runs every wave with no time ceiling
+per flow or point. An unknown `--depth` or `--evasion` prints the valid values and exits `2`
+before any request is sent.
 
 **Exit codes**: `0` = no findings, `1` = findings found, `2` = error.
 
 The scan command uses httpx directly (no proxy needed) and returns results in-memory. Findings include `request_data` — the exact payload request — so you can send them to the Repeater for manual validation.
+
+**Coverage.** After the scan the CLI prints what the scan budget did and why a scanner stayed
+silent:
+
+```text
+Coverage: <truncated> of <total> point(s) truncated by the scan budget
+Skipped: <scanner> (<skip_reason>)
+Failed: <scanner> (<error>)
+```
+
+The `Coverage:` line appears only when the budget truncated at least one injection point;
+`Skipped:` and `Failed:` appear for the scanners in those states, and a scanner that ran and tested
+everything prints nothing extra. The same per-scanner coverage
+(`scanner`, `status`, `points_total`, `points_truncated`, `requests_sent`, `points`, `capped`,
+`skip_reason`, `error`) travels in `--output sarif`. Each scanner reports one `status`: `ran`,
+`skipped` (with `skip_reason`) or `failed` (with the error text, paths replaced by `[path]` and
+truncated to 160 characters).
+
+## pwnproxy cartographer
+
+Map the hidden application surface of the active session: endpoints found in JS bundles that were
+never seen in traffic, ghost fields, lazy chunks and source maps, WebSocket routes and trust
+boundaries. Both commands are clients of the API and need it running (`pwnproxy start`); they use
+the `full` token (`api-token`, or `PWNPROXY_API_TOKEN` in the environment).
+
+```bash
+# Run the cartographer over the active session and print its summary
+pwnproxy cartographer run
+
+# Read the recorded map
+pwnproxy cartographer map
+
+# Only the high-risk endpoints, as JSON
+pwnproxy cartographer map --section endpoints --risk high --format json
+```
+
+### pwnproxy cartographer run
+
+Start a run over the active session and report its map. The command posts to
+`POST /api/v1/cartographer/run` and waits for the task (`GET /api/v1/tasks/{id}`) until it reaches
+`completed`, `failed` or `cancelled`.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--fetch-static-assets` / `--no-fetch-static-assets` | `--no-fetch-static-assets` | Also fetch the target's JS assets over HTTPS. Requires the session scope on with at least one include rule (`409` otherwise) |
+| `--use-llm` / `--no-use-llm` | `--no-use-llm` | Annotate the top slices with the LLM. Without a usable LLM the run still completes and reports `llm_status` `skipped` or `degraded` |
+| `--max-llm-slices` | `40` | Most slices the LLM pass may annotate (`1`–`200`) |
+| `--max-static-requests` | `35` | Cap of static asset fetches (`1`–`100`) |
+| `--extension-dir` | — | Local extension directory to scan (the CLI holds the `full` token; the MCP cannot pass one) |
+| `--wait` / `--no-wait` | `--wait` | Poll the task until it finishes; `--no-wait` prints `Task:` and `Status:` and returns |
+| `--format` | `table` | Output format: `table` or `json` |
+
+With `--wait`, a completed run prints the summary counters (`Run:`, `Status:`, `LLM:`, `Bundles:`,
+`Endpoints:`, `Ghost fields:`, `WebSockets:`, `High-risk boundaries:`, ...), one
+`Hidden endpoints: N (...)` line when hidden categories have rows, and nothing else; `--format json`
+prints the run summary as JSON. A failed or cancelled run prints the server's error and exits `1`.
+
+### pwnproxy cartographer map
+
+Print the structured app map recorded for the active session.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--section` | `all` | What to read: `all`, `summary`, `endpoints`, `ghost_fields`, `chunks`, `websockets`, `boundaries` |
+| `--risk` | — | Filter entries by risk: `high`, `medium` or `low` |
+| `--host` | — | Filter entries by host (or by one of the row's candidate hosts) |
+| `--category` | — | Filter endpoints by view category: `in_scope`, `related`, `unknown`, `third_party`, `static`, `noise`, `out_of_scope`. An explicit category wins over `--include-hidden` |
+| `--include-hidden` | — | Include the hidden categories (`third_party`, `static`, `noise`, `out_of_scope`) |
+| `--limit` | `100` | Maximum rows per section |
+| `--offset` | `0` | Rows to skip before the page |
+| `--run-id` | — | Read one specific run instead of the merged view |
+| `--format` | `table` | Output format: `table` or `json` |
+
+`--format table` is a readable projection that hides internal ids and skips empty sections;
+`--format json` prints the API response verbatim (see [`api.md`](api.md#cartographer)). Before any
+run, the table format prints:
+
+```text
+No cartographer map recorded for this session yet — run 'pwnproxy cartographer run' first.
+```
+
+**Exit codes and errors.** `0` success; `1` when the API answers `4xx`/`5xx`, when the API cannot be
+reached (`Cannot reach the pwnproxy API (...)`), when the run fails or is cancelled, or when
+`--format` is neither `table` nor `json`. The message printed is the server's: the token
+explanation for `401`, the target-policy sentence for a `409`, `field: message` for a `422`, and the
+`detail` otherwise.
 
 ## pwnproxy plugin
 

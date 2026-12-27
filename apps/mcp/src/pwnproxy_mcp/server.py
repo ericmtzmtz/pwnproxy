@@ -294,6 +294,40 @@ def build_cartographer_map_params(
     return params
 
 
+def build_cartographer_tree_params(
+    *,
+    node: str = "",
+    category: str = "",
+    include_hidden: bool = False,
+    risk: str = "",
+    host: str = "",
+    limit: int = 100,
+    offset: int = 0,
+    run_id: str = "",
+) -> dict[str, Any]:
+    """Build the ``GET /cartographer/tree`` query params shared by both MCP paths.
+
+    Same omission rule as :func:`build_cartographer_map_params`: ``limit`` and
+    ``offset`` always travel; ``node`` (absent = root), ``category``, ``risk``,
+    ``host`` and ``run_id`` are omitted when empty (or ``None``), and
+    ``include_hidden`` is sent only when ``True``.
+    """
+    params: dict[str, Any] = {"limit": limit, "offset": offset}
+    if node:
+        params["node"] = node
+    if category:
+        params["category"] = category
+    if include_hidden:
+        params["include_hidden"] = True
+    if risk:
+        params["risk"] = risk
+    if host:
+        params["host"] = host
+    if run_id:
+        params["run_id"] = run_id
+    return params
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
 
@@ -705,6 +739,56 @@ def _register_tools(mcp):
         )
 
     @mcp.tool()
+    async def get_app_tree(
+        node: str = "",
+        category: str = "",
+        include_hidden: bool = False,
+        risk: str = "",
+        host: str = "",
+        limit: int = 100,
+        offset: int = 0,
+        run_id: str = "",
+    ) -> str:
+        """Read ONE level of the app map as a tree (categories -> hosts -> paths).
+
+        Start without ``node`` (the root) and follow the opaque ``id`` of a
+        child in ``node``; an id stays valid even when the tree's compression
+        changes. Each level returns ``node``, ``children``, the rows exposed
+        at that node (``endpoints``, compact) and ``connections`` (source
+        assets, ghost-field entities, shared identifier key names) on ``host``
+        and ``path`` nodes. Same filters as ``get_app_map``: ``category``,
+        ``include_hidden``, ``risk``, ``host``, ``run_id``, ``limit``,
+        ``offset``.
+
+        ``expandable: false`` means no child nodes, not that the node is
+        empty: open it and read ``endpoints``. ``not_found_only_count`` counts
+        rows whose only observed status is 404; they sort last and are never
+        hidden. Filters repeat on every call: pass the same ``risk``,
+        ``host``, ``category`` and ``run_id`` when opening a child. A
+        hidden-category node opens without ``include_hidden`` (the node id is
+        the explicit request).
+
+        A malformed ``node`` (including a path prefix deeper than 32 segments)
+        answers ``400``; a node with no rows under these filters answers
+        ``404``. The answer is returned verbatim.
+        """
+        return _ok(
+            await get_client().get(
+                "/cartographer/tree",
+                params=build_cartographer_tree_params(
+                    node=node,
+                    category=category,
+                    include_hidden=include_hidden,
+                    risk=risk,
+                    host=host,
+                    limit=limit,
+                    offset=offset,
+                    run_id=run_id,
+                ),
+            )
+        )
+
+    @mcp.tool()
     async def health_check() -> str:
         return _ok(await get_client().get("/health"))
 
@@ -772,6 +856,7 @@ TOOL_DEFINITIONS = [
     {"name": "export_results", "description": "Export scan results (json/sarif/html/pdf)", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}, "format": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "run_cartographer", "description": "Start a cartographer run that maps the hidden app surface of the active session (JS bundles, extensions, traffic); poll get_task, then read with get_app_map. No extension_dir here: that needs the full token (Web UI or CLI)", "inputSchema": {"type": "object", "properties": {"fetch_static_assets": {"type": "boolean"}, "use_llm": {"type": "boolean"}, "max_llm_slices": {"type": "integer"}, "max_static_requests": {"type": "integer"}}}},
     {"name": "get_app_map", "description": "Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) recorded for the active session", "inputSchema": {"type": "object", "properties": {"section": {"type": "string"}, "risk": {"type": "string"}, "host": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
+    {"name": "get_app_tree", "description": "Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view as get_app_map; node is the opaque id of a previous level (absent = root); connections (source assets, ghost-field entities, shared identifier key names) ride on host/path nodes. expandable: false means no child nodes, not that the node is empty: open it and read endpoints. not_found_only_count counts rows whose only observed status is 404; they sort last and are never hidden. Filters repeat on every call. A hidden-category node opens without include_hidden. A node deeper than 32 path segments is a 400", "inputSchema": {"type": "object", "properties": {"node": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "risk": {"type": "string"}, "host": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
     {"name": "health_check", "description": "Check pwnproxy API health", "inputSchema": {"type": "object", "properties": {}}},
 ]
 
@@ -865,6 +950,19 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
                 host=arguments.get("host") or "",
                 category=arguments.get("category") or "",
                 include_hidden=bool(arguments.get("include_hidden", False)),
+                limit=arguments.get("limit", 100),
+                offset=arguments.get("offset", 0),
+                run_id=arguments.get("run_id") or "",
+            ),
+        ),
+        "get_app_tree": lambda: c.get(
+            "/cartographer/tree",
+            params=build_cartographer_tree_params(
+                node=arguments.get("node") or "",
+                category=arguments.get("category") or "",
+                include_hidden=bool(arguments.get("include_hidden", False)),
+                risk=arguments.get("risk") or "",
+                host=arguments.get("host") or "",
                 limit=arguments.get("limit", 100),
                 offset=arguments.get("offset", 0),
                 run_id=arguments.get("run_id") or "",

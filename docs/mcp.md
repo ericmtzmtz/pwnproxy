@@ -83,13 +83,15 @@ another user.
    pwnproxy start
    ```
 
-2. Configure your AI agent to use the MCP server:
+2. Configure your AI agent to use the MCP server. The MCP server has its own
+   dependencies (`mcp`, `httpx`), which the global Python does not have, so the
+   agent launches it through Poetry from the pwnproxy checkout:
    ```json
    {
      "mcpServers": {
        "pwnproxy": {
-         "command": "python",
-         "args": ["-m", "apps.mcp.src.pwnproxy_mcp.server"]
+         "command": "poetry",
+         "args": ["-C", "/path/to/pwnproxy", "run", "pwnproxy-mcp"]
        }
      }
    }
@@ -99,20 +101,28 @@ another user.
 
 ## Installation
 
-The MCP server lives at `apps/mcp/`. To use it on a new machine:
+The MCP server lives at `apps/mcp/`. In a pwnproxy checkout, install the package
+into Poetry's environment once, then run it through Poetry (the global Python
+lacks the dependencies):
+
+```bash
+poetry run python -m pip install -e apps/mcp
+poetry run pwnproxy-mcp
+```
+
+To use it on a new machine without the repo:
 
 ```bash
 # Copy the folder
 scp -r apps/mcp user@remote:~/.pwnproxy-mcp
 
-# Install dependencies
+# Install it with its dependencies (creates the pwnproxy-mcp command)
 cd ~/.pwnproxy-mcp
-pip install httpx mcp
-
-# Or install as a package (creates pwnproxy-mcp command)
 pip install -e .
 
 # Run
+pwnproxy-mcp
+# or
 python -m pwnproxy_mcp.server
 ```
 
@@ -179,7 +189,8 @@ A Docker image will be provided in future releases. For now:
 ```dockerfile
 FROM python:3.14-slim
 COPY apps/mcp /opt/pwnproxy-mcp
-RUN pip install httpx mcp
+# Installs the package AND its dependencies (mcp, httpx), so the module runs.
+RUN pip install /opt/pwnproxy-mcp
 CMD ["python", "-m", "pwnproxy_mcp.server"]
 ```
 
@@ -200,7 +211,7 @@ Add the JSON snippet above to your agent's MCP configuration file:
 
 | Agent | Config File | Location |
 |---|---|---|
-| **OpenCode** | `opencode.jsonc` | `~/.config/opencode/opencode.jsonc` — add under `"mcpServers"` object |
+| **OpenCode** | `opencode.jsonc` | `~/.config/opencode/opencode.jsonc` — own format, see the example below |
 | **Claude Desktop** | `claude_desktop_config.json` | macOS: `~/Library/Application Support/Claude/claude_desktop_config.json` |
 | | | Windows: `%APPDATA%\Claude\claude_desktop_config.json` |
 | **Cline / Roo** | `cline_mcp_settings.json` | `~/.config/cline/cline_mcp_settings.json` |
@@ -212,10 +223,13 @@ Add the JSON snippet above to your agent's MCP configuration file:
 File `~/.config/opencode/opencode.jsonc`:
 ```jsonc
 {
-  "mcpServers": {
-    "pwnproxy": {
-      "command": "python",
-      "args": ["-m", "apps.mcp.src.pwnproxy_mcp.server"]
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "pwnproxy": {
+        "type": "local",
+        "command": ["poetry", "-C", "/path/to/pwnproxy", "run", "pwnproxy-mcp"]
+      }
     }
   }
 }
@@ -228,8 +242,8 @@ File `%APPDATA%\Claude\claude_desktop_config.json`:
 {
   "mcpServers": {
     "pwnproxy": {
-      "command": "python",
-      "args": ["-m", "apps.mcp.src.pwnproxy_mcp.server"]
+      "command": "poetry",
+      "args": ["-C", "/path/to/pwnproxy", "run", "pwnproxy-mcp"]
     }
   }
 }
@@ -238,12 +252,18 @@ File `%APPDATA%\Claude\claude_desktop_config.json`:
 ### Test the connection
 
 ```bash
-# From the pwnproxy project root, run the MCP server directly:
-python -m apps.mcp.src.pwnproxy_mcp.server
+# From the pwnproxy checkout, run the MCP server directly:
+poetry run pwnproxy-mcp
 
-# It waits for JSON-RPC on stdin. Send a tools list request:
-echo '{"method":"list_tools","id":1}' | python -m apps.mcp.src.pwnproxy_mcp.server
-# Expected response lists all ~26 tools
+# It waits for JSON-RPC on stdin. A tools/list needs the initialize handshake:
+{
+  echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}'
+  echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  echo '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+  # Keep stdin open briefly: the server exits on EOF and may drop the last answer.
+  sleep 5
+} | poetry run pwnproxy-mcp
+# Expected: an initialize answer and a tools/list answer; tools/list lists all 44 tools
 ```
 
 ## Custom Ports
@@ -298,6 +318,9 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 | `trigger_scan` | Trigger scan on a URL |
 | `get_scan_results` | Get scan results |
 | `export_results` | Export scan results (json/sarif/html/pdf) |
+| `run_cartographer` | Start a cartographer run (no `extension_dir`: needs `full`) |
+| `get_app_map` | Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) |
+| `get_app_tree` | Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view |
 | `health_check` | Check API health |
 
 ### `trigger_scan` parameters
@@ -306,7 +329,7 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 |---|---|---|
 | `url` | — (required) | The target URL |
 | `scanners` | `""` | Comma-separated scanner names |
-| `detection_depth` | `fast` | `fast`, `standard` or `deep` |
+| `detection_depth` | `fast` | `fast`, `standard`, `deep` or `hunt` (`hunt` runs every stage with no time ceiling) |
 | `evasion_level` | `none` | `none`, `light` or `aggressive` |
 | `method` | `GET` | HTTP method of the target request |
 | `body` | `""` | Request body |
@@ -365,6 +388,43 @@ raw_send(raw_request=raw, dry_run=True)
 Additive flag (default `false`): with the default, `replay_flow` keeps today's behaviour of
 dropping or recomputing the captured `Content-Length`. `keep_content_length=True` lets the
 captured value travel as written — the desync probe over a captured flow.
+
+### `get_app_tree` — one level of the app map tree
+
+`get_app_tree` calls `GET /api/v1/cartographer/tree` and returns the answer verbatim. It reads the
+same view as `get_app_map` (merge, inferred-host grouping, `can_target`, same filters), so no
+number differs between the two. One level per call: root (no `node`) → categories → hosts → path
+prefixes under a host.
+
+| Param | Default | Notes |
+|---|---|---|
+| `node` | `""` | Opaque id of a level returned by a previous call; absent = root |
+| `category` | `""` | One of the seven categories; explicit `category` wins over `include_hidden` |
+| `include_hidden` | `false` | Include hidden categories (sent only when `true`) |
+| `risk` | `""` | `high`, `medium` or `low` |
+| `host` | `""` | Row host or any of its `candidate_hosts` |
+| `limit` | `100` | Paginates `children` and `endpoints` separately |
+| `offset` | `0` | Offset of both lists (`total_children`/`total_endpoints` are pre-pagination) |
+| `run_id` | `""` | Explicit run (raw history, no grouping), same semantics as `get_app_map` |
+
+Each level carries `node` (`null` at the root), `children`, the compact `endpoints` exposed at
+that node, `total_children`, `total_endpoints`, `category_counts` and `connections`. `node` ids
+are percent-encoded components joined by `|` and resolve by path-segment prefix, so an id stays
+valid after the tree's compression changes; do not build or parse one yourself. Connections
+(`source_assets`, ghost-field `entities`, `shared_id_keys` by key NAME) exist only on `host` and
+`path` nodes, from persisted evidence, each list capped at 20 with its total in
+`connections.totals`.
+
+Reading the fields:
+
+- `expandable: false` means no child nodes, not that the node is empty: open it and read `endpoints`.
+- `not_found_only_count` counts rows whose only observed status is 404; they sort last and are never hidden.
+- Filters repeat on every call: pass the same `risk`, `host`, `category` and `run_id` when opening a child node.
+- A hidden-category node opens without `include_hidden` (the node id is the explicit request; other filters still apply).
+
+A malformed `node` (including a path prefix deeper than 32 segments) answers `400`; a well-formed
+`node` with no row under these filters answers `404`. Before any run the answer is `200` with
+`has_run: false`.
 
 ### Plugin configuration tools
 

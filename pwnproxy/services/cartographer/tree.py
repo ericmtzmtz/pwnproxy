@@ -1,0 +1,928 @@
+"""Read-side tree view of the cartographer endpoints (D17, J1).
+
+Pure functions over the rows that :mod:`pwnproxy.services.cartographer.storage`
+already merged, grouped and filtered (no SQL and no engine here):
+``storage.get_tree`` reads the persisted rows and delegates the CPU work to
+this module inside ``asyncio.to_thread``.
+
+Contract (D17 of ``openspec/changes/cartographer-signal-map``):
+
+- one level per call: root -> categories -> hosts -> path trie;
+- under a host the trie splits by COMPLETE segments; a chain with a single
+  child and no own rows is compressed into one node (``/api/v1``); a branch
+  holding a single row is not a node — the row is exposed in the ancestor's
+  ``endpoints``;
+- node ids are stateless: percent-encoded components joined by ``|``
+  (``in_scope|app.acme.example|/api/v1``), resolved by segment prefix so they
+  stay valid when compression changes;
+- only the first ``MAX_BRANCH_SEGMENTS`` (32) canonical segments branch: a
+  deeper row is exposed in ``endpoints`` of the level-32 node and an id with
+  more than 32 segments is malformed (path segments are controlled by the
+  audited site, so depth is capped to keep the trie linear);
+- children order: branches with a non-404-only row first, then the best row
+  per D12, then ``endpoint_count`` descending, then ``label``; endpoints:
+  404-only rows last, then D12;
+- connections exist only with persisted evidence, only on ``host``/``path``
+  nodes (``source_assets``, ghost-field ``entities``, ``shared_id_keys`` by
+  key NAME — never values), each list capped at 20 with its total in
+  ``connections.totals``.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, get_args
+from urllib.parse import quote, unquote
+
+from pwnproxy.services.cartographer.merge import MergeRecord
+from pwnproxy.services.cartographer.merge_sections import endpoint_sort_key
+from pwnproxy.services.cartographer.schemas import EndpointCategory
+
+SortKey = tuple
+
+#: The seven view categories (single vocabulary in ``schemas``).
+_CATEGORIES: tuple[str, ...] = tuple(get_args(EndpointCategory))
+
+#: Levels of a tree node.
+LEVEL_CATEGORY = "category"
+LEVEL_HOST = "host"
+LEVEL_PATH = "path"
+
+#: Canonical segments that can branch: deeper rows stop here (``endpoints`` of
+#: the level-32 node) and a longer node id is rejected as malformed.
+MAX_BRANCH_SEGMENTS = 32
+
+#: Label of the host node that groups rows with an empty host.
+EMPTY_HOST_LABEL = "(no host)"
+
+#: Cap of every connection list (its pre-cap total travels in ``totals``).
+MAX_CONNECTION_ITEMS = 20
+
+#: ``shared_id_keys`` outside routes: more than this many = generic key.
+MAX_OUTSIDE_ROUTES = 5
+
+#: Status that makes a blocked row "not found only".
+NOT_FOUND_STATUS = 404
+
+#: Canonical segment rules (branching only; rows keep their path_template).
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+_PREFIXED_ID_RE = re.compile(r"^[a-z]{2,8}_[0-9a-f]{12,}$")
+_LONG_HEX_RE = re.compile(r"^[0-9a-f]{12,}$", re.IGNORECASE)
+
+
+class NodeNotFound(LookupError):
+    """A well-formed node id that has no rows under the request filters."""
+
+
+class InvalidNodeId(ValueError):
+    """A client-supplied node id that is not a tree node id.
+
+    A ``ValueError`` subclass so callers that only validate ids can tell a
+    client error (``400``) from an internal one. Its messages are fixed text
+    and never echo the input.
+    """
+
+
+@dataclass(frozen=True)
+class NodeRef:
+    """Parsed node id: level plus its components (``host``/``path_prefix``)."""
+
+    level: str
+    category: str
+    host: str = ""
+    path_prefix: str = ""
+
+
+# ── Node ids ──────────────────────────────────────────────────────────────────
+
+
+def encode_node_id(
+    category: str,
+    host: str | None = None,
+    path_prefix: str | None = None,
+) -> str:
+    """Encode a node id: percent-encoded components joined by ``|``.
+
+    ``/`` stays readable (``in_scope|app.acme.example|/api/v1``); ``|`` and
+    ``%`` inside a component are encoded, so splitting on ``|`` is exact.
+    """
+    parts = [quote(category, safe="/")]
+    if host is not None:
+        parts.append(quote(host, safe="/"))
+    if path_prefix is not None:
+        parts.append(quote(path_prefix, safe="/"))
+    return "|".join(parts)
+
+
+def parse_node_id(node: str) -> NodeRef:
+    """Parse a node id returned by this endpoint.
+
+    Raises:
+        InvalidNodeId: malformed id (empty, wrong number of components,
+            unknown category, an invalid path prefix or a prefix deeper than
+            :data:`MAX_BRANCH_SEGMENTS`). ``InvalidNodeId`` is a ``ValueError``
+            subclass.
+    """
+    if not isinstance(node, str) or not node:
+        raise InvalidNodeId("node must be a tree node id")
+    parts = node.split("|")
+    if len(parts) not in (1, 2, 3):
+        raise InvalidNodeId("node must be a tree node id")
+    category = unquote(parts[0])
+    if category not in _CATEGORIES:
+        raise InvalidNodeId("node category is unknown")
+    if len(parts) == 1:
+        return NodeRef(level=LEVEL_CATEGORY, category=category)
+    host = unquote(parts[1])
+    if len(parts) == 2:
+        return NodeRef(level=LEVEL_HOST, category=category, host=host)
+    prefix = unquote(parts[2])
+    if (
+        not prefix.startswith("/")
+        or prefix == "/"
+        or "//" in prefix
+        or prefix.endswith("/")
+        or len(path_segments(prefix)) > MAX_BRANCH_SEGMENTS
+    ):
+        raise InvalidNodeId("node path prefix is invalid")
+    return NodeRef(level=LEVEL_PATH, category=category, host=host, path_prefix=prefix)
+
+
+# ── Segments and row predicates ──────────────────────────────────────────────
+
+
+def canonical_segment(segment: str) -> str:
+    """Canonical segment used ONLY to branch (a row keeps its own path).
+
+    Cheap character tests gate every regex: most segments are plain words
+    like ``api`` or ``v1`` and never touch one.
+    """
+    if not segment:
+        return segment
+    if segment.isascii() and segment.isdigit():
+        return "{id}"
+    length = len(segment)
+    if length == 36 and _UUID_RE.match(segment):
+        return "{id}"
+    if length >= 15 and "_" in segment and _PREFIXED_ID_RE.match(segment):
+        return "{id}"
+    if length >= 12 and _LONG_HEX_RE.match(segment):
+        return "{id}"
+    return segment
+
+
+def path_segments(path_template: str) -> tuple[str, ...]:
+    """Path split on ``/``, empty segments dropped (``""``/``"/"`` -> ``()``)."""
+    return tuple(segment for segment in (path_template or "").split("/") if segment)
+
+
+def canonical_segments(path_template: str) -> tuple[str, ...]:
+    """Canonical segment tuple a path can branch on.
+
+    Only the first :data:`MAX_BRANCH_SEGMENTS` segments are kept: rows deeper
+    than the cap share the level-32 tuple and surface in that node's
+    ``endpoints``, so the trie depth (and its memory) stays bounded no matter
+    how deep a path the audited site sends.
+    """
+    segments = path_segments(path_template)
+    return tuple(
+        canonical_segment(segment)
+        for segment in segments[:MAX_BRANCH_SEGMENTS]
+    )
+
+
+def prefix_from_segments(segments: Sequence[str]) -> str:
+    """Displayed/encoded path prefix of a canonical segment tuple."""
+    return "/" + "/".join(segments)
+
+
+def _statuses(data: Mapping[str, Any]) -> list[int]:
+    codes: list[int] = []
+    for value in data.get("observed_statuses") or ():
+        if isinstance(value, bool):
+            continue
+        try:
+            codes.append(int(value))
+        except (TypeError, ValueError):
+            continue
+    return codes
+
+
+def is_not_found_only(data: Mapping[str, Any]) -> bool:
+    """A ``blocked`` row whose only observed status is 404 (never hidden)."""
+    if data.get("kind") != "blocked":
+        return False
+    codes = _statuses(data)
+    return bool(codes) and all(code == NOT_FOUND_STATUS for code in codes)
+
+
+def is_identifier_key(key: str) -> bool:
+    """Whether a body/query key NAME looks like an identifier (never a value).
+
+    The last dot-separated part must end in ``_id``, ``Id``, ``ID`` or
+    ``uuid``; bare ``id`` does not qualify.
+    """
+    if not isinstance(key, str) or not key:
+        return False
+    leaf = key.rsplit(".", 1)[-1]
+    return leaf.endswith(("_id", "Id", "ID", "uuid"))
+
+
+def _category_of(data: Mapping[str, Any]) -> str:
+    value = data.get("category")
+    if isinstance(value, str) and value in _CATEGORIES:
+        return value
+    return "unknown"
+
+
+def _host_of(data: Mapping[str, Any]) -> str:
+    value = data.get("host")
+    return value if isinstance(value, str) else ""
+
+
+def filter_rows_for_node(
+    records: Iterable[MergeRecord],
+    node: NodeRef,
+    segments_of: Mapping[int, tuple[str, ...]] | None = None,
+) -> list[MergeRecord]:
+    """Rows (already request-filtered) whose endpoint lives inside *node*.
+
+    Category node: every row of that category. Host node: category + exact
+    host. Path node: category + host + canonical segment prefix (whole
+    segments, so ``/api`` never includes ``/apiary``). ``segments_of`` is an
+    optional ``id(record) -> canonical segments`` cache for callers that
+    already computed it.
+    """
+    prefix = canonical_segments(node.path_prefix) if node.level == LEVEL_PATH else ()
+    output: list[MergeRecord] = []
+    for record in records:
+        data = record.data
+        if _category_of(data) != node.category:
+            continue
+        if node.level != LEVEL_CATEGORY and _host_of(data) != node.host:
+            continue
+        if prefix:
+            if segments_of is not None and id(record) in segments_of:
+                segments = segments_of[id(record)]
+            else:
+                segments = canonical_segments(str(data.get("path_template") or ""))
+            if segments[: len(prefix)] != prefix:
+                continue
+        output.append(record)
+    return output
+
+
+# ── Aggregates ────────────────────────────────────────────────────────────────
+
+
+def _empty_aggregate() -> dict[str, Any]:
+    return {
+        "endpoint_count": 0,
+        "not_found_only_count": 0,
+        "kind_counts": {"shadow": 0, "blocked": 0},
+        "risk_counts": {"high": 0, "medium": 0, "low": 0},
+        "best_key": None,
+        "has_non_404": False,
+    }
+
+
+def _aggregate(
+    records: Iterable[MergeRecord], keys: Mapping[int, tuple]
+) -> dict[str, Any]:
+    agg = _empty_aggregate()
+    for record in records:
+        data = record.data
+        agg["endpoint_count"] += 1
+        if is_not_found_only(data):
+            agg["not_found_only_count"] += 1
+        else:
+            agg["has_non_404"] = True
+        kind = data.get("kind")
+        if kind == "shadow":
+            agg["kind_counts"]["shadow"] += 1
+        elif kind == "blocked":
+            agg["kind_counts"]["blocked"] += 1
+        risk = data.get("risk")
+        if risk == "high":
+            agg["risk_counts"]["high"] += 1
+        elif risk == "medium":
+            agg["risk_counts"]["medium"] += 1
+        elif risk == "low":
+            agg["risk_counts"]["low"] += 1
+        key = keys[id(record)]
+        if agg["best_key"] is None or key < agg["best_key"]:
+            agg["best_key"] = key
+    return agg
+
+
+def _combine(target: dict[str, Any], other: dict[str, Any]) -> None:
+    target["endpoint_count"] += other["endpoint_count"]
+    target["not_found_only_count"] += other["not_found_only_count"]
+    for name in ("shadow", "blocked"):
+        target["kind_counts"][name] += other["kind_counts"][name]
+    for name in ("high", "medium", "low"):
+        target["risk_counts"][name] += other["risk_counts"][name]
+    target["has_non_404"] = target["has_non_404"] or other["has_non_404"]
+    other_best = other["best_key"]
+    if other_best is not None and (
+        target["best_key"] is None or other_best < target["best_key"]
+    ):
+        target["best_key"] = other_best
+
+
+# ── Path trie ─────────────────────────────────────────────────────────────────
+
+
+@dataclass
+class _TrieNode:
+    prefix: tuple[str, ...]
+    own: list[MergeRecord] = field(default_factory=list)
+    children: dict[str, _TrieNode] = field(default_factory=dict)
+    stats: dict[str, Any] = field(default_factory=dict)
+
+    def insert(self, segments: tuple[str, ...], record: MergeRecord) -> None:
+        node = self
+        for segment in segments:
+            child = node.children.get(segment)
+            if child is None:
+                child = _TrieNode(prefix=(*node.prefix, segment))
+                node.children[segment] = child
+            node = child
+        node.own.append(record)
+
+
+def _compute_stats(node: _TrieNode, keys: Mapping[int, tuple]) -> dict[str, Any]:
+    stats = _aggregate(node.own, keys)
+    for child in node.children.values():
+        _combine(stats, _compute_stats(child, keys))
+    node.stats = stats
+    return stats
+
+
+def _single_record(node: _TrieNode) -> MergeRecord:
+    """The only record under a branch whose ``endpoint_count`` is 1."""
+    if node.own:
+        return node.own[0]
+    for child in node.children.values():
+        return _single_record(child)
+    raise LookupError("empty trie node")  # pragma: no cover - invariant
+
+
+def _compressed_child(node: _TrieNode) -> _TrieNode:
+    """Descend a chain with a single child and no own rows (D17 compression)."""
+    current = node
+    while not current.own and len(current.children) == 1:
+        current = next(iter(current.children.values()))
+    return current
+
+
+def _has_materialized_children(node: _TrieNode) -> bool:
+    """Whether *node* exposes children (branches with >1 row are nodes)."""
+    return any(child.stats["endpoint_count"] > 1 for child in node.children.values())
+
+
+def _child_sort_key(entry: tuple[dict[str, Any], dict[str, Any], str]) -> tuple:
+    payload, stats, label = entry
+    return (
+        0 if stats["has_non_404"] else 1,
+        stats["best_key"],
+        -stats["endpoint_count"],
+        label,
+    )
+
+
+def _node_payload(
+    *,
+    node_id: str,
+    level: str,
+    label: str,
+    category: str,
+    host: str,
+    path_prefix: str,
+    stats: dict[str, Any],
+    expandable: bool,
+) -> dict[str, Any]:
+    return {
+        "id": node_id,
+        "level": level,
+        "label": label,
+        "category": category,
+        "host": host,
+        "path_prefix": path_prefix,
+        "endpoint_count": stats["endpoint_count"],
+        "not_found_only_count": stats["not_found_only_count"],
+        "kind_counts": dict(stats["kind_counts"]),
+        "risk_counts": dict(stats["risk_counts"]),
+        "expandable": expandable,
+    }
+
+
+def _paginate(items: Sequence[Any], limit: int, offset: int) -> list[Any]:
+    return list(items[offset : offset + limit])
+
+
+def _endpoint_sort_key(
+    record: MergeRecord, keys: Mapping[int, tuple]
+) -> tuple:
+    return (1 if is_not_found_only(record.data) else 0, keys[id(record)])
+
+
+def _compact_endpoint(data: Mapping[str, Any]) -> dict[str, Any]:
+    candidates = data.get("candidate_hosts")
+    return {
+        "kind": data.get("kind") or "",
+        "risk": data.get("risk") or "",
+        "category": _category_of(data),
+        "method": data.get("method") or "",
+        "host": _host_of(data),
+        "path_template": data.get("path_template") or "",
+        "operation_key": data.get("operation_key") or "",
+        "observed_statuses": _statuses(data),
+        "hit_count": data.get("hit_count") if isinstance(data.get("hit_count"), int) else 0,
+        "can_target": bool(data.get("can_target")),
+        "source_asset": data.get("source_asset") or "",
+        "candidate_hosts": list(candidates) if isinstance(candidates, list) else [],
+    }
+
+
+# ── Connections ───────────────────────────────────────────────────────────────
+
+
+def _empty_connections() -> dict[str, Any]:
+    return {
+        "source_assets": [],
+        "entities": [],
+        "shared_id_keys": [],
+        "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
+    }
+
+
+def chunk_loaded_from_map(
+    chunk_dicts: Iterable[Mapping[str, Any]],
+) -> dict[str, str | None]:
+    """``chunk_url`` -> ``from_asset`` of merged chunk entries (first wins).
+
+    Built once per cached view (D17.5) so opening a node never reads the chunk
+    table again.
+    """
+    loaded_from: dict[str, str | None] = {}
+    for chunk in chunk_dicts:
+        url = chunk.get("chunk_url")
+        if not isinstance(url, str) or not url or url in loaded_from:
+            continue
+        parent = chunk.get("from_asset")
+        loaded_from[url] = parent if isinstance(parent, str) and parent else None
+    return loaded_from
+
+
+def _build_connections(
+    *,
+    node: NodeRef,
+    subtree_rows: Sequence[MergeRecord],
+    all_rows: Sequence[MergeRecord],
+    ghost_fields: Sequence[Mapping[str, Any]],
+    chunk_loaded_from: Mapping[str, str | None],
+) -> dict[str, Any]:
+    connections = _empty_connections()
+
+    # -- source_assets: which UTF-8 JS assets expose endpoints of the node,
+    #    and (when the chunk manifest recorded it) which asset loaded them.
+    asset_counts: dict[str, int] = {}
+    for record in subtree_rows:
+        asset = record.data.get("source_asset")
+        if isinstance(asset, str) and asset:
+            asset_counts[asset] = asset_counts.get(asset, 0) + 1
+    loaded_from = chunk_loaded_from
+    ordered_assets = sorted(asset_counts.items(), key=lambda item: (-item[1], item[0]))
+    connections["source_assets"] = [
+        {
+            "asset": asset,
+            "loaded_from": loaded_from.get(asset),
+            "endpoint_count": count,
+        }
+        for asset, count in ordered_assets[:MAX_CONNECTION_ITEMS]
+    ]
+    connections["totals"]["source_assets"] = len(ordered_assets)
+
+    # -- entities: ghost fields whose write or read side falls in the node.
+    prefix = canonical_segments(node.path_prefix) if node.level == LEVEL_PATH else ()
+
+    def falls_in(host: str, path: str) -> bool:
+        if host != node.host:
+            return False
+        if node.level == LEVEL_HOST:
+            return True
+        segments = canonical_segments(path)
+        return segments[: len(prefix)] == prefix
+
+    entities: list[dict[str, Any]] = []
+    for ghost in ghost_fields:
+        write_host = str(ghost.get("write_host") or "")
+        read_host = str(ghost.get("read_host") or "")
+        write_path = str(ghost.get("write_path_template") or "")
+        read_path = str(ghost.get("read_path_template") or "")
+        if not (falls_in(write_host, write_path) or falls_in(read_host, read_path)):
+            continue
+        entities.append(
+            {
+                "entity_family": str(ghost.get("entity_family") or ""),
+                "field_key": str(ghost.get("field_key") or ""),
+                "direction": str(ghost.get("direction") or ""),
+                "write": {
+                    "method": str(ghost.get("write_method") or ""),
+                    "host": write_host,
+                    "path_template": write_path,
+                },
+                "read": {"host": read_host, "path_template": read_path},
+            }
+        )
+    entities.sort(
+        key=lambda item: (
+            item["entity_family"],
+            item["field_key"],
+            item["direction"],
+            item["write"]["host"],
+            item["write"]["path_template"],
+            item["read"]["host"],
+            item["read"]["path_template"],
+        )
+    )
+    connections["totals"]["entities"] = len(entities)
+    connections["entities"] = entities[:MAX_CONNECTION_ITEMS]
+
+    # -- shared_id_keys: identifier key NAMES (never values) present inside
+    #    the node and in 1..5 routes outside it.
+    inside_ids = {id(record) for record in subtree_rows}
+    inside_routes: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    outside_routes: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for record in all_rows:
+        data = record.data
+        names: set[str] = set()
+        for field_name in ("body_keys", "query_keys"):
+            values = data.get(field_name)
+            if isinstance(values, (list, tuple)):
+                for name in values:
+                    if isinstance(name, str) and is_identifier_key(name):
+                        names.add(name)
+        if not names:
+            continue
+        route = (_host_of(data), str(data.get("path_template") or ""))
+        bucket = inside_routes if id(record) in inside_ids else outside_routes
+        for name in names:
+            bucket[name].add(route)
+    shared: list[dict[str, Any]] = []
+    for name, routes_inside in inside_routes.items():
+        outside = outside_routes.get(name, set()) - routes_inside
+        if not outside or len(outside) > MAX_OUTSIDE_ROUTES:
+            continue
+        shared.append(
+            {
+                "key": name,
+                "inside_count": len(routes_inside),
+                "outside": [
+                    {"host": host, "path_template": path}
+                    for host, path in sorted(outside)
+                ],
+            }
+        )
+    shared.sort(key=lambda item: (-item["inside_count"], item["key"]))
+    connections["totals"]["shared_id_keys"] = len(shared)
+    connections["shared_id_keys"] = shared[:MAX_CONNECTION_ITEMS]
+    return connections
+
+
+# ── Level builders ────────────────────────────────────────────────────────────
+
+
+def _host_has_path_children(
+    records: Sequence[MergeRecord], segments_by_id: Mapping[int, tuple[str, ...]]
+) -> bool:
+    """Whether a host's path trie materializes at least one child node.
+
+    A child node of the host trie is a first-segment branch with more than
+    one row (single-row branches surface as rows), so counting first
+    segments is enough — no trie is built to answer this.
+    """
+    counts: dict[str, int] = {}
+    for record in records:
+        segments = segments_by_id.get(id(record))
+        if segments is None:
+            segments = canonical_segments(str(record.data.get("path_template") or ""))
+        if not segments:
+            continue
+        first = segments[0]
+        counts[first] = counts.get(first, 0) + 1
+        if counts[first] > 1:
+            return True
+    return False
+
+
+def _category_children(
+    records: Sequence[MergeRecord],
+    keys: Mapping[int, tuple],
+    segments_by_id: Mapping[int, tuple[str, ...]],
+) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
+    by_host: dict[str, list[MergeRecord]] = defaultdict(list)
+    for record in records:
+        by_host[_host_of(record.data)].append(record)
+    entries: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    for host, host_rows in by_host.items():
+        stats = _aggregate(host_rows, keys)
+        label = host or EMPTY_HOST_LABEL
+        payload = _node_payload(
+            node_id=encode_node_id(_category_of(host_rows[0].data), host),
+            level=LEVEL_HOST,
+            label=label,
+            category=_category_of(host_rows[0].data),
+            host=host,
+            path_prefix="",
+            stats=stats,
+            expandable=_host_has_path_children(host_rows, segments_by_id),
+        )
+        entries.append((payload, stats, label))
+    return entries
+
+
+def _root_level(
+    rows: Sequence[MergeRecord],
+    keys: Mapping[int, tuple],
+    *,
+    limit: int,
+    offset: int,
+) -> dict[str, Any]:
+    by_category: dict[str, list[MergeRecord]] = defaultdict(list)
+    for record in rows:
+        by_category[_category_of(record.data)].append(record)
+    entries: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    for category, category_rows in by_category.items():
+        stats = _aggregate(category_rows, keys)
+        payload = _node_payload(
+            node_id=encode_node_id(category),
+            level=LEVEL_CATEGORY,
+            label=category,
+            category=category,
+            host="",
+            path_prefix="",
+            stats=stats,
+            expandable=bool(category_rows),
+        )
+        entries.append((payload, stats, category))
+    entries.sort(key=_child_sort_key)
+    children = _paginate(entries, limit, offset)
+    return {
+        "node": None,
+        "children": [entry[0] for entry in children],
+        "total_children": len(entries),
+        "endpoints": [],
+        "total_endpoints": 0,
+        "connections": _empty_connections(),
+    }
+
+
+def _category_level(
+    node: NodeRef,
+    rows: Sequence[MergeRecord],
+    keys: Mapping[int, tuple],
+    segments_of: Mapping[int, tuple[str, ...]],
+    *,
+    limit: int,
+    offset: int,
+) -> dict[str, Any]:
+    stats = _aggregate(rows, keys)
+    entries = _category_children(rows, keys, segments_of)
+    entries.sort(key=_child_sort_key)
+    children = _paginate(entries, limit, offset)
+    payload = _node_payload(
+        node_id=encode_node_id(node.category),
+        level=LEVEL_CATEGORY,
+        label=node.category,
+        category=node.category,
+        host="",
+        path_prefix="",
+        stats=stats,
+        expandable=bool(entries),
+    )
+    return {
+        "node": payload,
+        "children": [entry[0] for entry in children],
+        "total_children": len(entries),
+        "endpoints": [],
+        "total_endpoints": 0,
+        "connections": _empty_connections(),
+    }
+
+
+def _trie_level(
+    *,
+    node_payload: dict[str, Any],
+    own_rows: Sequence[MergeRecord],
+    trie_root: _TrieNode,
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any], str]], list[MergeRecord]]:
+    """Materialize the children of a host/path node from its path trie.
+
+    ``trie_root`` holds the rows below the node (its children map is the
+    branching frontier; ``trie_root.stats`` must already be computed).
+    Returns the sorted child entries and the rows exposed in this node's
+    ``endpoints`` (own rows plus rows of pruned single-row branches).
+    """
+    entries: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    exposed: list[MergeRecord] = list(own_rows)
+    for child in trie_root.children.values():
+        if child.stats["endpoint_count"] == 1:
+            exposed.append(_single_record(child))
+            continue
+        target = _compressed_child(child)
+        prefix = prefix_from_segments(target.prefix)
+        payload = _node_payload(
+            node_id=encode_node_id(
+                node_payload["category"], node_payload["host"], prefix
+            ),
+            level=LEVEL_PATH,
+            label=prefix,
+            category=node_payload["category"],
+            host=node_payload["host"],
+            path_prefix=prefix,
+            stats=target.stats,
+            expandable=_has_materialized_children(target),
+        )
+        entries.append((payload, target.stats, prefix))
+    entries.sort(key=_child_sort_key)
+    return entries, exposed
+
+
+def _host_or_path_level(
+    *,
+    node: NodeRef,
+    rows: Sequence[MergeRecord],
+    keys: Mapping[int, tuple],
+    segments_of: Mapping[int, tuple[str, ...]],
+    all_rows: Sequence[MergeRecord],
+    ghost_fields: Sequence[Mapping[str, Any]],
+    chunk_loaded_from: Mapping[str, str | None],
+    limit: int,
+    offset: int,
+) -> dict[str, Any]:
+    if node.level == LEVEL_HOST:
+        prefix_segments: tuple[str, ...] = ()
+        canonical_prefix = ""
+    else:
+        prefix_segments = canonical_segments(node.path_prefix)
+        canonical_prefix = prefix_from_segments(prefix_segments)
+
+    own_rows: list[MergeRecord] = []
+    trie_root = _TrieNode(prefix=prefix_segments)
+    for record in rows:
+        segments = segments_of.get(id(record))
+        if segments is None:
+            segments = canonical_segments(str(record.data.get("path_template") or ""))
+        if segments == prefix_segments:
+            own_rows.append(record)
+        elif len(segments) > len(prefix_segments):
+            trie_root.insert(segments[len(prefix_segments) :], record)
+    trie_root.stats = _aggregate(rows, keys)
+    # The trie's own children carry their own stats (needed for pruning and
+    # compression); the root itself already has the aggregate of all rows.
+    for child in trie_root.children.values():
+        _compute_stats(child, keys)
+
+    stats = trie_root.stats
+    if node.level == LEVEL_HOST:
+        node_id = encode_node_id(node.category, node.host)
+        label = node.host or EMPTY_HOST_LABEL
+    else:
+        node_id = encode_node_id(node.category, node.host, canonical_prefix)
+        label = canonical_prefix
+    payload = _node_payload(
+        node_id=node_id,
+        level=node.level,
+        label=label,
+        category=node.category,
+        host=node.host,
+        path_prefix=canonical_prefix,
+        stats=stats,
+        expandable=_has_materialized_children(trie_root),
+    )
+    entries, exposed = _trie_level(
+        node_payload=payload,
+        own_rows=own_rows,
+        trie_root=trie_root,
+    )
+    children = _paginate(entries, limit, offset)
+    exposed.sort(key=lambda record: _endpoint_sort_key(record, keys))
+    endpoint_page = exposed[offset : offset + limit]
+
+    connections = _build_connections(
+        node=node,
+        subtree_rows=rows,
+        all_rows=all_rows,
+        ghost_fields=ghost_fields,
+        chunk_loaded_from=chunk_loaded_from,
+    )
+    return {
+        "node": payload,
+        "children": [entry[0] for entry in children],
+        "total_children": len(entries),
+        "endpoints": [_compact_endpoint(record.data) for record in endpoint_page],
+        "total_endpoints": len(exposed),
+        "connections": connections,
+    }
+
+
+# ── Public entry point ────────────────────────────────────────────────────────
+
+
+def build_tree_level(
+    all_rows: Sequence[MergeRecord],
+    *,
+    node: NodeRef | None,
+    sort_keys: Mapping[int, SortKey] | None = None,
+    frequencies: Mapping[str, int] | None = None,
+    segments: Mapping[int, tuple[str, ...]] | None = None,
+    ghost_fields: Sequence[Mapping[str, Any]] = (),
+    chunk_loaded_from: Mapping[str, str | None] | None = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Build ONE tree level from the already request-filtered endpoint rows.
+
+    Args:
+        all_rows: endpoint rows after the request filters (risk, host,
+            category/include_hidden), from the shared merged pipeline.
+        node: parsed node id, or ``None`` for the root.
+        sort_keys: ``id(record)`` -> D12 sort tuple of the cached view; when
+            omitted (unit tests), it is computed from *frequencies*.
+        frequencies: D12 signal frequencies of the visible grouped view
+            (only used when *sort_keys* is omitted).
+        segments: ``id(record)`` -> canonical path segments of the cached
+            view; when omitted it is computed for *all_rows* once.
+        ghost_fields: merged ghost-field dicts of the same run set (cached
+            view evidence, only used for host/path node connections).
+        chunk_loaded_from: ``chunk_url`` -> ``from_asset`` of the same run set
+            (cached view evidence).
+        limit/offset: pagination applied separately to ``children`` and
+            ``endpoints``; totals are pre-pagination.
+
+    Returns:
+        The level payload (``node``, ``children``, ``total_children``,
+        ``endpoints``, ``total_endpoints``, ``connections``).
+
+    Raises:
+        NodeNotFound: *node* is well formed but no row falls inside it.
+    """
+    keys: Mapping[int, tuple] = (
+        sort_keys
+        if sort_keys is not None
+        else {
+            id(record): endpoint_sort_key(record, frequencies or {})
+            for record in all_rows
+        }
+    )
+    if node is None:
+        return _root_level(all_rows, keys, limit=limit, offset=offset)
+    segments_of: Mapping[int, tuple[str, ...]] = (
+        segments
+        if segments is not None
+        else {
+            id(record): canonical_segments(str(record.data.get("path_template") or ""))
+            for record in all_rows
+        }
+    )
+    rows = filter_rows_for_node(all_rows, node, segments_of)
+    if not rows:
+        raise NodeNotFound(node)
+    if node.level == LEVEL_CATEGORY:
+        return _category_level(
+            node, rows, keys, segments_of, limit=limit, offset=offset
+        )
+    return _host_or_path_level(
+        node=node,
+        rows=rows,
+        keys=keys,
+        segments_of=segments_of,
+        all_rows=all_rows,
+        ghost_fields=ghost_fields,
+        chunk_loaded_from=chunk_loaded_from or {},
+        limit=limit,
+        offset=offset,
+    )
+
+
+def empty_tree_envelope() -> dict[str, Any]:
+    """Envelope when the requested run does not exist (never an error)."""
+    return {
+        "has_run": False,
+        "run_id": None,
+        "category_counts": {name: 0 for name in _CATEGORIES},
+        "node": None,
+        "children": [],
+        "total_children": 0,
+        "endpoints": [],
+        "total_endpoints": 0,
+        "connections": _empty_connections(),
+    }
