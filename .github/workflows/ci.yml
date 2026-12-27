@@ -86,6 +86,23 @@ jobs:
       - name: Run test suite (excl. live, golden, perf)
         run: poetry run pytest -m "not live and not golden and not perf" -q
 
+  # Static types for all Python packages (basedpyright with the frozen debt
+  # baseline; only NEW errors fail). Same skip pattern as the Python jobs.
+  types:
+    name: "Types (basedpyright)"
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/prepare
+      # The type-checked paths include apps/mcp, whose dependency (mcp) is not
+      # part of the main project: install it so imports resolve as on a dev machine.
+      - name: Install the MCP server package
+        run: poetry run python -m pip install -e apps/mcp
+      - name: Run basedpyright against frozen baseline
+        run: poetry run basedpyright --baselinefile .basedpyright/baseline.json
+
   goldens:
     name: "Golden E2E workflows"
     needs: changes

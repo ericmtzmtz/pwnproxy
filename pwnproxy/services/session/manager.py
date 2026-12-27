@@ -5,7 +5,9 @@ import logging
 import shutil
 from collections.abc import Callable, Iterable
 from datetime import datetime
+from fnmatch import fnmatch, fnmatchcase
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -59,13 +61,17 @@ class ScopeConfig:
 
     @staticmethod
     def _match(pattern: str, target: str) -> bool:
-        from fnmatch import fnmatch
+        """Legacy whole-string matcher (kept broad for ``out_of_scope`` and as
+        the narrowing guard of ``in_scope``): fnmatch over the whole target,
+        with the ``*.x`` apex fallback.
+        """
         if fnmatch(target, pattern):
             return True
         return bool(pattern.startswith("*.") and fnmatch(target, pattern[2:]))
 
-    def _candidates(self, url: str) -> tuple[str, str, str]:
-        """Return (netloc, hostname, full URL) candidates for scope matching.
+    @staticmethod
+    def _candidates(url: str) -> tuple[str, str, str]:
+        """Return (netloc, hostname, full URL) candidates for the legacy matcher.
 
         ``netloc`` is ``host:port`` (e.g. ``localhost:4280``) so a bare
         ``host:port`` pattern matches naturally; ``hostname`` drops the port so
@@ -78,16 +84,174 @@ class ScopeConfig:
         host = parsed.hostname or ""
         return netloc, host, url
 
+    def _matches_any_pattern(self, patterns: Iterable[str], url: str) -> bool:
+        candidates = self._candidates(url)
+        return any(
+            self._match(pattern, candidate)
+            for pattern in patterns
+            for candidate in candidates
+        )
+
+    @classmethod
+    def _legacy_in_scope_guard(cls, pattern: str, url: str) -> bool:
+        """Legacy match, case-folded so host matching is case-insensitive on
+        every platform (``fnmatch`` is case-sensitive on POSIX)."""
+        text = pattern.lower()
+        candidates = tuple(candidate.lower() for candidate in cls._candidates(url))
+        return any(cls._match(text, candidate) for candidate in candidates)
+
+    @staticmethod
+    def _url_components(url: str) -> tuple[str, str, str | None, str, str] | None:
+        """Return ``(scheme, hostname, port, path, query)`` for *url*.
+
+        ``None`` when the authority cannot be trusted — a backslash, an empty
+        or non-numeric port, or a malformed host — so the scope fails closed.
+        """
+        if not url:
+            return None
+        try:
+            parsed = urlsplit(url.strip())
+        except ValueError:
+            return None
+        netloc = parsed.netloc or ""
+        if "\\" in netloc:
+            return None
+        authority = netloc.rsplit("@", 1)[-1]
+        if authority.startswith("["):
+            end = authority.find("]")
+            if end == -1:
+                return None
+            remainder = authority[end + 1 :]
+            if remainder.startswith(":"):
+                port_text = remainder[1:]
+            elif remainder:
+                return None
+            else:
+                port_text = None
+        elif ":" in authority:
+            host_part, port_text = authority.rsplit(":", 1)
+            if ":" in host_part:
+                return None
+        else:
+            port_text = None
+        if port_text is not None and (not port_text or not port_text.isdigit()):
+            return None
+        try:
+            hostname = parsed.hostname or ""
+            parsed_port = parsed.port
+        except ValueError:
+            return None
+        hostname = hostname.lower()
+        port = str(parsed_port) if parsed_port is not None else None
+        return (
+            parsed.scheme.lower(),
+            hostname,
+            port,
+            parsed.path or "",
+            parsed.query or "",
+        )
+
+    @staticmethod
+    def _host_matches(host_pattern: str, hostname: str, port: str | None) -> bool:
+        """fnmatch the pattern's host part against the URL hostname.
+
+        When the pattern names a port (``host:port``, ``host:*``) the URL's
+        ``host:port`` is the target; without a URL port there is no match.
+        """
+        pattern = host_pattern.strip().lower()
+        if not pattern or not hostname:
+            return False
+        if ":" in pattern and not pattern.startswith("["):
+            if port is None:
+                return False
+            target = f"{hostname}:{port}"
+        else:
+            target = hostname
+        if fnmatchcase(target, pattern):
+            return True
+        # ``*.x`` still includes the apex ``x``.
+        return bool(pattern.startswith("*.") and fnmatchcase(target, pattern[2:]))
+
+    @classmethod
+    def _in_scope_pattern_matches(
+        cls,
+        pattern: str,
+        components: tuple[str, str, str | None, str, str],
+        url: str,
+    ) -> bool:
+        """Match one ``in_scope`` pattern by URL components.
+
+        The host part is compared only against the hostname (or ``host:port``
+        when the pattern names a port), never against path, query, fragment or
+        userinfo. A pattern carrying a scheme or ``/`` (Burp import shape) also
+        compares scheme and path; the path only against the URL path and query.
+        The legacy whole-URL match is required as well so the rule can only
+        narrow what ``is_in_scope`` accepted before.
+        """
+        text = (pattern or "").strip()
+        if not text:
+            return False
+        if not cls._legacy_in_scope_guard(text, url):
+            return False
+        scheme, hostname, port, path, query = components
+        rest = text
+        if "://" in text:
+            scheme_pattern, _, rest = text.partition("://")
+            if not fnmatchcase(scheme, scheme_pattern.lower()):
+                return False
+        path_pattern: str | None = None
+        if "/" in rest:
+            host_pattern, _, path_rest = rest.partition("/")
+            path_pattern = "/" + path_rest
+        else:
+            host_pattern = rest
+        if not cls._host_matches(host_pattern, hostname, port):
+            return False
+        if path_pattern is not None:
+            target = path + (f"?{query}" if query else "")
+            if not fnmatchcase(target, path_pattern):
+                return False
+        return True
+
+    def _matches_in_scope(self, url: str) -> bool:
+        components = self._url_components(url)
+        if components is None:
+            return False
+        return any(
+            self._in_scope_pattern_matches(pattern, components, url)
+            for pattern in self.in_scope
+        )
+
+    def _matches_out_of_scope(self, url: str) -> bool:
+        if not self.out_of_scope:
+            return False
+        try:
+            return self._matches_any_pattern(self.out_of_scope, url)
+        except ValueError:
+            return False
+
+    def is_out_of_scope(self, url: str) -> bool:
+        """Whether a defined scope explicitly excludes *url* via an ``out_of_scope`` rule.
+
+        Returns ``False`` when no scope is defined (scope off or no include
+        rules) — the gate is closed and nothing is excluded then. The verdict
+        always agrees with :meth:`is_in_scope`: a URL is out of scope only when
+        the gate rejects it and an exclusion rule matches it.
+        """
+        if self.target_gate_code() is not None:
+            return False
+        if self.is_in_scope(url):
+            return False
+        return self._matches_out_of_scope(url)
+
     def is_in_scope(self, url: str) -> bool:
         if not self.enabled:
             return True
         if not self.in_scope:
             return True
-        candidates = self._candidates(url)
-        for pattern in self.out_of_scope:
-            if any(self._match(pattern, t) for t in candidates):
-                return False
-        return any(any(self._match(pattern, t) for t in candidates) for pattern in self.in_scope)
+        if self._matches_out_of_scope(url):
+            return False
+        return self._matches_in_scope(url)
 
     def active_scan_blocked_reason(self) -> str | None:
         """Return why automatic scanning is not allowed right now, or ``None``.
