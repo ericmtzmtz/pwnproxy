@@ -204,6 +204,7 @@ _CATEGORY_RANK: dict[str, int] = {
     "out_of_scope": 4,
     "static": 5,
     "noise": 6,
+    "unconfirmed": 7,
 }
 
 #: Risk rank of D12 (``high`` = 0); an absent/unknown risk sorts after ``low``.

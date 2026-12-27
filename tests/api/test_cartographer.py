@@ -189,7 +189,8 @@ class TestMapBeforeAnyRun:
         assert body["summary"] is None
         for section in ("endpoints", "ghost_fields", "chunks", "websockets", "boundaries"):
             assert body[section] == []
-        # D13: no run -> the seven counters exist at zero; the legacy flag is gone.
+        # D13/D20: no run -> the eight counters exist at zero; the legacy flag
+        # is gone and the kind counters are 0 too.
         assert body["category_counts"] == {
             "in_scope": 0,
             "related": 0,
@@ -198,7 +199,9 @@ class TestMapBeforeAnyRun:
             "static": 0,
             "noise": 0,
             "out_of_scope": 0,
+            "unconfirmed": 0,
         }
+        assert body["kind_counts"] == {"shadow": 0, "blocked": 0}
         assert (
             body["discarded_count"],
             body["discarded_new_count"],
@@ -346,6 +349,7 @@ class TestCategoryContract:
             {
                 "section": "endpoints",
                 "risk": None,
+                "kind": None,
                 "host": "other.test",
                 "category": "third_party",
                 "include_hidden": True,
@@ -365,9 +369,107 @@ class TestCategoryContract:
         assert resp.json() == {
             "detail": (
                 "category must be one of: in_scope, related, unknown, "
-                "third_party, static, noise, out_of_scope"
+                "third_party, static, noise, out_of_scope, unconfirmed"
             )
         }
+
+    def test_invalid_kind_is_400_in_words_on_both_routes(self, cartographer_app):
+        for path in ("/api/v1/cartographer/map", "/api/v1/cartographer/tree"):
+            resp = cartographer_app.client.get(path, params={"kind": "observed"})
+            assert resp.status_code == 400, path
+            assert resp.json() == {
+                "detail": "kind must be one of: shadow, blocked"
+            }, path
+
+    def test_empty_kind_is_400_like_empty_category_today(self, cartographer_app):
+        """``?kind=`` (empty) is an unknown value, not "no filter"."""
+        for path in ("/api/v1/cartographer/map", "/api/v1/cartographer/tree"):
+            resp = cartographer_app.client.get(path, params={"kind": ""})
+            assert resp.status_code == 400, path
+            assert resp.json() == {
+                "detail": "kind must be one of: shadow, blocked"
+            }, path
+
+    def test_kind_filters_rows_on_both_routes_without_a_spy(self, cartographer_app):
+        """D20 over REST, no spies: one visible ``blocked`` (403) and one
+        visible ``shadow`` row. ``kind=blocked`` returns only the first on
+        ``/map`` and on ``/tree`` (root ``endpoint_count`` and the opened
+        node's rows); ``kind_counts`` carries both kinds and never moves
+        with ``kind``."""
+        entries = [
+            _tree_entry("/api/denied", risk="high", kind="blocked", statuses=[403], hit_count=1),
+            # Distinct first segments so neither row becomes a path node:
+            # both ride in the HOST node's ``endpoints``.
+            _tree_entry(
+                "/other/seen-in-js",
+                source_asset="https://app.acme.example/app.js",
+            ),
+        ]
+        storage = CartographerStorage(cartographer_app.cartographer_engine)
+
+        async def _seed() -> None:
+            await storage.create_table()
+            await storage.save_run(
+                CartographerRunSummary(run_id="run-1", session_id="demo", status="completed"),
+                endpoints=entries,
+            )
+
+        asyncio.run(_seed())
+        client = cartographer_app.client
+
+        # -- /map ---------------------------------------------------------
+        plain = client.get(
+            "/api/v1/cartographer/map", params={"section": "endpoints"}
+        ).json()
+        blocked = client.get(
+            "/api/v1/cartographer/map",
+            params={"section": "endpoints", "kind": "blocked"},
+        ).json()
+        shadow = client.get(
+            "/api/v1/cartographer/map",
+            params={"section": "endpoints", "kind": "shadow"},
+        ).json()
+        assert [ep["path_template"] for ep in plain["endpoints"]] == [
+            "/api/denied",
+            "/other/seen-in-js",
+        ]
+        assert [ep["path_template"] for ep in blocked["endpoints"]] == ["/api/denied"]
+        assert [ep["path_template"] for ep in shadow["endpoints"]] == [
+            "/other/seen-in-js"
+        ]
+        assert plain["kind_counts"] == {"shadow": 1, "blocked": 1}
+        assert blocked["kind_counts"] == plain["kind_counts"]
+        assert shadow["kind_counts"] == plain["kind_counts"]
+
+        # -- /tree ----------------------------------------------------------
+        root = client.get("/api/v1/cartographer/tree").json()
+        root_blocked = client.get(
+            "/api/v1/cartographer/tree", params={"kind": "blocked"}
+        ).json()
+        assert root["kind_counts"] == {"shadow": 1, "blocked": 1}
+        assert root_blocked["kind_counts"] == root["kind_counts"]
+        assert sum(child["endpoint_count"] for child in root["children"]) == 2
+        assert sum(child["endpoint_count"] for child in root_blocked["children"]) == 1
+
+        category = client.get(
+            "/api/v1/cartographer/tree", params={"node": "in_scope"}
+        ).json()
+        host_id = category["children"][0]["id"]
+        opened = client.get(
+            "/api/v1/cartographer/tree", params={"node": host_id}
+        ).json()
+        assert {row["path_template"] for row in opened["endpoints"]} == {
+            "/api/denied",
+            "/other/seen-in-js",
+        }
+        opened_blocked = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": host_id, "kind": "blocked"},
+        ).json()
+        assert [row["path_template"] for row in opened_blocked["endpoints"]] == [
+            "/api/denied"
+        ]
+        assert opened_blocked["kind_counts"] == opened["kind_counts"]
 
     def test_hidden_excluded_by_default_and_counted(self, cartographer_app):
         _seed_categorized_map(cartographer_app.cartographer_engine)
@@ -386,6 +488,7 @@ class TestCategoryContract:
             "static": 1,
             "noise": 1,
             "out_of_scope": 0,
+            "unconfirmed": 0,
         }
 
         all_rows = client.get(
@@ -613,7 +716,10 @@ def _seed_tree_map(engine) -> None:
         _tree_entry(
             "/api/secret",
             risk="high",
-            kind="blocked",
+            # D20: a ``shadow`` 404-only row is mentioned by a script and stays
+            # visible (a 404-only row with no script mention is hidden as
+            # ``unconfirmed``).
+            kind="shadow",
             statuses=[404],
         ),
         _tree_entry("/embed", "related", host="www.{param}.acme.example"),
@@ -690,7 +796,9 @@ class TestTreeEndpoint:
                 "static": 0,
                 "noise": 0,
                 "out_of_scope": 0,
+                "unconfirmed": 0,
             },
+            "kind_counts": {"shadow": 0, "blocked": 0},
             "node": None,
             "children": [],
             "total_children": 0,
@@ -733,7 +841,11 @@ class TestTreeEndpoint:
             "static": 0,
             "noise": 0,
             "out_of_scope": 0,
+            "unconfirmed": 0,
         }
+        # kind_counts is the same request without kind: the hidden third_party
+        # row is not counted here (category_counts does count it).
+        assert body["kind_counts"] == {"shadow": 5, "blocked": 0}
         assert (body["discarded_count"], body["discarded_new_count"]) == (0, 0)
         assert [child["id"] for child in body["children"]] == [
             "in_scope",
@@ -751,7 +863,7 @@ class TestTreeEndpoint:
             "path_prefix": "",
             "endpoint_count": 3,
             "not_found_only_count": 1,
-            "kind_counts": {"shadow": 2, "blocked": 1},
+            "kind_counts": {"shadow": 3, "blocked": 0},
             "risk_counts": {"high": 2, "medium": 1, "low": 0},
             "expandable": True,
             "discard": None,
@@ -843,6 +955,8 @@ class TestTreeEndpoint:
             "kind": "shadow",
             "risk": "high",
             "category": "in_scope",
+            "evidence": "confirmed",
+            "in_js": True,
             "method": "POST",
             "host": "app.acme.example",
             "path_template": "/api/v1/users",
@@ -936,7 +1050,7 @@ class TestTreeEndpoint:
         assert resp.json() == {
             "detail": (
                 "category must be one of: in_scope, related, unknown, "
-                "third_party, static, noise, out_of_scope"
+                "third_party, static, noise, out_of_scope, unconfirmed"
             )
         }
 
@@ -1169,6 +1283,7 @@ class TestDiscardEndpointContract:
             "static": 0,
             "noise": 0,
             "out_of_scope": 0,
+            "unconfirmed": 0,
         }
         full = client.get(
             "/api/v1/cartographer/map", params={"limit": 1000}

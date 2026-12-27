@@ -1051,7 +1051,10 @@ class TestResolvedSignalPipeline:
             run_id=summary.run_id, include_hidden=True, limit=100
         )
         categories = {row["category"] for row in full["endpoints"]}
-        assert categories == {"unknown"}
+        # D20: the JS-mentioned route stays ``unknown`` (visible); the other
+        # row is a 404-only route no script mentions, so the view hides it as
+        # ``unconfirmed`` (the stored category stays ``unknown``).
+        assert categories == {"unknown", "unconfirmed"}
         assert categories & {"third_party", "related", "out_of_scope"} == set()
 
         await traffic_engine.dispose()

@@ -19,9 +19,9 @@ Contract (D17 of ``openspec/changes/cartographer-signal-map``):
   deeper row is exposed in ``endpoints`` of the level-32 node and an id with
   more than 32 segments is malformed (path segments are controlled by the
   audited site, so depth is capped to keep the trie linear);
-- children order: branches with a non-404-only row first, then the best row
-  per D12, then ``endpoint_count`` descending, then ``label``; endpoints:
-  404-only rows last, then D12;
+- children order: branches with a row whose ``evidence`` is not
+  ``not_found`` first, then the best row per D12, then ``endpoint_count``
+  descending, then ``label``; endpoints: ``not_found`` rows last, then D12;
 - connections exist only with persisted evidence, only on ``host``/``path``
   nodes (``source_assets``, ghost-field ``entities``, ``shared_id_keys`` by
   key NAME — never values), each list capped at 20 with its total in
@@ -40,12 +40,19 @@ from urllib.parse import quote, unquote
 
 from pwnproxy.services.cartographer.merge import MergeRecord
 from pwnproxy.services.cartographer.merge_sections import endpoint_sort_key
-from pwnproxy.services.cartographer.schemas import EndpointCategory
+from pwnproxy.services.cartographer.route_evidence import (
+    evidence_from_statuses,
+    in_js_from_data,
+)
+from pwnproxy.services.cartographer.schemas import EndpointCategory, EndpointKind
 
 SortKey = tuple
 
-#: The seven view categories (single vocabulary in ``schemas``).
+#: The eight view categories (single vocabulary in ``schemas``).
 _CATEGORIES: tuple[str, ...] = tuple(get_args(EndpointCategory))
+
+#: The view kinds (single vocabulary in ``schemas``; a new kind adds itself).
+_KINDS: tuple[str, ...] = tuple(get_args(EndpointKind))
 
 #: Levels of a tree node.
 LEVEL_CATEGORY = "category"
@@ -64,9 +71,6 @@ MAX_CONNECTION_ITEMS = 20
 
 #: ``shared_id_keys`` outside routes: more than this many = generic key.
 MAX_OUTSIDE_ROUTES = 5
-
-#: Status that makes a blocked row "not found only".
-NOT_FOUND_STATUS = 404
 
 #: Canonical segment rules (branching only; rows keep their path_template).
 _UUID_RE = re.compile(
@@ -216,11 +220,14 @@ def _statuses(data: Mapping[str, Any]) -> list[int]:
 
 
 def is_not_found_only(data: Mapping[str, Any]) -> bool:
-    """A ``blocked`` row whose only observed status is 404 (never hidden)."""
-    if data.get("kind") != "blocked":
-        return False
-    codes = _statuses(data)
-    return bool(codes) and all(code == NOT_FOUND_STATUS for code in codes)
+    """A row whose ``evidence`` is ``not_found`` (D20).
+
+    The evidence comes from :func:`compact_evidence`: the value the view rule
+    stored, or the single definition of
+    :mod:`pwnproxy.services.cartographer.route_evidence`. The tree never looks
+    at statuses on its own.
+    """
+    return compact_evidence(data) == "not_found"
 
 
 def is_identifier_key(key: str) -> bool:
@@ -286,7 +293,7 @@ def _empty_aggregate() -> dict[str, Any]:
     return {
         "endpoint_count": 0,
         "not_found_only_count": 0,
-        "kind_counts": {"shadow": 0, "blocked": 0},
+        "kind_counts": {name: 0 for name in _KINDS},
         "risk_counts": {"high": 0, "medium": 0, "low": 0},
         "best_key": None,
         "has_non_404": False,
@@ -305,10 +312,8 @@ def _aggregate(
         else:
             agg["has_non_404"] = True
         kind = data.get("kind")
-        if kind == "shadow":
-            agg["kind_counts"]["shadow"] += 1
-        elif kind == "blocked":
-            agg["kind_counts"]["blocked"] += 1
+        if isinstance(kind, str) and kind in agg["kind_counts"]:
+            agg["kind_counts"][kind] += 1
         risk = data.get("risk")
         if risk == "high":
             agg["risk_counts"]["high"] += 1
@@ -325,7 +330,7 @@ def _aggregate(
 def _combine(target: dict[str, Any], other: dict[str, Any]) -> None:
     target["endpoint_count"] += other["endpoint_count"]
     target["not_found_only_count"] += other["not_found_only_count"]
-    for name in ("shadow", "blocked"):
+    for name in _KINDS:
         target["kind_counts"][name] += other["kind_counts"][name]
     for name in ("high", "medium", "low"):
         target["risk_counts"][name] += other["risk_counts"][name]
@@ -436,6 +441,22 @@ def _endpoint_sort_key(
     return (1 if is_not_found_only(record.data) else 0, keys[id(record)])
 
 
+def compact_evidence(data: Mapping[str, Any]) -> str:
+    """``evidence`` of a row: the value the view rule stored, or the single definition."""
+    evidence = data.get("evidence")
+    if isinstance(evidence, str) and evidence:
+        return evidence
+    return evidence_from_statuses(data.get("observed_statuses") or ())
+
+
+def compact_in_js(data: Mapping[str, Any]) -> bool:
+    """``in_js`` of a row: the value the view rule stored, or the single definition."""
+    value = data.get("in_js")
+    if isinstance(value, bool):
+        return value
+    return in_js_from_data(data)
+
+
 def _compact_endpoint(
     data: Mapping[str, Any],
     *,
@@ -448,6 +469,8 @@ def _compact_endpoint(
         "kind": data.get("kind") or "",
         "risk": data.get("risk") or "",
         "category": _category_of(data),
+        "evidence": compact_evidence(data),
+        "in_js": compact_in_js(data),
         "method": data.get("method") or "",
         "host": _host_of(data),
         "path_template": data.get("path_template") or "",
@@ -1056,6 +1079,7 @@ def empty_tree_envelope() -> dict[str, Any]:
         "has_run": False,
         "run_id": None,
         "category_counts": {name: 0 for name in _CATEGORIES},
+        "kind_counts": {name: 0 for name in _KINDS},
         "node": None,
         "children": [],
         "total_children": 0,

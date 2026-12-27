@@ -50,6 +50,13 @@ MAX_SLICES_PER_ASSET = 4
 # ── Vocabulary ───────────────────────────────────────────────────────────────
 
 EndpointKind = Literal["shadow", "blocked"]
+
+#: What the captured traffic proves about one method+route (D20). ``confirmed``
+#: means some response other than 404/410/429/502/503/504; the view of this lot
+#: derives it from ``observed_statuses`` only (``generic_block``, which needs
+#: response bodies, arrives with the run rules).
+EndpointEvidence = Literal["confirmed", "not_found", "inconclusive", "none"]
+
 GhostFieldDirection = Literal["unsent_entity_field", "blind_write_field"]
 RiskLevel = Literal["high", "medium", "low"]
 InferredValueType = Literal["boolean", "number", "string", "array", "object", "null", "unknown"]
@@ -65,11 +72,16 @@ EndpointCategory = Literal[
     "static",
     "noise",
     "out_of_scope",
+    "unconfirmed",
 ]
 
 #: Categories hidden from the default map response (counted in
-#: ``category_counts``, never deleted).
-HIDDEN_CATEGORIES = frozenset({"third_party", "static", "noise", "out_of_scope"})
+#: ``category_counts``, never deleted). ``unconfirmed`` (D20) is view-only: a
+#: visible row nobody confirmed that no script mentions; the classifier never
+#: returns it and it is never persisted.
+HIDDEN_CATEGORIES = frozenset(
+    {"third_party", "static", "noise", "out_of_scope", "unconfirmed"}
+)
 
 #: Categories shown by default.
 VISIBLE_CATEGORIES = frozenset({"in_scope", "related", "unknown"})

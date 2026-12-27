@@ -27,6 +27,7 @@ from pwnproxy.services.cartographer.schemas import (
     CartographerRunSummary,
     EndpointCategory,
     EndpointEntry,
+    EndpointEvidence,
     HostSource,
 )
 from pwnproxy.services.cartographer.storage import RunORM
@@ -137,13 +138,28 @@ class TestVocabulary:
             "static",
             "noise",
             "out_of_scope",
+            "unconfirmed",
         )
         assert set(categories) == VISIBLE_CATEGORIES | HIDDEN_CATEGORIES
         assert VISIBLE_CATEGORIES.isdisjoint(HIDDEN_CATEGORIES)
 
     def test_hidden_and_visible_sets(self):
-        assert {"third_party", "static", "noise", "out_of_scope"} == HIDDEN_CATEGORIES
+        assert {
+            "third_party",
+            "static",
+            "noise",
+            "out_of_scope",
+            "unconfirmed",
+        } == HIDDEN_CATEGORIES
         assert {"in_scope", "related", "unknown"} == VISIBLE_CATEGORIES
+
+    def test_endpoint_evidence_vocabulary(self):
+        assert get_args(EndpointEvidence) == (
+            "confirmed",
+            "not_found",
+            "inconclusive",
+            "none",
+        )
 
     def test_host_source_vocabulary_and_precedence(self):
         assert get_args(HostSource) == ("literal", "config", "page", "asset", "")

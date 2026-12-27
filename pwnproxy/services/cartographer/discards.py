@@ -58,6 +58,10 @@ from typing import Any
 from pwnproxy.services.cartographer.classification import is_targetable_host
 from pwnproxy.services.cartographer.merge import MergeRecord
 from pwnproxy.services.cartographer.merge_sections import category_rank, endpoint_sort_key
+from pwnproxy.services.cartographer.route_evidence import (
+    UNCONFIRMED_CATEGORY,
+    is_unconfirmed,
+)
 from pwnproxy.services.cartographer.tree import (
     LEVEL_CATEGORY,
     LEVEL_HOST,
@@ -475,13 +479,18 @@ def count_new_discarded(
 ) -> int | None:
     """``discarded_new_count`` over the discarded rows that pass the filters.
 
-    ``0`` when no discarded row is shown (even for an explicit ``run_id``);
-    ``None`` when any discarded row's newness is unknown (never a false zero).
+    D20 amendment of D19: it looks only at rows that are NOT ``unconfirmed``.
+    If none of them remains the answer is ``0``, even when the decision run is
+    gone (``None`` is for real rows whose newness is unknown, never a false
+    zero). Rows that are all ``unconfirmed`` never count as new.
     """
     if not rows:
         return 0
+    real_rows = [record for record in rows if not is_unconfirmed(record.data)]
+    if not real_rows:
+        return 0
     new_rows = 0
-    for record in rows:
+    for record in real_rows:
         state = _row_new_state(
             record,
             discards=discards,
@@ -838,6 +847,11 @@ def count_discard_targets(
     endpoint: dict[int, int] = {target.id: 0 for target in targets}
     shared: dict[int, int] = {target.id: 0 for target in targets}
     new_rows: dict[int, int] = {target.id: 0 for target in targets}
+    # D20 amendment of D19: ``new_since_count`` and the item ``node`` look only
+    # at rows that are NOT ``unconfirmed``; ``endpoint_count``,
+    # ``shared_count`` and ``risk_counts`` count them too.
+    real_endpoint: dict[int, int] = {target.id: 0 for target in targets}
+    any_row: dict[int, bool] = {target.id: False for target in targets}
     risk: dict[int, dict[str, int]] = {
         target.id: {key: 0 for key in RISK_KEYS} for target in targets
     }
@@ -850,6 +864,7 @@ def count_discard_targets(
             row_segments = canonical_segments(str(data.get("path_template") or ""))
         hosts = list(dict.fromkeys(row_hosts(data)))
         free = [host for host in hosts if not discards.is_covered(host, row_segments)]
+        unconfirmed_row = is_unconfirmed(data)
         matched: set[int] = set()
         for host in hosts:
             for depth in range(len(row_segments), -1, -1):
@@ -861,10 +876,12 @@ def count_discard_targets(
                     if tid in matched:
                         continue
                     matched.add(tid)
+                    any_row[tid] = True
                     other_free = [h for h in free if h != host]
-                    category = candidate_attrs(record, host)[2] or "unknown"
-                    per_category = categories[tid]
-                    per_category[category] = per_category.get(category, 0) + 1
+                    if not unconfirmed_row:
+                        category = candidate_attrs(record, host)[2] or "unknown"
+                        per_category = categories[tid]
+                        per_category[category] = per_category.get(category, 0) + 1
                     if other_free:
                         shared[tid] += 1
                         continue
@@ -872,6 +889,9 @@ def count_discard_targets(
                     risk_value = data.get("risk")
                     if isinstance(risk_value, str) and risk_value in risk[tid]:
                         risk[tid][risk_value] += 1
+                    if unconfirmed_row:
+                        continue
+                    real_endpoint[tid] += 1
                     ordinal = decided_ordinal[tid]
                     if ordinal is not None and record.first_run_ordinal > ordinal:
                         new_rows[tid] += 1
@@ -886,10 +906,15 @@ def count_discard_targets(
             node: str | None = encode_node_id(
                 best[0], target.host, target.path_prefix or None
             )
+        elif any_row[tid]:
+            # Every covering row is ``unconfirmed``: the branch is shown there.
+            node = encode_node_id(
+                UNCONFIRMED_CATEGORY, target.host, target.path_prefix or None
+            )
         else:
             node = None
         if target.status == "active":
-            if endpoint[tid] == 0:
+            if real_endpoint[tid] == 0:
                 new_since: int | None = 0
             elif decided_ordinal[tid] is None:
                 new_since = None

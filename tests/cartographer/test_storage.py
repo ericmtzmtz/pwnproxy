@@ -56,7 +56,10 @@ _ZERO_COUNTS = {
     "static": 0,
     "noise": 0,
     "out_of_scope": 0,
+    "unconfirmed": 0,
 }
+
+_ZERO_KIND_COUNTS = {"shadow": 0, "blocked": 0}
 
 EMPTY_ENVELOPE = {
     "has_run": False,
@@ -68,6 +71,7 @@ EMPTY_ENVELOPE = {
     "websockets": [],
     "boundaries": [],
     "category_counts": _ZERO_COUNTS,
+    "kind_counts": _ZERO_KIND_COUNTS,
     "discarded_count": 0,
     "discarded_new_count": 0,
     "discarded_ghost_fields_count": 0,
@@ -297,15 +301,28 @@ class TestSaveAndGetMap:
         assert result["has_run"] is True
         assert result["run_id"] == "run-1"
         assert result["summary"] == summary.to_dict()
-        assert len(result["endpoints"]) == 2
-        # D9/D13: every endpoint row carries ``category``/``host_source`` and
-        # ``candidate_hosts``, and ``bundle_offset`` is NOT exposed.
+        # D20: the second row is ``blocked`` with no observed status and no
+        # script mention -> evidence ``none``, hidden as ``unconfirmed``. Only
+        # the confirmed shadow row stays visible by default.
+        assert len(result["endpoints"]) == 1
+        # D9/D13/D20: every endpoint row carries ``category``/``host_source``,
+        # ``evidence``, ``in_js`` and ``candidate_hosts``, and ``bundle_offset``
+        # is NOT exposed.
         expected_first = endpoints[0].to_dict()
         expected_first.pop("bundle_offset")
         expected_first["candidate_hosts"] = ["app.example.com"]
+        expected_first["evidence"] = "confirmed"
+        expected_first["in_js"] = True
         expected_first["can_target"] = True
         expected_first["discarded"] = False
         assert result["endpoints"][0] == expected_first
+        assert result["category_counts"] == _counts(unknown=1, unconfirmed=1)
+        # kind_counts is the same request without kind: the hidden row is not
+        # returned by default, so ``blocked`` is 0; with include_hidden it is 1.
+        assert result["kind_counts"] == {"shadow": 1, "blocked": 0}
+        every = await storage.get_map(include_hidden=True)
+        assert every["kind_counts"] == {"shadow": 1, "blocked": 1}
+        assert len(every["endpoints"]) == 2
         assert result["discarded_count"] == 0
         assert result["discarded_new_count"] == 0
         assert result["discarded_ghost_fields_count"] == 0
@@ -346,12 +363,14 @@ class TestSaveAndGetMap:
             "chunks": [],
             "websockets": [],
             "boundaries": [],
-            "category_counts": _counts(unknown=2),
+            # D20: the blocked row with no traffic evidence is ``unconfirmed``.
+            "category_counts": _counts(unknown=1, unconfirmed=1),
+            "kind_counts": {"shadow": 1, "blocked": 0},
             "discarded_count": 0,
             "discarded_new_count": 0,
             "discarded_ghost_fields_count": None,
         }
-        assert len(result["endpoints"]) == 2
+        assert len(result["endpoints"]) == 1
         with pytest.raises(ValueError, match="Unknown cartographer section"):
             await storage.get_map(section="nonsense")
         await engine.dispose()
@@ -414,11 +433,13 @@ class TestSaveAndGetMap:
         await storage.create_table()
         endpoints, _, _, _, _ = _sample_entries()
         await storage.save_run(_sample_summary(), endpoints=endpoints)
-        first_page = await storage.get_map(limit=1, offset=0)
+        # D20: the blocked row with no traffic evidence is ``unconfirmed``
+        # (hidden by default), so pagination runs with ``include_hidden``.
+        first_page = await storage.get_map(limit=1, offset=0, include_hidden=True)
         assert [entry["path_template"] for entry in first_page["endpoints"]] == ["/api/admin/users/{id}"]
-        second_page = await storage.get_map(limit=1, offset=1)
+        second_page = await storage.get_map(limit=1, offset=1, include_hidden=True)
         assert [entry["path_template"] for entry in second_page["endpoints"]] == ["/public/health"]
-        beyond = await storage.get_map(limit=10, offset=5)
+        beyond = await storage.get_map(limit=10, offset=5, include_hidden=True)
         assert beyond["endpoints"] == []
         await engine.dispose()
 
@@ -436,7 +457,9 @@ class TestSaveAndGetMap:
         storage = CartographerStorage(engine)
         await storage.create_table()
 
-        def ep(kind: str, risk: str, path: str, hits: int) -> EndpointEntry:
+        def ep(
+            kind: str, risk: str, path: str, hits: int, statuses: list[int] | None = None
+        ) -> EndpointEntry:
             return EndpointEntry(
                 kind=kind,
                 method="GET",
@@ -444,11 +467,15 @@ class TestSaveAndGetMap:
                 path_template=path,
                 risk=risk,
                 hit_count=hits,
+                observed_statuses=list(statuses or []),
             )
 
         endpoints = [
             ep("shadow", "low", "/api/low", 99),  # inserted first, must sort last
-            ep("blocked", "high", "/api/high-blocked", 1),  # observed, fewest hits
+            # D20: a blocked row needs a confirming status to stay visible
+            # (403 confirms the route exists; without it the row is hidden as
+            # ``unconfirmed`` with risk ``low`` and the order test is moot).
+            ep("blocked", "high", "/api/high-blocked", 1, statuses=[403]),  # observed, fewest hits
             ep("shadow", "high", "/api/high-b", 7),  # hit tie with high-a -> id order
             ep("shadow", "medium", "/api/medium", 50),
             ep("shadow", "high", "/api/high-a", 7),
@@ -1237,6 +1264,8 @@ class TestInferredHostGroupingInView:
                 "semantic_notes": "",
                 "category": "in_scope",
                 "host_source": "page",
+                "evidence": "none",
+                "in_js": True,
                 "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
                 "can_target": True,
                 "discarded": False,
@@ -1333,13 +1362,16 @@ class TestCategoryCountsEnvelope:
             "websockets": [],
             "boundaries": [],
             "category_counts": None,
+            "kind_counts": None,
             "discarded_count": None,
             "discarded_new_count": None,
             "discarded_ghost_fields_count": None,
         }
         assert summary_only["summary"] is not None
         assert (await storage.get_map(section="chunks"))["category_counts"] is None
+        assert (await storage.get_map(section="chunks"))["kind_counts"] is None
         assert (await storage.get_map(section="boundaries"))["category_counts"] is None
+        assert (await storage.get_map(section="boundaries"))["kind_counts"] is None
 
         # Sections that include the endpoints section carry the seven counts.
         assert (await storage.get_map(section="endpoints"))["category_counts"] == _counts(
@@ -1733,7 +1765,10 @@ def _tree_scenario_entries() -> list[EndpointEntry]:
         _tree_ep(
             host="app.acme.example",
             path="/api/secret",
-            kind="blocked",
+            # D20: a ``shadow`` 404-only row is mentioned by a script, so it
+            # stays visible (``in_js``) and counts in ``not_found_only_count``;
+            # a 404-only row with no script mention is hidden as ``unconfirmed``.
+            kind="shadow",
             risk="high",
             observed_statuses=[404],
         ),
@@ -1806,6 +1841,7 @@ class TestGetTree:
             "has_run": False,
             "run_id": None,
             "category_counts": _counts(),
+            "kind_counts": _ZERO_KIND_COUNTS,
             "node": None,
             "children": [],
             "total_children": 0,
@@ -1883,7 +1919,7 @@ class TestGetTree:
             "path_prefix": "",
             "endpoint_count": 6,
             "not_found_only_count": 1,
-            "kind_counts": {"shadow": 5, "blocked": 1},
+            "kind_counts": {"shadow": 6, "blocked": 0},
             "risk_counts": {"high": 2, "medium": 2, "low": 2},
             "expandable": True,
             "discard": None,
@@ -2853,6 +2889,8 @@ def _items_row(**overrides) -> dict:
         "semantic_notes": "",
         "category": "in_scope",
         "host_source": "page",
+        "evidence": "none",
+        "in_js": True,
         "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
         "can_target": True,
         "discarded": False,
@@ -2880,6 +2918,8 @@ def _users_row(**overrides) -> dict:
         "semantic_notes": "",
         "category": "in_scope",
         "host_source": "literal",
+        "evidence": "none",
+        "in_js": True,
         "candidate_hosts": ["app.acme.example"],
         "can_target": True,
         "discarded": False,
@@ -3338,6 +3378,8 @@ class TestDiscardTreeEffect:
                 "kind": "shadow",
                 "risk": "high",
                 "category": "in_scope",
+                "evidence": "confirmed",
+                "in_js": True,
                 "method": "POST",
                 "host": "app.acme.example",
                 "path_template": "/api/v1/users",
@@ -3355,6 +3397,8 @@ class TestDiscardTreeEffect:
                 "kind": "shadow",
                 "risk": "medium",
                 "category": "in_scope",
+                "evidence": "none",
+                "in_js": True,
                 "method": "GET",
                 "host": "app.acme.example",
                 "path_template": "/api/v1/users/{id}",
@@ -3521,6 +3565,8 @@ class TestDiscardTreeEffect:
                 "kind": "shadow",
                 "risk": "medium",
                 "category": "related",
+                "evidence": "none",
+                "in_js": True,
                 "method": "GET",
                 "host": "acme.saashost.test",
                 "path_template": "/api/items",
@@ -3650,6 +3696,8 @@ class TestDiscardEmptiedNodeStillExists:
                 "kind": "shadow",
                 "risk": "medium",
                 "category": "related",
+                "evidence": "none",
+                "in_js": True,
                 "method": "GET",
                 "host": "h.acme.test",
                 "path_template": "/api/v1/x",
@@ -3767,4 +3815,404 @@ class TestDiscardThreadOffload:
         assert names_called.count("count_new_discarded") == 1
         assert "filter_rows_for_node" in names_called
         assert all(thread != loop_thread for _, thread in calls), calls
+        await engine.dispose()
+
+
+# ── D20 (J3a): view-only ``unconfirmed`` category and public ``kind`` ────────
+
+
+def _view_tuple(row: dict) -> tuple:
+    return (
+        row["path_template"],
+        row["category"],
+        row["risk"],
+        row["evidence"],
+        row["in_js"],
+        row["kind"],
+        row["observed_statuses"],
+    )
+
+
+class TestUnconfirmedViewRule:
+    @pytest.mark.asyncio
+    async def test_node_emptied_by_kind_is_not_found_like_risk_or_category(self, tmp_path):
+        """D20 clarification: ``kind`` filtering empties a node -> NodeNotFound
+        (the API answers 404), like an over-narrow ``risk``/``category``; the
+        200-with-zeros belongs only to nodes whose rows moved of category."""
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="app.acme.example",
+                    path="/api/ok",
+                    category="in_scope",
+                    observed_statuses=[200],
+                ),
+            ],
+        )
+        from pwnproxy.services.cartographer.tree import NodeNotFound
+
+        # The row is a visible shadow: opening its host with kind="blocked"
+        # leaves no rows -> 404, never a zeroed level.
+        with pytest.raises(NodeNotFound):
+            await storage.get_tree(
+                session_id="sess-a", node="in_scope|app.acme.example", kind="blocked"
+            )
+        # The same node with a matching kind opens fine.
+        level = await storage.get_tree(
+            session_id="sess-a", node="in_scope|app.acme.example", kind="shadow"
+        )
+        assert [row["path_template"] for row in level["endpoints"]] == ["/api/ok"]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_404_only_row_without_js_is_hidden_low_and_counted(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="app.acme.example",
+                    path="/api/ok",
+                    category="in_scope",
+                    risk="high",
+                    observed_statuses=[200],
+                ),
+                _ep(
+                    host="app.acme.example",
+                    path="/api/gone",
+                    category="in_scope",
+                    kind="blocked",
+                    risk="high",
+                    observed_statuses=[404],
+                ),
+            ],
+        )
+
+        default = await storage.get_map(session_id="sess-a")
+        assert [row["path_template"] for row in default["endpoints"]] == ["/api/ok"]
+        assert default["category_counts"] == _counts(in_scope=1, unconfirmed=1)
+        # kind_counts is the same request without kind: only the visible row.
+        assert default["kind_counts"] == {"shadow": 1, "blocked": 0}
+
+        # The hidden row is reachable through an explicit category.
+        by_category = await storage.get_map(session_id="sess-a", category="unconfirmed")
+        assert [_view_tuple(row) for row in by_category["endpoints"]] == [
+            ("/api/gone", "unconfirmed", "low", "not_found", False, "blocked", [404])
+        ]
+        assert by_category["category_counts"] == _counts(in_scope=1, unconfirmed=1)
+        assert by_category["kind_counts"] == {"shadow": 0, "blocked": 1}
+
+        # ... and through include_hidden: visible high-risk row first, the
+        # unconfirmed one (risk low) after it.
+        every = await storage.get_map(session_id="sess-a", include_hidden=True)
+        assert [_view_tuple(row) for row in every["endpoints"]] == [
+            ("/api/ok", "in_scope", "high", "confirmed", True, "shadow", [200]),
+            ("/api/gone", "unconfirmed", "low", "not_found", False, "blocked", [404]),
+        ]
+        assert every["kind_counts"] == {"shadow": 1, "blocked": 1}
+
+        # kind filters rows and never moves kind_counts (invariant to kind).
+        blocked = await storage.get_map(
+            session_id="sess-a", include_hidden=True, kind="blocked"
+        )
+        assert [_view_tuple(row) for row in blocked["endpoints"]] == [
+            ("/api/gone", "unconfirmed", "low", "not_found", False, "blocked", [404])
+        ]
+        assert blocked["kind_counts"] == every["kind_counts"]
+        hidden_blocked = await storage.get_map(session_id="sess-a", kind="blocked")
+        assert hidden_blocked["endpoints"] == []
+        assert hidden_blocked["kind_counts"] == default["kind_counts"]
+
+        # Stored data is untouched: the rule is view-only.
+        stored = {
+            row.entry.path_template: row.entry
+            for row in await storage.read_session_endpoints(session_id="sess-a")
+        }
+        assert (stored["/api/gone"].category, stored["/api/gone"].risk) == (
+            "in_scope",
+            "high",
+        )
+
+        # The tree hides it too, counts it, and opens its node by its id.
+        root = await storage.get_tree(session_id="sess-a")
+        assert root["category_counts"] == _counts(in_scope=1, unconfirmed=1)
+        assert root["kind_counts"] == {"shadow": 1, "blocked": 0}
+        assert [child["id"] for child in root["children"]] == ["in_scope"]
+        category_node = await storage.get_tree(session_id="sess-a", node="unconfirmed")
+        assert category_node["node"]["category"] == "unconfirmed"
+        assert [child["host"] for child in category_node["children"]] == [
+            "app.acme.example"
+        ]
+        opened = await storage.get_tree(
+            session_id="sess-a", node="unconfirmed|app.acme.example|/api"
+        )
+        assert [
+            (
+                row["path_template"],
+                row["category"],
+                row["risk"],
+                row["evidence"],
+                row["in_js"],
+            )
+            for row in opened["endpoints"]
+        ] == [("/api/gone", "unconfirmed", "low", "not_found", False)]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_403_and_mixed_statuses_stay_visible_and_hidden_categories_keep_risk(
+        self, tmp_path
+    ):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="app.acme.example",
+                    path="/api/forbidden",
+                    category="in_scope",
+                    kind="blocked",
+                    risk="high",
+                    observed_statuses=[403],
+                ),
+                _ep(
+                    host="app.acme.example",
+                    path="/api/mix",
+                    category="in_scope",
+                    kind="blocked",
+                    risk="medium",
+                    observed_statuses=[404, 403],
+                ),
+                _ep(
+                    host="cdn.globex.test",
+                    path="/api/track",
+                    category="third_party",
+                    kind="blocked",
+                    risk="medium",
+                    observed_statuses=[404],
+                ),
+            ],
+        )
+
+        default = await storage.get_map(session_id="sess-a")
+        assert [_view_tuple(row) for row in default["endpoints"]] == [
+            (
+                "/api/forbidden",
+                "in_scope",
+                "high",
+                "confirmed",
+                False,
+                "blocked",
+                [403],
+            ),
+            ("/api/mix", "in_scope", "medium", "confirmed", False, "blocked", [404, 403]),
+        ]
+        assert default["category_counts"] == _counts(in_scope=2, third_party=1)
+        hidden = await storage.get_map(session_id="sess-a", include_hidden=True)
+        assert [_view_tuple(row) for row in hidden["endpoints"]] == [
+            (
+                "/api/forbidden",
+                "in_scope",
+                "high",
+                "confirmed",
+                False,
+                "blocked",
+                [403],
+            ),
+            ("/api/mix", "in_scope", "medium", "confirmed", False, "blocked", [404, 403]),
+            # Negatives: a hidden category with only 404 keeps category and
+            # risk; there is no ``unconfirmed`` row in the counts.
+            (
+                "/api/track",
+                "third_party",
+                "medium",
+                "not_found",
+                False,
+                "blocked",
+                [404],
+            ),
+        ]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_explicit_run_id_applies_the_same_view_rule(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="app.acme.example",
+                    path="/api/ok",
+                    category="in_scope",
+                    observed_statuses=[200],
+                ),
+                _ep(
+                    host="app.acme.example",
+                    path="/api/gone",
+                    category="in_scope",
+                    kind="blocked",
+                    risk="high",
+                    observed_statuses=[404],
+                ),
+            ],
+        )
+
+        raw = await storage.get_map(session_id="sess-a", run_id="run-1")
+        assert [_view_tuple(row) for row in raw["endpoints"]] == [
+            ("/api/ok", "in_scope", "medium", "confirmed", True, "shadow", [200])
+        ]
+        assert raw["category_counts"] == _counts(in_scope=1, unconfirmed=1)
+        tree = await storage.get_tree(session_id="sess-a", run_id="run-1")
+        assert tree["category_counts"] == _counts(in_scope=1, unconfirmed=1)
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_d12_rarity_does_not_count_unconfirmed_rows(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="app.acme.example",
+                    path="/api/a",
+                    category="in_scope",
+                    risk="low",
+                    sink_tags=["common"],
+                    observed_statuses=[200],
+                ),
+                _ep(
+                    host="app.acme.example",
+                    path="/api/b",
+                    category="in_scope",
+                    risk="low",
+                    sink_tags=["common"],
+                    observed_statuses=[200],
+                ),
+                _ep(
+                    host="app.acme.example",
+                    path="/api/c",
+                    category="in_scope",
+                    risk="low",
+                    sink_tags=["rare"],
+                    observed_statuses=[200],
+                ),
+                _ep(
+                    host="app.acme.example",
+                    path="/api/u",
+                    category="in_scope",
+                    kind="blocked",
+                    risk="low",
+                    sink_tags=["rare"],
+                    observed_statuses=[404],
+                ),
+            ],
+        )
+
+        default = await storage.get_map(session_id="sess-a")
+        # ``/api/c`` is the only visible row with the ``rare`` tag: if the
+        # hidden unconfirmed row still counted in the frequencies, ``rare``
+        # would tie with ``common`` (2) and the tie-break would put /api/a and
+        # /api/b first by id.
+        assert [row["path_template"] for row in default["endpoints"]] == [
+            "/api/c",
+            "/api/a",
+            "/api/b",
+        ]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_discarded_unconfirmed_branch_opens_from_the_tree(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="app.acme.example",
+                    path="/api/gone",
+                    category="in_scope",
+                    kind="blocked",
+                    risk="high",
+                    observed_statuses=[404],
+                ),
+            ],
+        )
+        await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api",
+            status="active",
+            reason="dead_route",
+            decided_run_id="run-1",
+        )
+
+        # D19 trap: the branch node takes the category from
+        # ``MergeRecord.alternatives``; if the rule only rewrote
+        # ``data["category"]`` this node would be placed under ``in_scope``
+        # and opening ``unconfirmed|...`` would answer 404 or empty.
+        opened = await storage.get_tree(
+            session_id="sess-a", node="unconfirmed|app.acme.example|/api"
+        )
+        assert opened["node"]["category"] == "unconfirmed"
+        assert opened["node"]["discard"]["node"] == "unconfirmed|app.acme.example|/api"
+        assert opened["endpoints"] == [
+            {
+                "kind": "blocked",
+                "risk": "low",
+                "category": "unconfirmed",
+                "evidence": "not_found",
+                "in_js": False,
+                "method": "GET",
+                "host": "app.acme.example",
+                "path_template": "/api/gone",
+                "operation_key": "",
+                "observed_statuses": [404],
+                "hit_count": 0,
+                "can_target": True,
+                "source_asset": "",
+                "candidate_hosts": ["app.acme.example"],
+                "discarded": True,
+                "discard": {
+                    "id": 1,
+                    "status": "active",
+                    "reason": "dead_route",
+                    "node": "unconfirmed|app.acme.example|/api",
+                },
+                "node": "unconfirmed|app.acme.example|/api/gone",
+            }
+        ]
+        assert opened["discarded_count"] == 1
+
+        # Same request without kind: the discarded row is excluded unless the
+        # request asks for it (kind_counts never moves when kind is set).
+        root = await storage.get_tree(session_id="sess-a", include_hidden=True)
+        assert root["category_counts"] == _counts(unconfirmed=1)
+        assert root["kind_counts"] == {"shadow": 0, "blocked": 0}
+        assert root["discarded_count"] == 1
+        root_shown = await storage.get_tree(
+            session_id="sess-a", include_hidden=True, include_discarded=True
+        )
+        assert root_shown["kind_counts"] == {"shadow": 0, "blocked": 1}
+        assert root_shown["discarded_count"] == 1
+
+        shown = await storage.get_map(
+            session_id="sess-a", include_hidden=True, include_discarded=True
+        )
+        assert [_view_tuple(row) for row in shown["endpoints"]] == [
+            ("/api/gone", "unconfirmed", "low", "not_found", False, "blocked", [404])
+        ]
+        assert shown["endpoints"][0]["discarded"] is True
+        assert shown["kind_counts"] == {"shadow": 0, "blocked": 1}
         await engine.dispose()

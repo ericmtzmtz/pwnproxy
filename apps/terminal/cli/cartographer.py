@@ -616,19 +616,27 @@ def show_map(
         help="What to read: all, summary, endpoints, ghost_fields, chunks, websockets, boundaries",
     ),
     risk: str | None = typer.Option(None, "--risk", help="Filter by risk: high, medium or low"),
+    kind: str | None = typer.Option(
+        None,
+        "--kind",
+        help="Filter by kind: shadow (in the JS, never requested in the captured traffic) or blocked (only 401/403/404 seen)",
+    ),
     host: str | None = typer.Option(None, "--host", help="Filter entries by host (or a candidate host)"),
     category: str | None = typer.Option(
         None,
         "--category",
         help=(
             "Filter by view category: in_scope, related, unknown, third_party, static, "
-            "noise, out_of_scope (explicit category wins over --include-hidden)"
+            "noise, out_of_scope, unconfirmed (explicit category wins over --include-hidden)"
         ),
     ),
     include_hidden: bool = typer.Option(
         False,
         "--include-hidden",
-        help="Include the hidden categories (third_party, static, noise, out_of_scope)",
+        help=(
+            "Include the hidden categories (third_party, static, noise, out_of_scope, "
+            "unconfirmed: visible routes nobody confirmed)"
+        ),
     ),
     include_discarded: bool = typer.Option(
         False,
@@ -645,6 +653,8 @@ def show_map(
     params: dict[str, Any] = {"section": section, "limit": limit, "offset": offset}
     if risk:
         params["risk"] = risk
+    if kind:
+        params["kind"] = kind
     if host:
         params["host"] = host
     if category:

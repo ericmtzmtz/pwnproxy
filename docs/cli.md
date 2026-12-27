@@ -272,9 +272,10 @@ Print the structured app map recorded for the active session.
 |--------|---------|-------------|
 | `--section` | `all` | What to read: `all`, `summary`, `endpoints`, `ghost_fields`, `chunks`, `websockets`, `boundaries` |
 | `--risk` | — | Filter entries by risk: `high`, `medium` or `low` |
+| `--kind` | — | Filter endpoint rows by kind: `shadow` (in the JS, never requested in the captured traffic) or `blocked` (only 401/403/404 seen). Any other value answers the server's `400` message without a traceback |
 | `--host` | — | Filter entries by host (or by one of the row's candidate hosts) |
-| `--category` | — | Filter endpoints by view category: `in_scope`, `related`, `unknown`, `third_party`, `static`, `noise`, `out_of_scope`. An explicit category wins over `--include-hidden` |
-| `--include-hidden` | — | Include the hidden categories (`third_party`, `static`, `noise`, `out_of_scope`) |
+| `--category` | — | Filter endpoints by view category: `in_scope`, `related`, `unknown`, `third_party`, `static`, `noise`, `out_of_scope`, `unconfirmed`. An explicit category wins over `--include-hidden` |
+| `--include-hidden` | — | Include the hidden categories (`third_party`, `static`, `noise`, `out_of_scope`, `unconfirmed`) |
 | `--include-discarded` | — | Include the rows and ghost fields covered by an active branch discard |
 | `--limit` | `100` | Maximum rows per section |
 | `--offset` | `0` | Rows to skip before the page |

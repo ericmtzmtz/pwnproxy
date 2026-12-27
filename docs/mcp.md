@@ -319,8 +319,8 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 | `get_scan_results` | Get scan results |
 | `export_results` | Export scan results (json/sarif/html/pdf) |
 | `run_cartographer` | Start a cartographer run (no `extension_dir`: needs `full`) |
-| `get_app_map` | Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries); `include_discarded=true` adds the rows covered by an active branch discard |
-| `get_app_tree` | Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view; `include_discarded=true` adds the discarded rows |
+| `get_app_map` | Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries); `kind` filters endpoints, `kind_counts` counts them, `include_discarded=true` adds the rows covered by an active branch discard |
+| `get_app_tree` | Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view; same `kind` filter and `kind_counts`; `include_discarded=true` adds the discarded rows |
 | `propose_discard` | Propose a branch discard (hides nothing until a person confirms it with `full`) |
 | `list_discards` | List the session's branch discards: reasons, counts and items (50 per page) |
 | `withdraw_discard` | Withdraw (revoke) a discard: an `agent` only its own proposal |
@@ -402,17 +402,21 @@ prefixes under a host.
 | Param | Default | Notes |
 |---|---|---|
 | `node` | `""` | Opaque id of a level returned by a previous call; absent = root |
-| `category` | `""` | One of the seven categories; explicit `category` wins over `include_hidden` |
-| `include_hidden` | `false` | Include hidden categories (sent only when `true`) |
+| `category` | `""` | One of the eight categories (`unconfirmed` included); explicit `category` wins over `include_hidden` |
+| `include_hidden` | `false` | Include hidden categories (`third_party`, `static`, `noise`, `out_of_scope`, `unconfirmed`; sent only when `true`) |
 | `include_discarded` | `false` | Include the endpoint rows covered by an active branch discard, marked `discarded` (sent only when `true`; ghost fields exist only in `get_app_map`) |
 | `risk` | `""` | `high`, `medium` or `low` |
+| `kind` | `""` | `shadow` (in the JS, never requested in the captured traffic) or `blocked` (only 401/403/404 seen); omitted when empty |
 | `host` | `""` | Row host or any of its `candidate_hosts` |
 | `limit` | `100` | Paginates `children` and `endpoints` separately |
 | `offset` | `0` | Offset of both lists (`total_children`/`total_endpoints` are pre-pagination) |
 | `run_id` | `""` | Explicit run (raw history, no grouping), same semantics as `get_app_map` |
 
 Each level carries `node` (`null` at the root), `children`, the compact `endpoints` exposed at
-that node, `total_children`, `total_endpoints`, `category_counts` and `connections`. `node` ids
+that node, `total_children`, `total_endpoints`, `category_counts`, `kind_counts` and
+`connections`. `kind_counts` (`{"shadow": n, "blocked": n}`) is the same request without `kind`,
+before pagination — globally over the request on the envelope (even with `node`), and per node on
+each child. `node` ids
 are percent-encoded components joined by `|` and resolve by path-segment prefix, so an id stays
 valid after the tree's compression changes; do not build or parse one yourself. Connections
 (`source_assets`, ghost-field `entities`, `shared_id_keys` by key NAME) exist only on `host` and
@@ -422,13 +426,19 @@ valid after the tree's compression changes; do not build or parse one yourself. 
 Reading the fields:
 
 - `expandable: false` means no child nodes, not that the node is empty: open it and read `endpoints`.
-- `not_found_only_count` counts rows whose only observed status is 404; they sort last and are never hidden.
-- Filters repeat on every call: pass the same `risk`, `host`, `category` and `run_id` when opening a child node.
-- A hidden-category node opens without `include_hidden` (the node id is the explicit request; other filters still apply).
+- Rows carry `evidence` and `in_js`: `evidence` is `confirmed`, `not_found`, `inconclusive` or
+  `none`, and `in_js` says a script mentions the route. A visible route nobody confirmed that no
+  script mentions is hidden as the eighth category `unconfirmed` (`risk = "low"`), counted in
+  `category_counts` and reachable with `category=unconfirmed`, `include_hidden=true` or by opening
+  its node.
+- `not_found_only_count` counts rows whose `evidence` is `not_found` (only 404/410): they sort last; the rows a script mentions stay visible, the rest are hidden as `unconfirmed` and counted.
+- Filters repeat on every call: pass the same `risk`, `kind`, `host`, `category` and `run_id` when opening a child node.
+- A hidden-category node opens without `include_hidden` (the node id is the explicit request; other filters still apply; `unconfirmed` is a hidden category too).
+- An unknown `kind` answers `400` with the list of valid values, like `category`.
 
 A malformed `node` (including a path prefix deeper than 32 segments) answers `400`; a well-formed
 `node` with no row under these filters answers `404`. Before any run the answer is `200` with
-`has_run: false`.
+`has_run: false`, zeroed `category_counts`/`kind_counts`.
 
 ### Branch discards — `propose_discard`, `list_discards`, `withdraw_discard`
 

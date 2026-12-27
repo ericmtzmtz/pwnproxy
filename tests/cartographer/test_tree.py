@@ -44,6 +44,7 @@ ZERO_COUNTS = {
     "static": 0,
     "noise": 0,
     "out_of_scope": 0,
+    "unconfirmed": 0,
 }
 
 
@@ -432,11 +433,20 @@ class TestOrdering:
 
         assert [ep["path_template"] for ep in endpoints] == ["/c", "/d", "/a", "/b"]
 
-    def test_not_found_only_requires_blocked_and_404_only_statuses(self):
+    def test_not_found_only_is_evidence_not_found(self):
+        # D20: ``is_not_found_only`` is ``evidence == "not_found"``; the kind
+        # no longer decides (a shadow row whose only status is 404 counts too).
         assert is_not_found_only(_row(row_id=1, kind="blocked", statuses=[404]).data)
         assert not is_not_found_only(_row(row_id=1, kind="blocked", statuses=[404, 403]).data)
         assert not is_not_found_only(_row(row_id=1, kind="blocked", statuses=[]).data)
-        assert not is_not_found_only(_row(row_id=1, kind="shadow", statuses=[404]).data)
+        assert is_not_found_only(_row(row_id=1, kind="shadow", statuses=[404]).data)
+        assert is_not_found_only(_row(row_id=1, kind="blocked", statuses=[410]).data)
+        assert is_not_found_only(_row(row_id=1, kind="blocked", statuses=[404, 503]).data)
+        assert not is_not_found_only(_row(row_id=1, kind="blocked", statuses=[503]).data)
+        # The stored evidence wins over the statuses (single definition rule).
+        stored = _row(row_id=1, kind="blocked", statuses=[200]).data
+        stored["evidence"] = "not_found"
+        assert is_not_found_only(stored)
 
 
 class TestPagination:
@@ -555,6 +565,7 @@ class TestNodeIds:
             "has_run": False,
             "run_id": None,
             "category_counts": ZERO_COUNTS,
+            "kind_counts": {"shadow": 0, "blocked": 0},
             "node": None,
             "children": [],
             "total_children": 0,
@@ -595,6 +606,8 @@ class TestCompactEndpoints:
                 "kind": "shadow",
                 "risk": "medium",
                 "category": "in_scope",
+                "evidence": "confirmed",
+                "in_js": True,
                 "method": "GET",
                 "host": "app.acme.example",
                 "path_template": "/api/v1/users",

@@ -154,8 +154,9 @@ class SessionReader:
 
         ``category``, ``include_hidden`` and ``include_discarded`` pass through
         to ``get_map``: hidden categories (third-party, static, noise,
-        out-of-scope) and rows covered by an active branch discard stay out of
-        the default answer and come back only when requested explicitly.
+        out-of-scope, unconfirmed) and rows covered by an active branch discard
+        stay out of the default answer and come back only when requested
+        explicitly.
         """
         engine = self._cartographer_engine() if self.has_active_session else None
         if engine is None:

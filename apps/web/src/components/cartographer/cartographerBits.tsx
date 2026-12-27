@@ -29,6 +29,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   static: "Static asset",
   noise: "Noise",
   out_of_scope: "Out of scope",
+  unconfirmed: "Unconfirmed",
 };
 
 const CATEGORY_TITLES: Record<string, string> = {
@@ -39,6 +40,8 @@ const CATEGORY_TITLES: Record<string, string> = {
   static: "Static asset by file extension",
   noise: "Malformed host or a path that is code, not a route",
   out_of_scope: "Explicitly excluded by the session scope",
+  unconfirmed:
+    "Nothing confirmed this route: it only answered 404/410 or a temporary error, or never answered, and no script mentions it",
 };
 
 const CATEGORY_CLASSES: Record<string, string> = {
@@ -49,6 +52,7 @@ const CATEGORY_CLASSES: Record<string, string> = {
   static: "bg-neutral-800 text-neutral-500",
   noise: "bg-neutral-800 text-neutral-400",
   out_of_scope: "bg-danger-900/40 text-danger-300",
+  unconfirmed: "bg-neutral-800 text-neutral-500",
 };
 
 /** Readable words for a view category; never the raw snake_case enum. */
@@ -76,6 +80,7 @@ const HIDDEN_CATEGORY_KEYS: readonly CartographerCategory[] = [
   "static",
   "noise",
   "out_of_scope",
+  "unconfirmed",
 ];
 
 export interface HiddenCategoriesSummary {

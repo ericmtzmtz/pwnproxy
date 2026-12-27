@@ -1174,3 +1174,157 @@ class TestCountDiscardTargets:
                 node="unknown||/vendor",
             )
         }
+
+
+# ── D20 amendment of D19: ``unconfirmed`` rows of a discard ─────────────────
+
+
+class TestUnconfirmedDiscardCounts:
+    """A view-only ``unconfirmed`` row still counts in endpoint/shared/risk;
+    it never counts as new and never picks the item's ``node`` unless EVERY
+    covering row is ``unconfirmed``."""
+
+    def test_all_unconfirmed_rows_count_but_new_since_is_zero_without_the_run(self):
+        rows = [
+            _record(1, path="/old/x", category="unconfirmed", risk="low"),
+            _record(2, path="/old/y", category="unconfirmed", risk="low", first_run_ordinal=2),
+        ]
+        result = _counts(
+            [_target(1, prefix="/old", status="active", decided_run_id="run-gone")],
+            rows,
+        )
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=2,
+                shared_count=0,
+                risk_counts={"high": 0, "medium": 0, "low": 2},
+                # No real (non-unconfirmed) row is left: 0, never null, even
+                # though the decision run is unknown.
+                new_since_count=0,
+                node="unconfirmed|app.acme.example|/old",
+            )
+        }
+
+    def test_node_ignores_unconfirmed_rows_unless_every_row_is_one(self):
+        rows = [
+            _record(1, path="/api/a", category="unconfirmed", risk="low"),
+            _record(2, path="/api/b", category="unconfirmed", risk="low"),
+            _record(3, path="/api/c", category="related", risk="medium"),
+        ]
+        result = _counts(
+            [_target(1, prefix="/api")],
+            rows,
+        )
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=3,
+                shared_count=0,
+                risk_counts={"high": 0, "medium": 1, "low": 2},
+                new_since_count=None,
+                # 2 unconfirmed rows do not beat the single real category.
+                node="related|app.acme.example|/api",
+            )
+        }
+
+    def test_shared_unconfirmed_row_counts_as_shared_not_as_a_hidden_new_row(self):
+        rows = [
+            _record(1, path="/api/a", category="in_scope", risk="medium"),
+            _record(
+                2,
+                path="/api/b",
+                category="unconfirmed",
+                risk="low",
+                first_run_ordinal=2,
+                candidates=["app.acme.example", "cdn.acme.test"],
+            ),
+        ]
+        result = _counts(
+            [_target(1, prefix="/api", status="active", decided_run_id="run-2")],
+            rows,
+            discards=[_discard(1, prefix="/api", decided_run_id="run-2")],
+            ordinals={"run-1": 0, "run-2": 1, "run-3": 2},
+        )
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=1,
+                shared_count=1,
+                risk_counts={"high": 0, "medium": 1, "low": 0},
+                new_since_count=0,
+                node="in_scope|app.acme.example|/api",
+            )
+        }
+
+    def test_unconfirmed_new_rows_do_not_make_a_real_old_row_new(self):
+        rows = [
+            _record(1, path="/api/old", category="in_scope", first_run_ordinal=0),
+            _record(2, path="/api/new", category="unconfirmed", risk="low", first_run_ordinal=2),
+        ]
+        result = _counts(
+            [_target(1, prefix="/api", status="active", decided_run_id="run-2")],
+            rows,
+            discards=[_discard(1, prefix="/api", decided_run_id="run-2")],
+            ordinals={"run-1": 0, "run-2": 1, "run-3": 2},
+        )
+        assert result[1].new_since_count == 0
+        assert result[1].endpoint_count == 2
+        assert result[1].node == "in_scope|app.acme.example|/api"
+
+    def test_real_new_rows_still_count_next_to_unconfirmed_rows(self):
+        rows = [
+            _record(1, path="/api/unconfirmed-new", category="unconfirmed", risk="low", first_run_ordinal=2),
+            _record(2, path="/api/real-new", category="in_scope", first_run_ordinal=2),
+        ]
+        result = _counts(
+            [_target(1, prefix="/api", status="active", decided_run_id="run-2")],
+            rows,
+            discards=[_discard(1, prefix="/api", decided_run_id="run-2")],
+            ordinals={"run-1": 0, "run-2": 1, "run-3": 2},
+        )
+        assert result[1].new_since_count == 1
+
+
+class TestNewDiscardedIgnoresUnconfirmedRows:
+    def test_only_unconfirmed_rows_is_zero_even_with_unknown_run_or_explicit_read(self):
+        rows = [
+            _record(1, category="unconfirmed", first_run_ordinal=2),
+            _record(2, path="/api/v2/x", category="unconfirmed", first_run_ordinal=2),
+        ]
+        segments = _segments(*rows)
+        for explicit_read in (False, True):
+            assert (
+                count_new_discarded(
+                    rows,
+                    discards=DiscardSet([_discard(1, decided_run_id="gone-run")]),
+                    segments=segments,
+                    ordinals={"run-1": 0},
+                    explicit_read=explicit_read,
+                )
+                == 0
+            )
+
+    def test_real_row_next_to_unconfirmed_rows_keeps_its_own_answer(self):
+        unconfirmed = _record(1, category="unconfirmed", first_run_ordinal=2)
+        real = _record(2, path="/api/v2/y", category="in_scope", first_run_ordinal=2)
+        segments = _segments(unconfirmed, real)
+        discards = DiscardSet([_discard(1, decided_run_id="run-2")])
+        assert (
+            count_new_discarded(
+                [unconfirmed, real],
+                discards=discards,
+                segments=segments,
+                ordinals={"run-1": 0, "run-2": 1, "run-3": 2},
+                explicit_read=False,
+            )
+            == 1
+        )
+        unknown = DiscardSet([_discard(1, decided_run_id="gone-run")])
+        assert (
+            count_new_discarded(
+                [unconfirmed, real],
+                discards=unknown,
+                segments=segments,
+                ordinals={"run-1": 0, "run-2": 1},
+                explicit_read=False,
+            )
+            is None
+        )

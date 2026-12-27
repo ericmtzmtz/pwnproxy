@@ -19,7 +19,8 @@ export type CartographerRisk = "high" | "medium" | "low";
  * Exhaustive, mutually-exclusive view category of one endpoint (mirrors
  * `EndpointCategory` in `schemas.py`). Visible by default: `in_scope`,
  * `related`, `unknown`; hidden by default and counted in `category_counts`:
- * `third_party`, `static`, `noise`, `out_of_scope`.
+ * `third_party`, `static`, `noise`, `out_of_scope` and `unconfirmed` (a
+ * visible row nobody confirmed that no script mentions, D20).
  */
 export type CartographerCategory =
   | "in_scope"
@@ -28,10 +29,14 @@ export type CartographerCategory =
   | "third_party"
   | "static"
   | "noise"
-  | "out_of_scope";
+  | "out_of_scope"
+  | "unconfirmed";
 
-/** The seven per-category endpoint counts of the server's `category_counts`. */
+/** The eight per-category endpoint counts of the server's `category_counts`. */
 export type CartographerCategoryCounts = Record<string, number>;
+
+/** Per-kind endpoint counts (the server's `kind_counts`): `shadow`, `blocked`. */
+export type CartographerKindCounts = Record<string, number>;
 
 export interface CartographerRunRequest {
   fetch_static_assets?: boolean;
@@ -86,6 +91,10 @@ export interface EndpointEntry {
   semantic_notes: string;
   /** New contract fields; optional so an older server response still renders. */
   category?: CartographerCategory | string;
+  /** D20: what the traffic proves (`confirmed`, `not_found`, `inconclusive`, `none`). */
+  evidence?: string;
+  /** D20: a script bundle mentions the route. */
+  in_js?: boolean;
   host_source?: string;
   /** Hosts of the inferred-host group, best candidate first (never null). */
   candidate_hosts?: string[];
@@ -166,11 +175,16 @@ export interface CartographerMapResponse {
   websockets: WebSocketRouteEntry[];
   boundaries: BoundaryEntry[];
   /**
-   * Seven endpoint category counts (after grouping, respecting host/kind/risk,
+   * Eight endpoint category counts (after grouping, respecting host/kind/risk,
    * ignoring category/include_hidden/limit/offset). `null` when the server has
    * no data for the section and absent on older servers.
    */
   category_counts?: CartographerCategoryCounts | null;
+  /**
+   * D20: per-kind counts of the SAME request without `kind`, before pagination.
+   * `null` when the read has no endpoint data; absent on older servers.
+   */
+  kind_counts?: CartographerKindCounts | null;
   /**
    * D19: endpoint rows the request filters mark as discarded (the same with or
    * without `include_discarded`). `null` when the read has no endpoint data;

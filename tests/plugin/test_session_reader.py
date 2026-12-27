@@ -110,6 +110,9 @@ SHADOW_ENDPOINT = EndpointEntry(
 BLOCKED_ENDPOINT = EndpointEntry(
     kind="blocked", method="GET", host="api.example.com",
     path_template="/public/health", risk="low", query_keys=["debug"],
+    # D20: a blocked row with no observed status is ``evidence=none`` and is
+    # hidden as ``unconfirmed``; 403 keeps this fixture visible (confirmed).
+    observed_statuses=[403],
 )
 GHOST_FIELD = GhostFieldEntry(
     direction="unsent_entity_field", entity_family="user",
@@ -595,6 +598,9 @@ class TestFilterStarvationRegressions:
             EndpointEntry(
                 kind="blocked", method="GET", host="api.example.com",
                 path_template=f"/public/{index}", risk="high",
+                # D20: a 403 keeps each blocked row visible (confirmed); with
+                # no status they would be hidden as ``unconfirmed``.
+                observed_statuses=[403],
             )
             for index in range(5)
         ]

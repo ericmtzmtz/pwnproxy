@@ -584,7 +584,7 @@ def test_map_sends_the_filters_as_query_params(api):
     }
 
 
-#: Map with categories, grouped candidate hosts and the seven category counters.
+#: Map with categories, grouped candidate hosts and the eight category counters.
 MAP_WITH_CATEGORIES = {
     "has_run": True,
     "run_id": "run-1",
@@ -629,6 +629,7 @@ MAP_WITH_CATEGORIES = {
         "static": 1,
         "noise": 1,
         "out_of_scope": 0,
+        "unconfirmed": 0,
     },
 }
 
@@ -646,6 +647,62 @@ def test_map_sends_category_and_include_hidden_as_query_params(api):
         "category": "third_party",
         "include_hidden": "true",
     }
+
+
+def test_map_sends_kind_only_when_passed(api):
+    api.replies[("GET", MAP_PATH)] = (200, EMPTY_MAP)
+
+    with_kind = run("map", "--kind", "blocked")
+    without_kind = run("map")
+
+    assert with_kind.exit_code == 0
+    assert without_kind.exit_code == 0
+    assert api.seen[0]["query"] == {
+        "section": "all",
+        "limit": "100",
+        "offset": "0",
+        "kind": "blocked",
+    }
+    assert api.seen[1]["query"] == {"section": "all", "limit": "100", "offset": "0"}
+
+
+def test_map_kind_rejects_unknown_values_with_the_server_message(api):
+    """Same contract as ``--category``: the CLI forwards the value and prints
+    the server's 400 message without a traceback."""
+    detail = "kind must be one of: shadow, blocked"
+    api.replies[("GET", MAP_PATH)] = (400, {"detail": detail})
+
+    result = run("map", "--kind", "banana")
+
+    assert result.exit_code == 1
+    assert result.output == f"{detail}\n"
+    assert "Traceback" not in result.output
+    assert api.seen[0]["query"]["kind"] == "banana"
+
+
+def test_map_hidden_line_counts_unconfirmed_with_the_other_hidden_categories(api):
+    payload = {
+        **MAP_WITH_CATEGORIES,
+        "category_counts": {
+            "in_scope": 1,
+            "related": 0,
+            "unknown": 0,
+            "third_party": 2,
+            "static": 1,
+            "noise": 1,
+            "out_of_scope": 0,
+            "unconfirmed": 3,
+        },
+    }
+    api.replies[("GET", MAP_PATH)] = (200, payload)
+
+    table = run("map", "--format", "table")
+
+    assert table.exit_code == 0
+    assert (
+        "Hidden endpoints: 7 (third_party 2, static 1, noise 1, unconfirmed 3)"
+        in table.output.splitlines()
+    )
 
 
 def test_map_table_shows_category_column_hidden_count_and_candidate_suffix(api):

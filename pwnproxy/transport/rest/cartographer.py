@@ -34,7 +34,7 @@ from pwnproxy.services.cartographer.extension_scanner import (
     ExtensionScanError,
     validate_extension_dir,
 )
-from pwnproxy.services.cartographer.schemas import EndpointCategory
+from pwnproxy.services.cartographer.schemas import EndpointCategory, EndpointKind
 from pwnproxy.services.cartographer.storage import CartographerStorage
 from pwnproxy.services.cartographer.tree import InvalidNodeId, NodeNotFound
 from pwnproxy.services.session.target_policy import (
@@ -54,8 +54,20 @@ _NO_SESSION_DETAIL = "No active session — select or create a session first"
 _NO_ENGINE_DETAIL = "Cartographer storage engine not available"
 _DUPLICATE_RUN_DETAIL = "A cartographer run is already active in this session"
 
-#: The seven view categories accepted by the ``category`` query parameter.
+#: The eight view categories accepted by the ``category`` query parameter.
 _VALID_CATEGORIES: tuple[str, ...] = tuple(get_args(EndpointCategory))
+
+#: The view kinds accepted by the ``kind`` query parameter (D20).
+_VALID_KINDS: tuple[str, ...] = tuple(get_args(EndpointKind))
+
+
+def _require_kind(kind: str | None) -> None:
+    """Reject an unknown ``kind`` with ``400`` and the list of valid values."""
+    if kind is not None and kind not in _VALID_KINDS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"kind must be one of: {', '.join(_VALID_KINDS)}",
+        )
 
 
 class CartographerRunRequest(BaseModel):
@@ -212,6 +224,7 @@ async def get_cartographer_map(
         "all", "summary", "endpoints", "ghost_fields", "chunks", "websockets", "boundaries"
     ] = Query(default="all"),
     risk: Literal["high", "medium", "low"] | None = Query(default=None),
+    kind: str | None = Query(default=None),
     host: str | None = Query(default=None),
     category: str | None = Query(default=None),
     include_hidden: bool = Query(default=False),
@@ -228,27 +241,33 @@ async def get_cartographer_map(
     projection (or ``all``); ``risk``/``host`` filter the matching sections;
     ``limit``/``offset`` paginate each list section.
 
-    ``category`` (one of the seven view categories) and ``include_hidden``
+    ``category`` (one of the eight view categories) and ``include_hidden``
     (boolean, default ``false``) filter the endpoint section exactly as the
     storage contract defines: an explicit ``category`` wins over
-    ``include_hidden``; hidden categories are excluded by default and counted
-    in the envelope's ``category_counts``. An unknown ``category`` answers
-    ``400`` with the list of valid values instead of a ``500`` or a silent
-    empty map. The ``host`` filter is delegated to storage (it matches the
-    row's ``host`` or any of its ``candidate_hosts``). ``include_discarded``
-    (boolean, default ``false``) shows the rows and ghost fields covered by
-    an active discard (D19); placement never changes between the two modes.
+    ``include_hidden``; hidden categories (``unconfirmed`` included, D20) are
+    excluded by default and counted in the envelope's ``category_counts``.
+    An unknown ``category`` answers ``400`` with the list of valid values
+    instead of a ``500`` or a silent empty map. ``kind`` (``shadow`` or
+    ``blocked``; anything else answers ``400`` with the list) filters the
+    endpoint rows; the envelope's ``kind_counts`` is the same request without
+    ``kind`` (``null`` when the read has no endpoints section). The ``host``
+    filter is delegated to storage (it matches the row's ``host`` or any of
+    its ``candidate_hosts``). ``include_discarded`` (boolean, default
+    ``false``) shows the rows and ghost fields covered by an active discard
+    (D19); placement never changes between the two modes.
     """
     if category is not None and category not in _VALID_CATEGORIES:
         raise HTTPException(
             status_code=400,
             detail=f"category must be one of: {', '.join(_VALID_CATEGORIES)}",
         )
+    _require_kind(kind)
     storage, session_name = _resolve_cartographer_storage(request)
     await storage.create_table()
     return await storage.get_map(
         section=section,
         risk=risk,
+        kind=kind,
         host=host,
         category=category,
         include_hidden=include_hidden,
@@ -268,6 +287,7 @@ async def get_cartographer_tree(
     include_hidden: bool = Query(default=False),
     include_discarded: bool = Query(default=False),
     risk: Literal["high", "medium", "low"] | None = Query(default=None),
+    kind: str | None = Query(default=None),
     host: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
@@ -289,19 +309,24 @@ async def get_cartographer_tree(
     exists in the discard-free view (D19: then it is ``200`` with empty lists
     and its ``discarded_count``). ``include_discarded`` (default ``false``)
     shows rows covered by an active discard; a node wholly covered by one
-    opens as if it were ``true``.
+    opens as if it were ``true``. ``kind`` (``shadow`` or ``blocked``) filters
+    the rows of the level; ``kind_counts`` on the envelope is the whole
+    request without ``kind`` (like ``category_counts``). An unknown ``kind``
+    is ``400`` with the list of valid values.
     """
     if category is not None and category not in _VALID_CATEGORIES:
         raise HTTPException(
             status_code=400,
             detail=f"category must be one of: {', '.join(_VALID_CATEGORIES)}",
         )
+    _require_kind(kind)
     storage, session_name = _resolve_cartographer_storage(request)
     await storage.create_table()
     try:
         return await storage.get_tree(
             node=node,
             risk=risk,
+            kind=kind,
             host=host,
             category=category,
             include_hidden=include_hidden,

@@ -170,6 +170,7 @@ class TestCartographerToolDeclarations:
             "properties": {
                 "section": {"type": "string"},
                 "risk": {"type": "string"},
+                "kind": {"type": "string"},
                 "host": {"type": "string"},
                 "category": {"type": "string"},
                 "include_hidden": {"type": "boolean"},
@@ -205,6 +206,7 @@ class TestCartographerToolDeclarations:
         } == {
             "section": "all",
             "risk": "",
+            "kind": "",
             "host": "",
             "category": "",
             "include_hidden": False,
@@ -352,6 +354,26 @@ class TestCartographerParity:
         ]
 
     @pytest.mark.asyncio
+    async def test_get_app_map_kind_is_optional_and_travels_only_when_passed(self, api):
+        """D20: ``kind`` is sent when non-empty and omitted otherwise (both paths)."""
+        from pwnproxy_mcp import server
+
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+
+        await recorder.tools["get_app_map"](kind="blocked")
+        await server.handle_call("get_app_map", {"kind": "blocked"})
+        await recorder.tools["get_app_map"](kind="")
+        await server.handle_call("get_app_map", {})
+
+        assert [_query(r["url"]) for r in api.seen] == [
+            {"section": "all", "limit": "100", "offset": "0", "kind": "blocked"},
+            {"section": "all", "limit": "100", "offset": "0", "kind": "blocked"},
+            {"section": "all", "limit": "100", "offset": "0"},
+            {"section": "all", "limit": "100", "offset": "0"},
+        ]
+
+    @pytest.mark.asyncio
     async def test_get_app_map_propagates_host_and_candidate_hosts_verbatim(self, api):
         """The server's row fields are returned as-is; the MCP recalculates nothing."""
         from pwnproxy_mcp import server
@@ -486,6 +508,23 @@ class TestCartographerBuilders:
             "category": "third_party",
             "include_hidden": True,
         }
+        # D20: ``kind`` travels only when non-empty (``None`` counts as empty).
+        assert build_cartographer_map_params(kind="") == {
+            "section": "all",
+            "limit": 100,
+            "offset": 0,
+        }
+        assert build_cartographer_map_params(kind=None) == {
+            "section": "all",
+            "limit": 100,
+            "offset": 0,
+        }
+        assert build_cartographer_map_params(kind="shadow") == {
+            "section": "all",
+            "limit": 100,
+            "offset": 0,
+            "kind": "shadow",
+        }
 
 
 class TestCartographerErrors:
@@ -614,6 +653,7 @@ class TestGetAppTree:
                 "include_hidden": {"type": "boolean"},
                 "include_discarded": {"type": "boolean"},
                 "risk": {"type": "string"},
+                "kind": {"type": "string"},
                 "host": {"type": "string"},
                 "limit": {"type": "integer"},
                 "offset": {"type": "integer"},
@@ -633,6 +673,7 @@ class TestGetAppTree:
             "include_hidden": False,
             "include_discarded": False,
             "risk": "",
+            "kind": "",
             "host": "",
             "limit": 100,
             "offset": 0,
@@ -733,6 +774,14 @@ class TestGetAppTree:
             "include_hidden": True,
             "run_id": "run-1",
         }
+        # D20: ``kind`` travels only when non-empty.
+        assert build_cartographer_tree_params(kind="") == {"limit": 100, "offset": 0}
+        assert build_cartographer_tree_params(kind=None) == {"limit": 100, "offset": 0}
+        assert build_cartographer_tree_params(kind="blocked") == {
+            "limit": 100,
+            "offset": 0,
+            "kind": "blocked",
+        }
 
     def test_playbook_names_the_tree_tool(self):
         from pwnproxy_mcp.instructions import MCP_INSTRUCTIONS
@@ -750,7 +799,8 @@ class TestTreeToolDocumentation:
 
     PHRASES = (
         "expandable: false means no child nodes, not that the node is empty: open it and read endpoints",
-        "not_found_only_count counts rows whose only observed status is 404; they sort last and are never hidden",
+        "rows carry evidence and in_js",
+        "not_found_only_count counts rows whose evidence is not_found (only 404/410): they sort last; the rows a script mentions stay visible, the rest are hidden as unconfirmed and counted",
         "filters repeat on every call",
         "a hidden-category node opens without include_hidden",
     )

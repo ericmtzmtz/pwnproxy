@@ -58,6 +58,7 @@ from pwnproxy.services.cartographer.merge_sections import (
     is_visible_category,
     signal_frequencies,
 )
+from pwnproxy.services.cartographer.route_evidence import apply_view_evidence
 from pwnproxy.services.cartographer.schemas import (
     HIDDEN_CATEGORIES,
     LLM_PROMPT_VERSION,
@@ -67,6 +68,7 @@ from pwnproxy.services.cartographer.schemas import (
     ChunkManifestEntry,
     EndpointCategory,
     EndpointEntry,
+    EndpointKind,
     GhostFieldEntry,
     WebSocketRouteEntry,
 )
@@ -100,9 +102,13 @@ logger = logging.getLogger(__name__)
 #: Sections accepted by :meth:`CartographerStorage.get_map`.
 MAP_SECTIONS = ("all", "summary", "endpoints", "ghost_fields", "chunks", "websockets", "boundaries")
 
-#: The seven view categories, in the frozen vocabulary order (D1/D13): every
-#: ``category_counts`` map carries exactly these keys.
+#: The eight view categories, in the frozen vocabulary order (D1/D13/D20):
+#: every ``category_counts`` map carries exactly these keys.
 _ALL_CATEGORIES: tuple[str, ...] = tuple(get_args(EndpointCategory))
+
+#: The view kinds, in vocabulary order: every ``kind_counts`` map carries
+#: exactly these keys (built from ``schemas`` so a new kind adds itself).
+_ALL_KINDS: tuple[str, ...] = tuple(get_args(EndpointKind))
 
 #: Row ids per primary-key snippet lookup batch (SQLite bind limits).
 _SNIPPET_ID_CHUNK = 500
@@ -909,12 +915,14 @@ class CartographerStorage:
         → ``can_target`` computed per row from its final host (view-only, never
         persisted) → ``category``/``include_hidden`` filter → host/kind/risk filter →
         D12 order (rarity computed over the visible, already grouped set) →
-        ``limit``/``offset``. ``category_counts`` carries the seven category
+        ``limit``/``offset``. ``category_counts`` carries the eight category
         counts of the endpoint section after grouping, respecting host (by
         host or ``candidate_hosts``), kind and risk, and ignoring ``category``,
-        ``include_hidden``, ``limit`` and ``offset``; with an existing run and
-        a ``section`` that does not include ``endpoints`` it is ``None`` (no
-        data, not a false zero). Endpoint snippets are fetched only for the
+        ``include_hidden``, ``limit`` and ``offset``; ``kind_counts`` is the
+        same request without ``kind`` (respecting risk, host, category,
+        hidden and discarded; both are ``None`` with an existing run and a
+        ``section`` that does not include ``endpoints``: no data, not a false
+        zero). Endpoint snippets are fetched only for the
         returned page (by primary key, from the rows the light read already
         identified).
 
@@ -928,7 +936,7 @@ class CartographerStorage:
                 element of ``candidate_hosts``), ``ghost_fields.write_host``/
                 ``read_host`` and the hostname of every ``chunks``/
                 ``websockets`` URL.
-            category: Explicit endpoint category (one of the seven); an
+            category: Explicit endpoint category (one of the eight); an
                 explicit category wins over ``include_hidden``.
             include_hidden: When false (default), hidden categories are
                 excluded from the returned endpoint rows (counted in
@@ -949,8 +957,8 @@ class CartographerStorage:
             Envelope dict; ``has_run`` is ``False`` when there is no run at
             all (or the requested one does not exist), in which case every
             other field is empty/``None`` and ``category_counts`` has all
-            seven counters at zero; with a run and no ``endpoints`` section,
-            ``category_counts`` is ``None``.
+            eight counters at zero (``kind_counts`` its kind counters at
+            zero); with a run and no ``endpoints`` section, both are ``None``.
         """
         if section not in MAP_SECTIONS:
             raise ValueError(f"Unknown cartographer section: {section!r}")
@@ -964,6 +972,8 @@ class CartographerStorage:
             "websockets": [],
             "boundaries": [],
             "category_counts": _zero_category_counts(),
+            # D20: no run -> the kind counters are 0, like ``category_counts``.
+            "kind_counts": _zero_kind_counts(),
             # D19: no run -> the three counters are 0, like ``category_counts``.
             "discarded_count": 0,
             "discarded_new_count": 0,
@@ -1003,6 +1013,8 @@ class CartographerStorage:
                 # ``None`` (no data, not a false zero) unless the endpoint
                 # section is part of this read (D13).
                 "category_counts": None,
+                # D20: ``None`` unless the endpoint section is part of this read.
+                "kind_counts": None,
                 # D19: ``None`` (no data) unless the matching section is read.
                 "discarded_count": None,
                 "discarded_new_count": None,
@@ -1034,6 +1046,7 @@ class CartographerStorage:
                 (
                     endpoints,
                     category_counts,
+                    kind_counts,
                     discarded_count,
                     discarded_new_count,
                 ) = await self._read_endpoints(
@@ -1055,6 +1068,7 @@ class CartographerStorage:
                 )
                 envelope["endpoints"] = endpoints
                 envelope["category_counts"] = category_counts
+                envelope["kind_counts"] = kind_counts
                 envelope["discarded_count"] = discarded_count
                 envelope["discarded_new_count"] = discarded_new_count
 
@@ -1117,6 +1131,7 @@ class CartographerStorage:
         *,
         node: str | None = None,
         risk: str | None = None,
+        kind: str | None = None,
         host: str | None = None,
         category: str | None = None,
         include_hidden: bool = False,
@@ -1185,7 +1200,7 @@ class CartographerStorage:
                 view,
                 discards=discards,
                 risk=risk,
-                kind=None,
+                kind=kind,
                 host=host,
                 category=category,
                 include_hidden=include_hidden,
@@ -1232,6 +1247,7 @@ class CartographerStorage:
                 "has_run": True,
                 "run_id": selection.run_rows[-1].run_id,
                 "category_counts": picked.counts,
+                "kind_counts": picked.kind_counts,
                 "node": level["node"],
                 "children": level["children"],
                 "total_children": level["total_children"],
@@ -1391,7 +1407,7 @@ class CartographerStorage:
         limit: int,
         offset: int,
         discards: DiscardSet | None = None,
-    ) -> tuple[list[dict[str, Any]], dict[str, int], int, int | None]:
+    ) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int], int, int | None]:
         """Endpoint section of :meth:`get_map` plus its counters.
 
         Shares the cached merged view and the filter/count helper with
@@ -1429,12 +1445,13 @@ class CartographerStorage:
         )
         ordered = selection.ordered
         counts = selection.counts
+        kind_counts = selection.kind_counts
         discarded_count = selection.discarded_count
         discarded_new_count = selection.discarded_new_count
         discarded_ids = selection.discarded_ids
         page = ordered[offset : offset + limit]
         if not page:
-            return [], counts, discarded_count, discarded_new_count
+            return [], counts, kind_counts, discarded_count, discarded_new_count
         # The light read already knows every row's id, run and endpoint key,
         # so the candidate rows of each page key are known without touching
         # the table again (no per-batch full scan).
@@ -1450,7 +1467,7 @@ class CartographerStorage:
             data.pop("bundle_offset", None)
             data["discarded"] = id(record) in discarded_ids
             endpoints.append(data)
-        return endpoints, counts, discarded_count, discarded_new_count
+        return endpoints, counts, kind_counts, discarded_count, discarded_new_count
 
     async def _snippets_for_page(
         self,
@@ -1536,11 +1553,16 @@ def _row_to_summary(row: RunORM) -> CartographerRunSummary:
 
 
 def _zero_category_counts() -> dict[str, int]:
-    """The seven category counters, all zero, in vocabulary order."""
+    """The eight category counters, all zero, in vocabulary order."""
     return {name: 0 for name in _ALL_CATEGORIES}
 
 
-def _category_of(data: dict[str, Any]) -> str:
+def _zero_kind_counts() -> dict[str, int]:
+    """The kind counters, all zero, in vocabulary order (D20)."""
+    return {name: 0 for name in _ALL_KINDS}
+
+
+def _category_of(data: Mapping[str, Any]) -> str:
     """Row category; absent/blank/unknown values count as ``unknown``."""
     value = data.get("category")
     if isinstance(value, str) and value in _ALL_CATEGORIES:
@@ -1656,6 +1678,12 @@ def _build_endpoint_view(
         if explicit_run
         else group_inferred_hosts(merged)
     )
+    # D20 view rule: AFTER merging and grouping (also for an explicit run_id —
+    # it is the same view) and BEFORE the signal frequencies and the D12 sort
+    # keys, so an ``unconfirmed`` row is not visible and never counts in the
+    # rarity of the visible set. Records are built here, then cached read-only.
+    for record in pipeline:
+        apply_view_evidence(record)
     for record in pipeline:
         record.data["can_target"] = is_targetable_host(
             str(record.data.get("host") or "")
@@ -1698,6 +1726,7 @@ class _EndpointSelection:
 
     ordered: tuple[MergeRecord, ...]
     counts: dict[str, int]
+    kind_counts: dict[str, int]
     discarded_count: int
     discarded_new_count: int | None
     discarded_ids: AbstractSet[int]
@@ -1748,7 +1777,7 @@ def _select_endpoint_rows(
         sort_keys = view.sort_keys
         segments = view.segments
         discarded_ids = frozenset()
-    ordered, counts, discarded_rows = _filter_endpoint_rows(
+    ordered, counts, kind_counts, discarded_rows = _filter_endpoint_rows(
         rows,
         sort_keys=sort_keys,
         risk=risk,
@@ -1780,7 +1809,7 @@ def _select_endpoint_rows(
             # placement has them, hidden or moved by the request) exists -> 200.
             node_state = _NODE_EMPTY
         else:
-            no_discard_ordered, _, _ = _filter_endpoint_rows(
+            no_discard_ordered, _, _, _ = _filter_endpoint_rows(
                 view.rows,
                 sort_keys=view.sort_keys,
                 risk=risk,
@@ -1798,6 +1827,7 @@ def _select_endpoint_rows(
     return _EndpointSelection(
         ordered=tuple(ordered),
         counts=counts,
+        kind_counts=kind_counts,
         discarded_count=discarded_count,
         discarded_new_count=discarded_new_count,
         discarded_ids=discarded_ids,
@@ -1818,36 +1848,59 @@ def _filter_endpoint_rows(
     include_hidden: bool,
     include_discarded: bool = False,
     discarded_ids: AbstractSet[int] = frozenset(),
-) -> tuple[list[MergeRecord], dict[str, int], list[MergeRecord]]:
-    """Shared filters, counters and D12 order of map and tree (D17/D19).
+) -> tuple[list[MergeRecord], dict[str, int], dict[str, int], list[MergeRecord]]:
+    """Shared filters, counters and D12 order of map and tree (D17/D19/D20).
 
-    ``category_counts`` carries the seven category counters after placement
-    and grouping, respecting host (by host or ``candidate_hosts``), kind and
-    risk, and ignoring ``category``, ``include_hidden``, ``limit`` and
-    ``offset``. The third return value is every discarded row that passes the
-    request filters (``category``/``include_hidden`` included), regardless of
+    Order of the pass (D20): ``risk`` and ``host`` -> ``category_counts``
+    (carries the eight category counters after placement and grouping,
+    respecting ``kind``, ignoring ``category``/``include_hidden``/pagination,
+    host by ``host`` or ``candidate_hosts``) -> category, hidden and discarded
+    filters -> ``kind_counts`` (the SAME request without ``kind``: respects
+    risk, host, category/hidden and discarded, before pagination; it does not
+    change when ``kind`` is set or cleared) -> ``kind`` -> D12 order. The
+    last return value is every discarded row passing the request filters
+    (``category``/``include_hidden`` and ``kind`` included), regardless of
     ``include_discarded``: that is the ``discarded_count`` population.
     """
-    counts = _zero_category_counts()
-    scoped = [
+
+    def passes_category(data: Mapping[str, Any]) -> bool:
+        if category is not None:
+            return _category_of(data) == category
+        if include_hidden:
+            return True
+        return is_visible_category(data.get("category"))
+
+    def passes_discard(record: MergeRecord) -> bool:
+        return include_discarded or id(record) not in discarded_ids
+
+    base = [
         record
         for record in pipeline
         if (risk is None or record.data.get("risk") == risk)
-        and (kind is None or record.data.get("kind") == kind)
         and (host is None or _matches_endpoint_host(record.data, host))
     ]
-    for record in scoped:
-        name = _category_of(record.data)
-        counts[name] += 1
-    if category is not None:
-        scoped = [r for r in scoped if _category_of(r.data) == category]
-    elif not include_hidden:
-        scoped = [r for r in scoped if is_visible_category(r.data.get("category"))]
+    counts = _zero_category_counts()
+    for record in base:
+        if kind is None or record.data.get("kind") == kind:
+            counts[_category_of(record.data)] += 1
+    kind_counts = _zero_kind_counts()
+    for record in base:
+        if not passes_category(record.data) or not passes_discard(record):
+            continue
+        name = record.data.get("kind")
+        if isinstance(name, str) and name in kind_counts:
+            kind_counts[name] += 1
+    scoped = [
+        record
+        for record in base
+        if (kind is None or record.data.get("kind") == kind)
+        and passes_category(record.data)
+    ]
     discarded_rows = [r for r in scoped if id(r) in discarded_ids]
     if not include_discarded and discarded_ids:
         scoped = [r for r in scoped if id(r) not in discarded_ids]
     ordered = sorted(scoped, key=lambda record: sort_keys[id(record)])
-    return ordered, counts, discarded_rows
+    return ordered, counts, kind_counts, discarded_rows
 
 
 def _copy_row_data(data: Mapping[str, Any]) -> dict[str, Any]:

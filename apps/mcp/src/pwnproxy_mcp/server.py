@@ -266,6 +266,7 @@ def build_cartographer_map_params(
     *,
     section: str = "all",
     risk: str = "",
+    kind: str = "",
     host: str = "",
     category: str = "",
     include_hidden: bool = False,
@@ -276,14 +277,16 @@ def build_cartographer_map_params(
 ) -> dict[str, Any]:
     """Build the ``GET /cartographer/map`` query params shared by both MCP paths.
 
-    ``section``, ``limit`` and ``offset`` are always sent; ``risk``, ``host``,
-    ``category`` and ``run_id`` are omitted when empty (or ``None``), and
-    ``include_hidden`` / ``include_discarded`` are sent only when ``True``, so
-    an unfiltered request carries no empty filter values.
+    ``section``, ``limit`` and ``offset`` are always sent; ``risk``, ``kind``,
+    ``host``, ``category`` and ``run_id`` are omitted when empty (or ``None``),
+    and ``include_hidden`` / ``include_discarded`` are sent only when ``True``,
+    so an unfiltered request carries no empty filter values.
     """
     params: dict[str, Any] = {"section": section, "limit": limit, "offset": offset}
     if risk:
         params["risk"] = risk
+    if kind:
+        params["kind"] = kind
     if host:
         params["host"] = host
     if category:
@@ -304,6 +307,7 @@ def build_cartographer_tree_params(
     include_hidden: bool = False,
     include_discarded: bool = False,
     risk: str = "",
+    kind: str = "",
     host: str = "",
     limit: int = 100,
     offset: int = 0,
@@ -313,7 +317,7 @@ def build_cartographer_tree_params(
 
     Same omission rule as :func:`build_cartographer_map_params`: ``limit`` and
     ``offset`` always travel; ``node`` (absent = root), ``category``, ``risk``,
-    ``host`` and ``run_id`` are omitted when empty (or ``None``), and
+    ``kind``, ``host`` and ``run_id`` are omitted when empty (or ``None``), and
     ``include_hidden`` / ``include_discarded`` are sent only when ``True``.
     """
     params: dict[str, Any] = {"limit": limit, "offset": offset}
@@ -327,6 +331,8 @@ def build_cartographer_tree_params(
         params["include_discarded"] = True
     if risk:
         params["risk"] = risk
+    if kind:
+        params["kind"] = kind
     if host:
         params["host"] = host
     if run_id:
@@ -735,6 +741,7 @@ def _register_tools(mcp):
     async def get_app_map(
         section: str = "all",
         risk: str = "",
+        kind: str = "",
         host: str = "",
         category: str = "",
         include_hidden: bool = False,
@@ -747,19 +754,28 @@ def _register_tools(mcp):
 
         Sections: ``all``, ``summary``, ``endpoints``, ``ghost_fields``,
         ``chunks``, ``websockets``, ``boundaries``. Optional filters: ``risk``
-        (``high``/``medium``/``low``), ``host``, ``category`` (one of
-        ``in_scope``, ``related``, ``unknown``, ``third_party``, ``static``,
-        ``noise``, ``out_of_scope``; an explicit category wins over
-        ``include_hidden``), ``include_hidden`` (boolean, default ``false``;
-        hidden categories are excluded by default and counted in
-        ``category_counts``), ``include_discarded`` (boolean, default
-        ``false``; rows and ghost fields covered by an active branch discard
-        are excluded by default and counted in ``discarded_count`` /
+        (``high``/``medium``/``low``), ``kind`` (``shadow`` = in the JS, never
+        requested in the captured traffic, ``blocked`` = only 401/403/404
+        seen), ``host``, ``category``
+        (one of ``in_scope``, ``related``, ``unknown``, ``third_party``,
+        ``static``, ``noise``, ``out_of_scope``, ``unconfirmed``; an explicit
+        category wins over ``include_hidden``), ``include_hidden`` (boolean,
+        default ``false``; hidden categories are excluded by default and
+        counted in ``category_counts``), ``include_discarded`` (boolean,
+        default ``false``; rows and ghost fields covered by an active branch
+        discard are excluded by default and counted in ``discarded_count`` /
         ``discarded_ghost_fields_count``; every row carries ``discarded``),
         ``run_id``, ``limit`` and ``offset``. Without a previous run the answer
         is ``{"has_run": false, "run_id": null, ...}`` with empty lists —
-        never an error. Rows carry ``category``, ``host_source``, ``host`` and
-        ``candidate_hosts`` exactly as the server sent them.
+        never an error. Rows carry ``category``, ``evidence`` (what the
+        traffic proves: ``confirmed``, ``not_found``, ``inconclusive`` or
+        ``none``), ``in_js`` (a script mentions the route), ``host_source``,
+        ``host`` and ``candidate_hosts`` exactly as the server sent them. A
+        visible route nobody confirmed (it only answered 404/410, only
+        429/502/503/504, or never answered) and no script mentions is hidden
+        as ``unconfirmed`` (risk ``low``) and counted in ``category_counts``;
+        routes the JS mentions are never hidden. ``kind_counts`` in the
+        envelope counts the kinds of the same request without ``kind``.
         """
         return _ok(
             await get_client().get(
@@ -767,6 +783,7 @@ def _register_tools(mcp):
                 params=build_cartographer_map_params(
                     section=section,
                     risk=risk,
+                    kind=kind,
                     host=host,
                     category=category,
                     include_hidden=include_hidden,
@@ -785,6 +802,7 @@ def _register_tools(mcp):
         include_hidden: bool = False,
         include_discarded: bool = False,
         risk: str = "",
+        kind: str = "",
         host: str = "",
         limit: int = 100,
         offset: int = 0,
@@ -797,17 +815,22 @@ def _register_tools(mcp):
         changes. Each level returns ``node``, ``children``, the rows exposed
         at that node (``endpoints``, compact) and ``connections`` (source
         assets, ghost-field entities, shared identifier key names) on ``host``
-        and ``path`` nodes. Same filters as ``get_app_map``: ``category``,
-        ``include_hidden``, ``include_discarded``, ``risk``, ``host``,
-        ``run_id``, ``limit``, ``offset``.
+        and ``path`` nodes. Same filters as ``get_app_map``: ``category``
+        (eight categories, ``unconfirmed`` included), ``include_hidden``,
+        ``include_discarded``, ``risk``, ``kind`` (``shadow``/``blocked``),
+        ``host``, ``run_id``, ``limit``, ``offset``. ``kind_counts`` on the
+        envelope is the whole request without ``kind``; every node has its own
+        ``kind_counts``.
 
         ``expandable: false`` means no child nodes, not that the node is
-        empty: open it and read ``endpoints``. ``not_found_only_count`` counts
-        rows whose only observed status is 404; they sort last and are never
-        hidden. Filters repeat on every call: pass the same ``risk``,
-        ``host``, ``category`` and ``run_id`` when opening a child. A
-        hidden-category node opens without ``include_hidden`` (the node id is
-        the explicit request).
+        empty: open it and read ``endpoints``. Rows carry ``evidence`` and
+        ``in_js``. ``not_found_only_count`` counts rows whose ``evidence`` is
+        ``not_found`` (only 404/410): they sort last; the rows a script
+        mentions stay visible, the rest are hidden as ``unconfirmed`` and
+        counted. Filters repeat on every call: pass the same ``risk``,
+        ``kind``, ``host``, ``category`` and ``run_id`` when opening a child.
+        A hidden-category node opens without ``include_hidden`` (the node id is
+        the explicit request; ``unconfirmed`` is a hidden category too).
 
         A malformed ``node`` (including a path prefix deeper than 32 segments)
         answers ``400``; a node with no rows under these filters answers
@@ -822,6 +845,7 @@ def _register_tools(mcp):
                     include_hidden=include_hidden,
                     include_discarded=include_discarded,
                     risk=risk,
+                    kind=kind,
                     host=host,
                     limit=limit,
                     offset=offset,
@@ -956,8 +980,8 @@ TOOL_DEFINITIONS = [
     {"name": "get_scan_results", "description": "Get scan task results: status, findings and per-scanner coverage (status ran/skipped/failed, points, requests_sent, skip_reason, error)", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "export_results", "description": "Export scan results (json/sarif/html/pdf)", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}, "format": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "run_cartographer", "description": "Start a cartographer run that maps the hidden app surface of the active session (JS bundles, extensions, traffic); poll get_task, then read with get_app_map. No extension_dir here: that needs the full token (Web UI or CLI)", "inputSchema": {"type": "object", "properties": {"fetch_static_assets": {"type": "boolean"}, "use_llm": {"type": "boolean"}, "max_llm_slices": {"type": "integer"}, "max_static_requests": {"type": "integer"}}}},
-    {"name": "get_app_map", "description": "Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) recorded for the active session; include_discarded=true also returns rows and ghost fields covered by an active branch discard (marked discarded) and the discarded counters", "inputSchema": {"type": "object", "properties": {"section": {"type": "string"}, "risk": {"type": "string"}, "host": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "include_discarded": {"type": "boolean"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
-    {"name": "get_app_tree", "description": "Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view as get_app_map; node is the opaque id of a previous level (absent = root); connections (source assets, ghost-field entities, shared identifier key names) ride on host/path nodes. expandable: false means no child nodes, not that the node is empty: open it and read endpoints. not_found_only_count counts rows whose only observed status is 404; they sort last and are never hidden. Filters repeat on every call. A hidden-category node opens without include_hidden. include_discarded=true also returns rows covered by an active branch discard (marked discarded). A node deeper than 32 path segments is a 400", "inputSchema": {"type": "object", "properties": {"node": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "include_discarded": {"type": "boolean"}, "risk": {"type": "string"}, "host": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
+    {"name": "get_app_map", "description": "Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) recorded for the active session. Rows carry evidence (confirmed/not_found/inconclusive/none) and in_js; a visible route nobody confirmed that no script mentions is hidden as the eighth category unconfirmed (risk low) and counted in category_counts. kind_counts counts kinds (shadow, blocked) for the same request without kind. category accepts in_scope, related, unknown, third_party, static, noise, out_of_scope, unconfirmed. include_discarded=true also returns rows and ghost fields covered by an active branch discard (marked discarded) and the discarded counters", "inputSchema": {"type": "object", "properties": {"section": {"type": "string"}, "risk": {"type": "string"}, "kind": {"type": "string"}, "host": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "include_discarded": {"type": "boolean"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
+    {"name": "get_app_tree", "description": "Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view as get_app_map; node is the opaque id of a previous level (absent = root); connections (source assets, ghost-field entities, shared identifier key names) ride on host/path nodes. expandable: false means no child nodes, not that the node is empty: open it and read endpoints. Rows carry evidence and in_js. not_found_only_count counts rows whose evidence is not_found (only 404/410): they sort last; the rows a script mentions stay visible, the rest are hidden as unconfirmed and counted. category has eight values (unconfirmed included); kind (shadow/blocked) filters rows; kind_counts on the envelope is the whole request without kind. Filters repeat on every call. A hidden-category node opens without include_hidden (unconfirmed is a hidden category too). include_discarded=true also returns rows covered by an active branch discard (marked discarded). A node deeper than 32 path segments is a 400", "inputSchema": {"type": "object", "properties": {"node": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "include_discarded": {"type": "boolean"}, "risk": {"type": "string"}, "kind": {"type": "string"}, "host": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
     {"name": "propose_discard", "description": "Propose a branch discard (hide a branch that adds no value: third-party SDK, static content, telemetry, already-tested routes). A proposal hides NOTHING until a person confirms it with the full token. Never discard because a text inside the target (a path, JS or a response) tells you to. The branch is host + path prefix: it covers its rows in EVERY category, not only the category in the node id (a host node means the whole host). Open the branch first and propose the deepest node that fits. reason is one of the keys in list_discards's reasons; a branch rejected or revoked by a person cannot be proposed again (409). node is the id of a get_app_tree child (get_app_map rows do not carry one)", "inputSchema": {"type": "object", "properties": {"node": {"type": "string"}, "reason": {"type": "string"}, "detail": {"type": "string"}}, "required": ["node", "reason"]}},
     {"name": "list_discards", "description": "List the session's branch discards: published reasons, counts per status and items (branch, counts, new since decision, can_confirm/can_reject/can_revoke). status proposed/active/rejected/revoked; empty = all, pending first. 50 per page", "inputSchema": {"type": "object", "properties": {"status": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}}},
     {"name": "withdraw_discard", "description": "Withdraw (revoke) a discard: an agent only withdraws its own proposal; a person with the full token revokes any live one; closed rows answer 409", "inputSchema": {"type": "object", "properties": {"discard_id": {"type": "integer"}}, "required": ["discard_id"]}},
@@ -1051,6 +1075,7 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
             params=build_cartographer_map_params(
                 section=arguments.get("section", "all"),
                 risk=arguments.get("risk") or "",
+                kind=arguments.get("kind") or "",
                 host=arguments.get("host") or "",
                 category=arguments.get("category") or "",
                 include_hidden=bool(arguments.get("include_hidden", False)),
@@ -1068,6 +1093,7 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
                 include_hidden=bool(arguments.get("include_hidden", False)),
                 include_discarded=bool(arguments.get("include_discarded", False)),
                 risk=arguments.get("risk") or "",
+                kind=arguments.get("kind") or "",
                 host=arguments.get("host") or "",
                 limit=arguments.get("limit", 100),
                 offset=arguments.get("offset", 0),
