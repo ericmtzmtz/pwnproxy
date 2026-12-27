@@ -90,6 +90,13 @@ async function openRepeaterTab(req: BuiltRequest, successMessage: string): Promi
 export const NO_HOST_MESSAGE = "No host resolved for this endpoint — no URL can be built";
 
 /**
+ * Shown when the server marks the row as not targetable: the host is not a
+ * concrete destination (it carries a placeholder) — no URL is ever assembled.
+ */
+export const NOT_TARGETABLE_MESSAGE =
+  "This host is not a concrete destination - no URL can be built";
+
+/**
  * Host for an endpoint: the server-resolved `entry.host` only (rule D7).
  * It is never derived from `source_asset`; an empty host stays empty and the
  * caller warns instead of guessing a destination.
@@ -98,10 +105,23 @@ export function effectiveHost(entry: Pick<EndpointEntry, "host">): string {
   return (entry.host ?? "").trim();
 }
 
-/** https://host + path, or null when the entry carries no host. */
+/**
+ * Why an endpoint cannot be turned into a request URL, or null when it can.
+ * Reads the server's `can_target` flag and host only: the client never
+ * re-derives host rules.
+ */
+export function targetUnavailableMessage(
+  entry: Pick<EndpointEntry, "host" | "can_target">,
+): string | null {
+  if (!effectiveHost(entry)) return NO_HOST_MESSAGE;
+  if (entry.can_target !== true) return NOT_TARGETABLE_MESSAGE;
+  return null;
+}
+
+/** https://host + path, or null when the row is not targetable. */
 function endpointUrl(entry: EndpointEntry): string | null {
+  if (targetUnavailableMessage(entry)) return null;
   const host = effectiveHost(entry);
-  if (!host) return null;
   let path = entry.path_template || "/";
   if (!path.startsWith("/")) path = `/${path}`;
   let url = `https://${host}${path}`;
@@ -110,6 +130,8 @@ function endpointUrl(entry: EndpointEntry): string | null {
 }
 
 export function buildEndpointRequest(entry: EndpointEntry): BuiltRequest {
+  const blocked = targetUnavailableMessage(entry);
+  if (blocked) throw new Error(blocked);
   const url = endpointUrl(entry);
   if (!url) throw new Error(NO_HOST_MESSAGE);
   // "UNKNOWN" (or missing) method: infer from the observed body keys.
@@ -138,7 +160,7 @@ export async function sendEndpointToRepeater(entry: EndpointEntry): Promise<void
   try {
     request = buildEndpointRequest(entry);
   } catch (err) {
-    toast("error", actionErrorMessage(err, NO_HOST_MESSAGE));
+    toast("error", actionErrorMessage(err, targetUnavailableMessage(entry) ?? NO_HOST_MESSAGE));
     return;
   }
   await openRepeaterTab(request, "endpoint sent to Repeater");
@@ -149,7 +171,7 @@ export function sendEndpointToScanner(entry: EndpointEntry): void {
   try {
     req = buildEndpointRequest(entry);
   } catch (err) {
-    toast("error", actionErrorMessage(err, NO_HOST_MESSAGE));
+    toast("error", actionErrorMessage(err, targetUnavailableMessage(entry) ?? NO_HOST_MESSAGE));
     return;
   }
   window.location.href = buildScanTargetQuery({

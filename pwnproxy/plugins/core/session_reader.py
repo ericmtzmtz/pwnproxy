@@ -47,6 +47,10 @@ class MappedEndpoint:
     category: str = "unknown"
     host_source: str = ""
     candidate_hosts: tuple[str, ...] = ()
+    #: View-only: True only for a concrete host without any placeholder. A
+    #: default of True keeps consumers built before the field unchanged; the
+    #: server always publishes the accurate value. Never an authorization.
+    can_target: bool = True
 
 
 @dataclass(frozen=True)
@@ -179,6 +183,7 @@ class SessionReader:
                     category=row.get("category", "unknown"),
                     host_source=row.get("host_source", ""),
                     candidate_hosts=tuple(row.get("candidate_hosts") or ()),
+                    can_target=bool(row.get("can_target", bool(row.get("host", "")))),
                 )
             )
         return endpoints[:capped_limit]

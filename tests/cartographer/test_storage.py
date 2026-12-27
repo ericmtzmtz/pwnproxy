@@ -295,6 +295,7 @@ class TestSaveAndGetMap:
         expected_first = endpoints[0].to_dict()
         expected_first.pop("bundle_offset")
         expected_first["candidate_hosts"] = ["app.example.com"]
+        expected_first["can_target"] = True
         assert result["endpoints"][0] == expected_first
         assert "bundle_offset" not in result["endpoints"][0]
         assert "excluded_legacy_runs" not in result
@@ -1107,6 +1108,7 @@ class TestInferredHostGroupingInView:
                 "category": "in_scope",
                 "host_source": "page",
                 "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
+                "can_target": True,
             }
         ]
         assert merged["category_counts"] == _counts(in_scope=1, third_party=2)
@@ -1332,4 +1334,195 @@ class TestDeferredSnippetLookup:
             assert page["endpoints"] == all_rows[:size]
         last = await storage.get_map(session_id="sess-a", limit=2, offset=3)
         assert last["endpoints"] == all_rows[3:]
+        await engine.dispose()
+
+class TestEncodedUrlReadCollapse:
+    @pytest.mark.asyncio
+    async def test_encoded_url_rows_collapse_on_read_without_rewriting_history(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="media.acme.example",
+                    path="/img/fetch/http%3A%2F%2Fa.example%2F",
+                    category="in_scope",
+                    host_source="literal",
+                    operation_key="a.example%2F",
+                    risk="low",
+                    hit_count=2,
+                    observed_statuses=[200],
+                    slice_snippet="older",
+                ),
+                _ep(
+                    host="media.acme.example",
+                    path="/img/fetch/http%253A%252F%252Fb.example%252F",
+                    category="in_scope",
+                    host_source="literal",
+                    operation_key="",
+                    risk="high",
+                    hit_count=3,
+                    observed_statuses=[403],
+                    slice_snippet="newer",
+                ),
+                _ep(
+                    host="media.acme.example",
+                    path="/img/fetch/https://example.com/",
+                    category="in_scope",
+                    host_source="literal",
+                    risk="low",
+                    hit_count=1,
+                    observed_statuses=[200],
+                    slice_snippet="plain-path",
+                ),
+                _ep(
+                    host="app.acme.example",
+                    path="/api/users/123",
+                    category="unknown",
+                    host_source="literal",
+                    risk="low",
+                    hit_count=1,
+                    observed_statuses=[200],
+                    slice_snippet="num-path",
+                ),
+            ],
+        )
+
+        result = await storage.get_map(session_id="sess-a", limit=100)
+        rows = [
+            {
+                "method": e["method"],
+                "host": e["host"],
+                "path_template": e["path_template"],
+                "operation_key": e["operation_key"],
+                "risk": e["risk"],
+                "hit_count": e["hit_count"],
+                "observed_statuses": e["observed_statuses"],
+                "slice_snippet": e["slice_snippet"],
+                "category": e["category"],
+            }
+            for e in result["endpoints"]
+        ]
+        session_rows = await storage.read_session_endpoints(session_id="sess-a")
+        async with engine.connect() as conn:
+            stored = (
+                await conn.execute(
+                    text("SELECT path_template, operation_key FROM cartographer_endpoints ORDER BY id")
+                )
+            ).all()
+        assert {
+            "rows": rows,
+            "category_counts": result["category_counts"],
+            "session_rows": [
+                (r.row_id, r.entry.path_template, r.entry.operation_key) for r in session_rows
+            ],
+            "stored": [(row[0], row[1]) for row in stored],
+        } == {
+            "rows": [
+                {
+                    "method": "GET",
+                    "host": "media.acme.example",
+                    "path_template": "/img/fetch/{url}",
+                    "operation_key": "",
+                    "risk": "high",
+                    "hit_count": 3,
+                    "observed_statuses": [200, 403],
+                    "slice_snippet": "newer",
+                    "category": "in_scope",
+                },
+                {
+                    "method": "GET",
+                    "host": "media.acme.example",
+                    "path_template": "/img/fetch/https://example.com/",
+                    "operation_key": "",
+                    "risk": "low",
+                    "hit_count": 1,
+                    "observed_statuses": [200],
+                    "slice_snippet": "plain-path",
+                    "category": "in_scope",
+                },
+                {
+                    "method": "GET",
+                    "host": "app.acme.example",
+                    "path_template": "/api/users/123",
+                    "operation_key": "",
+                    "risk": "low",
+                    "hit_count": 1,
+                    "observed_statuses": [200],
+                    "slice_snippet": "num-path",
+                    "category": "unknown",
+                },
+            ],
+            "category_counts": _counts(in_scope=2, unknown=1),
+            "session_rows": [
+                (1, "/img/fetch/{url}", ""),
+                (2, "/img/fetch/{url}", ""),
+                (3, "/img/fetch/https://example.com/", ""),
+                (4, "/api/users/123", ""),
+            ],
+            "stored": [
+                ("/img/fetch/http%3A%2F%2Fa.example%2F", "a.example%2F"),
+                ("/img/fetch/http%253A%252F%252Fb.example%252F", ""),
+                ("/img/fetch/https://example.com/", ""),
+                ("/api/users/123", ""),
+            ],
+        }
+        await engine.dispose()
+
+
+class TestCanTargetFlag:
+    @pytest.mark.asyncio
+    async def test_can_target_is_computed_on_read_and_never_persisted(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(host="app.acme.example", path="/api/a", category="in_scope"),
+                _ep(host="api.acme.example:8443", path="/api/b", category="in_scope"),
+                _ep(host="www.{param}", path="/api/c", category="unknown"),
+                _ep(host="api{param}.acme.example", path="/api/d", category="unknown"),
+                _ep(host="{param}.app.acme.example", path="/api/e", category="in_scope"),
+                _ep(host="", path="/api/f", category="unknown"),
+                _ep(host="localhost", path="/api/g", category="noise"),
+            ],
+        )
+
+        merged = await storage.get_map(session_id="sess-a", include_hidden=True, limit=100)
+        explicit = await storage.get_map(run_id="run-1", include_hidden=True, limit=100)
+        async with engine.connect() as conn:
+            columns = {
+                row[1]
+                for row in (
+                    await conn.execute(text("PRAGMA table_info(cartographer_endpoints)"))
+                ).all()
+            }
+        assert {
+            "merged": {row["host"]: row["can_target"] for row in merged["endpoints"]},
+            "explicit": {row["host"]: row["can_target"] for row in explicit["endpoints"]},
+            "persisted_column": "can_target" in columns,
+        } == {
+            "merged": {
+                "app.acme.example": True,
+                "api.acme.example:8443": True,
+                "www.{param}": False,
+                "api{param}.acme.example": False,
+                "{param}.app.acme.example": False,
+                "": False,
+                "localhost": False,
+            },
+            "explicit": {
+                "app.acme.example": True,
+                "api.acme.example:8443": True,
+                "www.{param}": False,
+                "api{param}.acme.example": False,
+                "{param}.app.acme.example": False,
+                "": False,
+                "localhost": False,
+            },
+            "persisted_column": False,
+        }
         await engine.dispose()

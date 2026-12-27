@@ -3,7 +3,11 @@
 One exclusive category per endpoint, computed by a single pure function
 ``classify_endpoint`` over a per-run :class:`ClassificationContext`:
 
-1. malformed host -> ``noise``
+1. malformed host that is not dynamic -> ``noise``; a dynamic host (only
+   defect: ``{param}`` tokens) passes ``static`` and code/regex/useless path
+   (``noise``) and falls to ``unknown``, never to a scope category.
+   ``is_targetable_host`` (published as ``can_target``) is a separate pure
+   view flag: never an authorization, the scope gate still decides traffic
 2. ``out_of_scope`` when the scope gate excludes the endpoint URL
    (``ScopeConfig.is_out_of_scope``; beats ``in_scope``/``related``)
 3. ``static`` by path extension
@@ -100,6 +104,9 @@ TWO_LABEL_SUFFIXES: frozenset[str] = frozenset(
 
 #: ``{param}`` whole label, valid only left of the registrable domain.
 _DYNAMIC_HOST_LABEL_RE = re.compile(r"^\{[A-Za-z0-9_-]+\}$")
+#: Allowed host characters with at most ONE ``{param}`` token (whole label or
+#: embedded, e.g. ``api{param}``). Two tokens (``{param}{param}``) never match.
+_DYNAMIC_HOST_TOKEN_LABEL_RE = re.compile(r"^[a-z0-9_-]*\{[a-z0-9_-]+\}[a-z0-9_-]*$")
 _ALLOWED_HOST_LABEL_RE = re.compile(r"^[a-z0-9_-]+$")
 _IPV4_LOOPBACK_RE = re.compile(r"^127(?:\.\d{1,3}){3}$")
 _LOOPBACK_HOSTS = frozenset({"localhost", "0.0.0.0", "::1"})
@@ -280,6 +287,70 @@ def is_malformed_host(host: str) -> bool:
     return False
 
 
+@lru_cache(maxsize=16384)
+def is_dynamic_host(host: str) -> bool:
+    """True when the ONLY defect of ``host`` is ``{param}`` token(s) (D5).
+
+    A dynamic host is malformed, but every label is either a plain DNS label
+    (``[a-z0-9_-]+``) or carries exactly one ``{param}`` token (whole label
+    ``{param}`` or embedded, e.g. ``api{param}.acme.example``), and at least
+    one token is a malformation: inside the registrable domain (whole label at
+    or right of the registrable start) or embedded in any label. Loopback,
+    IPv4 loopback, brackets/colons, empty labels and any other invalid
+    character disqualify the host. ``{param}.app.acme.example`` (whole token
+    left of the registrable domain) is a valid host, not dynamic.
+    """
+    if not host:
+        return False
+    normalized = normalize_host(host)
+    if not normalized:
+        return False
+    hostname, _port = _split_host_port(normalized)
+    if not hostname:
+        return False
+    hostname = hostname.lower()
+    if hostname in _LOOPBACK_HOSTS or ":" in hostname or hostname.startswith("["):
+        return False
+    if _IPV4_LOOPBACK_RE.match(hostname):
+        return False
+    labels = hostname.split(".")
+    if any(label == "" for label in labels):
+        return False
+    if len(labels) >= 3 and ".".join(labels[-2:]) in TWO_LABEL_SUFFIXES:
+        registrable_start = len(labels) - 3
+    else:
+        registrable_start = len(labels) - 2
+    has_defect_token = False
+    for index, label in enumerate(labels):
+        if _ALLOWED_HOST_LABEL_RE.match(label):
+            continue
+        if not _DYNAMIC_HOST_TOKEN_LABEL_RE.match(label):
+            return False
+        embedded = not _DYNAMIC_HOST_LABEL_RE.match(label)
+        if embedded or index >= registrable_start:
+            has_defect_token = True
+    return has_defect_token
+
+
+@lru_cache(maxsize=16384)
+def is_targetable_host(host: str) -> bool:
+    """True when ``host`` is a concrete destination a client may build a URL from.
+
+    Only a non-empty, well-formed host without any ``{param}`` token qualifies
+    in any position: ``www.{param}``, ``api{param}.acme.example`` and the valid
+    placeholder host ``{param}.acme.example`` (which keeps its category) are
+    never targets. Pure view metadata, NOT an authorization: the scope gate
+    (``ScopeConfig.target_gate_code()``) still decides whether a request goes
+    out.
+    """
+    normalized = normalize_host(host or "")
+    if not normalized:
+        return False
+    if is_malformed_host(normalized):
+        return False
+    return "{" not in normalized and "}" not in normalized
+
+
 # ── Path helpers ─────────────────────────────────────────────────────────────
 
 
@@ -345,6 +416,21 @@ def _is_dynamic_segment(segment: str) -> bool:
     if segment.startswith("{") and segment.endswith("}"):
         return True
     return any(ch in segment for ch in "[]*")
+
+
+def is_useless_path(path_template: str) -> bool:
+    """True when the path carries no literal segment (D5).
+
+    ``""``, ``/`` and paths whose every segment is dynamic (``/{param}``,
+    ``/:id``, ``/*``, ``/{param}/{id}``) carry no routing information.
+    """
+    path = _strip_query(path_template or "")
+    if not path or path == "/":
+        return True
+    segments = [segment for segment in path.split("/") if segment]
+    if not segments:
+        return True
+    return all(_is_dynamic_segment(segment) for segment in segments)
 
 
 def _is_protocol_route(template: str) -> bool:
@@ -553,7 +639,14 @@ def classify_endpoint(
         return cached
     category: EndpointCategory
     if is_malformed_host(host):
-        category = "noise"
+        if not is_dynamic_host(host):
+            category = "noise"
+        elif _is_static_path(path_template):
+            category = "static"
+        elif is_route_noise(path_template) or is_useless_path(path_template):
+            category = "noise"
+        else:
+            category = "unknown"
     else:
         normalized = normalize_host(host)
         hostname, _port = _split_host_port(normalized)
@@ -583,7 +676,10 @@ __all__ = [
     "ClassificationContext",
     "build_classification_context",
     "classify_endpoint",
+    "is_dynamic_host",
     "is_malformed_host",
     "is_route_noise",
+    "is_targetable_host",
+    "is_useless_path",
     "normalize_host",
 ]

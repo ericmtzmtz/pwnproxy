@@ -841,3 +841,39 @@ class TestContractShape:
             "", "unknown", "medium",
         )
         assert (ghost.sample_write_flow_id, ghost.sample_read_flow_id) == (None, None)
+
+
+class TestCanTargetAttribute:
+    @pytest.mark.asyncio
+    async def test_can_target_is_false_for_placeholder_hosts_and_defaults_true(self, tmp_path):
+        rows = [
+            EndpointEntry(
+                kind="shadow", method="GET", host="app.acme.example",
+                path_template="/api/a", category="unknown",
+            ),
+            EndpointEntry(
+                kind="shadow", method="GET", host="www.{param}",
+                path_template="/api/b", category="unknown",
+            ),
+            EndpointEntry(
+                kind="shadow", method="GET", host="{param}.app.acme.example",
+                path_template="/api/c", category="in_scope",
+            ),
+        ]
+        engine = await _make_cartographer_engine(
+            tmp_path, "cart-target.db", "run-1", endpoints=rows,
+        )
+        reader = SessionReader(FakeSessionManager(name="sess-a", cartographer_engine=engine))
+        try:
+            endpoints = await reader.list_endpoints()
+            assert [(e.host, e.can_target) for e in endpoints] == [
+                ("{param}.app.acme.example", False),
+                ("app.acme.example", True),
+                ("www.{param}", False),
+            ]
+            # Consumers constructing the snapshot without the field keep working.
+            assert MappedEndpoint(
+                kind="shadow", method="GET", host="app.acme.example", path_template="/api/a"
+            ).can_target is True
+        finally:
+            await engine.dispose()
