@@ -584,6 +584,122 @@ def test_map_sends_the_filters_as_query_params(api):
     }
 
 
+#: Map with categories, grouped candidate hosts and the seven category counters.
+MAP_WITH_CATEGORIES = {
+    "has_run": True,
+    "run_id": "run-1",
+    "summary": SUMMARY,
+    "endpoints": [
+        {
+            "kind": "shadow",
+            "method": "GET",
+            "host": "app.acme.example",
+            "path_template": "/api/items",
+            "risk": "medium",
+            "category": "in_scope",
+            "host_source": "page",
+            "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
+            "required_gates": [],
+            "hit_count": 0,
+        },
+        {
+            "kind": "blocked",
+            "method": "GET",
+            "host": "single.example.test",
+            "path_template": "/api/one",
+            "risk": "high",
+            "category": "third_party",
+            "host_source": "literal",
+            "candidate_hosts": ["single.example.test"],
+            "required_gates": [],
+            "hit_count": 1,
+        },
+    ],
+    "ghost_fields": [],
+    "chunks": [],
+    "websockets": [],
+    "boundaries": [],
+    "category_counts": {
+        "in_scope": 1,
+        "related": 0,
+        "unknown": 0,
+        "third_party": 2,
+        "static": 1,
+        "noise": 1,
+        "out_of_scope": 0,
+    },
+}
+
+
+def test_map_sends_category_and_include_hidden_as_query_params(api):
+    api.replies[("GET", MAP_PATH)] = (200, EMPTY_MAP)
+
+    result = run("map", "--category", "third_party", "--include-hidden")
+
+    assert result.exit_code == 0
+    assert api.seen[0]["query"] == {
+        "section": "all",
+        "limit": "100",
+        "offset": "0",
+        "category": "third_party",
+        "include_hidden": "true",
+    }
+
+
+def test_map_table_shows_category_column_hidden_count_and_candidate_suffix(api):
+    api.replies[("GET", MAP_PATH)] = (200, MAP_WITH_CATEGORIES)
+
+    table = run("map", "--format", "table")
+
+    assert table.exit_code == 0
+    lines = table.output.splitlines()
+    endpoint_header = next(line for line in lines if line.strip().startswith("kind"))
+    assert "category" in endpoint_header.split()
+    grouped_row = next(line for line in lines if "/api/items" in line)
+    assert "in_scope" in grouped_row
+    # Two candidates -> primary host plus "+1"; one candidate -> no suffix.
+    assert "app.acme.example +1" in grouped_row
+    single_row = next(line for line in lines if "/api/one" in line)
+    assert "single.example.test" in single_row
+    assert "+0" not in single_row and "+1" not in single_row
+    assert "Hidden endpoints: 4 (third_party 2, static 1, noise 1)" in lines
+
+
+def test_map_table_without_category_counts_prints_no_hidden_line(api):
+    """An older server without ``category_counts`` renders without a fake zero."""
+    api.replies[("GET", MAP_PATH)] = (200, MAP_WITH_RUN)
+
+    table = run("map", "--format", "table")
+
+    assert table.exit_code == 0
+    assert "Hidden endpoints" not in table.output
+
+
+def test_map_json_with_hidden_categories_is_the_verbatim_body(api):
+    api.replies[("GET", MAP_PATH)] = (200, MAP_WITH_CATEGORIES)
+
+    result = run("map", "--format", "json", "--include-hidden")
+
+    assert result.exit_code == 0
+    assert result.output == json.dumps(MAP_WITH_CATEGORIES, indent=2) + "\n"
+    assert api.seen[0]["query"]["include_hidden"] == "true"
+
+
+def test_map_invalid_category_reports_the_server_message_without_traceback(api):
+    detail = (
+        "category must be one of: in_scope, related, unknown, third_party, "
+        "static, noise, out_of_scope"
+    )
+    api.replies[("GET", MAP_PATH)] = (400, {"detail": detail})
+
+    result = run("map", "--category", "banana")
+
+    assert result.exit_code == 1
+    assert result.output == f"{detail}\n"
+    assert "Traceback" not in result.output
+    assert api.seen[0]["query"]["category"] == "banana"
+
+
 def test_map_rejects_an_unknown_format(api):
     api.replies[("GET", MAP_PATH)] = (200, EMPTY_MAP)
 

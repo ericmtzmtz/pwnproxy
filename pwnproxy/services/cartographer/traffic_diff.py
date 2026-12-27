@@ -7,8 +7,10 @@ endpoint candidates produced by the slicers.
 
 PII-safe by construction (rule D8): scalar values are never extracted or
 returned, request/response headers (including ``Authorization``) are never
-read except for ``Content-Type`` sniffing, cookies are never parsed, and any
-key that looks dynamic or PII-shaped is discarded before it can be persisted.
+read except for ``Content-Type`` sniffing and the ``Origin``/``Referer`` host
+(the only header data kept is ``host[:port]`` lowercase), cookies are never
+parsed, and any key that looks dynamic or PII-shaped is discarded before it
+can be persisted.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from pwnproxy.services.cartographer.schemas import (
+    NON_RPC_SUFFIXES,
     EndpointEntry,
     GhostFieldEntry,
     InferredValueType,
@@ -47,8 +50,11 @@ MAX_DECOMPRESSED_BYTES = 10_000_000
 #: Default recursion depth for :func:`extract_json_schema_keys`.
 MAX_SCHEMA_DEPTH = 6
 
-#: Static asset extensions that disqualify the RPC-dot heuristic.
-STATIC_EXTENSIONS = frozenset({"js", "json", "html", "css", "map"})
+#: Schemes whose URLs may carry a page origin (``Origin``/``Referer`` evidence).
+_WEB_SCHEMES = frozenset({"http", "https", "ws", "wss"})
+
+#: Default port per web scheme: only this port is dropped from a header host.
+_DEFAULT_PORTS: dict[str, int] = {"https": 443, "wss": 443, "http": 80, "ws": 80}
 
 _GZIP_MAGIC = b"\x1f\x8b"
 _UUID_RE = re.compile(
@@ -241,7 +247,8 @@ def extract_operation_key(path: str, body_json: Any | None) -> str:
     ``operationName``): the sanitized ``operationName`` (max 64 chars) or the
     name found in ``mutation Name`` / ``query Name``. RPC routes with a dot in
     the last segment (``/~backend/v3/sessions.signInWithAuthCode``) yield the
-    identifier after the last dot, unless it is a static asset extension.
+    identifier after the last dot, unless that suffix is a file suffix that
+    can never be a method name (:data:`schemas.NON_RPC_SUFFIXES`).
     Plain REST paths yield ``""``.
     """
     body = body_json if isinstance(body_json, dict) else None
@@ -270,7 +277,7 @@ def extract_operation_key(path: str, body_json: Any | None) -> str:
     last_segment = path.rsplit("/", 1)[-1]
     if "." in last_segment:
         suffix = last_segment.rsplit(".", 1)[-1].lower()
-        if suffix in STATIC_EXTENSIONS:
+        if suffix in NON_RPC_SUFFIXES:
             return ""
         method_name = last_segment.rsplit(".", 1)[-1]
         cleaned = sanitize_field_key(method_name)
@@ -312,6 +319,47 @@ def _content_type(headers: Any) -> str | None:
     return None
 
 
+def _named_header(headers: Any, wanted: str) -> str:
+    """Read ONE named header (case-insensitive); every other header is untouched."""
+    if not isinstance(headers, dict):
+        return ""
+    lowered = wanted.lower()
+    for name, value in headers.items():
+        if isinstance(name, str) and name.lower() == lowered:
+            return "" if value is None else str(value)
+    return ""
+
+
+def _header_host(headers: Any, name: str) -> str:
+    """``host[:port]`` lowercase of the ``Origin``/``Referer`` URL, else ``""``.
+
+    Only the host is kept: credentials, path/query/fragment are dropped and so
+    is any non-web scheme (``chrome-extension://``) or the literal ``null``
+    origin. Only the default port of the scheme is removed (``:443`` https/wss,
+    ``:80`` http/ws); any other port stays. Cookies and ``Authorization`` are
+    never read.
+    """
+    raw = _named_header(headers, name).strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+        port = parts.port
+    except ValueError:
+        return ""
+    scheme = (parts.scheme or "").lower()
+    if scheme and scheme not in _WEB_SCHEMES:
+        return ""
+    if not parts.netloc:
+        return ""
+    host = (parts.hostname or "").lower()
+    if not host:
+        return ""
+    if port is not None and _DEFAULT_PORTS.get(scheme) == port:
+        port = None
+    return f"{host}:{port}" if port is not None else host
+
+
 def _json_body(raw: bytes | None, content_type: str | None) -> Any | None:
     """Decode a (possibly gzipped) body to JSON when it is JSON.
 
@@ -346,7 +394,12 @@ def _query_keys(url: str) -> list[str]:
 
 @dataclass
 class CatalogFlow:
-    """One traffic flow reduced to its PII-safe shape."""
+    """One traffic flow reduced to its PII-safe shape.
+
+    ``origin_host``/``referer_host`` carry ONLY the ``host[:port]`` lowercase
+    of the request's ``Origin``/``Referer`` headers (used to resolve the page
+    that loaded an asset); cookies and ``Authorization`` are never read.
+    """
 
     flow_id: int
     method: str
@@ -357,6 +410,8 @@ class CatalogFlow:
     request_schema: dict[str, InferredValueType] = field(default_factory=dict)
     response_schema: dict[str, InferredValueType] = field(default_factory=dict)
     query_keys: list[str] = field(default_factory=list)
+    origin_host: str = ""
+    referer_host: str = ""
 
 
 @dataclass
@@ -391,6 +446,8 @@ def _build_catalog_flow(
         request_schema=extract_json_schema_keys(request_json),
         response_schema=extract_json_schema_keys(response_json),
         query_keys=_query_keys(url),
+        origin_host=_header_host(request_headers, "Origin"),
+        referer_host=_header_host(request_headers, "Referer"),
     )
 
 
@@ -500,6 +557,10 @@ class TrafficDiffResult:
 
 _BLOCKED_STATUSES = frozenset({401, 403, 404})
 
+#: ``host_source`` values inferred after the bundle was sliced (not bundle facts):
+#: their route-level fallback in the diff mirrors the ``host == ""`` one.
+_INFERRED_HOST_SOURCES = frozenset({"page", "asset"})
+
 
 def compute_traffic_diff(
     catalog: TrafficCatalog,
@@ -509,8 +570,10 @@ def compute_traffic_diff(
 
     - ``shadow_endpoints``: JS candidates whose
       ``(host, normalized_path, operation_key)`` key has zero hits in the
-      catalog (host-less candidates fall back to
-      ``(normalized_path, operation_key)`` when NO host served that route).
+      catalog (host-less candidates — and candidates whose host was inferred,
+      ``host_source`` ``page``/``asset`` — fall back to
+      ``(normalized_path, operation_key)`` when NO host served that route;
+      ``literal``/``config`` stay strict by their own host).
       ``body_keys``/``query_keys`` are re-sanitized on the way out.
     - ``blocked_endpoints``: observed groups whose statuses are all in
       ``{401, 403, 404}`` — ``high`` risk when any ``401/403``, ``medium``
@@ -541,20 +604,48 @@ def _sanitize_keys(keys: Sequence[str]) -> list[str]:
     return sanitized
 
 
+def _operation_tail(operation_key: str) -> str:
+    """Comparison form of an ``operation_key`` for the shadow lookup ONLY.
+
+    The slicer publishes the full RPC suffix (``sessions.signIn``) while the
+    traffic extractor keeps only the method after the last dot (``signIn``),
+    so the lookup compares the trailing dotted segment of both sides. The
+    normalized path is already part of the key, so two different routes never
+    collide; a GraphQL operation name has no dot and compares unchanged. The
+    published ``operation_key`` of either side is never rewritten.
+    """
+    return operation_key.rsplit(".", 1)[-1]
+
+
 def _compute_shadow(
     js_endpoints: Sequence[EndpointEntry],
     groups: dict[tuple[str, str, str], list[CatalogFlow]],
 ) -> list[EndpointEntry]:
+    """Candidates with zero hits in the catalog, with the inferred-host fallback.
+
+    The discard by ``(host, normalized_path, operation_key)`` is STRICT for
+    ``host_source`` ``literal``/``config`` (and for a host with no known
+    source). When the host was inferred (``page``/``asset``) and has 0 hits,
+    the same route-level fallback used for ``host == ""`` applies: the API may
+    live on another host than the page that loaded the bundle. Operation keys
+    are compared by their trailing dotted segment (:func:`_operation_tail`).
+    """
+    host_hits: Counter[tuple[str, str, str]] = Counter()
+    route_hits: Counter[tuple[str, str]] = Counter()
+    for (host, path, operation), flows in groups.items():
+        tail = _operation_tail(operation)
+        host_hits[(host, path, tail)] += len(flows)
+        route_hits[(path, tail)] += len(flows)
+
     shadow: list[EndpointEntry] = []
     for endpoint in js_endpoints:
         normalized = normalize_path_template(endpoint.path_template)
-        hit_count = len(groups.get((endpoint.host, normalized, endpoint.operation_key), ()))
-        if hit_count == 0 and endpoint.host == "":
-            hit_count = sum(
-                len(flows)
-                for (host, path, operation), flows in groups.items()
-                if path == normalized and operation == endpoint.operation_key
-            )
+        tail = _operation_tail(endpoint.operation_key)
+        hit_count = host_hits.get((endpoint.host, normalized, tail), 0)
+        if hit_count == 0 and (
+            endpoint.host == "" or endpoint.host_source in _INFERRED_HOST_SOURCES
+        ):
+            hit_count = route_hits.get((normalized, tail), 0)
         if hit_count > 0:
             continue
         shadow.append(
@@ -633,6 +724,23 @@ def _entity_family(write_path: str, read_path: str | None) -> str:
     return write_last
 
 
+def _sample_read_flow_id(read_flows: Sequence[CatalogFlow]) -> int:
+    """Replayable read sample: the most recent 2xx, else the most recent flow.
+
+    The sample is the flow ``pwnproxy-pro`` replays for the ``Write -> Read``
+    cycle, so a 2xx wins even when an error flow came later; without any 2xx
+    the most recent existing flow is returned.
+    """
+    successful = [
+        flow.flow_id
+        for flow in read_flows
+        if flow.status_code is not None and 200 <= flow.status_code < 300
+    ]
+    if successful:
+        return max(successful)
+    return max(flow.flow_id for flow in read_flows)
+
+
 def _compute_ghost_fields(catalog: TrafficCatalog) -> list[GhostFieldEntry]:
     """Pair Write routes with Read routes and diff their field keys.
 
@@ -659,14 +767,23 @@ def _compute_ghost_fields(catalog: TrafficCatalog) -> list[GhostFieldEntry]:
         read_host, read_path, read_flows = read_pair
 
         write_schema = _merge_schemas(flow.request_schema for flow in write_flows)
-        read_schema = _merge_schemas(flow.response_schema for flow in read_flows)
+        # Error responses (>= 400) describe the error envelope, not the entity:
+        # their keys (`code`, `message`, ...) would pollute `unsent_entity_field`.
+        # Redirects (3xx) still contribute.
+        read_schema = _merge_schemas(
+            [
+                flow.response_schema
+                for flow in read_flows
+                if flow.status_code is None or flow.status_code < 400
+            ]
+        )
         write_keys = set(write_schema)
         read_keys = set(read_schema)
 
         write_method = Counter(flow.method for flow in write_flows).most_common(1)[0][0]
         operation_key = next((flow.operation_key for flow in write_flows if flow.operation_key), "")
         sample_write_id = min(flow.flow_id for flow in write_flows)
-        sample_read_id = min(flow.flow_id for flow in read_flows)
+        sample_read_id = _sample_read_flow_id(read_flows)
         entity_family = _entity_family(write_path, read_path)
 
         for field_key in sorted(read_keys - write_keys):

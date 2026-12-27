@@ -1590,22 +1590,6 @@
                     "endColumn": 61,
                     "lineCount": 1
                 }
-            },
-            {
-                "code": "reportCallIssue",
-                "range": {
-                    "startColumn": 16,
-                    "endColumn": 65,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 45,
-                    "endColumn": 61,
-                    "lineCount": 1
-                }
             }
         ],
         "./pwnproxy/services/cartographer/semantic.py": [
@@ -1670,22 +1654,6 @@
             {
                 "code": "reportArgumentType",
                 "range": {
-                    "startColumn": 13,
-                    "endColumn": 21,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 13,
-                    "endColumn": 21,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportArgumentType",
-                "range": {
                     "startColumn": 18,
                     "endColumn": 31,
                     "lineCount": 1
@@ -1738,14 +1706,6 @@
                 "range": {
                     "startColumn": 38,
                     "endColumn": 81,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 37,
-                    "endColumn": 80,
                     "lineCount": 1
                 }
             }

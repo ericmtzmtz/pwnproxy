@@ -171,6 +171,8 @@ class TestCartographerToolDeclarations:
                 "section": {"type": "string"},
                 "risk": {"type": "string"},
                 "host": {"type": "string"},
+                "category": {"type": "string"},
+                "include_hidden": {"type": "boolean"},
                 "limit": {"type": "integer"},
                 "offset": {"type": "integer"},
                 "run_id": {"type": "string"},
@@ -203,6 +205,8 @@ class TestCartographerToolDeclarations:
             "section": "all",
             "risk": "",
             "host": "",
+            "category": "",
+            "include_hidden": False,
             "limit": 100,
             "offset": 0,
             "run_id": "",
@@ -283,6 +287,8 @@ class TestCartographerParity:
             "section": "endpoints",
             "risk": "high",
             "host": "api.app.test",
+            "category": "third_party",
+            "include_hidden": True,
             "limit": 10,
             "offset": 5,
             "run_id": "run-1",
@@ -302,6 +308,8 @@ class TestCartographerParity:
             "offset": "5",
             "risk": "high",
             "host": "api.app.test",
+            "category": "third_party",
+            "include_hidden": "true",
             "run_id": "run-1",
         }
 
@@ -320,6 +328,88 @@ class TestCartographerParity:
             "limit": "100",
             "offset": "0",
         }
+
+    @pytest.mark.asyncio
+    async def test_get_app_map_category_and_include_hidden_are_optional(self, api):
+        """Category/include_hidden travel only when passed (both paths alike)."""
+        from pwnproxy_mcp import server
+
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+
+        await recorder.tools["get_app_map"](category="related")
+        await server.handle_call("get_app_map", {"category": "related"})
+        await recorder.tools["get_app_map"]()
+        await server.handle_call("get_app_map", {})
+
+        assert [_query(r["url"]) for r in api.seen] == [
+            {"section": "all", "limit": "100", "offset": "0", "category": "related"},
+            {"section": "all", "limit": "100", "offset": "0", "category": "related"},
+            {"section": "all", "limit": "100", "offset": "0"},
+            {"section": "all", "limit": "100", "offset": "0"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_get_app_map_propagates_host_and_candidate_hosts_verbatim(self, api):
+        """The server's row fields are returned as-is; the MCP recalculates nothing."""
+        from pwnproxy_mcp import server
+
+        payload = {
+            "has_run": True,
+            "run_id": "run-1",
+            "summary": None,
+            "endpoints": [
+                {
+                    "kind": "shadow",
+                    "method": "GET",
+                    "host": "app.acme.example",
+                    "path_template": "/api/items",
+                    "risk": "medium",
+                    "category": "in_scope",
+                    "host_source": "page",
+                    "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
+                }
+            ],
+            "ghost_fields": [],
+            "chunks": [],
+            "websockets": [],
+            "boundaries": [],
+            "category_counts": {
+                "in_scope": 1,
+                "related": 0,
+                "unknown": 0,
+                "third_party": 0,
+                "static": 0,
+                "noise": 0,
+                "out_of_scope": 0,
+            },
+        }
+        api.replies[("GET", MAP_PATH)] = (200, payload)
+
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+        fastmcp_result = json.loads(
+            await recorder.tools["get_app_map"](host="acme.saashost.test")
+        )
+        rpc_result = await server.handle_call(
+            "get_app_map", {"host": "acme.saashost.test"}
+        )
+
+        assert fastmcp_result == rpc_result == payload
+        assert [_query(r["url"]) for r in api.seen] == [
+            {
+                "section": "all",
+                "limit": "100",
+                "offset": "0",
+                "host": "acme.saashost.test",
+            },
+            {
+                "section": "all",
+                "limit": "100",
+                "offset": "0",
+                "host": "acme.saashost.test",
+            },
+        ]
 
     @pytest.mark.asyncio
     async def test_handle_call_dispatches_both_tools(self, api):
@@ -367,6 +457,20 @@ class TestCartographerBuilders:
             "offset": 0,
             "risk": "high",
             "run_id": "run-1",
+        }
+        # Empty category and default include_hidden are omitted; an explicit
+        # category or include_hidden travels.
+        assert build_cartographer_map_params(category="", include_hidden=False) == {
+            "section": "all",
+            "limit": 100,
+            "offset": 0,
+        }
+        assert build_cartographer_map_params(category="third_party", include_hidden=True) == {
+            "section": "all",
+            "limit": 100,
+            "offset": 0,
+            "category": "third_party",
+            "include_hidden": True,
         }
 
 

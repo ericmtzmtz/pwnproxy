@@ -267,21 +267,28 @@ def build_cartographer_map_params(
     section: str = "all",
     risk: str = "",
     host: str = "",
+    category: str = "",
+    include_hidden: bool = False,
     limit: int = 100,
     offset: int = 0,
     run_id: str = "",
 ) -> dict[str, Any]:
     """Build the ``GET /cartographer/map`` query params shared by both MCP paths.
 
-    ``section``, ``limit`` and ``offset`` are always sent; ``risk``, ``host``
-    and ``run_id`` are omitted when empty (or ``None``), so an unfiltered
-    request carries no empty filter values.
+    ``section``, ``limit`` and ``offset`` are always sent; ``risk``, ``host``,
+    ``category`` and ``run_id`` are omitted when empty (or ``None``), and
+    ``include_hidden`` is sent only when ``True``, so an unfiltered request
+    carries no empty filter values.
     """
     params: dict[str, Any] = {"section": section, "limit": limit, "offset": offset}
     if risk:
         params["risk"] = risk
     if host:
         params["host"] = host
+    if category:
+        params["category"] = category
+    if include_hidden:
+        params["include_hidden"] = True
     if run_id:
         params["run_id"] = run_id
     return params
@@ -660,6 +667,8 @@ def _register_tools(mcp):
         section: str = "all",
         risk: str = "",
         host: str = "",
+        category: str = "",
+        include_hidden: bool = False,
         limit: int = 100,
         offset: int = 0,
         run_id: str = "",
@@ -668,10 +677,16 @@ def _register_tools(mcp):
 
         Sections: ``all``, ``summary``, ``endpoints``, ``ghost_fields``,
         ``chunks``, ``websockets``, ``boundaries``. Optional filters: ``risk``
-        (``high``/``medium``/``low``), ``host``, ``run_id``, ``limit`` and
-        ``offset``. Without a previous run the answer is
-        ``{"has_run": false, "run_id": null, ...}`` with empty lists — never
-        an error.
+        (``high``/``medium``/``low``), ``host``, ``category`` (one of
+        ``in_scope``, ``related``, ``unknown``, ``third_party``, ``static``,
+        ``noise``, ``out_of_scope``; an explicit category wins over
+        ``include_hidden``), ``include_hidden`` (boolean, default ``false``;
+        hidden categories are excluded by default and counted in
+        ``category_counts``), ``run_id``, ``limit`` and ``offset``. Without a
+        previous run the answer is ``{"has_run": false, "run_id": null, ...}``
+        with empty lists — never an error. Rows carry ``category``,
+        ``host_source``, ``host`` and ``candidate_hosts`` exactly as the server
+        sent them.
         """
         return _ok(
             await get_client().get(
@@ -680,6 +695,8 @@ def _register_tools(mcp):
                     section=section,
                     risk=risk,
                     host=host,
+                    category=category,
+                    include_hidden=include_hidden,
                     limit=limit,
                     offset=offset,
                     run_id=run_id,
@@ -754,7 +771,7 @@ TOOL_DEFINITIONS = [
     {"name": "get_scan_results", "description": "Get scan task results: status, findings and per-scanner coverage (status ran/skipped/failed, points, requests_sent, skip_reason, error)", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "export_results", "description": "Export scan results (json/sarif/html/pdf)", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}, "format": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "run_cartographer", "description": "Start a cartographer run that maps the hidden app surface of the active session (JS bundles, extensions, traffic); poll get_task, then read with get_app_map. No extension_dir here: that needs the full token (Web UI or CLI)", "inputSchema": {"type": "object", "properties": {"fetch_static_assets": {"type": "boolean"}, "use_llm": {"type": "boolean"}, "max_llm_slices": {"type": "integer"}, "max_static_requests": {"type": "integer"}}}},
-    {"name": "get_app_map", "description": "Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) recorded for the active session", "inputSchema": {"type": "object", "properties": {"section": {"type": "string"}, "risk": {"type": "string"}, "host": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
+    {"name": "get_app_map", "description": "Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) recorded for the active session", "inputSchema": {"type": "object", "properties": {"section": {"type": "string"}, "risk": {"type": "string"}, "host": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
     {"name": "health_check", "description": "Check pwnproxy API health", "inputSchema": {"type": "object", "properties": {}}},
 ]
 
@@ -846,6 +863,8 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
                 section=arguments.get("section", "all"),
                 risk=arguments.get("risk") or "",
                 host=arguments.get("host") or "",
+                category=arguments.get("category") or "",
+                include_hidden=bool(arguments.get("include_hidden", False)),
                 limit=arguments.get("limit", 100),
                 offset=arguments.get("offset", 0),
                 run_id=arguments.get("run_id") or "",

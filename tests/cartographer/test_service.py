@@ -20,10 +20,12 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.services.cartographer.schemas import (
+    CART_RULES_VERSION,
     CartographerRunSummary,
     ChunkManifestEntry,
     EndpointEntry,
@@ -32,7 +34,7 @@ from pwnproxy.services.cartographer.service import (
     CartographerRunConfig,
     CartographerService,
 )
-from pwnproxy.services.cartographer.storage import CartographerStorage
+from pwnproxy.services.cartographer.storage import CartographerStorage, RunORM
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.bus.topics import CARTOGRAPHER_COMPLETED
 from pwnproxy.shared.db import Base, FlowRecord
@@ -665,6 +667,386 @@ class TestStaticAssetHarvestRegression:
         m = await storage.get_map(section="endpoints")
         by_path = {ep["path_template"]: ep for ep in m["endpoints"]}
         assert set(by_path) == {"/api/full-only"}
+
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+
+# Synthetic bundle producing one endpoint, one websocket, one boundary and
+# its slices (same shape as the existing fixture bundle, synthetic host).
+SIGNAL_BUNDLE = """\
+async function loadAdminPanel() {
+  const res = await fetch("/api/admin/panel", {method: "GET"});
+  return res.json();
+}
+const socket = new WebSocket("wss://app.acme.example/live");
+window.addEventListener("message", (event) => {
+  if (event.data && event.data.token) {
+    window.postMessage({type: "token", token: event.data.token}, "*");
+  }
+});
+"""
+
+
+def _acme_scope() -> ScopeConfig:
+    return ScopeConfig(
+        {
+            "enabled": True,
+            "in_scope": ["*.acme.example"],
+            "out_of_scope": [],
+        }
+    )
+
+
+class TestCacheRelinking:
+    @pytest.mark.asyncio
+    async def test_cached_payload_relinks_source_asset_in_all_four_sections(self, tmp_path):
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        await storage.create_table()
+        service = CartographerService(None, storage, "demo-session", session_path=tmp_path)
+        asset_a = "https://cdn.globex.test/assets/app-a.js"
+        asset_b = "https://app.acme.example/assets/app-b.js"
+
+        endpoints_a, websockets_a, boundaries_a, slices_a, scanned_a, cached_a = (
+            await service._slice_bundles([(SIGNAL_BUNDLE, asset_a)], None)
+        )
+        assert (scanned_a, cached_a) == (1, 0)
+        assert all(
+            section for section in (endpoints_a, websockets_a, boundaries_a, slices_a)
+        )
+        assert (
+            {e.source_asset for e in endpoints_a},
+            {w.source_asset for w in websockets_a},
+            {b.source_asset for b in boundaries_a},
+            {s.source_asset for s in slices_a},
+        ) == ({asset_a}, {asset_a}, {asset_a}, {asset_a})
+
+        # Cache hit: the same content under another URL must not inherit the
+        # first occurrence's source_asset in ANY of the four sections.
+        endpoints_b, websockets_b, boundaries_b, slices_b, scanned_b, cached_b = (
+            await service._slice_bundles([(SIGNAL_BUNDLE, asset_b)], None)
+        )
+        assert (scanned_b, cached_b) == (1, 1)
+        assert (
+            {e.source_asset for e in endpoints_b},
+            {w.source_asset for w in websockets_b},
+            {b.source_asset for b in boundaries_b},
+            {s.source_asset for s in slices_b},
+        ) == ({asset_b}, {asset_b}, {asset_b}, {asset_b})
+        assert (
+            len(endpoints_b),
+            len(websockets_b),
+            len(boundaries_b),
+            len(slices_b),
+        ) == (len(endpoints_a), len(websockets_a), len(boundaries_a), len(slices_a))
+
+        # Same call, two occurrences of one sha: both get their own asset.
+        endpoints_c, websockets_c, boundaries_c, slices_c, scanned_c, cached_c = (
+            await service._slice_bundles(
+                [(SIGNAL_BUNDLE, asset_a), (SIGNAL_BUNDLE, asset_b)], None
+            )
+        )
+        assert (scanned_c, cached_c) == (2, 2)
+        assert {e.source_asset for e in endpoints_c} == {asset_a, asset_b}
+        assert {w.source_asset for w in websockets_c} == {asset_a, asset_b}
+        assert {b.source_asset for b in boundaries_c} == {asset_a, asset_b}
+        assert {s.source_asset for s in slices_c} == {asset_a, asset_b}
+        assert len(endpoints_c) == 2 * len(endpoints_a)
+        assert len(websockets_c) == 2 * len(websockets_a)
+        assert len(boundaries_c) == 2 * len(boundaries_a)
+        assert len(slices_c) == 2 * len(slices_a)
+
+        await cartographer_engine.dispose()
+
+
+class TestResolvedSignalPipeline:
+    @pytest.mark.asyncio
+    async def test_endpoint_classified_after_diff_with_rules_version(self, tmp_path):
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        await _seed_traffic(
+            traffic_engine,
+            [
+                {
+                    "method": "GET",
+                    "url": "https://cdn.globex.test/assets/app.js",
+                    "request_headers": {"Origin": "https://app.acme.example"},
+                    "status_code": 200,
+                    "response_headers": {"Content-Type": "application/javascript"},
+                    "response_body": SIGNAL_BUNDLE.encode(),
+                },
+                {
+                    "method": "GET",
+                    "url": "https://cdn.globex.test/api/missing",
+                    "request_headers": {},
+                    "status_code": 404,
+                    "response_headers": {},
+                    "response_body": b"",
+                },
+            ],
+        )
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            scope=_acme_scope(),
+        )
+
+        summary = await service.run(CartographerRunConfig())
+        assert summary.rules_version == CART_RULES_VERSION
+        async with cartographer_engine.connect() as connection:
+            stored_rules = (
+                await connection.execute(
+                    select(RunORM.rules_version).where(RunORM.run_id == summary.run_id)
+                )
+            ).scalar_one()
+        assert stored_rules == CART_RULES_VERSION == "2.0"
+
+        # Mandatory negative: a 404 of a third party is blocked AND third_party
+        # (not unknown visible); the default view hides it.
+        full = await storage.get_map(
+            run_id=summary.run_id, include_hidden=True, limit=100
+        )
+        by_path = {row["path_template"]: row for row in full["endpoints"]}
+        assert set(by_path) == {"/api/admin/panel", "/api/missing"}
+        shadow_row = by_path["/api/admin/panel"]
+        assert (
+            shadow_row["kind"],
+            shadow_row["host"],
+            shadow_row["host_source"],
+            shadow_row["category"],
+        ) == ("shadow", "app.acme.example", "page", "in_scope")
+        assert "bundle_offset" not in shadow_row  # D13: never exposed
+        persisted = {
+            row.entry.path_template: row.entry
+            for row in await storage.read_session_endpoints(session_id="demo-session")
+            if row.run_id == summary.run_id
+        }
+        assert persisted["/api/admin/panel"].bundle_offset >= 0
+        blocked_row = by_path["/api/missing"]
+        assert (
+            blocked_row["kind"],
+            blocked_row["host"],
+            blocked_row["category"],
+            blocked_row["observed_statuses"],
+        ) == ("blocked", "cdn.globex.test", "third_party", [404])
+
+        visible = await storage.get_map(run_id=summary.run_id, limit=100)
+        assert [row["path_template"] for row in visible["endpoints"]] == [
+            "/api/admin/panel"
+        ]
+
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_cold_and_hot_cache_runs_yield_the_same_relinked_map(self, tmp_path):
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        asset_a = "https://cdn.globex.test/assets/app-a.js"
+        asset_b = "https://app.acme.example/assets/app-b.js"
+        await _seed_traffic(
+            traffic_engine,
+            [
+                {
+                    "method": "GET",
+                    "url": asset_a,
+                    "request_headers": {"Origin": "https://app.acme.example"},
+                    "status_code": 200,
+                    "response_headers": {"Content-Type": "application/javascript"},
+                    "response_body": SIGNAL_BUNDLE.encode(),
+                },
+                {
+                    "method": "GET",
+                    "url": asset_b,
+                    "request_headers": {},
+                    "status_code": 200,
+                    "response_headers": {"Content-Type": "application/javascript"},
+                    "response_body": SIGNAL_BUNDLE.encode(),
+                },
+            ],
+        )
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            scope=_acme_scope(),
+        )
+
+        first = await service.run(CartographerRunConfig())
+        second = await service.run(CartographerRunConfig())
+        # First run slices once + one local-cache hit for the duplicate sha;
+        # second run serves both occurrences from the persistent cache.
+        assert (first.bundles_from_cache, second.bundles_from_cache) == (1, 2)
+
+        map_first = await storage.get_map(run_id=first.run_id, limit=100)
+        map_second = await storage.get_map(run_id=second.run_id, limit=100)
+        assert _map_signature(map_first) == _map_signature(map_second)
+
+        persisted = {
+            row.entry.source_asset: row.entry
+            for row in await storage.read_session_endpoints(session_id="demo-session")
+            if row.run_id == second.run_id
+        }
+        assert (
+            persisted[asset_a].host_source,
+            persisted[asset_a].host,
+            persisted[asset_a].category,
+        ) == ("page", "app.acme.example", "in_scope")
+        assert (
+            persisted[asset_b].host_source,
+            persisted[asset_b].host,
+            persisted[asset_b].category,
+        ) == ("asset", "app.acme.example", "in_scope")
+        assert persisted[asset_a].source_asset != persisted[asset_b].source_asset
+
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_write_back_fills_empty_host_and_fuses_into_one_row(self, tmp_path):
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        asset = "https://cdn.globex.test/assets/app.js"
+        await _seed_traffic(
+            traffic_engine,
+            [
+                {
+                    "method": "GET",
+                    "url": asset,
+                    "request_headers": {"Origin": "https://app.acme.example"},
+                    "status_code": 200,
+                    "response_headers": {"Content-Type": "application/javascript"},
+                    "response_body": SIGNAL_BUNDLE.encode(),
+                },
+            ],
+        )
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        await storage.create_table()
+        await storage.save_run(
+            CartographerRunSummary(
+                run_id="legacy-run",
+                session_id="demo-session",
+                status="completed",
+                started_at="2026-12-26T10:00:00+00:00",
+            ),
+            endpoints=[
+                EndpointEntry(
+                    kind="shadow",
+                    method="GET",
+                    host="",
+                    path_template="/api/admin/panel",
+                    source_asset=asset,
+                    risk="medium",
+                ),
+                EndpointEntry(
+                    kind="shadow",
+                    method="GET",
+                    host="kept.acme.example",
+                    path_template="/api/kept",
+                    source_asset=asset,
+                    host_source="config",
+                    risk="medium",
+                ),
+            ],
+        )
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            scope=_acme_scope(),
+        )
+
+        summary = await service.run(CartographerRunConfig())
+
+        rows = await storage.read_session_endpoints(session_id="demo-session")
+        legacy = {
+            row.entry.path_template: row.entry
+            for row in rows
+            if row.run_id == "legacy-run"
+        }
+        assert (
+            legacy["/api/admin/panel"].host,
+            legacy["/api/admin/panel"].host_source,
+            legacy["/api/admin/panel"].category,
+        ) == ("app.acme.example", "page", "in_scope")
+        # Existing host AND host_source are kept; only category is rewritten.
+        assert (
+            legacy["/api/kept"].host,
+            legacy["/api/kept"].host_source,
+            legacy["/api/kept"].category,
+        ) == ("kept.acme.example", "config", "in_scope")
+
+        merged = await storage.get_map(section="endpoints", limit=100)
+        panel_rows = [
+            row
+            for row in merged["endpoints"]
+            if row["path_template"] == "/api/admin/panel"
+        ]
+        assert len(panel_rows) == 1
+        assert (
+            panel_rows[0]["host"],
+            panel_rows[0]["host_source"],
+            panel_rows[0]["category"],
+            panel_rows[0]["candidate_hosts"],
+        ) == ("app.acme.example", "page", "in_scope", ["app.acme.example"])
+        assert summary.run_id != "legacy-run"
+
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_scope_off_never_emits_hidden_categories(self, tmp_path):
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        asset = "https://cdn.globex.test/assets/app.js"
+        await _seed_traffic(
+            traffic_engine,
+            [
+                {
+                    "method": "GET",
+                    "url": asset,
+                    "request_headers": {"Origin": "https://app.acme.example"},
+                    "status_code": 200,
+                    "response_headers": {"Content-Type": "application/javascript"},
+                    "response_body": SIGNAL_BUNDLE.encode(),
+                },
+                {
+                    "method": "GET",
+                    "url": "https://cdn.globex.test/api/missing",
+                    "request_headers": {},
+                    "status_code": 404,
+                    "response_headers": {},
+                    "response_body": b"",
+                },
+            ],
+        )
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+        )
+
+        summary = await service.run(CartographerRunConfig())
+
+        full = await storage.get_map(
+            run_id=summary.run_id, include_hidden=True, limit=100
+        )
+        categories = {row["category"] for row in full["endpoints"]}
+        assert categories == {"unknown"}
+        assert categories & {"third_party", "related", "out_of_scope"} == set()
 
         await traffic_engine.dispose()
         await cartographer_engine.dispose()

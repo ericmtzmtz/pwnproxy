@@ -14,7 +14,7 @@ import { GhostFieldsSection } from "./GhostFieldsSection";
 import { EndpointsSection } from "./EndpointsSection";
 import { WebSocketsSection } from "./WebSocketsSection";
 import { ChunksSection } from "./ChunksSection";
-import { MapFilterBar } from "./cartographerBits";
+import { HiddenEndpointsNotice, MapFilterBar } from "./cartographerBits";
 
 type TabKey = "boundaries" | "ghost_fields" | "endpoints" | "websockets" | "chunks";
 
@@ -45,13 +45,23 @@ export function CartographerPage() {
   const [riskDraft, setRiskDraft] = useState("");
   const [hostDraft, setHostDraft] = useState("");
   const [filtersOn, setFiltersOn] = useState(false);
+  const [showHidden, setShowHidden] = useState(false);
+  // Keeps the latest include_hidden choice available to the callbacks that
+  // refresh the map (polling completion, WebSocket event) without re-creating them.
+  const showHiddenRef = useRef(false);
   const pollRef = useRef<number | null>(null);
   const policy = useCrawlPolicy();
 
-  const refreshMap = useCallback(async (risk?: string, host?: string) => {
+  const refreshMap = useCallback(async (risk?: string, host?: string, includeHidden?: boolean) => {
     setMapLoading(true);
     try {
-      const result = await getCartographerMap({ section: "all", risk, host, limit: 200 });
+      const result = await getCartographerMap({
+        section: "all",
+        risk,
+        host,
+        includeHidden: includeHidden ?? showHiddenRef.current,
+        limit: 200,
+      });
       setMap(result);
       setMapError("");
     } catch (err) {
@@ -159,6 +169,12 @@ export function CartographerPage() {
     refreshMap();
   }
 
+  function toggleHidden(next: boolean) {
+    showHiddenRef.current = next;
+    setShowHidden(next);
+    refreshMap(riskDraft.trim() || undefined, hostDraft.trim() || undefined, next);
+  }
+
   const counts: Record<TabKey, number> = {
     boundaries: map?.boundaries.length ?? 0,
     ghost_fields: map?.ghost_fields.length ?? 0,
@@ -237,6 +253,14 @@ export function CartographerPage() {
               onReset={resetFilters}
               resetDisabled={!filtersOn && !riskDraft && !hostDraft}
             />
+            {tab === "endpoints" && (
+              <HiddenEndpointsNotice
+                counts={map.category_counts}
+                includeHidden={showHidden}
+                onToggle={toggleHidden}
+                busy={mapLoading}
+              />
+            )}
             <div class="p-1">
               {tab === "boundaries" && <BoundariesSection entries={map.boundaries} />}
               {tab === "ghost_fields" && <GhostFieldsSection entries={map.ghost_fields} />}

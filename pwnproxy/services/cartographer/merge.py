@@ -24,21 +24,38 @@ Fusion contract (field level, per stable entity key):
 - every other deterministic fact (booleans, offsets, hops) takes the freshest
   observation (they are recomputed from content-hashed bundles each run).
 
+Endpoint specifics (D9/D6/D12):
+
+- ``category`` is recomputed every run: the freshest non-empty observation
+  wins (a legacy row without one keeps the new run's);
+- ``host_source`` merges by PRECEDENCE (``literal`` > ``config`` > ``page`` >
+  ``asset`` > ``""``), never newest-wins: a later guess never degrades a fact;
+- ``bundle_offset`` keeps a known (>= 0) position over ``-1`` (unknown);
+- when ANY run of the read is current (``run_rules_version ==
+  CART_RULES_VERSION``), rows of legacy runs stay in the view but contribute
+  no LLM annotations: empty ``semantic_notes`` and the deterministic base risk
+  (``blocked`` by observed status, ``shadow`` back to ``medium``). Nothing is
+  ever dropped;
+- the merged view is ordered by the D12 tuple (:func:`endpoint_sort_key`),
+  replacing the retired risk -> blocked -> hits order;
+- :func:`group_inferred_hosts` collapses inferred-host duplicates of one
+  endpoint AFTER the fold and before filters, counters, rarity and pagination.
+
 Provenance ("which run last touched the data") is kept by the rows themselves:
 every child row still carries its own ``run_id``, so the full history stays
-queryable. The merged view deliberately does NOT add per-entry provenance
-fields (response-shape stability for Web UI/MCP); when more than one run
-contributes, ``get_map`` exposes the additive envelope key ``merged_run_ids``.
+queryable. When more than one run contributes, ``get_map`` exposes the
+additive envelope key ``merged_run_ids``.
 
 Division of labour: this module owns the contract, :class:`MergeRecord`, the
-fold algorithm (:func:`merge_section`) and the five public helpers; the
-per-section stable keys, field policies and read-side orderings live in
+fold algorithm (:func:`merge_section`), the endpoint ordering / grouping
+helpers and the public per-section helpers; the per-section stable keys, field
+policies and read-side orderings live in
 :mod:`pwnproxy.services.cartographer.merge_sections`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,17 +63,38 @@ from pwnproxy.services.cartographer.merge_sections import (
     boundary_key,
     boundary_policies,
     boundary_sort,
+    category_rank,
     chunk_key,
     chunk_policies,
     chunk_sort,
     endpoint_key,
     endpoint_policies,
-    endpoint_sort,
+    endpoint_sort_key,
     ghost_key,
     ghost_policies,
+    is_visible_category,
+    lines_union,
+    list_union,
+    max_risk,
     row_id_sort,
+    signal_frequencies,
     websocket_key,
     websocket_policies,
+)
+from pwnproxy.services.cartographer.schemas import CART_RULES_VERSION
+
+#: Host sources that mark an INFERRED host (D9 grouping eligibility). A
+#: ``literal``/``config`` host is a fact of the bundle and never grouped.
+_INFERRED_HOST_SOURCES = frozenset({"page", "asset"})
+_FACT_HOST_SOURCES = frozenset({"literal", "config"})
+
+#: Fields UNIONED across a grouped inferred-host row (D9).
+_GROUP_UNION_FIELDS = (
+    "required_gates",
+    "sink_tags",
+    "body_keys",
+    "query_keys",
+    "observed_statuses",
 )
 
 
@@ -66,12 +104,16 @@ class MergeRecord:
 
     ``run_ordinal`` is the chronological position of the contributing run
     (oldest = 0); ``row_id`` is the ORM row id, used as the insertion-order
-    tie-break exactly like the SQL ordering it replaces.
+    tie-break exactly like the SQL ordering it replaces; ``run_rules_version``
+    is the ``rules_version`` of the run that produced the row (D9: ``""`` for
+    legacy runs) and defaults to empty so a caller that does not know it yet
+    keeps the legacy contract.
     """
 
     data: dict[str, Any]
     row_id: int
     run_ordinal: int
+    run_rules_version: str = ""
 
 
 def merge_section(
@@ -100,11 +142,206 @@ def merge_section(
     return merged
 
 
+# ── Endpoint ordering and grouping (D9/D12) ──────────────────────────────────
+
+
+def deterministic_base_risk(data: dict[str, Any]) -> str:
+    """Risk of a row without any LLM upgrade (D9).
+
+    ``blocked`` keeps its status-driven tier — ``high`` when a 401/403 was
+    observed, ``medium`` otherwise — and ``shadow`` goes back to ``medium``.
+    """
+    if data.get("kind") == "blocked":
+        for status in data.get("observed_statuses") or ():
+            if isinstance(status, bool):
+                continue
+            try:
+                code = int(status)
+            except (TypeError, ValueError):
+                continue
+            if code in (401, 403):
+                return "high"
+    return "medium"
+
+
+def _without_legacy_llm(record: MergeRecord) -> MergeRecord:
+    """Legacy row as seen from a merged view with a current run: no LLM notes, base risk."""
+    data = dict(record.data)
+    data["semantic_notes"] = ""
+    data["risk"] = deterministic_base_risk(data)
+    return MergeRecord(
+        data=data,
+        row_id=record.row_id,
+        run_ordinal=record.run_ordinal,
+        run_rules_version=record.run_rules_version,
+    )
+
+
+def _drop_legacy_llm_when_any_current(records: list[MergeRecord]) -> list[MergeRecord]:
+    """Apply the D9 legacy suppression only when a current run is part of the read."""
+    if not any(r.run_rules_version == CART_RULES_VERSION for r in records):
+        return records
+    return [
+        r if r.run_rules_version == CART_RULES_VERSION else _without_legacy_llm(r)
+        for r in records
+    ]
+
+
+def sort_endpoints(
+    records: Iterable[MergeRecord],
+    frequencies: Mapping[str, int] | None = None,
+) -> list[MergeRecord]:
+    """Order endpoint rows with the D12 tuple.
+
+    When *frequencies* is omitted they are computed from the rows received:
+    callers pass the visible, already grouped view (D12: the rarity
+    population is the visible set AFTER grouping and BEFORE filtering by host,
+    kind or risk).
+    """
+    items = list(records)
+    if frequencies is None:
+        frequencies = signal_frequencies(
+            [r.data for r in items if is_visible_category(r.data.get("category"))]
+        )
+    return sorted(items, key=lambda record: endpoint_sort_key(record, frequencies))
+
+
+def _host_of(data: dict[str, Any]) -> str:
+    host = data.get("host")
+    return host if isinstance(host, str) else ""
+
+
+def _is_groupable(data: dict[str, Any]) -> bool:
+    """Shadow without hits whose host was inferred (or is missing) — D9."""
+    if data.get("kind") != "shadow":
+        return False
+    hits = data.get("hit_count")
+    if isinstance(hits, int) and not isinstance(hits, bool) and hits > 0:
+        return False
+    host_source = data.get("host_source")
+    source = host_source if isinstance(host_source, str) else ""
+    if source in _FACT_HOST_SOURCES:
+        return False
+    return source in _INFERRED_HOST_SOURCES or _host_of(data) == ""
+
+
+def _inferred_group_key(data: dict[str, Any]) -> tuple:
+    """Group key of D9: visibility bucket + method + operation_key + path.
+
+    The bucket keeps a visible group from taking candidates from hidden rows;
+    the pair ``(operation_key, path_template)`` always travels together, like
+    in :func:`endpoint_key`.
+    """
+    visibility = "visible" if is_visible_category(data.get("category")) else "hidden"
+    return (
+        visibility,
+        data.get("method") or "",
+        data.get("operation_key") or "",
+        data.get("path_template") or "",
+    )
+
+
+def _candidate_rank(record: MergeRecord) -> tuple:
+    """Best-candidate ranking of D9: ``in_scope`` > ``related`` > ``unknown``.
+
+    Ties go to the most recent run and then the smallest ``row_id``.
+    """
+    return (
+        category_rank(record.data.get("category")),
+        -record.run_ordinal,
+        record.row_id,
+    )
+
+
+def _with_candidate_hosts(record: MergeRecord) -> MergeRecord:
+    """Rows outside any group still publish ``candidate_hosts`` (never missing/None)."""
+    data = dict(record.data)
+    host = _host_of(data)
+    data["candidate_hosts"] = [host] if host else []
+    return MergeRecord(
+        data=data,
+        row_id=record.row_id,
+        run_ordinal=record.run_ordinal,
+        run_rules_version=record.run_rules_version,
+    )
+
+
+def _merge_inferred_group(members: list[MergeRecord]) -> MergeRecord:
+    """Collapse one inferred-host group into a single row (D9)."""
+    ranked = sorted(members, key=_candidate_rank)
+    best = ranked[0]
+    data = dict(best.data)
+    chronological = sorted(members, key=lambda r: (r.run_ordinal, r.row_id))
+    for member in chronological:
+        data["risk"] = max_risk(data.get("risk"), member.data.get("risk"))
+        for field_name in _GROUP_UNION_FIELDS:
+            data[field_name] = list_union(data.get(field_name), member.data.get(field_name))
+        data["semantic_notes"] = lines_union(
+            data.get("semantic_notes"), member.data.get("semantic_notes")
+        )
+    candidates: list[str] = []
+    for member in ranked:
+        host = _host_of(member.data)
+        if host and host not in candidates:
+            candidates.append(host)
+    data["candidate_hosts"] = candidates
+    return MergeRecord(data=data, row_id=best.row_id, run_ordinal=best.run_ordinal)
+
+
+def group_inferred_hosts(records: Iterable[MergeRecord]) -> list[MergeRecord]:
+    """Collapse inferred-host duplicates of one endpoint into ONE row (D9).
+
+    Runs AFTER the normal merge and BEFORE filters, counters, rarity and
+    pagination. Eligible rows are ``kind="shadow"`` with no hits whose host is
+    inferred (``host_source`` ``page``/``asset``) or empty; they group by
+    ``(visibility, method, operation_key, path_template)`` so a visible group
+    never borrows candidates from hidden rows.
+
+    NEVER grouped: ``literal``/``config`` rows, rows that already carry a host
+    with no known source (host non-empty and ``host_source`` empty) and
+    ``kind="blocked"`` rows (observed in traffic).
+
+    The resulting row takes ``host``, ``category`` and ``host_source`` from
+    the BEST candidate (``in_scope`` > ``related`` > ``unknown``; ties go to
+    the most recent run and then the smallest ``row_id``), the MAXIMUM risk,
+    unions of ``required_gates``, ``sink_tags``, ``body_keys``,
+    ``query_keys``, ``observed_statuses`` and ``semantic_notes`` (lines
+    deduped, oldest run first), and ``candidate_hosts``: the group's
+    non-empty hosts, deduped, ordered by the same candidate ranking (best
+    candidate first). Every returned row carries ``candidate_hosts``
+    (``[]`` when the group is hostless, ``[host]`` for a non-grouped row).
+    """
+    grouped: dict[tuple, list[MergeRecord]] = {}
+    output: list[MergeRecord] = []
+    for record in records:
+        if not _is_groupable(record.data):
+            output.append(_with_candidate_hosts(record))
+            continue
+        grouped.setdefault(_inferred_group_key(record.data), []).append(record)
+    for members in grouped.values():
+        output.append(_merge_inferred_group(members))
+    return output
+
+
 # ── Public per-section helpers (imported by ``storage.get_map``) ─────────────
 
 
-def merge_endpoints(records: Iterable[MergeRecord]) -> list[MergeRecord]:
-    return merge_section(records, key=endpoint_key, policies=endpoint_policies, sort_key=endpoint_sort)
+def merge_endpoints(
+    records: Iterable[MergeRecord],
+    *,
+    frequencies: Mapping[str, int] | None = None,
+) -> list[MergeRecord]:
+    """Fold endpoint rows across runs and order them with the D12 tuple.
+
+    When ANY run of the read is current (``run_rules_version ==
+    CART_RULES_VERSION``), rows from legacy runs keep their place in the view
+    but lose their LLM annotations (empty ``semantic_notes`` and deterministic
+    base risk); nothing is ever dropped. An explicit ``run_id`` read passes a
+    single run, so its rows describe themselves as stored.
+    """
+    items = _drop_legacy_llm_when_any_current(list(records))
+    merged = merge_section(items, key=endpoint_key, policies=endpoint_policies, sort_key=row_id_sort)
+    return sort_endpoints(merged, frequencies)
 
 
 def merge_ghost_fields(records: Iterable[MergeRecord]) -> list[MergeRecord]:

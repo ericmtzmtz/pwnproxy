@@ -6,9 +6,11 @@ structured facts they carry:
 
 - ``EndpointEntry`` candidates (``kind="shadow"`` until the traffic diff
   confirms them): literal and template-literal routes normalized to
-  ``{param}`` placeholders, nearby HTTP method, resolved host (config map or
-  ``default_host``), GraphQL/RPC ``operation_key``, body/query key names,
-  required gates and deterministic sink tags.
+  ``{param}`` placeholders, nearby HTTP method, resolved host (URL literal,
+  config map or ``default_host``) with its cache-safe ``host_source``
+  (``literal``/``config``/``""``), the anchor's ``bundle_offset``,
+  GraphQL/RPC ``operation_key``, body/query key names, required gates and
+  deterministic sink tags.
 - ``WebSocketRouteEntry``: ``ws://``/``wss://`` routes with their in-band JSON
   action names and auth mode.
 - ``SliceRecord``: whitespace-canonical SHA-1 deduplicated windows ready to
@@ -27,12 +29,17 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from pwnproxy.services.cartographer.classification import normalize_host
 from pwnproxy.services.cartographer.js_lexer import (
     BundleBindingIndex,
     balanced_window,
     index_bundle,
 )
-from pwnproxy.services.cartographer.schemas import EndpointEntry, WebSocketRouteEntry
+from pwnproxy.services.cartographer.schemas import (
+    NON_RPC_SUFFIXES,
+    EndpointEntry,
+    WebSocketRouteEntry,
+)
 
 # ── Window geometry ──────────────────────────────────────────────────────────
 
@@ -85,15 +92,12 @@ _VERB_CALL_RE = re.compile(
     r"""\.(get|post|put|patch|delete)\s*\(\s*(?:["'`/]|[A-Za-z_$][\w$]*\s*\+)"""
 )
 
-_GRAPHQL_OP_RE = re.compile(r"\b(?:query|mutation|subscription)\s+([A-Za-z_][\w]{0,120})\s*[\s({]")
+#: In GraphQL the operation name is followed ONLY by ``(``, ``{`` or a
+#: directive ``@`` (optional whitespace in between); a bare space is prose
+#: (``query string has ...``), never an operation name.
+_GRAPHQL_OP_RE = re.compile(r"\b(?:query|mutation|subscription)\s+([A-Za-z_][\w]{0,120})\s*[({@]")
 _OPERATION_NAME_RE = re.compile(r"""operationName\s*[:=]\s*["'`]([A-Za-z_][\w]{0,120})["'`]""")
 
-_FILE_EXTENSIONS = frozenset(
-    {
-        "js", "mjs", "json", "map", "css", "html", "htm", "png", "jpg", "jpeg",
-        "gif", "svg", "ico", "woff", "woff2", "ttf", "eot", "txt", "xml",
-    }
-)
 _RPC_SEGMENT_RE = re.compile(r"[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*")
 
 _OBJECT_REGION_RE = re.compile(r"\{((?:[^{}]|\{[^{}]*\})*)\}")
@@ -152,6 +156,23 @@ _UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
 _HEXKEY_RE = re.compile(r"[0-9a-fA-F]{16,}")
+
+# ── Extraction rejections (only what is clearly not a route) ────────────────
+#
+# The extraction pass drops ONLY values that can never be an API route: XML
+# namespace attribute values and ``//# sourceMappingURL=`` / ``//# sourceURL=``
+# comment fragments. Everything doubtful (escapes, regex/code fragments,
+# unbalanced brackets, spaces, an unclosed ``${``) stays here and is classified
+# as ``noise`` on read (reversible, still counted).
+
+#: ``xmlns="..."`` / ``xmlns:prefix="..."`` attribute just before a quoted value.
+_XMLNS_ATTR_RE = re.compile(r"""xmlns(?::[A-Za-z_][\w.\-]*)?\s*=\s*$""")
+#: XML schema/namespace URI host (``schemas.*``) inside markup.
+_SCHEMA_URI_HOST_RE = re.compile(r"^schemas(?:\.|$)", re.IGNORECASE)
+#: Bundler source-map comments: ``//# sourceMappingURL=`` / ``//# sourceURL=``.
+_SOURCE_COMMENT_RE = re.compile(r"//\s*[#@]\s*source(?:Mapping)?URL\s*=")
+#: Start of a markup element right after the opening ``<``.
+_MARKUP_START_RE = re.compile(r"</?[A-Za-z]")
 
 
 # ── Public result contracts ──────────────────────────────────────────────────
@@ -292,10 +313,16 @@ def _query_keys(query: str) -> list[str]:
 
 
 def _build_host_map(source: str) -> dict[str, str]:
-    """Variable/config-key -> host from ``IDENT[:=] "https://host..."`` entries."""
+    """Variable/config-key -> normalized host from ``IDENT[:=] "https://host..."``.
+
+    The scheme is kept while normalizing so only the default port of that
+    scheme is dropped (``https://host:443`` -> ``host``, ``:8443`` stays).
+    """
     hosts: dict[str, str] = {}
     for match in _HOST_ASSIGN_RE.finditer(source):
-        hosts.setdefault(match.group(1), match.group(3))
+        hosts.setdefault(
+            match.group(1), normalize_host(f"{match.group(2)}://{match.group(3)}")
+        )
     return hosts
 
 
@@ -309,33 +336,33 @@ def _template_host_var(raw: str) -> str:
     return names[0] if names else ""
 
 
-def _netloc(value: str) -> str:
-    if not value:
-        return ""
-    if "://" in value:
-        return urlsplit(value).netloc
-    return value.strip("/")
+def _resolve_host(
+    raw: str, is_template: bool, host_map: dict[str, str], default_host: str
+) -> tuple[str, str]:
+    """Resolve host + ``host_source``: URL literal, config map, then default.
 
-
-def _resolve_host(raw: str, is_template: bool, host_map: dict[str, str], default_host: str) -> str:
-    """Resolve the endpoint host: full URL literal, config map, then default."""
+    ``host_source`` is ``"literal"`` for an absolute URL in the JS, ``"config"``
+    when the host came from the bundle config map and ``""`` otherwise (the
+    ``default_host`` fallback is not a bundle fact and stays cache-neutral).
+    """
     full = re.match(r"https?://([^/\s\"']+)", raw)
     if full:
-        return full.group(1)
+        return normalize_host(raw), "literal"
     if is_template:
         var = _template_host_var(raw)
         if var:
             host = host_map.get(var)
             if host:
-                return host
-    return _netloc(default_host)
+                return host, "config"
+    return normalize_host(default_host), ""
 
 
 def _rpc_operation_key(path_template: str) -> str:
     """RPC/tRPC suffix like ``/v3/sessions.signInWithAuthCode``.
 
     The last path segment qualifies only when it is a ``name.method`` pair and
-    not a file extension.
+    its suffix is not a file suffix (:data:`schemas.NON_RPC_SUFFIXES`, the
+    same single definition the traffic extractor uses).
     """
     segments = [s for s in path_template.split("/") if s]
     if not segments:
@@ -344,7 +371,7 @@ def _rpc_operation_key(path_template: str) -> str:
     if "." not in last or not _RPC_SEGMENT_RE.fullmatch(last):
         return ""
     _head, _dot, tail = last.rpartition(".")
-    if tail.lower() in _FILE_EXTENSIONS:
+    if tail.lower() in NON_RPC_SUFFIXES:
         return ""
     return last
 
@@ -406,19 +433,78 @@ def _is_noise(text: str) -> bool:
 # ── Anchor collection ────────────────────────────────────────────────────────
 
 
+def _in_markup_tag(source: str, pos: int) -> bool:
+    """True when *pos* sits inside a ``<tag ...>`` (an attribute value).
+
+    Heuristic on purpose: the text from the nearest ``<`` up to *pos* must
+    start a tag name, hold no closing ``>`` and contain no JS punctuation
+    (``(){};``) that would betray a comparison expression.
+    """
+    open_idx = source.rfind("<", max(0, pos - 1024), pos)
+    if open_idx < 0:
+        return False
+    if source.rfind(">", open_idx, pos) != -1:
+        return False
+    segment = source[open_idx:pos]
+    if len(segment) > 512:
+        return False
+    if any(ch in segment for ch in "(){};"):
+        return False
+    return _MARKUP_START_RE.match(segment) is not None
+
+
+def _is_schema_uri(value: str) -> bool:
+    """True when an absolute URI is an XML schema/namespace URI, not an API."""
+    if "://" not in value:
+        return False
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if _SCHEMA_URI_HOST_RE.match(host):
+        return True
+    if "xmlschema" in value.lower():
+        return True
+    return any(
+        segment.lower().startswith("schemas.")
+        for segment in (parts.path or "").split("/")
+        if segment
+    )
+
+
+def _is_rejected_route_literal(source: str, literal_start: int, literal: str, value: str) -> bool:
+    """True when a quoted literal is clearly NOT a route (extraction guard).
+
+    Rejects source-map/sourceURL comment fragments and XML namespace values
+    (``xmlns``/``xmlns:*`` attributes and schema URIs in markup context).
+    Anything doubtful stays: it is classified ``noise`` when reading.
+    """
+    if _SOURCE_COMMENT_RE.search(literal):
+        return True
+    prefix = source[max(0, literal_start - 64) : literal_start]
+    if _XMLNS_ATTR_RE.search(prefix):
+        return True
+    return "://" in value and _in_markup_tag(source, literal_start) and _is_schema_uri(value)
+
+
 def _collect_anchors(source: str) -> list[_Anchor]:
     """All lexical anchors: routes, GraphQL ops, fetch/verb calls, WebSockets, guards."""
     anchors: list[_Anchor] = []
 
     for match in _QUOTED_PATH_RE.finditer(source):
         raw = "/" + match.group(2)
+        if _is_rejected_route_literal(source, match.start(), match.group(0), raw):
+            continue
         anchors.append(
             _Anchor(start=match.start(), end=match.end(), score=SCORE_ROUTE, kind="route", raw=raw)
         )
     for match in _QUOTED_URL_RE.finditer(source):
+        url = match.group(2)
+        if _is_rejected_route_literal(source, match.start(), match.group(0), url):
+            continue
         anchors.append(
-            _Anchor(start=match.start(), end=match.end(), score=SCORE_ROUTE, kind="route",
-                    raw=match.group(2))
+            _Anchor(start=match.start(), end=match.end(), score=SCORE_ROUTE, kind="route", raw=url)
         )
     for match in _TEMPLATE_RE.finditer(source):
         raw = match.group(1)
@@ -428,6 +514,8 @@ def _collect_anchors(source: str) -> list[_Anchor]:
             or raw.startswith("https://")
             or raw.startswith("http://")
         ):
+            if _is_rejected_route_literal(source, match.start(), match.group(0), raw):
+                continue
             anchors.append(
                 _Anchor(start=match.start(), end=match.end(), score=SCORE_ROUTE, kind="route",
                         raw=raw, is_template=True)
@@ -560,9 +648,10 @@ def _build_endpoint(
         scheme, _, rest = path_template.partition("://")
         host_literal, slash, path_rest = rest.partition("/")
         path_template = "/" + path_rest if slash else ""
-        host = host_literal
+        host = normalize_host(f"{scheme}://{host_literal}")
+        host_source = "literal"
     else:
-        host = _resolve_host(anchor.raw, anchor.is_template, host_map, default_host)
+        host, host_source = _resolve_host(anchor.raw, anchor.is_template, host_map, default_host)
     gates = _required_gates(window)
     return EndpointEntry(
         kind="shadow",
@@ -577,6 +666,8 @@ def _build_endpoint(
         required_gates=gates,
         sink_tags=_sink_tags(window, path_template, gates),
         slice_snippet=window,
+        host_source=host_source,
+        bundle_offset=anchor.start,
     )
 
 

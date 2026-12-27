@@ -26,7 +26,7 @@ import logging
 import tempfile
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -45,10 +45,21 @@ from pwnproxy.services.cartographer.asset_fetcher import (
 )
 from pwnproxy.services.cartographer.boundary_slicer import slice_boundaries
 from pwnproxy.services.cartographer.chunk_manifest import extract_manifest_entries
+from pwnproxy.services.cartographer.classification import (
+    ClassificationContext,
+    build_classification_context,
+    classify_endpoint,
+)
 from pwnproxy.services.cartographer.extension_scanner import scan_extension_dir
+from pwnproxy.services.cartographer.host_resolver import (
+    resolve_asset_hosts,
+    resolve_hosts,
+    resolve_page_hosts,
+)
 from pwnproxy.services.cartographer.js_lexer import index_bundle
 from pwnproxy.services.cartographer.js_slicer import SliceRecord, slice_js_bundle
 from pwnproxy.services.cartographer.schemas import (
+    CART_RULES_VERSION,
     SLICER_VERSION,
     BoundaryEntry,
     CartographerRunSummary,
@@ -57,8 +68,14 @@ from pwnproxy.services.cartographer.schemas import (
     WebSocketRouteEntry,
 )
 from pwnproxy.services.cartographer.semantic import enrich_with_llm
-from pwnproxy.services.cartographer.storage import CartographerStorage
+from pwnproxy.services.cartographer.storage import (
+    CartographerStorage,
+    EndpointRewrite,
+    SessionEndpointRow,
+)
 from pwnproxy.services.cartographer.traffic_diff import (
+    TrafficCatalog,
+    TrafficDiffResult,
     compute_traffic_diff,
     load_traffic_catalog_from_engine,
 )
@@ -207,6 +224,102 @@ def _manifest_and_bundles_cpu(
         if flow.response_body and flow.is_js
     ]
     return manifest, hidden_chunks, bundle_sources
+
+
+def _resolve_and_diff_cpu(
+    endpoints: Sequence[EndpointEntry],
+    traffic_catalog: TrafficCatalog,
+    chunk_manifest: Sequence[ChunkManifestEntry],
+    scope_config: Any,
+) -> tuple[TrafficDiffResult, list[EndpointEntry], ClassificationContext]:
+    """CPU half of the D2 pipeline: host chain, diff, then classification.
+
+    Order matches design D2/D6: (i) provisional context (traffic templates +
+    endpoints) and steps 1-3 of the host chain; (ii) ``asset`` step with the
+    context rebuilt from the page-resolved endpoints; (iii) traffic diff over
+    the resolved hosts; (iv) final context from the diff endpoints and one
+    classification of ``shadow + blocked`` (a ``blocked`` third-party row is
+    ``third_party``, not ``unknown``). Pure and CPU-bound: the caller runs it
+    inside ``asyncio.to_thread`` so the API event loop stays responsive.
+    """
+    provisional = build_classification_context(scope_config, traffic_catalog, endpoints)
+    page_resolved = resolve_page_hosts(
+        endpoints,
+        traffic_catalog=traffic_catalog,
+        chunk_manifest=chunk_manifest,
+        context=provisional,
+    )
+    asset_context = build_classification_context(scope_config, traffic_catalog, page_resolved)
+    resolved = resolve_asset_hosts(page_resolved, context=asset_context)
+
+    diff = compute_traffic_diff(traffic_catalog, resolved)
+    map_endpoints = [*diff.shadow_endpoints, *diff.blocked_endpoints]
+    final_context = build_classification_context(scope_config, traffic_catalog, map_endpoints)
+    classified = [
+        replace(
+            entry,
+            category=classify_endpoint(
+                entry.host, entry.path_template, entry.operation_key, final_context
+            ),
+        )
+        for entry in map_endpoints
+    ]
+    return diff, classified, final_context
+
+
+def _build_endpoint_rewrites_cpu(
+    rows: Sequence[SessionEndpointRow],
+    *,
+    context: ClassificationContext,
+    traffic_catalog: TrafficCatalog | None = None,
+    chunk_manifest: Sequence[ChunkManifestEntry] | None = None,
+) -> list[EndpointRewrite]:
+    """CPU half of the D9 write-back: resolve host + classify every row.
+
+    Deduplicated before the expensive work: ~40k persisted rows share ~3.5k
+    ``(host, path_template, operation_key)`` keys and a few hundred assets, so
+    the D6 chain runs once per distinct ``(host, host_source, source_asset)``
+    and the classification once per ``(host, path_template)`` (the context
+    memo). The SQL guards in ``save_run`` still decide what is written: this
+    only computes the candidate rewrite per row.
+    """
+    unique: dict[tuple[str, str, str], EndpointEntry] = {}
+    row_refs: list[tuple[int, tuple[str, str, str], str, str]] = []
+    for row in rows:
+        entry = row.entry
+        key = (entry.host or "", entry.host_source or "", entry.source_asset or "")
+        if key not in unique:
+            unique[key] = EndpointEntry(
+                kind=entry.kind,
+                method=entry.method,
+                host=key[0],
+                path_template="/",
+                host_source=key[1],
+                source_asset=key[2],
+            )
+        row_refs.append((row.row_id, key, entry.path_template or "", entry.operation_key or ""))
+
+    resolved_list = resolve_hosts(
+        list(unique.values()),
+        traffic_catalog=traffic_catalog,
+        chunk_manifest=chunk_manifest,
+        context=context,
+    )
+    resolved_by_key = dict(zip(unique.keys(), resolved_list, strict=True))
+
+    rewrites: list[EndpointRewrite] = []
+    for row_id, key, path_template, operation_key in row_refs:
+        resolved = resolved_by_key[key]
+        category = classify_endpoint(resolved.host, path_template, operation_key, context)
+        rewrites.append(
+            EndpointRewrite(
+                row_id=row_id,
+                category=category,
+                host=resolved.host,
+                host_source=resolved.host_source,
+            )
+        )
+    return rewrites
 
 
 @dataclass
@@ -445,19 +558,31 @@ class CartographerService:
                 await self._storage.put_cached_bundle(bundle_sha256, payload, SLICER_VERSION)
             local_cache[bundle_sha256] = payload
 
+            # Relink every occurrence to its CURRENT asset URL: the sha256
+            # cache (and the per-run local cache) stores the payload with the
+            # source_asset of the first occurrence, and two identical bundles
+            # under different URLs must not inherit the old one. Applies to
+            # all four cached sections (endpoints, websockets, boundaries and
+            # slices).
             for raw in payload.get("endpoints", []):
-                endpoints.append(EndpointEntry.from_dict(raw))
+                endpoints.append(
+                    EndpointEntry.from_dict({**raw, "source_asset": source_asset})
+                )
             for raw in payload.get("websockets", []):
-                websockets.append(WebSocketRouteEntry.from_dict(raw))
+                websockets.append(
+                    WebSocketRouteEntry.from_dict({**raw, "source_asset": source_asset})
+                )
             for raw in payload.get("boundaries", []):
-                boundaries.append(BoundaryEntry.from_dict(raw))
+                boundaries.append(
+                    BoundaryEntry.from_dict({**raw, "source_asset": source_asset})
+                )
             for raw in payload.get("slices", []):
                 slices.append(
                     SliceRecord(
                         slice_sha1=raw["slice_sha1"],
                         score=int(raw.get("score", 0)),
                         text=raw.get("text", ""),
-                        source_asset=raw.get("source_asset", ""),
+                        source_asset=source_asset,
                         start_offset=int(raw.get("start_offset", 0)),
                         end_offset=int(raw.get("end_offset", 0)),
                     )
@@ -529,11 +654,16 @@ class CartographerService:
             slices.extend(scan_result.slices)
 
         await self._progress(progress_cb, 70, "diff")
-        diff = await asyncio.to_thread(compute_traffic_diff, catalog, endpoints)
+        diff, map_endpoints, final_context = await asyncio.to_thread(
+            _resolve_and_diff_cpu,
+            endpoints,
+            catalog,
+            manifest,
+            self._scope,
+        )
 
         await self._progress(progress_cb, 80, "semantic")
         deduped_slices = _dedupe_slices(slices)
-        map_endpoints = [*diff.shadow_endpoints, *diff.blocked_endpoints]
         semantic = await enrich_with_llm(
             deduped_slices,
             endpoints=map_endpoints,
@@ -550,6 +680,18 @@ class CartographerService:
         # persisted, so the map never claims a run that did not finish.
         if is_cancelled is not None and is_cancelled():
             raise asyncio.CancelledError()
+
+        # D9 write-back: resolve host + classify EVERY persisted endpoint row
+        # of the session with this run's context. CPU-bound (thousands of
+        # rows), so it runs off the event loop and is deduplicated inside.
+        session_rows = await self._storage.read_session_endpoints(session_id=self._session_id)
+        endpoint_rewrites = await asyncio.to_thread(
+            _build_endpoint_rewrites_cpu,
+            session_rows,
+            context=final_context,
+            traffic_catalog=catalog,
+            chunk_manifest=manifest,
+        )
 
         summary = CartographerRunSummary(
             run_id=run_id,
@@ -575,6 +717,7 @@ class CartographerService:
             lazy_chunks_hidden_count=len(hidden_chunks),
             websockets_count=len(websockets),
             high_risk_boundaries_count=sum(1 for b in boundaries if b.risk == "high"),
+            rules_version=CART_RULES_VERSION,
         )
         await self._storage.save_run(
             summary,
@@ -583,6 +726,7 @@ class CartographerService:
             chunks=manifest,
             websockets=websockets,
             boundaries=boundaries,
+            endpoint_rewrites=endpoint_rewrites,
         )
         await self._progress(progress_cb, 100, "persisted")
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import time
 
 from pwnproxy.services.cartographer.js_lexer import (
+    BundleBindingIndex,
     balanced_window,
     index_bundle,
     resolve_callback_hops,
@@ -227,28 +228,55 @@ class TestNestedAssignmentRegression:
     once per level (2^30 passes, 10+ GB of duplicated spans, minutes of CPU).
     The read-only scanner must abort oversized parameter lists in O(1) and
     never re-record regions.
+
+    The cost bound is RELATIVE: the nested bundle is timed against a flat
+    bundle of the same filler and length, built and measured on the same
+    machine in the same run. An absolute wall-clock ceiling measures machine
+    throughput, not the lexer's complexity: it failed on a loaded CI runner
+    (0.271 s and 0.328 s) with no change to ``js_lexer.py``. The ratio
+    nested/flat stays flat when the scan is linear (1.1-1.3 measured here) and
+    grows exponentially when the skipper re-scans (a reconstruction of the mutating
+    scanner: 6x the flat cost at depth 6, 238x at depth 12 on a small bundle,
+    and the test shape uses depth 30).
     """
 
     def test_deeply_nested_paren_assignments_stay_linear(self):
         inner = "function named(){ var x = 1; return fetch(x); }"
-        expr = f"({inner})()"
+        nested_expr = f"({inner})()"
         for k in range(29, -1, -1):
-            expr = f"a{k}=({expr})"
+            nested_expr = f"a{k}=({nested_expr})"
+        flat_expr = f"({inner})()"
+        # Reference source: the same shape without the 30 assignment levels,
+        # with the same filler units so both bundles are the same size (they
+        # differ only by the nesting, ~250 chars out of 850 KB).
         filler_unit = 'fetch("/api/v1/x");var q=1;/*' + "p" * 30 + "*/"
-        source = expr + filler_unit * (850_000 // len(filler_unit) + 1)
-        assert len(source) >= 850_000
+        filler = filler_unit * (850_000 // len(filler_unit) + 1)
+        nested_source = nested_expr + filler
+        flat_source = flat_expr + filler
+        assert len(nested_source) >= 850_000
+        assert len(flat_source) >= 850_000
+        assert abs(len(nested_source) - len(flat_source)) < 1_000
 
-        start = time.perf_counter()
-        index = index_bundle(source)
-        elapsed = time.perf_counter() - start
+        # Alternate flat/nested three times and compare the minimum of each:
+        # taking the minimum on both sides filters out a one-off stall.
+        flat_times: list[float] = []
+        nested_times: list[float] = []
+        nested_indexes: list[BundleBindingIndex] = []
+        for _ in range(3):
+            start = time.perf_counter()
+            index_bundle(flat_source)
+            flat_times.append(time.perf_counter() - start)
+            start = time.perf_counter()
+            nested_indexes.append(index_bundle(nested_source))
+            nested_times.append(time.perf_counter() - start)
 
-        # Linear scan of an 850 KB bundle (pre-fix code never terminated).
-        assert elapsed < 0.25
+        assert min(nested_times) <= 3 * min(flat_times)
+        index = nested_indexes[-1]
         # No duplicated spans: re-scan passes must not re-record regions.
         keys = [(span.start, span.end) for span in index.non_code_spans]
         assert len(keys) == len(set(keys))
         # The real binding inside the IIFE is still resolved.
         assert "named" in index.bindings
         span = index.bindings["named"][0]
-        assert source[span.start : span.end] == inner
+        assert nested_source[span.start : span.end] == inner
         assert span.callees == ("fetch",)

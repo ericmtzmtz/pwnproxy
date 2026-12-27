@@ -3,6 +3,8 @@
  * badges, per-row code snippets (plain text, never innerHTML), chip lists and
  * the per-section empty state.
  */
+import type { CartographerCategory, CartographerCategoryCounts } from "@/api/cartographer/types";
+import { humanize } from "./cartographerLabels";
 
 const RISK_CLASSES: Record<string, string> = {
   high: "bg-red-900/40 text-red-400",
@@ -16,6 +18,136 @@ export function RiskBadge({ risk }: { risk: string }) {
     <span class={`inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${cls}`}>
       {risk || "—"}
     </span>
+  );
+}
+
+const CATEGORY_LABELS: Record<string, string> = {
+  in_scope: "In scope",
+  related: "Related",
+  unknown: "Unknown",
+  third_party: "Third party",
+  static: "Static asset",
+  noise: "Noise",
+  out_of_scope: "Out of scope",
+};
+
+const CATEGORY_TITLES: Record<string, string> = {
+  in_scope: "Host and path match the session scope",
+  related: "Shares a brand or templates with an in-scope host",
+  unknown: "No scope verdict yet (for example, no host resolved)",
+  third_party: "Outside the scope and unrelated to it",
+  static: "Static asset by file extension",
+  noise: "Malformed host or a path that is code, not a route",
+  out_of_scope: "Explicitly excluded by the session scope",
+};
+
+const CATEGORY_CLASSES: Record<string, string> = {
+  in_scope: "bg-success-900/40 text-success-300",
+  related: "bg-info-900/40 text-info-300",
+  unknown: "bg-neutral-800 text-neutral-300",
+  third_party: "bg-warning-900/40 text-warning-300",
+  static: "bg-neutral-800 text-neutral-500",
+  noise: "bg-neutral-800 text-neutral-400",
+  out_of_scope: "bg-danger-900/40 text-danger-300",
+};
+
+/** Readable words for a view category; never the raw snake_case enum. */
+export function categoryLabel(value?: string): string {
+  if (!value) return "—";
+  return CATEGORY_LABELS[value] ?? humanize(value);
+}
+
+export function CategoryBadge({ category }: { category?: string }) {
+  if (!category) return <span class="text-neutral-600">—</span>;
+  const cls = CATEGORY_CLASSES[category] ?? "bg-neutral-800 text-neutral-400";
+  return (
+    <span
+      class={`inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold ${cls}`}
+      title={CATEGORY_TITLES[category]}
+    >
+      {categoryLabel(category)}
+    </span>
+  );
+}
+
+/** Categories hidden by default (mirrors HIDDEN_CATEGORIES in schemas.py). */
+const HIDDEN_CATEGORY_KEYS: readonly CartographerCategory[] = [
+  "third_party",
+  "static",
+  "noise",
+  "out_of_scope",
+];
+
+export interface HiddenCategoriesSummary {
+  total: number;
+  parts: { key: CartographerCategory; label: string; count: number }[];
+}
+
+/**
+ * Sum the hidden-category counts from the server's `category_counts`.
+ * Returns `null` when the response carries no counts (older server or a
+ * section without endpoints): the UI then shows no zeros and no switch.
+ */
+export function summarizeHiddenCategories(
+  counts?: CartographerCategoryCounts | null,
+): HiddenCategoriesSummary | null {
+  if (!counts || typeof counts !== "object") return null;
+  const known = HIDDEN_CATEGORY_KEYS.filter((key) => typeof counts[key] === "number");
+  if (known.length === 0) return null;
+  const parts = known
+    .map((key) => ({ key, label: categoryLabel(key), count: counts[key] as number }))
+    .filter((part) => part.count > 0);
+  return { total: parts.reduce((sum, part) => sum + part.count, 0), parts };
+}
+
+/**
+ * "The map hides rows, and here is what and how many": hidden endpoints are
+ * excluded by default, counted here from `category_counts`, and the switch
+ * reloads with `include_hidden=true`. The headline follows the state: hidden
+ * says how many are left out, shown says how many of the rows come from the
+ * hidden categories.
+ */
+export function HiddenEndpointsNotice({
+  counts,
+  includeHidden,
+  onToggle,
+  busy = false,
+}: {
+  counts?: CartographerCategoryCounts | null;
+  includeHidden: boolean;
+  onToggle: (next: boolean) => void;
+  busy?: boolean;
+}) {
+  const summary = summarizeHiddenCategories(counts);
+  if (!summary) return null;
+  const plural = summary.total === 1 ? "" : "s";
+  const headline =
+    summary.total === 0
+      ? "No hidden endpoints"
+      : includeHidden
+        ? `Showing ${summary.total} endpoint${plural} from hidden categories`
+        : `${summary.total} hidden endpoint${plural}`;
+  return (
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-800 px-3 py-2 text-xs text-neutral-400">
+      <span>
+        {headline}
+        {summary.parts.length > 0 && (
+          <span class="ml-1.5 text-neutral-500">
+            ({summary.parts.map((part) => `${part.label}: ${part.count}`).join(" · ")})
+          </span>
+        )}
+      </span>
+      <label class="ml-auto flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-neutral-300">
+        <input
+          type="checkbox"
+          class="h-3.5 w-3.5 cursor-pointer accent-primary-500"
+          checked={includeHidden}
+          disabled={busy}
+          onChange={(event) => onToggle((event.target as HTMLInputElement).checked)}
+        />
+        Show hidden categories
+      </label>
+    </div>
   );
 }
 

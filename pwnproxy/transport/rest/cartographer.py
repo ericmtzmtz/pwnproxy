@@ -21,7 +21,7 @@ point the server at arbitrary filesystem paths).
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, get_args
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -30,6 +30,7 @@ from pwnproxy.services.cartographer.extension_scanner import (
     ExtensionScanError,
     validate_extension_dir,
 )
+from pwnproxy.services.cartographer.schemas import EndpointCategory
 from pwnproxy.services.cartographer.storage import CartographerStorage
 from pwnproxy.services.session.target_policy import (
     TARGET_SCOPE_OFF,
@@ -47,6 +48,9 @@ _ACTIVE_TASK_STATUSES = ("queued", "running")
 _NO_SESSION_DETAIL = "No active session — select or create a session first"
 _NO_ENGINE_DETAIL = "Cartographer storage engine not available"
 _DUPLICATE_RUN_DETAIL = "A cartographer run is already active in this session"
+
+#: The seven view categories accepted by the ``category`` query parameter.
+_VALID_CATEGORIES: tuple[str, ...] = tuple(get_args(EndpointCategory))
 
 
 class CartographerRunRequest(BaseModel):
@@ -179,6 +183,8 @@ async def get_cartographer_map(
     ] = Query(default="all"),
     risk: Literal["high", "medium", "low"] | None = Query(default=None),
     host: str | None = Query(default=None),
+    category: str | None = Query(default=None),
+    include_hidden: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     run_id: str | None = Query(default=None),
@@ -190,7 +196,21 @@ async def get_cartographer_map(
     an empty map is a valid state, not an error. ``section`` picks one
     projection (or ``all``); ``risk``/``host`` filter the matching sections;
     ``limit``/``offset`` paginate each list section.
+
+    ``category`` (one of the seven view categories) and ``include_hidden``
+    (boolean, default ``false``) filter the endpoint section exactly as the
+    storage contract defines: an explicit ``category`` wins over
+    ``include_hidden``; hidden categories are excluded by default and counted
+    in the envelope's ``category_counts``. An unknown ``category`` answers
+    ``400`` with the list of valid values instead of a ``500`` or a silent
+    empty map. The ``host`` filter is delegated to storage (it matches the
+    row's ``host`` or any of its ``candidate_hosts``).
     """
+    if category is not None and category not in _VALID_CATEGORIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"category must be one of: {', '.join(_VALID_CATEGORIES)}",
+        )
     mgr, session_name = _resolve_session(request)
     cartographer_engine = (
         mgr.get_cartographer_engine()
@@ -206,6 +226,8 @@ async def get_cartographer_map(
         section=section,
         risk=risk,
         host=host,
+        category=category,
+        include_hidden=include_hidden,
         limit=limit,
         offset=offset,
         run_id=run_id,

@@ -21,10 +21,31 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 #: Parser/cache version — bump when slice output changes shape.
-SLICER_VERSION = "1.0"
+#: "2.0" landed together with the extraction change (task B1): the extraction
+#: rejects XML namespace values and source-map comment fragments, normalizes
+#: the literal host and records ``bundle_offset``/``host_source``. The bundle
+#: cache keys on ``(sha256, SLICER_VERSION)``, so the bump invalidates every
+#: cached bundle payload (the LLM slice cache keys on ``slice_sha1`` and
+#: survives). Never bump it before the extraction change that justifies it.
+SLICER_VERSION = "2.0"
 
 #: Prompt/cache version — bump when the annotation prompt changes.
 LLM_PROMPT_VERSION = "1.0"
+
+#: View-classification rules version. The service writes it to
+#: ``cartographer_runs.rules_version`` (and the summary gains the field) in
+#: task F2, together with the additive column; the merged view uses it to
+#: decide whether legacy rows keep their LLM notes/risk upgrades
+#: (see ``merge_sections`` / ``storage``).
+CART_RULES_VERSION = "2.0"
+
+#: Maximum endpoint entries that receive one slice annotation (deterministic
+#: selection: hit_count desc, bundle_offset asc, endpoint key).
+MAX_ENTRIES_PER_SLICE = 3
+
+#: Maximum LLM slices per ``source_asset`` within the run's slice budget
+#: (documented and confirmed cap; keeps one giant bundle from eating the pass).
+MAX_SLICES_PER_ASSET = 4
 
 # ── Vocabulary ───────────────────────────────────────────────────────────────
 
@@ -34,6 +55,128 @@ RiskLevel = Literal["high", "medium", "low"]
 InferredValueType = Literal["boolean", "number", "string", "array", "object", "null", "unknown"]
 LLMStatus = Literal["skipped", "ok", "degraded"]
 BoundaryType = Literal["postmessage", "chrome_runtime_on_message", "shared_worker", "ipc_bridge", "custom_event_bridge"]
+
+#: Exhaustive, mutually-exclusive view category of one endpoint.
+EndpointCategory = Literal[
+    "in_scope",
+    "related",
+    "unknown",
+    "third_party",
+    "static",
+    "noise",
+    "out_of_scope",
+]
+
+#: Categories hidden from the default map response (counted in
+#: ``category_counts``, never deleted).
+HIDDEN_CATEGORIES = frozenset({"third_party", "static", "noise", "out_of_scope"})
+
+#: Categories shown by default.
+VISIBLE_CATEGORIES = frozenset({"in_scope", "related", "unknown"})
+
+#: Which step of the host-resolution chain produced a host.
+HostSource = Literal["literal", "config", "page", "asset", ""]
+
+#: Host-resolution precedence, strongest first (first source with a host wins).
+HOST_SOURCE_PRECEDENCE: tuple[str, ...] = ("literal", "config", "page", "asset", "")
+
+#: Single server-side list of interest words (lowercase substrings matched over
+#: ``path_template + host + operation_key``) used to rank signals by rarity.
+INTEREST_WORDS: tuple[str, ...] = (
+    "admin",
+    "internal",
+    "oauth",
+    "token",
+    "mcp",
+    "export",
+    "debug",
+    "sandbox",
+    "webhook",
+)
+
+#: Extensions (no leading dot, lowercase) classified ``static`` by path.
+#: ``.json``, ``.xml`` and ``.html`` are deliberately NOT static: they can be
+#: API schema/route signal (``.md`` is not static either for the same reason).
+#: Source files (``ts``, ``tsx``, ``jsx``, ``vue``, ``svelte``, ``scss``,
+#: ``sass``, ``less``) belong here too: bundles embed build-machine paths to
+#: them (``/__w/repo/…/src/app/app.tsx``) that are not routes.
+STATIC_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        # styles
+        "css",
+        "scss",
+        "sass",
+        "less",
+        # fonts
+        "woff",
+        "woff2",
+        "ttf",
+        "otf",
+        "eot",
+        # images
+        "png",
+        "jpg",
+        "jpeg",
+        "gif",
+        "svg",
+        "webp",
+        "avif",
+        "ico",
+        "bmp",
+        "tiff",
+        # media
+        "mp4",
+        "webm",
+        "mkv",
+        "mov",
+        "avi",
+        "mp3",
+        "wav",
+        "ogg",
+        "m4a",
+        "flac",
+        # scripts / maps / sources
+        "js",
+        "mjs",
+        "cjs",
+        "map",
+        "ts",
+        "tsx",
+        "jsx",
+        "vue",
+        "svelte",
+    }
+)
+
+#: File suffixes that can never be an RPC method name: ``STATIC_EXTENSIONS``
+#: plus the non-static ones (data/markup, installers, archives, documents).
+#: Single definition shared by the traffic operation-key extractor and the
+#: slicer's RPC-suffix heuristic. The ``static`` category keeps using ONLY
+#: ``STATIC_EXTENSIONS``: ``json``/``xml``/``html``/``md``/archives stay
+#: VISIBLE endpoints, they just get no ``operation_key``.
+NON_RPC_SUFFIXES: frozenset[str] = STATIC_EXTENSIONS | frozenset(
+    {
+        # data / markup / documents
+        "json",
+        "xml",
+        "html",
+        "htm",
+        "txt",
+        "md",
+        "pdf",
+        # installers
+        "exe",
+        "msi",
+        "dmg",
+        "pkg",
+        "deb",
+        "rpm",
+        "apk",
+        # archives
+        "zip",
+        "gz",
+    }
+)
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -66,6 +209,9 @@ class EndpointEntry:
     hit_count: int = 0
     slice_snippet: str = ""
     semantic_notes: str = ""
+    category: str = "unknown"
+    host_source: str = ""
+    bundle_offset: int = -1
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -196,6 +342,10 @@ class CartographerRunSummary:
     lazy_chunks_hidden_count: int = 0
     websockets_count: int = 0
     high_risk_boundaries_count: int = 0
+    #: View-rules version of the run (D9): ``""`` on legacy rows, the service
+    #: writes ``CART_RULES_VERSION``. Persisted in the additive column
+    #: ``cartographer_runs.rules_version`` (task F2).
+    rules_version: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

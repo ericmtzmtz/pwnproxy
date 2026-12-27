@@ -15,6 +15,7 @@ import time
 
 from pwnproxy.services.cartographer.js_lexer import index_bundle
 from pwnproxy.services.cartographer.js_slicer import slice_js_bundle
+from pwnproxy.services.cartographer.schemas import SLICER_VERSION, EndpointEntry
 
 # Periodic, region-free padding: keeps sections outside each other's windows
 # without introducing strings/comments that the window snapper would chase.
@@ -103,6 +104,74 @@ class TestOperationKeys:
         result = slice_js_bundle(source, "app.js")
         entry = next(e for e in result.endpoints if e.path_template == "/v1/users.json")
         assert entry.operation_key == ""
+
+    def test_file_suffix_list_is_the_single_shared_schemas_definition(self):
+        from pwnproxy.services.cartographer import js_slicer
+        from pwnproxy.services.cartographer.schemas import NON_RPC_SUFFIXES
+
+        # No private duplicate list: the slicer reads schemas.NON_RPC_SUFFIXES.
+        assert not hasattr(js_slicer, "_FILE_EXTENSIONS")
+        assert {"cjs", "tsx", "ts", "scss", "txt", "json"} <= NON_RPC_SUFFIXES
+
+        source = (
+            'fetch("/v1/users.cjs", {method: "GET"});\n'
+            + _pad(60)
+            + 'fetch("/src/app/app.tsx", {method: "GET"});\n'
+            + _pad(60)
+            + 'fetch("/api/notes.txt", {method: "GET"});\n'
+            + _pad(60)
+            + 'fetch("/docs/agent.md", {method: "GET"});\n'
+            + _pad(60)
+            + 'fetch("/download/setup.exe", {method: "GET"});\n'
+            + _pad(60)
+            + 'fetch("/download/bundle.zip", {method: "GET"});\n'
+            + _pad(60)
+            + 'fetch("/docs/guide.pdf", {method: "GET"});\n'
+            + _pad(60)
+            + 'fetch("/v3/sessions.signIn", {method: "POST"});'
+        )
+        result = slice_js_bundle(source, "app.js")
+
+        assert {e.path_template: e.operation_key for e in result.endpoints} == {
+            "/v1/users.cjs": "",
+            "/src/app/app.tsx": "",
+            "/api/notes.txt": "",
+            # Documents / installers / archives: no RPC key either.
+            "/docs/agent.md": "",
+            "/download/setup.exe": "",
+            "/download/bundle.zip": "",
+            "/docs/guide.pdf": "",
+            "/v3/sessions.signIn": "sessions.signIn",
+        }
+
+    def test_graphql_operation_name_requires_a_real_graphql_continuation(self):
+        """Prose like ``query string has ...`` is NOT a GraphQL operation name.
+
+        After the name only ``(``, ``{`` or a directive ``@`` may follow;
+        ``operationName: "X"`` keeps working.
+        """
+        prose = 'fetch("/graphql", {method: "POST", body: "query string has no name"});'
+        paren = 'fetch("/graphql", {method: "POST", body: "query Viewer($id: ID!) { viewer }"});'
+        brace = 'fetch("/graphql", {method: "POST", body: "mutation Save { save { id } }"});'
+        directive = 'fetch("/graphql", {method: "POST", body: "query Node @dir { node { id } }"});'
+        named = (
+            'fetch("/graphql", {method: "POST", body: JSON.stringify('
+            '{operationName: "Named", query: "x"})});'
+        )
+        subscription = 'fetch("/graphql", {method: "POST", body: "subscription Live { live }"});'
+        source = _pad(60).join([prose, paren, brace, directive, named, subscription])
+
+        result = slice_js_bundle(source, "app.js")
+
+        graphql = [e for e in result.endpoints if e.path_template == "/graphql"]
+        assert sorted(e.operation_key for e in graphql) == [
+            "",
+            "Live",
+            "Named",
+            "Node",
+            "Save",
+            "Viewer",
+        ]
 
 
 class TestSinkTagsAndGates:
@@ -311,6 +380,149 @@ class TestBundleIndexAndMethod:
         assert result.websockets == []
         assert result.slices == []
         assert result.bundle_index is not None
+
+
+class TestExtractionRejectionsAndHostSignal:
+    """Task B1: only what is clearly not a route is rejected at extraction.
+
+    Synthetic fixtures only (``*.acme.example`` scope, ``cdn.globex.test``
+    third party, ``ns.example.org``/``schemas.example.org`` namespace hosts).
+    The extraction guard rejects XML namespace values and source-map comment
+    fragments; it also records the anchor offset (``bundle_offset``) and the
+    cache-safe host source (``literal``/``config``/``""``).
+    """
+
+    def test_slicer_version_matches_the_extraction_contract(self):
+        assert SLICER_VERSION == "2.0"
+
+    def test_namespace_and_source_comment_do_not_produce_endpoints(self):
+        route_line = 'fetch(`/users/${userId}/export`, {method: "POST"});'
+        absolute_line = 'fetch("https://api.app.acme.example/v1/items", {method: "GET"});'
+        source = (
+            'var svg = \'<svg xmlns="http://ns.example.org/svg"></svg>\';\n'
+            + _pad(60)
+            + "//# sourceMappingURL=app.js.map\n"
+            + _pad(60)
+            + route_line
+            + _pad(60)
+            + absolute_line
+        )
+        result = slice_js_bundle(source, "app.js")
+
+        assert {
+            (e.method, e.host, e.path_template, e.host_source, e.bundle_offset)
+            for e in result.endpoints
+        } == {
+            ("POST", "", "/users/{param}/export", "", source.index("`/users/")),
+            (
+                "GET",
+                "api.app.acme.example",
+                "/v1/items",
+                "literal",
+                source.index('"https://api.app.acme.example'),
+            ),
+        }
+
+    def test_upper_case_namespace_schema_uri_and_quoted_comments_are_rejected(self):
+        """Would-be entries the old extraction produced; all clearly non-routes."""
+        namespace = (
+            '<svg xmlns="http://ns.example.org/schema/v1" '
+            'xmlns:xlink="http://ns.example.org/xlink/ns"></svg>'
+        )
+        schema_markup = '<xsd:import schemaLocation="http://schemas.example.org/xsd/v1"/>'
+        source_map_comment = '"//# sourceMappingURL=https://cdn.globex.test/maps/app.js.map";'
+        source_url_comment = '"//# sourceURL=https://cdn.globex.test/app.js";'
+        good = 'fetch("/users/export", {method: "POST"});'
+        source = (
+            f"var svg = '{namespace}';\n"
+            + _pad(60)
+            + f"var xsd = '{schema_markup}';\n"
+            + _pad(60)
+            + f"var c1 = {source_map_comment}\n"
+            + _pad(60)
+            + f"var c2 = {source_url_comment}\n"
+            + _pad(60)
+            + good
+        )
+        result = slice_js_bundle(source, "app.js")
+
+        assert [(e.method, e.host, e.path_template) for e in result.endpoints] == [
+            ("POST", "", "/users/export")
+        ]
+
+    def test_host_source_distinguishes_config_literal_and_default(self):
+        source = (
+            'var windowConfig = "https://cfg.acme.example";\n'
+            'var cfg = fetch(`${windowConfig}/api/v1/orders`, {method: "GET"});\n'
+            + _pad(60)
+            + 'var rel = fetch("/api/v1/relative", {method: "GET"});\n'
+            + _pad(60)
+            + 'var abs = fetch("https://api.app.acme.example/v1/items", {method: "POST"});'
+        )
+        result = slice_js_bundle(source, "app.js", "https://static.acme.example/static/app.js")
+
+        assert {(e.path_template, e.host, e.host_source) for e in result.endpoints} == {
+            # The bare config-map URL is itself a host-only endpoint (abs host literal).
+            ("", "cfg.acme.example", "literal"),
+            ("/api/v1/orders", "cfg.acme.example", "config"),
+            ("/api/v1/relative", "static.acme.example", ""),
+            ("/v1/items", "api.app.acme.example", "literal"),
+        }
+
+    def test_literal_host_drops_credentials_and_only_default_ports(self):
+        source = (
+            'fetch("https://token@cdn.globex.test/a.js", {method: "GET"});\n'
+            + _pad(60)
+            + 'fetch("https://api.acme.example:8443/x.js", {method: "GET"});\n'
+            + _pad(60)
+            + 'fetch("https://api.acme.example:443/y.js", {method: "GET"});\n'
+            + _pad(60)
+            + 'fetch("http://api.acme.example:80/z.js", {method: "GET"});'
+        )
+        result = slice_js_bundle(source, "app.js")
+
+        assert {(e.path_template, e.host, e.host_source) for e in result.endpoints} == {
+            ("/a.js", "cdn.globex.test", "literal"),
+            ("/x.js", "api.acme.example:8443", "literal"),
+            ("/y.js", "api.acme.example", "literal"),
+            ("/z.js", "api.acme.example", "literal"),
+        }
+
+    def test_entries_without_an_anchor_keep_the_unknown_offset(self):
+        from pwnproxy.services.cartographer.traffic_diff import (
+            CatalogFlow,
+            TrafficCatalog,
+            compute_traffic_diff,
+        )
+
+        catalog = TrafficCatalog(
+            flows=[
+                CatalogFlow(
+                    flow_id=1,
+                    method="GET",
+                    host="app.acme.example",
+                    path="/api/secret",
+                    status_code=403,
+                    operation_key="",
+                )
+            ]
+        )
+        diff = compute_traffic_diff(catalog, [])
+
+        assert [
+            (e.kind, e.host, e.path_template, e.bundle_offset, e.host_source)
+            for e in diff.blocked_endpoints
+        ] == [("blocked", "app.acme.example", "/api/secret", -1, "")]
+        # An entry constructed outside the slicer also defaults to -1.
+        assert (
+            EndpointEntry(
+                kind="shadow",
+                method="GET",
+                host="app.acme.example",
+                path_template="/api/items",
+            ).bundle_offset
+            == -1
+        )
 
 
 class TestDenseBundlePerformance:

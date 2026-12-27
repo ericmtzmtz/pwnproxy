@@ -41,7 +41,16 @@ def _make_storage(tmp_path):
 
 
 def _slice(sha1: str = "sha1-a", score: int = 10, text: str = SLICE_TEXT) -> SliceRecord:
-    return SliceRecord(slice_sha1=sha1, score=score, text=text, source_asset="app.js")
+    # D8 positional gating: the slice window must actually cover the fixture
+    # entry (``bundle_offset=100`` in ``_endpoint``) or nothing is annotated.
+    return SliceRecord(
+        slice_sha1=sha1,
+        score=score,
+        text=text,
+        source_asset="app.js",
+        start_offset=0,
+        end_offset=1000,
+    )
 
 
 def _endpoint(**overrides) -> EndpointEntry:
@@ -54,6 +63,7 @@ def _endpoint(**overrides) -> EndpointEntry:
         "risk": "medium",
         "body_keys": ["role"],
         "slice_snippet": SLICE_TEXT,
+        "bundle_offset": 100,
     }
     data.update(overrides)
     return EndpointEntry(**data)

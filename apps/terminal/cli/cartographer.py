@@ -38,6 +38,7 @@ from typing import Any
 import httpx
 import typer
 
+from pwnproxy.services.cartographer.schemas import HIDDEN_CATEGORIES
 from pwnproxy.shared.api_client import auth_error_message, create_sync_api_client
 
 app = typer.Typer(
@@ -265,11 +266,49 @@ def _summary_lines(summary: dict[str, Any]) -> list[str]:
     ]
 
 
+def _host_cell(entry: dict[str, Any]) -> str:
+    """Host cell: the primary host plus ``+N`` other candidates when grouped."""
+    host = str(entry.get("host") or "")
+    candidates = entry.get("candidate_hosts")
+    extra = len(candidates) - 1 if isinstance(candidates, list) and len(candidates) > 1 else 0
+    if extra > 0:
+        return f"{host or '-'} +{extra}"
+    return host or "-"
+
+
 def _endpoints_table(entries: list[dict[str, Any]]) -> list[str]:
-    keys = ("kind", "risk", "method", "host", "path_template")
-    return _table(["kind", "risk", "method", "host", "path"], [
-        [_cell(entry.get(key)) for key in keys] for entry in entries
-    ])
+    rows = [
+        [
+            _cell(entry.get("kind")),
+            _cell(entry.get("risk")),
+            _cell(entry.get("category")),
+            _cell(entry.get("method")),
+            _host_cell(entry),
+            _cell(entry.get("path_template")),
+        ]
+        for entry in entries
+    ]
+    return _table(["kind", "risk", "category", "method", "host", "path"], rows)
+
+
+def _hidden_counts_line(category_counts: Any) -> str | None:
+    """One line counting the hidden endpoint categories, or ``None``.
+
+    Reads the server's ``category_counts`` only; a response without the dict
+    (older server) or with no hidden rows prints nothing — never a fake zero.
+    """
+    if not isinstance(category_counts, dict):
+        return None
+    hidden = [
+        (name, value)
+        for name, value in category_counts.items()
+        if name in HIDDEN_CATEGORIES and isinstance(value, int) and value > 0
+    ]
+    if not hidden:
+        return None
+    total = sum(value for _, value in hidden)
+    breakdown = ", ".join(f"{name} {value}" for name, value in hidden)
+    return f"Hidden endpoints: {total} ({breakdown})"
 
 
 def _ghost_fields_table(entries: list[dict[str, Any]]) -> list[str]:
@@ -371,6 +410,9 @@ def _map_lines(data: dict[str, Any]) -> list[str]:
         run_id = data.get("run_id")
         if run_id:
             lines.append(f"Run: {run_id}")
+    hidden_line = _hidden_counts_line(data.get("category_counts"))
+    if hidden_line:
+        lines.append(hidden_line)
     for key, title, render in SECTIONS:
         entries = data.get(key)
         if not entries:
@@ -498,7 +540,20 @@ def show_map(
         help="What to read: all, summary, endpoints, ghost_fields, chunks, websockets, boundaries",
     ),
     risk: str | None = typer.Option(None, "--risk", help="Filter by risk: high, medium or low"),
-    host: str | None = typer.Option(None, "--host", help="Filter entries by host"),
+    host: str | None = typer.Option(None, "--host", help="Filter entries by host (or a candidate host)"),
+    category: str | None = typer.Option(
+        None,
+        "--category",
+        help=(
+            "Filter by view category: in_scope, related, unknown, third_party, static, "
+            "noise, out_of_scope (explicit category wins over --include-hidden)"
+        ),
+    ),
+    include_hidden: bool = typer.Option(
+        False,
+        "--include-hidden",
+        help="Include the hidden categories (third_party, static, noise, out_of_scope)",
+    ),
     limit: int = typer.Option(100, "--limit", help="Maximum rows per section"),
     offset: int = typer.Option(0, "--offset", help="Rows to skip before the page"),
     run_id: str | None = typer.Option(None, "--run-id", help="Read one specific run"),
@@ -511,6 +566,10 @@ def show_map(
         params["risk"] = risk
     if host:
         params["host"] = host
+    if category:
+        params["category"] = category
+    if include_hidden:
+        params["include_hidden"] = "true"
     if run_id:
         params["run_id"] = run_id
     client = _client()
