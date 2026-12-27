@@ -59,6 +59,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from pwnproxy.services.cartographer.classification import is_targetable_host
 from pwnproxy.services.cartographer.merge_sections import (
     boundary_key,
     boundary_policies,
@@ -108,12 +109,27 @@ class MergeRecord:
     is the ``rules_version`` of the run that produced the row (D9: ``""`` for
     legacy runs) and defaults to empty so a caller that does not know it yet
     keeps the legacy contract.
+
+    ``first_run_ordinal`` is the earliest run ordinal among the raw rows that
+    produced this record (D19): ``run_ordinal`` keeps deciding D12 order, while
+    ``first_run_ordinal`` answers "was this route seen before discard X was
+    decided?". It defaults to ``run_ordinal`` (sentinel ``-1``) so existing
+    constructors keep working. ``alternatives`` is the ordered tuple of
+    ``(host, host_source, category, source_asset)`` aligned with
+    ``candidate_hosts`` (D19): the candidate list alone is not enough to place
+    a row on a remaining host or open a discarded branch.
     """
 
     data: dict[str, Any]
     row_id: int
     run_ordinal: int
     run_rules_version: str = ""
+    first_run_ordinal: int = -1
+    alternatives: tuple[tuple[str, str, str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.first_run_ordinal < 0:
+            self.first_run_ordinal = self.run_ordinal
 
 
 def merge_section(
@@ -136,7 +152,13 @@ def merge_section(
                 if field_name in data or field_name in record.data:
                     data[field_name] = strategy(data.get(field_name), record.data.get(field_name))
         merged.append(
-            MergeRecord(data=data, row_id=members[0].row_id, run_ordinal=members[0].run_ordinal)
+            MergeRecord(
+                data=data,
+                row_id=members[0].row_id,
+                run_ordinal=members[0].run_ordinal,
+                first_run_ordinal=min(member.first_run_ordinal for member in members),
+                alternatives=members[0].alternatives if "candidate_hosts" in data else (),
+            )
         )
     merged.sort(key=sort_key)
     return merged
@@ -174,6 +196,8 @@ def _without_legacy_llm(record: MergeRecord) -> MergeRecord:
         row_id=record.row_id,
         run_ordinal=record.run_ordinal,
         run_rules_version=record.run_rules_version,
+        first_run_ordinal=record.first_run_ordinal,
+        alternatives=record.alternatives,
     )
 
 
@@ -242,27 +266,64 @@ def _inferred_group_key(data: dict[str, Any]) -> tuple:
 
 
 def _candidate_rank(record: MergeRecord) -> tuple:
-    """Best-candidate ranking of D9: ``in_scope`` > ``related`` > ``unknown``.
+    """Best-candidate ranking of D9 (adjusted by D19).
 
-    Ties go to the most recent run and then the smallest ``row_id``.
+    A host with a value comes before a hostless row, then ``in_scope`` >
+    ``related`` > ``unknown``, then a targetable host (no ``{param}``, well
+    formed) before one that is not, then the most recent run and the smallest
+    ``row_id``.
     """
+    host = _host_of(record.data)
     return (
+        0 if host else 1,
         category_rank(record.data.get("category")),
+        0 if is_targetable_host(host) else 1,
         -record.run_ordinal,
         record.row_id,
     )
 
 
-def _with_candidate_hosts(record: MergeRecord) -> MergeRecord:
-    """Rows outside any group still publish ``candidate_hosts`` (never missing/None)."""
+def _alternative(record: MergeRecord, host: str) -> tuple[str, str, str, str]:
+    """``(host, host_source, category, source_asset)`` of one candidate host.
+
+    Uses the aligned ``alternatives`` tuple when present and falls back to the
+    record's own attributes (the only candidate of a non-grouped row).
+    """
+    candidates = record.data.get("candidate_hosts")
+    alternatives = record.alternatives
+    if isinstance(candidates, list):
+        for index, candidate in enumerate(candidates):
+            if (
+                candidate == host
+                and index < len(alternatives)
+                and alternatives[index][0] == host
+            ):
+                return alternatives[index]
+    data = record.data
+    host_source = data.get("host_source")
+    category = data.get("category")
+    source_asset = data.get("source_asset")
+    return (
+        host,
+        host_source if isinstance(host_source, str) else "",
+        category if isinstance(category, str) else "",
+        source_asset if isinstance(source_asset, str) else "",
+    )
+
+
+def with_candidate_hosts(record: MergeRecord) -> MergeRecord:
+    """Rows outside any group still publish ``candidate_hosts`` and ``alternatives``."""
     data = dict(record.data)
     host = _host_of(data)
     data["candidate_hosts"] = [host] if host else []
+    alternatives = (_alternative(record, host),) if host else ()
     return MergeRecord(
         data=data,
         row_id=record.row_id,
         run_ordinal=record.run_ordinal,
         run_rules_version=record.run_rules_version,
+        first_run_ordinal=record.first_run_ordinal,
+        alternatives=alternatives,
     )
 
 
@@ -280,12 +341,20 @@ def _merge_inferred_group(members: list[MergeRecord]) -> MergeRecord:
             data.get("semantic_notes"), member.data.get("semantic_notes")
         )
     candidates: list[str] = []
+    alternatives: list[tuple[str, str, str, str]] = []
     for member in ranked:
         host = _host_of(member.data)
         if host and host not in candidates:
             candidates.append(host)
+            alternatives.append(_alternative(member, host))
     data["candidate_hosts"] = candidates
-    return MergeRecord(data=data, row_id=best.row_id, run_ordinal=best.run_ordinal)
+    return MergeRecord(
+        data=data,
+        row_id=best.row_id,
+        run_ordinal=best.run_ordinal,
+        first_run_ordinal=min(member.first_run_ordinal for member in members),
+        alternatives=tuple(alternatives),
+    )
 
 
 def group_inferred_hosts(records: Iterable[MergeRecord]) -> list[MergeRecord]:
@@ -315,7 +384,7 @@ def group_inferred_hosts(records: Iterable[MergeRecord]) -> list[MergeRecord]:
     output: list[MergeRecord] = []
     for record in records:
         if not _is_groupable(record.data):
-            output.append(_with_candidate_hosts(record))
+            output.append(with_candidate_hosts(record))
             continue
         grouped.setdefault(_inferred_group_key(record.data), []).append(record)
     for members in grouped.values():

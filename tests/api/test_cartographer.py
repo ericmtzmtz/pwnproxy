@@ -29,7 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.services.cartographer.schemas import CartographerRunSummary, EndpointEntry
-from pwnproxy.services.cartographer.storage import CartographerStorage
+from pwnproxy.services.cartographer.storage import CartographerStorage, DiscardORM
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.services.session.store import TaskStore
 from pwnproxy.shared.db import Base as CoreBase
@@ -199,6 +199,11 @@ class TestMapBeforeAnyRun:
             "noise": 0,
             "out_of_scope": 0,
         }
+        assert (
+            body["discarded_count"],
+            body["discarded_new_count"],
+            body["discarded_ghost_fields_count"],
+        ) == (0, 0, 0)
         assert "excluded_legacy_runs" not in body
 
 
@@ -344,6 +349,7 @@ class TestCategoryContract:
                 "host": "other.test",
                 "category": "third_party",
                 "include_hidden": True,
+                "include_discarded": False,
                 "limit": 5,
                 "offset": 0,
                 "run_id": None,
@@ -626,6 +632,41 @@ def _seed_tree_map(engine) -> None:
     asyncio.run(_seed())
 
 
+def _add_discard(
+    engine,
+    *,
+    host: str,
+    path_prefix: str = "",
+    status: str = "active",
+    reason: str = "static_content",
+    decided_run_id: str | None = "run-1",
+) -> None:
+    """Insert one discard through the ORM (J2a has no creation route yet)."""
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    decided = status != "proposed"
+
+    async def _add() -> None:
+        async with factory() as session:
+            session.add(
+                DiscardORM(
+                    host=host,
+                    path_prefix=path_prefix,
+                    reason=reason,
+                    detail="",
+                    status=status,
+                    created_by="user" if decided else "agent",
+                    decided_by="user" if decided else None,
+                    created_at="2026-12-27T00:00:00+00:00",
+                    decided_at="2026-12-27T00:00:00+00:00" if decided else None,
+                    decided_run_id=decided_run_id if decided else None,
+                    rows_at_decision=None,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(_add())
+
+
 EMPTY_TREE_CONNECTIONS = {
     "source_assets": [],
     "entities": [],
@@ -656,6 +697,8 @@ class TestTreeEndpoint:
             "endpoints": [],
             "total_endpoints": 0,
             "connections": EMPTY_TREE_CONNECTIONS,
+            "discarded_count": 0,
+            "discarded_new_count": 0,
         }
 
     def test_unknown_run_id_is_the_empty_tree(self, cartographer_app):
@@ -691,6 +734,7 @@ class TestTreeEndpoint:
             "noise": 0,
             "out_of_scope": 0,
         }
+        assert (body["discarded_count"], body["discarded_new_count"]) == (0, 0)
         assert [child["id"] for child in body["children"]] == [
             "in_scope",
             "related",
@@ -710,6 +754,7 @@ class TestTreeEndpoint:
             "kind_counts": {"shadow": 2, "blocked": 1},
             "risk_counts": {"high": 2, "medium": 1, "low": 0},
             "expandable": True,
+            "discard": None,
         }
 
         hidden = client.get(
@@ -807,6 +852,9 @@ class TestTreeEndpoint:
             "can_target": True,
             "source_asset": "https://app.acme.example/main.js",
             "candidate_hosts": ["app.acme.example"],
+            "discarded": False,
+            "discard": None,
+            "node": None,
         }
 
     def test_param_host_and_empty_host_nodes_round_trip(self, cartographer_app):
@@ -1084,3 +1132,233 @@ class TestTreeEngineAvailability:
         resp = cartographer_app.client.get("/api/v1/cartographer/tree")
         assert resp.status_code == 503
         assert resp.json() == {"detail": "Cartographer storage engine not available"}
+
+
+class TestDiscardEndpointContract:
+    def test_map_hides_active_discard_and_include_discarded_shows_it(self, cartographer_app):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        _add_discard(
+            cartographer_app.cartographer_engine,
+            host="app.acme.example",
+            path_prefix="/api/v1/users",
+            reason="framework_internal",
+        )
+        client = cartographer_app.client
+
+        default = client.get(
+            "/api/v1/cartographer/map",
+            params={"section": "endpoints", "limit": 1000},
+        )
+        assert default.status_code == 200, default.text
+        body = default.json()
+        assert sorted(row["path_template"] for row in body["endpoints"]) == [
+            "/api/secret",
+            "/bare",
+            "/embed",
+        ]
+        assert all(row["discarded"] is False for row in body["endpoints"])
+        assert body["discarded_count"] == 2
+        assert body["discarded_new_count"] == 0
+        # The endpoints-only projection does not read ghost fields.
+        assert body["discarded_ghost_fields_count"] is None
+        assert body["category_counts"] == {
+            "in_scope": 3,
+            "related": 1,
+            "unknown": 1,
+            "third_party": 1,
+            "static": 0,
+            "noise": 0,
+            "out_of_scope": 0,
+        }
+        full = client.get(
+            "/api/v1/cartographer/map", params={"limit": 1000}
+        ).json()
+        assert full["ghost_fields"] == []
+        assert full["discarded_ghost_fields_count"] == 0
+        assert full["category_counts"] == body["category_counts"]
+
+        shown = client.get(
+            "/api/v1/cartographer/map",
+            params={
+                "section": "endpoints",
+                "include_discarded": "true",
+                "limit": 1000,
+            },
+        ).json()
+        assert sorted(row["path_template"] for row in shown["endpoints"]) == [
+            "/api/secret",
+            "/api/v1/users",
+            "/api/v1/users/{id}",
+            "/bare",
+            "/embed",
+        ]
+        assert sorted(
+            row["path_template"] for row in shown["endpoints"] if row["discarded"]
+        ) == ["/api/v1/users", "/api/v1/users/{id}"]
+        assert len(shown["endpoints"]) == len(body["endpoints"]) + body["discarded_count"]
+        assert shown["discarded_count"] == body["discarded_count"]
+        assert shown["discarded_new_count"] == body["discarded_new_count"]
+        assert shown["category_counts"] == body["category_counts"]
+
+        summary = client.get(
+            "/api/v1/cartographer/map", params={"section": "summary"}
+        ).json()
+        assert (
+            summary["discarded_count"],
+            summary["discarded_new_count"],
+            summary["discarded_ghost_fields_count"],
+        ) == (None, None, None)
+
+    def test_tree_covered_node_opens_and_empty_node_is_200_over_rest(
+        self, cartographer_app
+    ):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        _add_discard(
+            cartographer_app.cartographer_engine,
+            host="app.acme.example",
+            path_prefix="/api/v1/users",
+            reason="framework_internal",
+        )
+        client = cartographer_app.client
+        annotation = {
+            "id": 1,
+            "status": "active",
+            "reason": "framework_internal",
+            "node": "in_scope|app.acme.example|/api/v1/users",
+        }
+
+        covered = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "in_scope|app.acme.example|/api/v1/users"},
+        )
+        assert covered.status_code == 200, covered.text
+        body = covered.json()
+        assert body["node"]["discard"] == annotation
+        assert body["node"]["endpoint_count"] == 2
+        assert (body["discarded_count"], body["discarded_new_count"]) == (2, 0)
+        assert [ep["path_template"] for ep in body["endpoints"]] == [
+            "/api/v1/users",
+            "/api/v1/users/{id}",
+        ]
+        assert all(ep["discarded"] is True for ep in body["endpoints"])
+        assert all(ep["discard"] == annotation for ep in body["endpoints"])
+
+        emptied = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "in_scope|app.acme.example|/api/v1"},
+        )
+        assert emptied.status_code == 200, emptied.text
+        empty_body = emptied.json()
+        assert empty_body["node"]["endpoint_count"] == 0
+        assert empty_body["node"]["expandable"] is False
+        assert empty_body["node"]["discard"] is None
+        assert (empty_body["children"], empty_body["endpoints"]) == ([], [])
+        assert empty_body["total_endpoints"] == 0
+        assert (empty_body["discarded_count"], empty_body["discarded_new_count"]) == (
+            2,
+            0,
+        )
+
+        missing = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "in_scope|app.acme.example|/api/v1/nope"},
+        )
+        assert missing.status_code == 404
+
+    @pytest.mark.parametrize("include_discarded", ["false", "true"])
+    def test_root_sum_and_counters_match_the_map_in_both_modes(
+        self, cartographer_app, include_discarded
+    ):
+        _seed_tree_map(cartographer_app.cartographer_engine)
+        _add_discard(
+            cartographer_app.cartographer_engine,
+            host="app.acme.example",
+            path_prefix="/api/v1/users",
+            reason="framework_internal",
+        )
+        client = cartographer_app.client
+        for params in (
+            {},
+            {"risk": "high"},
+            {"host": "app.acme.example"},
+            {"include_hidden": "true"},
+            {"category": "in_scope"},
+        ):
+            query = {"limit": 1000, "include_discarded": include_discarded, **params}
+            tree = client.get("/api/v1/cartographer/tree", params=query).json()
+            mapped = client.get(
+                "/api/v1/cartographer/map",
+                params={"section": "endpoints", **query},
+            ).json()
+            assert sum(child["endpoint_count"] for child in tree["children"]) == len(
+                mapped["endpoints"]
+            ), query
+            assert tree["category_counts"] == mapped["category_counts"], query
+            assert tree["discarded_count"] == mapped["discarded_count"], query
+            assert tree["discarded_new_count"] == mapped["discarded_new_count"], query
+
+    def test_tree_node_emptied_by_discards_answers_200_over_rest(self, cartographer_app):
+        engine = cartographer_app.cartographer_engine
+        storage = CartographerStorage(engine)
+
+        async def _seed() -> None:
+            await storage.create_table()
+            await storage.save_run(
+                CartographerRunSummary(run_id="run-1", session_id="demo", status="completed"),
+                endpoints=[
+                    _tree_entry(
+                        "/api/v1/x", "in_scope", host="g.acme.example", host_source="page"
+                    ),
+                    _tree_entry(
+                        "/api/v1/x", "related", host="h.acme.test", host_source="page"
+                    ),
+                ],
+            )
+
+        asyncio.run(_seed())
+        _add_discard(engine, host="g.acme.example", path_prefix="")
+        _add_discard(engine, host="h.acme.test", path_prefix="/api/v1")
+        client = cartographer_app.client
+
+        resp = client.get(
+            "/api/v1/cartographer/tree", params={"node": "related|h.acme.test"}
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["node"] == {
+            "id": "related|h.acme.test",
+            "level": "host",
+            "label": "h.acme.test",
+            "category": "related",
+            "host": "h.acme.test",
+            "path_prefix": "",
+            "endpoint_count": 0,
+            "not_found_only_count": 0,
+            "kind_counts": {"shadow": 0, "blocked": 0},
+            "risk_counts": {"high": 0, "medium": 0, "low": 0},
+            "expandable": False,
+            "discard": None,
+        }
+        assert (body["children"], body["total_children"]) == ([], 0)
+        assert (body["endpoints"], body["total_endpoints"]) == ([], 0)
+        assert body["connections"] == EMPTY_TREE_CONNECTIONS
+        assert (body["discarded_count"], body["discarded_new_count"]) == (1, 0)
+
+        shown = client.get(
+            "/api/v1/cartographer/tree",
+            params={"node": "related|h.acme.test", "include_discarded": "true"},
+        ).json()
+        assert [ep["path_template"] for ep in shown["endpoints"]] == ["/api/v1/x"]
+        assert shown["endpoints"][0]["discarded"] is True
+        assert (
+            client.get(
+                "/api/v1/cartographer/tree", params={"node": "related"}
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                "/api/v1/cartographer/tree", params={"node": "in_scope|h.acme.test"}
+            ).status_code
+            == 404
+        )

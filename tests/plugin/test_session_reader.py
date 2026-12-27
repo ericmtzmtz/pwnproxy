@@ -41,7 +41,7 @@ from pwnproxy.services.cartographer.schemas import (
     EndpointEntry,
     GhostFieldEntry,
 )
-from pwnproxy.services.cartographer.storage import CartographerStorage
+from pwnproxy.services.cartographer.storage import CartographerStorage, DiscardORM
 from pwnproxy.shared.bus.topics import FINDING_STORED
 from pwnproxy.shared.db import FlowRecord, init_db
 from pwnproxy.shared.findings.storage import FindingORM, FindingStorage
@@ -251,6 +251,34 @@ class TestListEndpoints:
         assert await reader.list_endpoints(limit=1) == [SHADOW_SNAPSHOT]
         # limit=0 is clamped to 1, never an empty page nor an error.
         assert await reader.list_endpoints(limit=0) == [SHADOW_SNAPSHOT]
+
+    @pytest.mark.asyncio
+    async def test_active_discard_hides_rows_and_proposed_does_not(self, map_manager):
+        engine = map_manager._cartographer_engine
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            async with session.begin():
+                row = DiscardORM(
+                    host="app.example.com",
+                    path_prefix="/api/admin",
+                    reason="static_content",
+                    status="proposed",
+                    created_by="agent",
+                    created_at="2026-12-27T00:00:00+00:00",
+                )
+                session.add(row)
+        reader = SessionReader(map_manager)
+        # A proposal hides nothing: the reader keeps returning the row.
+        assert await reader.list_endpoints() == [SHADOW_SNAPSHOT, BLOCKED_SNAPSHOT]
+
+        async with factory() as session:
+            async with session.begin():
+                row = (
+                    await session.execute(select(DiscardORM))
+                ).scalar_one()
+                row.status = "active"
+        # Confirmed by a person: the branch leaves list_endpoints (default).
+        assert await reader.list_endpoints() == [BLOCKED_SNAPSHOT]
 
     @pytest.mark.asyncio
     async def test_host_is_never_derived_from_source_asset(self, tmp_path):

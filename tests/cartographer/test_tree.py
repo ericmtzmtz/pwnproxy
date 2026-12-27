@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from pwnproxy.services.cartographer.discards import DiscardSet, LiveDiscard
 from pwnproxy.services.cartographer.merge import (
     MergeRecord,
     merge_chunks,
@@ -26,6 +27,7 @@ from pwnproxy.services.cartographer.tree import (
     build_tree_level,
     canonical_segment,
     chunk_loaded_from_map,
+    empty_node_level,
     empty_tree_envelope,
     encode_node_id,
     filter_rows_for_node,
@@ -164,6 +166,7 @@ class TestRootAndCategoryLevels:
                     "kind_counts": {"shadow": 2, "blocked": 1},
                     "risk_counts": {"high": 0, "medium": 3, "low": 0},
                     "expandable": True,
+                    "discard": None,
                 }
             ],
             "total_children": 1,
@@ -211,6 +214,7 @@ class TestRootAndCategoryLevels:
             "kind_counts": {"shadow": 3, "blocked": 0},
             "risk_counts": {"high": 0, "medium": 3, "low": 0},
             "expandable": True,
+            "discard": None,
         }
         assert [child["label"] for child in level["children"]] == [
             "app.acme.example",
@@ -255,6 +259,7 @@ class TestPathTrie:
             "kind_counts": {"shadow": 3, "blocked": 0},
             "risk_counts": {"high": 0, "medium": 3, "low": 0},
             "expandable": True,
+            "discard": None,
         }
         # Single-row branches below /api/v1 are rows, not nodes.
         assert host_level["endpoints"] == []
@@ -561,6 +566,8 @@ class TestNodeIds:
                 "shared_id_keys": [],
                 "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
             },
+            "discarded_count": 0,
+            "discarded_new_count": 0,
         }
 
 
@@ -597,6 +604,9 @@ class TestCompactEndpoints:
                 "can_target": False,
                 "source_asset": "https://app.acme.example/main.js",
                 "candidate_hosts": ["app.acme.example"],
+                "discarded": False,
+                "discard": None,
+                "node": "in_scope|app.acme.example|/api/v1/users",
             }
         ]
 
@@ -973,3 +983,139 @@ class TestDepthCap:
             ("GET", prefix32),
             ("POST", prefix32),
         ]
+
+# ── Discard annotations (D19) ────────────────────────────────────────────────
+
+
+def _discard(
+    discard_id: int = 7,
+    *,
+    host: str = "app.acme.example",
+    prefix: str = "",
+    status: str = "active",
+    reason: str = "static_content",
+) -> DiscardSet:
+    return DiscardSet(
+        [
+            LiveDiscard(
+                id=discard_id,
+                host=host,
+                path_prefix=prefix,
+                status=status,
+                reason=reason,
+                decided_run_id="run-1",
+            )
+        ]
+    )
+
+
+class TestDiscardAnnotations:
+    def test_root_and_category_carry_no_discard_while_the_host_node_does(self):
+        rows = [_row(row_id=1, path="/api/v1/users")]
+        discards = _discard(prefix="")
+
+        root = _level(rows, discards=discards)
+        assert root["children"][0]["discard"] is None
+        category = _level(rows, node="in_scope", discards=discards)
+        assert category["node"]["discard"] is None
+        host_child = category["children"][0]
+        assert host_child["discard"] == {
+            "id": 7,
+            "status": "active",
+            "reason": "static_content",
+            "node": "in_scope|app.acme.example",
+        }
+
+    def test_a_deeper_discard_only_annotates_the_branch_it_covers(self):
+        rows = [
+            _row(row_id=1, path="/api/v1/me"),
+            _row(row_id=2, path="/api/v1/secret"),
+        ]
+        discards = _discard(9, prefix="/api/v1/users")
+
+        node = _node(rows, "in_scope|app.acme.example|/api/v1", discards=discards)
+        assert node["discard"] is None
+        level = _level(rows, node="in_scope|app.acme.example|/api/v1", discards=discards)
+        assert [ep["discard"] for ep in level["endpoints"]] == [None, None]
+        assert [ep["discarded"] for ep in level["endpoints"]] == [False, False]
+        assert [ep["node"] for ep in level["endpoints"]] == [
+            "in_scope|app.acme.example|/api/v1/me",
+            "in_scope|app.acme.example|/api/v1/secret",
+        ]
+
+    def test_covering_discard_annotates_the_node_and_exposed_rows(self):
+        rows = [
+            _row(row_id=1, path="/api/v1/me"),
+            _row(row_id=2, path="/api/v1/secret"),
+        ]
+        discards = _discard(9, prefix="/api/v1")
+        annotation = {
+            "id": 9,
+            "status": "active",
+            "reason": "static_content",
+            "node": "in_scope|app.acme.example|/api/v1",
+        }
+        discarded_ids = frozenset({id(rows[0])})
+
+        level = _level(
+            rows,
+            node="in_scope|app.acme.example|/api/v1",
+            discards=discards,
+            discarded_ids=discarded_ids,
+        )
+
+        assert level["node"]["discard"] == annotation
+        assert [ep["discard"] for ep in level["endpoints"]] == [annotation, annotation]
+        assert [ep["discarded"] for ep in level["endpoints"]] == [True, False]
+        assert [ep["node"] for ep in level["endpoints"]] == [
+            "in_scope|app.acme.example|/api/v1/me",
+            "in_scope|app.acme.example|/api/v1/secret",
+        ]
+
+    def test_own_rows_and_pathless_rows_publish_no_row_node(self):
+        rows = [
+            _row(row_id=1, path="/"),
+            _row(row_id=2, path="/api/v1/me"),
+        ]
+        level = _level(rows, node="in_scope|app.acme.example", discards=DiscardSet())
+        by_path = {ep["path_template"]: ep for ep in level["endpoints"]}
+        # The pathless row is an own row of the host node; both cases are null.
+        assert by_path["/"]["node"] is None
+        assert by_path["/api/v1/me"]["node"] == "in_scope|app.acme.example|/api/v1/me"
+        assert by_path["/"]["discard"] is None
+        assert by_path["/"]["discarded"] is False
+
+    def test_empty_node_level_zeroes_lists_and_keeps_its_discard(self):
+        discards = _discard(4, prefix="/api")
+        level = empty_node_level(parse_node_id("in_scope|app.acme.example|/api"), discards=discards)
+        assert level == {
+            "node": {
+                "id": "in_scope|app.acme.example|/api",
+                "level": "path",
+                "label": "/api",
+                "category": "in_scope",
+                "host": "app.acme.example",
+                "path_prefix": "/api",
+                "endpoint_count": 0,
+                "not_found_only_count": 0,
+                "kind_counts": {"shadow": 0, "blocked": 0},
+                "risk_counts": {"high": 0, "medium": 0, "low": 0},
+                "expandable": False,
+                "discard": {
+                    "id": 4,
+                    "status": "active",
+                    "reason": "static_content",
+                    "node": "in_scope|app.acme.example|/api",
+                },
+            },
+            "children": [],
+            "total_children": 0,
+            "endpoints": [],
+            "total_endpoints": 0,
+            "connections": {
+                "source_assets": [],
+                "entities": [],
+                "shared_id_keys": [],
+                "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
+            },
+        }

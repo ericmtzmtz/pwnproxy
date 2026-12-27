@@ -1,23 +1,24 @@
 """Persistence contract tests for :mod:`pwnproxy.services.cartographer.storage`.
 
-Covers: fresh-database creation (8 tables + WAL), the additive migration over
+Covers: fresh-database creation (9 tables + WAL), the additive migration over
 a pre-existing table missing columns, ``save_run`` atomicity observable
 through ``get_map`` (sections, risk/host filters, limit/offset, explicit and
-unknown ``run_id``), the empty envelope when no run exists, and both caches
-(bundle parse cache and LLM slice annotation cache) including miss/corrupt
-behaviour.
+unknown ``run_id``), the empty envelope when no run exists, the D19 discard
+table/placement/counters, and both caches (bundle parse cache and LLM slice
+annotation cache) including miss/corrupt behaviour.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from pwnproxy.services.cartographer import storage as storage_module
 from pwnproxy.services.cartographer.schemas import (
@@ -31,6 +32,7 @@ from pwnproxy.services.cartographer.schemas import (
 )
 from pwnproxy.services.cartographer.storage import (
     CartographerStorage,
+    DiscardORM,
     EndpointRewrite,
 )
 
@@ -43,6 +45,7 @@ EXPECTED_TABLES = {
     "cartographer_boundaries",
     "cartographer_bundle_cache",
     "cartographer_slice_llm_cache",
+    "cartographer_discards",
 }
 
 _ZERO_COUNTS = {
@@ -65,6 +68,9 @@ EMPTY_ENVELOPE = {
     "websockets": [],
     "boundaries": [],
     "category_counts": _ZERO_COUNTS,
+    "discarded_count": 0,
+    "discarded_new_count": 0,
+    "discarded_ghost_fields_count": 0,
 }
 
 
@@ -183,7 +189,7 @@ def _sample_entries():
 
 class TestCreateTable:
     @pytest.mark.asyncio
-    async def test_fresh_database_creates_eight_tables_with_wal(self, tmp_path):
+    async def test_fresh_database_creates_nine_tables_with_wal(self, tmp_path):
         engine = _make_engine(tmp_path)
         storage = CartographerStorage(engine)
         await storage.create_table()
@@ -298,7 +304,11 @@ class TestSaveAndGetMap:
         expected_first.pop("bundle_offset")
         expected_first["candidate_hosts"] = ["app.example.com"]
         expected_first["can_target"] = True
+        expected_first["discarded"] = False
         assert result["endpoints"][0] == expected_first
+        assert result["discarded_count"] == 0
+        assert result["discarded_new_count"] == 0
+        assert result["discarded_ghost_fields_count"] == 0
         assert "bundle_offset" not in result["endpoints"][0]
         assert "excluded_legacy_runs" not in result
         assert result["endpoints"][0]["observed_statuses"] == [200, 403]
@@ -337,6 +347,9 @@ class TestSaveAndGetMap:
             "websockets": [],
             "boundaries": [],
             "category_counts": _counts(unknown=2),
+            "discarded_count": 0,
+            "discarded_new_count": 0,
+            "discarded_ghost_fields_count": None,
         }
         assert len(result["endpoints"]) == 2
         with pytest.raises(ValueError, match="Unknown cartographer section"):
@@ -707,6 +720,121 @@ def _ep(
         category=category,
         host_source=host_source,
     )
+
+
+async def _add_discard(
+    engine,
+    *,
+    host: str,
+    path_prefix: str = "",
+    status: str = "active",
+    reason: str = "static_content",
+    detail: str = "",
+    decided_run_id: str | None = None,
+) -> int:
+    """Insert one discard through the ORM (J2a has no creation API yet)."""
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    decided = status in ("active", "rejected", "revoked")
+    async with factory() as session:
+        async with session.begin():
+            row = DiscardORM(
+                host=host,
+                path_prefix=path_prefix,
+                reason=reason,
+                detail=detail,
+                status=status,
+                created_by="user" if decided else "agent",
+                decided_by="user" if decided else None,
+                created_at="2026-12-27T00:00:00+00:00",
+                decided_at="2026-12-27T00:00:00+00:00" if decided else None,
+                decided_run_id=decided_run_id if decided else None,
+                rows_at_decision=None,
+            )
+            session.add(row)
+            await session.flush()
+            return row.id
+
+
+class TestDiscardsTable:
+    @pytest.mark.asyncio
+    async def test_partial_unique_index_blocks_two_live_discards_of_one_key(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+
+        active_id = await _add_discard(
+            engine, host="app.acme.example", path_prefix="/api", status="active"
+        )
+        with pytest.raises(IntegrityError):
+            await _add_discard(
+                engine, host="app.acme.example", path_prefix="/api", status="proposed"
+            )
+        # Closed statuses are history: the same key may repeat there.
+        rejected_id = await _add_discard(
+            engine, host="app.acme.example", path_prefix="/api", status="rejected"
+        )
+        assert (active_id, rejected_id) == (1, 2)
+        # Another key (different prefix or host) is free.
+        await _add_discard(
+            engine, host="app.acme.example", path_prefix="/apiary", status="proposed"
+        )
+        await _add_discard(engine, host="", path_prefix="/api", status="proposed")
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_additive_migration_creates_the_table_with_its_index(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE cartographer_runs (
+                        run_id VARCHAR(64) NOT NULL,
+                        session_id VARCHAR(120) NOT NULL DEFAULT '',
+                        status VARCHAR(20) NOT NULL DEFAULT 'running',
+                        started_at VARCHAR(40) NOT NULL DEFAULT '',
+                        finished_at VARCHAR(40),
+                        PRIMARY KEY (run_id)
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO cartographer_runs (run_id, status, started_at) "
+                    "VALUES ('legacy-run', 'completed', '2026-01-01T00:00:00+00:00')"
+                )
+            )
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+
+        async with engine.connect() as conn:
+            names = {
+                row[0]
+                for row in (
+                    await conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
+                ).fetchall()
+            }
+            index_sql = (
+                await conn.execute(
+                    text(
+                        "SELECT sql FROM sqlite_master WHERE type='index' "
+                        "AND tbl_name='cartographer_discards'"
+                    )
+                )
+            ).scalar()
+        assert "cartographer_discards" in names
+        assert "UNIQUE INDEX" in index_sql
+        assert "WHERE status IN ('proposed', 'active')" in index_sql
+
+        # The old run survived and the new table enforces its live-key rule.
+        latest = await storage.get_latest_run()
+        assert latest is not None
+        assert latest.run_id == "legacy-run"
+        await _add_discard(engine, host="app.acme.example", status="active")
+        with pytest.raises(IntegrityError):
+            await _add_discard(engine, host="app.acme.example", status="proposed")
+        await engine.dispose()
 
 
 class TestEndpointCategoryContract:
@@ -1111,6 +1239,7 @@ class TestInferredHostGroupingInView:
                 "host_source": "page",
                 "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
                 "can_target": True,
+                "discarded": False,
             }
         ]
         assert merged["category_counts"] == _counts(in_scope=1, third_party=2)
@@ -1204,6 +1333,9 @@ class TestCategoryCountsEnvelope:
             "websockets": [],
             "boundaries": [],
             "category_counts": None,
+            "discarded_count": None,
+            "discarded_new_count": None,
+            "discarded_ghost_fields_count": None,
         }
         assert summary_only["summary"] is not None
         assert (await storage.get_map(section="chunks"))["category_counts"] is None
@@ -1685,6 +1817,8 @@ class TestGetTree:
                 "shared_id_keys": [],
                 "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
             },
+            "discarded_count": 0,
+            "discarded_new_count": 0,
         }
         await engine.dispose()
 
@@ -1752,6 +1886,7 @@ class TestGetTree:
             "kind_counts": {"shadow": 5, "blocked": 1},
             "risk_counts": {"high": 2, "medium": 2, "low": 2},
             "expandable": True,
+            "discard": None,
         }
 
         category = await storage.get_tree(node=root["children"][0]["id"])
@@ -2643,4 +2778,993 @@ class TestSharedRunSelection:
             (None, None),
             (None, None),
         ]
+        await engine.dispose()
+
+
+# ── D19: discard effect on get_map / get_tree ────────────────────────────────
+
+
+def _discard_map_entries() -> list[EndpointEntry]:
+    return [
+        _ep(
+            host="app.acme.example",
+            path="/api/items",
+            category="in_scope",
+            host_source="page",
+            source_asset="https://app.acme.example/app.js",
+            operation_key="listItems",
+            slice_snippet="snippet-app",
+            sink_tags=["export"],
+        ),
+        _ep(
+            host="acme.saashost.test",
+            path="/api/items",
+            category="related",
+            host_source="asset",
+            source_asset="https://acme.saashost.test/app.js",
+            operation_key="listItems",
+            slice_snippet="snippet-saas",
+            sink_tags=["export"],
+        ),
+        _ep(
+            host="app.acme.example",
+            path="/api/users",
+            category="in_scope",
+            host_source="literal",
+            source_asset="https://app.acme.example/app.js",
+            slice_snippet="snippet-users",
+        ),
+        _ep(
+            host="static.acme.example",
+            path="/assets/app.css",
+            category="static",
+            host_source="literal",
+        ),
+    ]
+
+
+async def _seed_discard_map(engine) -> CartographerStorage:
+    storage = CartographerStorage(engine)
+    await storage.create_table()
+    await storage.save_run(
+        _sample_summary(run_id="run-1", session_id="sess-a"),
+        endpoints=_discard_map_entries(),
+        ghost_fields=_sample_entries()[1],
+    )
+    return storage
+
+
+def _items_row(**overrides) -> dict:
+    row = {
+        "kind": "shadow",
+        "method": "GET",
+        "host": "app.acme.example",
+        "path_template": "/api/items",
+        "operation_key": "listItems",
+        "source_asset": "https://app.acme.example/app.js",
+        "risk": "medium",
+        "body_keys": [],
+        "query_keys": [],
+        "required_gates": [],
+        "sink_tags": ["export"],
+        "observed_statuses": [],
+        "hit_count": 0,
+        "slice_snippet": "snippet-app",
+        "semantic_notes": "",
+        "category": "in_scope",
+        "host_source": "page",
+        "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
+        "can_target": True,
+        "discarded": False,
+    }
+    row.update(overrides)
+    return row
+
+
+def _users_row(**overrides) -> dict:
+    row = {
+        "kind": "shadow",
+        "method": "GET",
+        "host": "app.acme.example",
+        "path_template": "/api/users",
+        "operation_key": "",
+        "source_asset": "https://app.acme.example/app.js",
+        "risk": "medium",
+        "body_keys": [],
+        "query_keys": [],
+        "required_gates": [],
+        "sink_tags": [],
+        "observed_statuses": [],
+        "hit_count": 0,
+        "slice_snippet": "snippet-users",
+        "semantic_notes": "",
+        "category": "in_scope",
+        "host_source": "literal",
+        "candidate_hosts": ["app.acme.example"],
+        "can_target": True,
+        "discarded": False,
+    }
+    row.update(overrides)
+    return row
+
+
+class TestDiscardMapEffect:
+    @pytest.mark.asyncio
+    async def test_active_discard_hides_rows_and_ghost_fields_by_write_side(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await _seed_discard_map(engine)
+        await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api/users",
+            status="active",
+            reason="static_content",
+            decided_run_id="run-1",
+        )
+        # The ghost fixture writes to app.example.com/api/users/{id}.
+        await _add_discard(
+            engine,
+            host="app.example.com",
+            path_prefix="/api/users",
+            status="active",
+            reason="static_content",
+            decided_run_id="run-1",
+        )
+
+        default = await storage.get_map(session_id="sess-a")
+        assert default["endpoints"] == [_items_row()]
+        assert default["category_counts"] == _counts(in_scope=2, static=1)
+        assert default["discarded_count"] == 1
+        assert default["discarded_new_count"] == 0
+        assert default["discarded_ghost_fields_count"] == 1
+        ghost_entries = _sample_entries()[1]
+        assert default["ghost_fields"] == [
+            {**ghost_entries[1].to_dict(), "discarded": False}
+        ]
+
+        shown = await storage.get_map(session_id="sess-a", include_discarded=True)
+        assert shown["endpoints"] == [_items_row(), _users_row(discarded=True)]
+        assert shown["category_counts"] == default["category_counts"]
+        assert shown["discarded_count"] == 1
+        assert shown["discarded_new_count"] == 0
+        assert shown["discarded_ghost_fields_count"] == 1
+        assert shown["ghost_fields"] == [
+            {**ghost_entries[0].to_dict(), "discarded": True},
+            {**ghost_entries[1].to_dict(), "discarded": False},
+        ]
+
+        # A section without endpoints/ghost fields: the counters are null.
+        summary = await storage.get_map(section="summary", session_id="sess-a")
+        assert (
+            summary["discarded_count"],
+            summary["discarded_new_count"],
+            summary["discarded_ghost_fields_count"],
+        ) == (None, None, None)
+        endpoints_only = await storage.get_map(section="endpoints", session_id="sess-a")
+        assert (
+            endpoints_only["discarded_count"],
+            endpoints_only["discarded_new_count"],
+            endpoints_only["discarded_ghost_fields_count"],
+        ) == (1, 0, None)
+        ghosts_only = await storage.get_map(section="ghost_fields", session_id="sess-a")
+        assert (
+            ghosts_only["discarded_count"],
+            ghosts_only["discarded_new_count"],
+            ghosts_only["discarded_ghost_fields_count"],
+        ) == (None, None, 1)
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_proposed_discard_hides_nothing(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await _seed_discard_map(engine)
+        await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api/users",
+            status="proposed",
+            reason="dead_route",
+        )
+
+        default = await storage.get_map(session_id="sess-a")
+        assert default["endpoints"] == [_items_row(), _users_row()]
+        assert default["discarded_count"] == 0
+        assert default["discarded_new_count"] == 0
+        assert default["discarded_ghost_fields_count"] == 0
+        ghost_entries = _sample_entries()[1]
+        assert default["ghost_fields"] == [
+            {**ghost_entries[0].to_dict(), "discarded": False},
+            {**ghost_entries[1].to_dict(), "discarded": False},
+        ]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_partially_covered_grouped_row_moves_to_remaining_candidate(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await _seed_discard_map(engine)
+        await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api/items",
+            status="active",
+            decided_run_id="run-1",
+        )
+
+        moved = _items_row(
+            host="acme.saashost.test",
+            host_source="asset",
+            category="related",
+            source_asset="https://acme.saashost.test/app.js",
+            candidate_hosts=["acme.saashost.test"],
+            slice_snippet="snippet-saas",
+        )
+        default = await storage.get_map(session_id="sess-a")
+        assert len(default["endpoints"]) == 2
+        assert {row["path_template"]: row for row in default["endpoints"]} == {
+            "/api/items": moved,
+            "/api/users": _users_row(),
+        }
+        assert default["category_counts"] == _counts(in_scope=1, related=1, static=1)
+        assert default["discarded_count"] == 0
+        assert default["discarded_new_count"] == 0
+
+        # The filters run on the placement: the row is no longer on its old host.
+        old_host = await storage.get_map(session_id="sess-a", host="app.acme.example")
+        assert old_host["endpoints"] == [_users_row()]
+        assert old_host["category_counts"] == _counts(in_scope=1)
+        new_host = await storage.get_map(session_id="sess-a", host="acme.saashost.test")
+        assert new_host["endpoints"] == [moved]
+        assert new_host["category_counts"] == _counts(related=1)
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_fully_covered_grouped_row_stays_on_its_host_marked(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await _seed_discard_map(engine)
+        await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api/items",
+            status="active",
+            decided_run_id="run-1",
+        )
+        await _add_discard(
+            engine,
+            host="acme.saashost.test",
+            path_prefix="/api/items",
+            status="active",
+            decided_run_id="run-1",
+        )
+
+        default = await storage.get_map(session_id="sess-a")
+        assert default["endpoints"] == [_users_row()]
+        assert default["discarded_count"] == 1
+        assert default["discarded_new_count"] == 0
+        assert default["category_counts"] == _counts(in_scope=2, static=1)
+
+        shown = await storage.get_map(session_id="sess-a", include_discarded=True)
+        assert len(shown["endpoints"]) == len(default["endpoints"]) + default["discarded_count"]
+        assert {row["path_template"]: row for row in shown["endpoints"]} == {
+            "/api/items": _items_row(discarded=True),
+            "/api/users": _users_row(),
+        }
+        # The hidden row kept its original host and full candidate list.
+        assert shown["endpoints"][0]["candidate_hosts"] == [
+            "app.acme.example",
+            "acme.saashost.test",
+        ]
+        assert shown["discarded_count"] == default["discarded_count"]
+        assert shown["discarded_new_count"] == default["discarded_new_count"]
+        assert shown["category_counts"] == default["category_counts"]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_read_side_of_ghost_field_never_hides_it(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await _seed_discard_map(engine)
+        # /v2/users is the READ side of approval_state, never its write side.
+        await _add_discard(
+            engine,
+            host="api.example.com",
+            path_prefix="/v2/users",
+            status="active",
+            reason="static_content",
+        )
+        default = await storage.get_map(session_id="sess-a")
+        ghost_entries = _sample_entries()[1]
+        assert default["ghost_fields"] == [
+            {**ghost_entries[0].to_dict(), "discarded": False},
+            {**ghost_entries[1].to_dict(), "discarded": False},
+        ]
+        assert default["discarded_ghost_fields_count"] == 0
+        assert default["discarded_count"] == 0
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_ghost_field_count_uses_the_request_filters(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await _seed_discard_map(engine)
+        # The ghost fixture writes to app.example.com/api/users/{id}.
+        await _add_discard(
+            engine,
+            host="app.example.com",
+            path_prefix="/api/users",
+            status="active",
+            decided_run_id="run-1",
+        )
+        ghost_entries = _sample_entries()[1]
+
+        # Hidden ghost is high-risk: asking risk=high still counts it as hidden.
+        high = await storage.get_map(session_id="sess-a", section="ghost_fields", risk="high")
+        assert high["ghost_fields"] == []
+        assert high["discarded_ghost_fields_count"] == 1
+
+        low = await storage.get_map(session_id="sess-a", section="ghost_fields", risk="low")
+        assert low["ghost_fields"] == [{**ghost_entries[1].to_dict(), "discarded": False}]
+        assert low["discarded_ghost_fields_count"] == 0
+
+        # host filter matches write OR read host; the hidden one only matches app.
+        by_app = await storage.get_map(session_id="sess-a", section="ghost_fields", host="app.example.com")
+        assert by_app["ghost_fields"] == [{**ghost_entries[1].to_dict(), "discarded": False}]
+        assert by_app["discarded_ghost_fields_count"] == 1
+        by_other = await storage.get_map(
+            session_id="sess-a", section="ghost_fields", host="cdn-mirror.example.org"
+        )
+        assert by_other["ghost_fields"] == [{**ghost_entries[1].to_dict(), "discarded": False}]
+        assert by_other["discarded_ghost_fields_count"] == 0
+        await engine.dispose()
+
+
+class TestDiscardNewCount:
+    @pytest.mark.asyncio
+    async def test_first_run_ordinal_decides_new_discarded_rows(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                started_at="2026-12-22T10:00:00+00:00",
+            ),
+            endpoints=[
+                _ep(host="app.acme.example", path="/api/old", category="in_scope", host_source="literal"),
+                _ep(host="app.acme.example", path="/api/shared", category="in_scope", host_source="literal"),
+            ],
+        )
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-2",
+                session_id="sess-a",
+                started_at="2026-12-23T10:00:00+00:00",
+            ),
+            endpoints=[
+                _ep(host="app.acme.example", path="/api/shared", category="in_scope", host_source="literal"),
+                _ep(host="app.acme.example", path="/api/new", category="in_scope", host_source="literal"),
+            ],
+        )
+        await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api",
+            status="active",
+            decided_run_id="run-1",
+        )
+
+        merged = await storage.get_map(session_id="sess-a")
+        assert merged["endpoints"] == []
+        assert (merged["discarded_count"], merged["discarded_new_count"]) == (3, 1)
+        explicit = await storage.get_map(session_id="sess-a", run_id="run-1")
+        assert explicit["endpoints"] == []
+        # An explicit run_id cannot know what is new: null, never a false 0.
+        assert (explicit["discarded_count"], explicit["discarded_new_count"]) == (2, None)
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_unknown_decided_run_id_is_null(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(),
+            endpoints=[_ep(host="app.acme.example", path="/api/a", category="in_scope", host_source="literal")],
+        )
+        await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api",
+            status="active",
+            decided_run_id="gone-run",
+        )
+        merged = await storage.get_map(session_id="sess-a")
+        assert (merged["discarded_count"], merged["discarded_new_count"]) == (1, None)
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_no_discarded_rows_is_zero_even_for_an_explicit_run(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(),
+            endpoints=[_ep(host="app.acme.example", path="/api/a", category="in_scope", host_source="literal")],
+        )
+        await _add_discard(
+            engine,
+            host="other.host",
+            path_prefix="",
+            status="active",
+            decided_run_id="gone-run",
+        )
+        merged = await storage.get_map(session_id="sess-a")
+        assert (merged["discarded_count"], merged["discarded_new_count"]) == (0, 0)
+        explicit = await storage.get_map(session_id="sess-a", run_id="run-1")
+        assert (explicit["discarded_count"], explicit["discarded_new_count"]) == (0, 0)
+        await engine.dispose()
+
+
+class TestDiscardCacheAndCost:
+    @pytest.mark.asyncio
+    async def test_discards_apply_after_the_cache_without_rebuilding_the_view(
+        self, tmp_path, monkeypatch
+    ):
+        engine = _make_engine(tmp_path)
+        storage = await _seed_discard_map(engine)
+        calls = {"count": 0}
+        original = storage_module._build_endpoint_view
+
+        def _counting(*args, **kwargs):
+            calls["count"] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(storage_module, "_build_endpoint_view", _counting)
+
+        before = await storage.get_map(session_id="sess-a")
+        assert before["discarded_count"] == 0
+        assert len(before["endpoints"]) == 2
+        await storage.get_tree()
+        assert calls["count"] == 1
+
+        await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api/users",
+            status="active",
+            decided_run_id="run-1",
+        )
+
+        after = await storage.get_map(session_id="sess-a")
+        assert [row["path_template"] for row in after["endpoints"]] == ["/api/items"]
+        assert after["discarded_count"] == 1
+        tree_after = await storage.get_tree()
+        assert tree_after["discarded_count"] == 1
+        # Discards are not part of the cache key: the cached view is reused.
+        assert calls["count"] == 1
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_no_live_discards_never_calls_the_row_placement(self, tmp_path, monkeypatch):
+        engine = _make_engine(tmp_path)
+        storage = await _seed_discard_map(engine)
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("place_rows must not run without live discards")
+
+        monkeypatch.setattr(storage_module, "place_rows", _boom)
+        # A closed discard is not alive either.
+        await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api/users",
+            status="rejected",
+        )
+        mapped = await storage.get_map(session_id="sess-a")
+        tree = await storage.get_tree()
+        assert (mapped["discarded_count"], mapped["discarded_new_count"]) == (0, 0)
+        assert tree["discarded_count"] == 0
+        await engine.dispose()
+
+
+class TestDiscardTreeEffect:
+    @pytest.mark.asyncio
+    async def test_covered_node_opens_by_itself_and_root_counts_stay_complete(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+        discard_id = await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api/v1/users",
+            status="active",
+            reason="framework_internal",
+            decided_run_id="run-1",
+        )
+        annotation = {
+            "id": discard_id,
+            "status": "active",
+            "reason": "framework_internal",
+            "node": "in_scope|app.acme.example|/api/v1/users",
+        }
+
+        root = await storage.get_tree()
+        assert root["category_counts"] == _counts(
+            in_scope=6, related=1, unknown=1, third_party=1, static=1
+        )
+        assert (root["discarded_count"], root["discarded_new_count"]) == (2, 0)
+        in_scope_child = root["children"][0]
+        assert (in_scope_child["id"], in_scope_child["endpoint_count"]) == ("in_scope", 4)
+        assert in_scope_child["discard"] is None
+        mapped = await storage.get_map(section="endpoints")
+        assert sum(child["endpoint_count"] for child in root["children"]) == len(
+            mapped["endpoints"]
+        )
+        assert root["category_counts"] == mapped["category_counts"]
+
+        shown_root = await storage.get_tree(include_discarded=True)
+        assert shown_root["children"][0]["endpoint_count"] == 6
+        shown_map = await storage.get_map(section="endpoints", include_discarded=True)
+        assert len(shown_map["endpoints"]) == 8
+        assert sum(child["endpoint_count"] for child in shown_root["children"]) == len(
+            shown_map["endpoints"]
+        )
+
+        category = await storage.get_tree(node="in_scope")
+        assert category["node"]["discard"] is None
+        host_child = category["children"][0]
+        assert host_child["discard"] is None
+        assert host_child["endpoint_count"] == 4
+
+        # The node is wholly covered: it opens without include_discarded.
+        users = await storage.get_tree(node="in_scope|app.acme.example|/api/v1/users")
+        assert users["node"] == {
+            "id": "in_scope|app.acme.example|/api/v1/users",
+            "level": "path",
+            "label": "/api/v1/users",
+            "category": "in_scope",
+            "host": "app.acme.example",
+            "path_prefix": "/api/v1/users",
+            "endpoint_count": 2,
+            "not_found_only_count": 0,
+            "kind_counts": {"shadow": 2, "blocked": 0},
+            "risk_counts": {"high": 1, "medium": 1, "low": 0},
+            "expandable": False,
+            "discard": annotation,
+        }
+        assert (users["discarded_count"], users["discarded_new_count"]) == (2, 0)
+        assert users["total_endpoints"] == 2
+        assert users["endpoints"] == [
+            {
+                "kind": "shadow",
+                "risk": "high",
+                "category": "in_scope",
+                "method": "POST",
+                "host": "app.acme.example",
+                "path_template": "/api/v1/users",
+                "operation_key": "createUser",
+                "observed_statuses": [200],
+                "hit_count": 3,
+                "can_target": True,
+                "source_asset": "https://app.acme.example/main.js",
+                "candidate_hosts": ["app.acme.example"],
+                "discarded": True,
+                "discard": annotation,
+                "node": None,
+            },
+            {
+                "kind": "shadow",
+                "risk": "medium",
+                "category": "in_scope",
+                "method": "GET",
+                "host": "app.acme.example",
+                "path_template": "/api/v1/users/{id}",
+                "operation_key": "",
+                "observed_statuses": [],
+                "hit_count": 0,
+                "can_target": True,
+                "source_asset": "https://app.acme.example/main.js",
+                "candidate_hosts": ["app.acme.example"],
+                "discarded": True,
+                "discard": annotation,
+                "node": "in_scope|app.acme.example|/api/v1/users/%7Bid%7D",
+            },
+        ]
+
+        # An ancestor node is not covered (only part of it is): its counters
+        # include the discarded rows that fall inside it.
+        v1 = await storage.get_tree(node="in_scope|app.acme.example|/api/v1")
+        assert v1["node"]["discard"] is None
+        assert [child["label"] for child in v1["children"]] == ["/api/v1/orders/{id}"]
+        assert v1["node"]["endpoint_count"] == 2
+        assert (v1["discarded_count"], v1["discarded_new_count"]) == (2, 0)
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_node_emptied_by_a_deeper_discard_answers_200_not_404(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+        await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="/api/v1/orders/{id}",
+            status="active",
+            reason="static_content",
+            decided_run_id="run-1",
+        )
+
+        empty = await storage.get_tree(node="in_scope|app.acme.example|/api/v1/orders")
+        assert empty["node"] == {
+            "id": "in_scope|app.acme.example|/api/v1/orders",
+            "level": "path",
+            "label": "/api/v1/orders",
+            "category": "in_scope",
+            "host": "app.acme.example",
+            "path_prefix": "/api/v1/orders",
+            "endpoint_count": 0,
+            "not_found_only_count": 0,
+            "kind_counts": {"shadow": 0, "blocked": 0},
+            "risk_counts": {"high": 0, "medium": 0, "low": 0},
+            "expandable": False,
+            "discard": None,
+        }
+        assert (
+            empty["children"],
+            empty["total_children"],
+            empty["endpoints"],
+            empty["total_endpoints"],
+        ) == ([], 0, [], 0)
+        assert empty["connections"] == {
+            "source_assets": [],
+            "entities": [],
+            "shared_id_keys": [],
+            "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
+        }
+        assert (empty["discarded_count"], empty["discarded_new_count"]) == (2, 0)
+
+        from pwnproxy.services.cartographer.tree import NodeNotFound
+
+        with pytest.raises(NodeNotFound):
+            await storage.get_tree(node="in_scope|app.acme.example|/api/v1/nothing")
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_proposed_discard_is_only_an_annotation(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await _seed_tree_scenario(storage)
+        discard_id = await _add_discard(
+            engine,
+            host="app.acme.example",
+            path_prefix="",
+            status="proposed",
+            reason="dead_route",
+        )
+        annotation = {
+            "id": discard_id,
+            "status": "proposed",
+            "reason": "dead_route",
+            "node": "in_scope|app.acme.example",
+        }
+
+        root = await storage.get_tree()
+        assert root["discarded_count"] == 0
+        assert root["discarded_new_count"] == 0
+        category = await storage.get_tree(node="in_scope")
+        assert category["node"]["discard"] is None
+        host_child = category["children"][0]
+        assert host_child["discard"] == annotation
+        assert host_child["endpoint_count"] == 6
+
+        api = await storage.get_tree(node="in_scope|app.acme.example|/api")
+        assert api["node"]["discard"] == annotation
+        assert api["discarded_count"] == 0
+        assert [ep["discarded"] for ep in api["endpoints"]] == [False, False]
+        assert [ep["discard"] for ep in api["endpoints"]] == [annotation, annotation]
+        assert [ep["node"] for ep in api["endpoints"]] == [
+            "in_scope|app.acme.example|/api/me",
+            "in_scope|app.acme.example|/api/secret",
+        ]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_opening_a_covered_candidate_host_places_the_shared_row_there(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="app.acme.example",
+                    path="/api/items",
+                    category="in_scope",
+                    host_source="page",
+                    source_asset="https://app.acme.example/app.js",
+                    operation_key="listItems",
+                ),
+                _ep(
+                    host="acme.saashost.test",
+                    path="/api/items",
+                    category="related",
+                    host_source="asset",
+                    source_asset="https://acme.saashost.test/app.js",
+                    operation_key="listItems",
+                ),
+            ],
+        )
+        await _add_discard(
+            engine, host="app.acme.example", status="active", decided_run_id="run-1"
+        )
+        acme_id = await _add_discard(
+            engine, host="acme.saashost.test", status="active", decided_run_id="run-1"
+        )
+        assert (await storage.get_map(section="endpoints"))["endpoints"] == []
+        mapped_shown = await storage.get_map(section="endpoints", include_discarded=True)
+        assert mapped_shown["endpoints"][0]["host"] == "app.acme.example"
+        assert mapped_shown["endpoints"][0]["category"] == "in_scope"
+        assert (mapped_shown["discarded_count"], mapped_shown["discarded_new_count"]) == (1, 0)
+
+        related = await storage.get_tree(node="related|acme.saashost.test")
+        annotation = {
+            "id": acme_id,
+            "status": "active",
+            "reason": "static_content",
+            "node": "related|acme.saashost.test",
+        }
+        assert related["node"]["discard"] == annotation
+        assert related["node"]["endpoint_count"] == 1
+        assert related["endpoints"] == [
+            {
+                "kind": "shadow",
+                "risk": "medium",
+                "category": "related",
+                "method": "GET",
+                "host": "acme.saashost.test",
+                "path_template": "/api/items",
+                "operation_key": "listItems",
+                "observed_statuses": [],
+                "hit_count": 0,
+                "can_target": True,
+                "source_asset": "https://acme.saashost.test/app.js",
+                "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
+                "discarded": True,
+                "discard": annotation,
+                "node": "related|acme.saashost.test|/api/items",
+            }
+        ]
+        assert (related["discarded_count"], related["discarded_new_count"]) == (1, 0)
+        await engine.dispose()
+
+
+class TestDiscardEmptiedNodeStillExists:
+    """D19: 404 only when the node has no rows in this placement NOR in the
+    discard-free view; a node emptied by discards still answers 200 at zero."""
+
+    @staticmethod
+    async def _seed_split_host(engine) -> CartographerStorage:
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="r1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="g.acme.example",
+                    path="/api/v1/x",
+                    category="in_scope",
+                    host_source="page",
+                ),
+                _ep(
+                    host="h.acme.test",
+                    path="/api/v1/x",
+                    category="related",
+                    host_source="page",
+                ),
+            ],
+        )
+        await _add_discard(
+            engine,
+            host="g.acme.example",
+            path_prefix="",
+            status="active",
+            decided_run_id="r1",
+        )
+        await _add_discard(
+            engine,
+            host="h.acme.test",
+            path_prefix="/api/v1",
+            status="active",
+            decided_run_id="r1",
+        )
+        return storage
+
+    @pytest.mark.asyncio
+    async def test_node_emptied_by_discards_answers_200_with_zeroed_lists(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await self._seed_split_host(engine)
+        from pwnproxy.services.cartographer.tree import encode_node_id
+
+        level = await storage.get_tree(node=encode_node_id("related", "h.acme.test"))
+        assert level["node"] == {
+            "id": "related|h.acme.test",
+            "level": "host",
+            "label": "h.acme.test",
+            "category": "related",
+            "host": "h.acme.test",
+            "path_prefix": "",
+            "endpoint_count": 0,
+            "not_found_only_count": 0,
+            "kind_counts": {"shadow": 0, "blocked": 0},
+            "risk_counts": {"high": 0, "medium": 0, "low": 0},
+            "expandable": False,
+            "discard": None,
+        }
+        assert (level["children"], level["total_children"]) == ([], 0)
+        assert (level["endpoints"], level["total_endpoints"]) == ([], 0)
+        assert level["connections"] == {
+            "source_assets": [],
+            "entities": [],
+            "shared_id_keys": [],
+            "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
+        }
+        assert level["category_counts"] == _counts(related=1)
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_emptied_node_reports_its_discarded_counters(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await self._seed_split_host(engine)
+        from pwnproxy.services.cartographer.tree import encode_node_id
+
+        level = await storage.get_tree(node=encode_node_id("related", "h.acme.test"))
+        assert (level["discarded_count"], level["discarded_new_count"]) == (1, 0)
+        explicit = await storage.get_tree(
+            node=encode_node_id("related", "h.acme.test"), run_id="r1"
+        )
+        assert explicit["discarded_count"] == 1
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_opening_the_emptied_node_with_include_discarded_returns_the_row(
+        self, tmp_path
+    ):
+        engine = _make_engine(tmp_path)
+        storage = await self._seed_split_host(engine)
+        from pwnproxy.services.cartographer.tree import encode_node_id
+
+        level = await storage.get_tree(
+            node=encode_node_id("related", "h.acme.test"), include_discarded=True
+        )
+        annotation = {
+            "id": 2,
+            "status": "active",
+            "reason": "static_content",
+            "node": "related|h.acme.test|/api/v1",
+        }
+        assert level["node"]["endpoint_count"] == 1
+        assert level["total_endpoints"] == 1
+        assert level["endpoints"] == [
+            {
+                "kind": "shadow",
+                "risk": "medium",
+                "category": "related",
+                "method": "GET",
+                "host": "h.acme.test",
+                "path_template": "/api/v1/x",
+                "operation_key": "",
+                "observed_statuses": [],
+                "hit_count": 0,
+                "can_target": True,
+                "source_asset": "",
+                "candidate_hosts": ["g.acme.example", "h.acme.test"],
+                "discarded": True,
+                "discard": annotation,
+                "node": "related|h.acme.test|/api/v1/x",
+            }
+        ]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_related_category_node_of_the_emptied_host_is_still_404(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await self._seed_split_host(engine)
+        from pwnproxy.services.cartographer.tree import NodeNotFound, encode_node_id
+
+        with pytest.raises(NodeNotFound):
+            await storage.get_tree(node=encode_node_id("related"))
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_other_host_node_in_the_row_category_is_still_404(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await self._seed_split_host(engine)
+        from pwnproxy.services.cartographer.tree import NodeNotFound, encode_node_id
+
+        with pytest.raises(NodeNotFound):
+            await storage.get_tree(node=encode_node_id("in_scope", "h.acme.test"))
+        await engine.dispose()
+
+
+class TestDiscardThreadOffload:
+    @pytest.mark.asyncio
+    async def test_discard_row_work_never_runs_on_the_event_loop_thread(
+        self, tmp_path, monkeypatch
+    ):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="g.acme.example",
+                    path="/api/v1/x",
+                    category="in_scope",
+                    host_source="page",
+                ),
+                _ep(
+                    host="h.acme.test",
+                    path="/api/v1/x",
+                    category="related",
+                    host_source="page",
+                ),
+            ],
+        )
+        # Whole host discarded: the grouped row moves to its remaining host.
+        await _add_discard(
+            engine,
+            host="g.acme.example",
+            path_prefix="",
+            status="active",
+            decided_run_id="run-1",
+        )
+        loop_thread = threading.get_ident()
+        calls: list[tuple[str, int]] = []
+        for name in (
+            "place_rows",
+            "_filter_endpoint_rows",
+            "count_new_discarded",
+            "filter_rows_for_node",
+        ):
+            original = getattr(storage_module, name)
+
+            def _spy(*args, _name=name, _original=original, **kwargs):
+                calls.append((_name, threading.get_ident()))
+                return _original(*args, **kwargs)
+
+            monkeypatch.setattr(storage_module, name, _spy)
+
+        mapped = await storage.get_map(section="endpoints")
+        assert [row["host"] for row in mapped["endpoints"]] == ["h.acme.test"]
+        assert {name for name, _ in calls} == {
+            "place_rows",
+            "_filter_endpoint_rows",
+            "count_new_discarded",
+        }
+        assert all(thread != loop_thread for _, thread in calls), calls
+
+        calls.clear()
+        root = await storage.get_tree()
+        assert [child["id"] for child in root["children"]] == ["related"]
+        assert {name for name, _ in calls} == {
+            "place_rows",
+            "_filter_endpoint_rows",
+            "count_new_discarded",
+        }
+        assert all(thread != loop_thread for _, thread in calls), calls
+
+        # A node emptied because its row moved to another host: the discard-free
+        # re-filter that decides 200 vs 404 also runs off the event loop.
+        calls.clear()
+        emptied = await storage.get_tree(node="in_scope|g.acme.example")
+        assert emptied["node"]["endpoint_count"] == 0
+        assert (emptied["children"], emptied["endpoints"]) == ([], [])
+        names_called = [name for name, _ in calls]
+        assert names_called.count("place_rows") == 1
+        assert names_called.count("_filter_endpoint_rows") == 2
+        assert names_called.count("count_new_discarded") == 1
+        assert "filter_rows_for_node" in names_called
+        assert all(thread != loop_thread for _, thread in calls), calls
         await engine.dispose()

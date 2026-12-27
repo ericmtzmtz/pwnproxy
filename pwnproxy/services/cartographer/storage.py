@@ -1,6 +1,6 @@
 """SQLite persistence for the JS application cartographer (Lote 1A).
 
-Eight tables per session database (``cartographer.db`` next to ``traffic.db``):
+Nine tables per session database (``cartographer.db`` next to ``traffic.db``):
 
 - ``cartographer_runs``            — one row per run (lifecycle + counters).
 - ``cartographer_endpoints``       — discovered HTTP endpoints of a run.
@@ -10,6 +10,7 @@ Eight tables per session database (``cartographer.db`` next to ``traffic.db``):
 - ``cartographer_boundaries``      — trust-boundary crossings of a run.
 - ``cartographer_bundle_cache``    — parsed-bundle cache keyed by SHA-256.
 - ``cartographer_slice_llm_cache`` — LLM slice annotations keyed by SHA-1.
+- ``cartographer_discards``        — branch discards (audit log, additive, D19).
 
 Patterns follow :mod:`pwnproxy.services.crawler.storage`: dedicated
 metadata (never shares ``Base.metadata``), ``PRAGMA journal_mode=WAL`` on
@@ -23,17 +24,25 @@ import asyncio
 import json
 import logging
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, get_args
 
-from sqlalchemy import Boolean, Integer, String, Text, func, select
+from sqlalchemy import Boolean, Index, Integer, String, Text, func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import text
 
 from pwnproxy.services.cartographer.classification import is_targetable_host
+from pwnproxy.services.cartographer.discards import (
+    LIVE_STATUSES,
+    DiscardSet,
+    LiveDiscard,
+    count_new_discarded,
+    place_rows,
+)
 from pwnproxy.services.cartographer.merge import (
     MergeRecord,
     group_inferred_hosts,
@@ -42,6 +51,7 @@ from pwnproxy.services.cartographer.merge import (
     merge_endpoints,
     merge_ghost_fields,
     merge_websockets,
+    with_candidate_hosts,
 )
 from pwnproxy.services.cartographer.merge_sections import (
     endpoint_sort_key,
@@ -62,10 +72,16 @@ from pwnproxy.services.cartographer.schemas import (
 )
 from pwnproxy.services.cartographer.traffic_diff import normalize_stored_path_template
 from pwnproxy.services.cartographer.tree import (
+    LEVEL_HOST,
+    LEVEL_PATH,
+    NodeNotFound,
+    NodeRef,
     build_tree_level,
     canonical_segments,
     chunk_loaded_from_map,
+    empty_node_level,
     empty_tree_envelope,
+    filter_rows_for_node,
     parse_node_id,
 )
 from pwnproxy.services.cartographer.view_cache import (
@@ -289,6 +305,41 @@ class SliceLLMCacheORM(CartographerBase):
     updated_at: Mapped[str] = mapped_column(String(40), default="")
 
 
+class DiscardORM(CartographerBase):
+    """Branch discards of a session (D19, J2a): append-only audit rows.
+
+    No row is ever deleted. A partial unique index keeps at most one live
+    discard (``proposed``/``active``) per ``(host, path_prefix)`` key, so two
+    concurrent creations collide in the database (``IntegrityError`` -> 409
+    in the API) instead of racing on a prior ``SELECT``.
+    """
+
+    __tablename__ = "cartographer_discards"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    host: Mapped[str] = mapped_column(String(255), default="")
+    path_prefix: Mapped[str] = mapped_column(Text, default="")
+    reason: Mapped[str] = mapped_column(String(40), default="")
+    detail: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20), default="proposed")
+    created_by: Mapped[str] = mapped_column(String(10), default="agent")
+    decided_by: Mapped[str | None] = mapped_column(String(10), nullable=True, default=None)
+    created_at: Mapped[str] = mapped_column(String(40), default="")
+    decided_at: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
+    decided_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
+    rows_at_decision: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
+
+    __table_args__ = (
+        Index(
+            "uq_cartographer_discards_live_key",
+            "host",
+            "path_prefix",
+            unique=True,
+            sqlite_where=text("status IN ('proposed', 'active')"),
+        ),
+    )
+
+
 #: Endpoint columns read by the map view: everything EXCEPT ``slice_snippet``
 #: (snippets are ~3 KB per row in real sessions and are only fetched for the
 #: rows of the returned page).
@@ -418,6 +469,7 @@ _ALL_TABLES = (
     BoundaryORM.__table__,
     BundleCacheORM.__table__,
     SliceLLMCacheORM.__table__,
+    DiscardORM.__table__,
 )
 
 
@@ -816,6 +868,7 @@ class CartographerStorage:
         host: str | None = None,
         category: str | None = None,
         include_hidden: bool = False,
+        include_discarded: bool = False,
         limit: int = 100,
         offset: int = 0,
         run_id: str | None = None,
@@ -860,6 +913,11 @@ class CartographerStorage:
             include_hidden: When false (default), hidden categories are
                 excluded from the returned endpoint rows (counted in
                 ``category_counts``, never deleted).
+            include_discarded: When false (default), rows and ghost fields
+                covered by an active discard are excluded from the returned
+                lists (counted in ``discarded_count`` /
+                ``discarded_ghost_fields_count``, never deleted). Turning it
+                on never moves a row: placement is the same in both modes.
             limit/offset: Pagination applied to each list section, after
                 filtering.
             run_id: Explicit run anchored view (no coalescing, no grouping);
@@ -886,6 +944,10 @@ class CartographerStorage:
             "websockets": [],
             "boundaries": [],
             "category_counts": _zero_category_counts(),
+            # D19: no run -> the three counters are 0, like ``category_counts``.
+            "discarded_count": 0,
+            "discarded_new_count": 0,
+            "discarded_ghost_fields_count": 0,
         }
         async with self._factory() as session:
             # Captured BEFORE the run set is read: a write landing while this
@@ -921,11 +983,23 @@ class CartographerStorage:
                 # ``None`` (no data, not a false zero) unless the endpoint
                 # section is part of this read (D13).
                 "category_counts": None,
+                # D19: ``None`` (no data) unless the matching section is read.
+                "discarded_count": None,
+                "discarded_new_count": None,
+                "discarded_ghost_fields_count": None,
             }
             if len(run_rows) > 1:
                 # Additive provenance of the coalesced view; single-run reads
                 # keep the classic envelope shape untouched.
                 envelope["merged_run_ids"] = list(run_ids)
+
+            # D19: the discard table is only read when the projection has
+            # endpoints or ghost fields (the other sections do not change).
+            discards = (
+                await self._load_discards(session)
+                if include("endpoints") or include("ghost_fields")
+                else DiscardSet()
+            )
 
             async def records_for(model, mapper):
                 rows = (
@@ -937,7 +1011,12 @@ class CartographerStorage:
                 ]
 
             if include("endpoints"):
-                endpoints, category_counts = await self._read_endpoints(
+                (
+                    endpoints,
+                    category_counts,
+                    discarded_count,
+                    discarded_new_count,
+                ) = await self._read_endpoints(
                     session,
                     run_rows=run_rows,
                     ordinals=ordinals,
@@ -949,11 +1028,15 @@ class CartographerStorage:
                     host=host,
                     category=category,
                     include_hidden=include_hidden,
+                    include_discarded=include_discarded,
                     limit=limit,
                     offset=offset,
+                    discards=discards,
                 )
                 envelope["endpoints"] = endpoints
                 envelope["category_counts"] = category_counts
+                envelope["discarded_count"] = discarded_count
+                envelope["discarded_new_count"] = discarded_new_count
 
             if include("ghost_fields"):
                 merged = merge_ghost_fields(await records_for(GhostFieldORM, _ghost_dict))
@@ -964,7 +1047,19 @@ class CartographerStorage:
                         m for m in merged
                         if m.data.get("write_host") == host or m.data.get("read_host") == host
                     ]
-                envelope["ghost_fields"] = [m.data for m in merged[offset : offset + limit]]
+                visible: list[dict[str, Any]] = []
+                hidden_count = 0
+                for m in merged:
+                    hidden = discards.ghost_field_discarded(m.data)
+                    if hidden:
+                        hidden_count += 1
+                        if not include_discarded:
+                            continue
+                    row = dict(m.data)
+                    row["discarded"] = hidden
+                    visible.append(row)
+                envelope["ghost_fields"] = visible[offset : offset + limit]
+                envelope["discarded_ghost_fields_count"] = hidden_count
 
             if include("chunks"):
                 merged = merge_chunks(await records_for(ChunkORM, _chunk_dict))
@@ -1005,6 +1100,7 @@ class CartographerStorage:
         host: str | None = None,
         category: str | None = None,
         include_hidden: bool = False,
+        include_discarded: bool = False,
         limit: int = 100,
         offset: int = 0,
         run_id: str | None = None,
@@ -1023,9 +1119,17 @@ class CartographerStorage:
         filter still applies, and an explicit ``category`` that differs from
         the node's still answers not-found.
 
+        D19: active discards are applied AFTER the cache, through the same
+        placement pass as ``get_map``. Opening a node wholly covered by an
+        active discard implies ``include_discarded=True``; a node that exists
+        only in the discard-free view (all its rows hidden or moved to another
+        host) answers ``200`` with lists empty, counters at zero and its
+        ``discarded_count`` instead of ``404``.
+
         Raises:
             InvalidNodeId: malformed ``node`` id (a ``ValueError`` subclass).
-            NodeNotFound: well-formed ``node`` with no row under the filters.
+            NodeNotFound: well-formed ``node`` with no row under the filters,
+                neither in this placement nor in the discard-free view.
         """
         node_ref = parse_node_id(node) if node is not None else None
         if node_ref is not None and node_ref.category in HIDDEN_CATEGORIES:
@@ -1037,6 +1141,7 @@ class CartographerStorage:
             )
             if selection is None:
                 return empty_tree_envelope()
+            discards = await self._load_discards(session)
             view = await self._load_endpoint_view(
                 session,
                 run_rows=selection.run_rows,
@@ -1045,37 +1150,101 @@ class CartographerStorage:
                 explicit_run_id=run_id,
                 generation=generation,
             )
-            ordered, counts = _filter_endpoint_rows(
-                view.rows,
-                sort_keys=view.sort_keys,
+            opened_host: str | None = None
+            if node_ref is not None and node_ref.level in (LEVEL_HOST, LEVEL_PATH):
+                opened_host = node_ref.host
+                node_segments = (
+                    canonical_segments(node_ref.path_prefix)
+                    if node_ref.level == LEVEL_PATH
+                    else ()
+                )
+                if discards.has_active_cover(node_ref.host, node_segments):
+                    include_discarded = True
+            picked = await asyncio.to_thread(
+                _select_endpoint_rows,
+                view,
+                discards=discards,
                 risk=risk,
                 kind=None,
                 host=host,
                 category=category,
                 include_hidden=include_hidden,
+                include_discarded=include_discarded,
+                ordinals=selection.ordinals,
+                explicit_read=run_id is not None,
+                opened_host=opened_host,
+                node_ref=node_ref,
             )
-            level = await asyncio.to_thread(
-                build_tree_level,
-                ordered,
-                node=node_ref,
-                sort_keys=view.sort_keys,
-                segments=view.segments,
-                ghost_fields=view.ghost_fields,
-                chunk_loaded_from=view.chunk_loaded_from,
-                limit=limit,
-                offset=offset,
-            )
+            if node_ref is not None:
+                if picked.node_state == _NODE_MISSING:
+                    raise NodeNotFound(node_ref)
+                if picked.node_state == _NODE_EMPTY:
+                    level = empty_node_level(node_ref, discards=discards)
+                else:
+                    level = await asyncio.to_thread(
+                        build_tree_level,
+                        picked.ordered,
+                        node=node_ref,
+                        sort_keys=picked.sort_keys,
+                        segments=picked.segments,
+                        ghost_fields=view.ghost_fields,
+                        chunk_loaded_from=view.chunk_loaded_from,
+                        limit=limit,
+                        offset=offset,
+                        discards=discards,
+                        discarded_ids=picked.discarded_ids,
+                    )
+            else:
+                level = await asyncio.to_thread(
+                    build_tree_level,
+                    picked.ordered,
+                    node=None,
+                    sort_keys=picked.sort_keys,
+                    segments=picked.segments,
+                    ghost_fields=view.ghost_fields,
+                    chunk_loaded_from=view.chunk_loaded_from,
+                    limit=limit,
+                    offset=offset,
+                    discards=discards,
+                    discarded_ids=picked.discarded_ids,
+                )
             return {
                 "has_run": True,
                 "run_id": selection.run_rows[-1].run_id,
-                "category_counts": counts,
+                "category_counts": picked.counts,
                 "node": level["node"],
                 "children": level["children"],
                 "total_children": level["total_children"],
                 "endpoints": level["endpoints"],
                 "total_endpoints": level["total_endpoints"],
                 "connections": level["connections"],
+                "discarded_count": picked.discarded_count,
+                "discarded_new_count": picked.discarded_new_count,
             }
+
+    async def _load_discards(self, session: AsyncSession) -> DiscardSet:
+        """Live discards (proposed or active) of the session, one query (D19).
+
+        With no live row the resulting set is empty and the callers skip the
+        row traversal entirely: the only extra cost of the feature is this
+        single small-table read per request. Discards never enter the view
+        cache key: they are applied after the cached view is loaded.
+        """
+        result = await session.execute(
+            select(DiscardORM).where(DiscardORM.status.in_(LIVE_STATUSES))
+        )
+        rows = result.scalars().all()
+        return DiscardSet(
+            LiveDiscard(
+                id=row.id,
+                host=row.host or "",
+                path_prefix=row.path_prefix or "",
+                status=row.status,
+                reason=row.reason or "",
+                decided_run_id=row.decided_run_id,
+            )
+            for row in rows
+        )
 
     async def _load_endpoint_view(
         self,
@@ -1150,16 +1319,25 @@ class CartographerStorage:
         host: str | None,
         category: str | None,
         include_hidden: bool,
+        include_discarded: bool,
         limit: int,
         offset: int,
-    ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-        """Endpoint section of :meth:`get_map` plus its ``category_counts``.
+        discards: DiscardSet | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, int], int, int | None]:
+        """Endpoint section of :meth:`get_map` plus its counters.
 
         Shares the cached merged view and the filter/count helper with
         :meth:`get_tree` (D17). Rows are read WITHOUT ``slice_snippet``; only
         the returned page gets its winning snippet resolved afterwards (API
-        output is unchanged).
+        output is unchanged). Live discards (D19) are applied after the cache
+        through the shared selection pass (:func:`_select_endpoint_rows`, one
+        worker-thread call covering placement, filters, order and the
+        new-discard count): the returned page, ``category_counts`` and
+        ``discarded_count`` / ``discarded_new_count`` all come from it, and a
+        row moved to another candidate host resolves its snippet by the
+        endpoint key of its new host.
         """
+        discard_set = discards if discards is not None else DiscardSet()
         view = await self._load_endpoint_view(
             session,
             run_rows=run_rows,
@@ -1168,19 +1346,27 @@ class CartographerStorage:
             explicit_run_id=explicit_run_id,
             generation=generation,
         )
-        pipeline = view.rows
-        ordered, counts = _filter_endpoint_rows(
-            pipeline,
-            sort_keys=view.sort_keys,
+        selection = await asyncio.to_thread(
+            _select_endpoint_rows,
+            view,
+            discards=discard_set,
             risk=risk,
             kind=kind,
             host=host,
             category=category,
             include_hidden=include_hidden,
+            include_discarded=include_discarded,
+            ordinals=ordinals,
+            explicit_read=explicit_run_id is not None,
         )
+        ordered = selection.ordered
+        counts = selection.counts
+        discarded_count = selection.discarded_count
+        discarded_new_count = selection.discarded_new_count
+        discarded_ids = selection.discarded_ids
         page = ordered[offset : offset + limit]
         if not page:
-            return [], counts
+            return [], counts, discarded_count, discarded_new_count
         # The light read already knows every row's id, run and endpoint key,
         # so the candidate rows of each page key are known without touching
         # the table again (no per-batch full scan).
@@ -1194,8 +1380,9 @@ class CartographerStorage:
             data = _copy_row_data(record.data)
             data["slice_snippet"] = snippets.get(_endpoint_key_of(data), "")
             data.pop("bundle_offset", None)
+            data["discarded"] = id(record) in discarded_ids
             endpoints.append(data)
-        return endpoints, counts
+        return endpoints, counts, discarded_count, discarded_new_count
 
     async def _snippets_for_page(
         self,
@@ -1301,16 +1488,6 @@ def _matches_endpoint_host(data: dict[str, Any], host: str) -> bool:
     return isinstance(candidates, list) and host in candidates
 
 
-def _ensure_candidate_hosts(data: dict[str, Any]) -> dict[str, Any]:
-    """Every exposed endpoint row carries ``candidate_hosts`` (never missing)."""
-    if isinstance(data.get("candidate_hosts"), list):
-        return data
-    output = dict(data)
-    host = data.get("host")
-    output["candidate_hosts"] = [host] if isinstance(host, str) and host else []
-    return output
-
-
 def _collapse_endpoint_path(path_template: str, operation_key: str) -> tuple[str, str]:
     """Read-side collapse of an encoded-URL path (no history rewrite).
 
@@ -1403,19 +1580,14 @@ def _build_endpoint_view(
             )
         )
     merged = merge_endpoints(records)
-    if explicit_run:
-        # Raw run history: read as stored, never grouped (D9).
-        pipeline = [
-            MergeRecord(
-                data=_ensure_candidate_hosts(record.data),
-                row_id=record.row_id,
-                run_ordinal=record.run_ordinal,
-                run_rules_version=record.run_rules_version,
-            )
-            for record in merged
-        ]
-    else:
-        pipeline = group_inferred_hosts(merged)
+    # Raw run history (explicit ``run_id``): read as stored, never grouped
+    # (D9). It still publishes ``candidate_hosts`` and the aligned
+    # ``alternatives`` (D19).
+    pipeline = (
+        [with_candidate_hosts(record) for record in merged]
+        if explicit_run
+        else group_inferred_hosts(merged)
+    )
     for record in pipeline:
         record.data["can_target"] = is_targetable_host(
             str(record.data.get("host") or "")
@@ -1441,6 +1613,132 @@ def _build_endpoint_view(
     )
 
 
+_NODE_WITH_ROWS = "rows"
+_NODE_EMPTY = "empty"
+_NODE_MISSING = "missing"
+
+
+@dataclass(frozen=True)
+class _EndpointSelection:
+    """Outcome of :func:`_select_endpoint_rows` (pure CPU over the cached view).
+
+    ``node_state`` is ``None`` for requests without a ``node``; otherwise
+    ``"rows"`` (the node has rows in this placement), ``"empty"`` (no rows
+    here, but it exists in this placement or in the discard-free view) or
+    ``"missing"`` (no rows in either -> 404).
+    """
+
+    ordered: tuple[MergeRecord, ...]
+    counts: dict[str, int]
+    discarded_count: int
+    discarded_new_count: int | None
+    discarded_ids: AbstractSet[int]
+    sort_keys: Mapping[int, tuple]
+    segments: Mapping[int, tuple[str, ...]]
+    node_state: str | None = None
+
+
+def _select_endpoint_rows(
+    view: EndpointView,
+    *,
+    discards: DiscardSet,
+    risk: str | None,
+    kind: str | None,
+    host: str | None,
+    category: str | None,
+    include_hidden: bool,
+    include_discarded: bool,
+    ordinals: Mapping[str, int] | None,
+    explicit_read: bool,
+    opened_host: str | None = None,
+    node_ref: NodeRef | None = None,
+) -> _EndpointSelection:
+    """Shared D19 selection pass of ``get_map`` and ``get_tree``.
+
+    Runs as ONE ``asyncio.to_thread`` call: placement (only with live
+    discards), request filters, D12 order, ``discarded_count`` /
+    ``discarded_new_count`` and, for a ``node`` request, whether the node has
+    rows here, is empty but existed (this placement or the discard-free view)
+    or is missing. Pure over the cached view: never mutates it, and with no
+    live discard it only runs the filter/sort over the cached records.
+    """
+    if discards.has_live:
+        placed = place_rows(
+            view.rows,
+            discards=discards,
+            segments=view.segments,
+            sort_keys=view.sort_keys,
+            frequencies=view.frequencies,
+            opened_host=opened_host,
+        )
+        rows = placed.rows
+        sort_keys = placed.sort_keys
+        segments = placed.segments
+        discarded_ids = placed.discarded
+    else:
+        rows = view.rows
+        sort_keys = view.sort_keys
+        segments = view.segments
+        discarded_ids = frozenset()
+    ordered, counts, discarded_rows = _filter_endpoint_rows(
+        rows,
+        sort_keys=sort_keys,
+        risk=risk,
+        kind=kind,
+        host=host,
+        category=category,
+        include_hidden=include_hidden,
+        include_discarded=include_discarded,
+        discarded_ids=discarded_ids,
+    )
+    if node_ref is not None:
+        discarded_in_node = filter_rows_for_node(discarded_rows, node_ref, segments)
+    else:
+        discarded_in_node = discarded_rows
+    discarded_count = len(discarded_in_node)
+    discarded_new_count = count_new_discarded(
+        discarded_in_node,
+        discards=discards,
+        segments=segments,
+        ordinals=ordinals,
+        explicit_read=explicit_read,
+    )
+    node_state: str | None = None
+    if node_ref is not None:
+        if filter_rows_for_node(ordered, node_ref, segments):
+            node_state = _NODE_WITH_ROWS
+        elif discarded_in_node:
+            # D19: a node whose rows are only here as discarded rows (this
+            # placement has them, hidden or moved by the request) exists -> 200.
+            node_state = _NODE_EMPTY
+        else:
+            no_discard_ordered, _, _ = _filter_endpoint_rows(
+                view.rows,
+                sort_keys=view.sort_keys,
+                risk=risk,
+                kind=kind,
+                host=host,
+                category=category,
+                include_hidden=include_hidden,
+                include_discarded=True,
+            )
+            node_state = (
+                _NODE_EMPTY
+                if filter_rows_for_node(no_discard_ordered, node_ref, view.segments)
+                else _NODE_MISSING
+            )
+    return _EndpointSelection(
+        ordered=tuple(ordered),
+        counts=counts,
+        discarded_count=discarded_count,
+        discarded_new_count=discarded_new_count,
+        discarded_ids=discarded_ids,
+        sort_keys=sort_keys,
+        segments=segments,
+        node_state=node_state,
+    )
+
+
 def _filter_endpoint_rows(
     pipeline: Sequence[MergeRecord],
     *,
@@ -1450,12 +1748,17 @@ def _filter_endpoint_rows(
     host: str | None,
     category: str | None,
     include_hidden: bool,
-) -> tuple[list[MergeRecord], dict[str, int]]:
-    """Shared filters, ``category_counts`` and D12 order of map and tree (D17).
+    include_discarded: bool = False,
+    discarded_ids: AbstractSet[int] = frozenset(),
+) -> tuple[list[MergeRecord], dict[str, int], list[MergeRecord]]:
+    """Shared filters, counters and D12 order of map and tree (D17/D19).
 
-    ``category_counts`` carries the seven category counters after grouping,
-    respecting host (by host or ``candidate_hosts``), kind and risk, and
-    ignoring ``category``, ``include_hidden``, ``limit`` and ``offset``.
+    ``category_counts`` carries the seven category counters after placement
+    and grouping, respecting host (by host or ``candidate_hosts``), kind and
+    risk, and ignoring ``category``, ``include_hidden``, ``limit`` and
+    ``offset``. The third return value is every discarded row that passes the
+    request filters (``category``/``include_hidden`` included), regardless of
+    ``include_discarded``: that is the ``discarded_count`` population.
     """
     counts = _zero_category_counts()
     scoped = [
@@ -1472,8 +1775,11 @@ def _filter_endpoint_rows(
         scoped = [r for r in scoped if _category_of(r.data) == category]
     elif not include_hidden:
         scoped = [r for r in scoped if is_visible_category(r.data.get("category"))]
+    discarded_rows = [r for r in scoped if id(r) in discarded_ids]
+    if not include_discarded and discarded_ids:
+        scoped = [r for r in scoped if id(r) not in discarded_ids]
     ordered = sorted(scoped, key=lambda record: sort_keys[id(record)])
-    return ordered, counts
+    return ordered, counts, discarded_rows
 
 
 def _copy_row_data(data: Mapping[str, Any]) -> dict[str, Any]:

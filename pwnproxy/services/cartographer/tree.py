@@ -33,6 +33,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any, get_args
 from urllib.parse import quote, unquote
@@ -407,6 +408,7 @@ def _node_payload(
     path_prefix: str,
     stats: dict[str, Any],
     expandable: bool,
+    discard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "id": node_id,
@@ -420,6 +422,7 @@ def _node_payload(
         "kind_counts": dict(stats["kind_counts"]),
         "risk_counts": dict(stats["risk_counts"]),
         "expandable": expandable,
+        "discard": discard,
     }
 
 
@@ -433,7 +436,13 @@ def _endpoint_sort_key(
     return (1 if is_not_found_only(record.data) else 0, keys[id(record)])
 
 
-def _compact_endpoint(data: Mapping[str, Any]) -> dict[str, Any]:
+def _compact_endpoint(
+    data: Mapping[str, Any],
+    *,
+    discarded: bool = False,
+    discard: dict[str, Any] | None = None,
+    node: str | None = None,
+) -> dict[str, Any]:
     candidates = data.get("candidate_hosts")
     return {
         "kind": data.get("kind") or "",
@@ -448,7 +457,28 @@ def _compact_endpoint(data: Mapping[str, Any]) -> dict[str, Any]:
         "can_target": bool(data.get("can_target")),
         "source_asset": data.get("source_asset") or "",
         "candidate_hosts": list(candidates) if isinstance(candidates, list) else [],
+        "discarded": discarded,
+        "discard": discard,
+        "node": node,
     }
+
+
+def _row_node_id(
+    data: Mapping[str, Any],
+    segments: tuple[str, ...],
+    node_prefix: tuple[str, ...],
+) -> str | None:
+    """Node id that a single-row branch publishes (D19).
+
+    ``None`` for rows without path segments (their branch would be the whole
+    host) and for the rows owned by the opened node (the node itself is the
+    discard target there).
+    """
+    if not segments or segments == node_prefix:
+        return None
+    return encode_node_id(
+        _category_of(data), _host_of(data), prefix_from_segments(segments)
+    )
 
 
 # ── Connections ───────────────────────────────────────────────────────────────
@@ -627,6 +657,7 @@ def _category_children(
     records: Sequence[MergeRecord],
     keys: Mapping[int, tuple],
     segments_by_id: Mapping[int, tuple[str, ...]],
+    discards: Any = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
     by_host: dict[str, list[MergeRecord]] = defaultdict(list)
     for record in records:
@@ -635,15 +666,17 @@ def _category_children(
     for host, host_rows in by_host.items():
         stats = _aggregate(host_rows, keys)
         label = host or EMPTY_HOST_LABEL
+        category = _category_of(host_rows[0].data)
         payload = _node_payload(
-            node_id=encode_node_id(_category_of(host_rows[0].data), host),
+            node_id=encode_node_id(category, host),
             level=LEVEL_HOST,
             label=label,
-            category=_category_of(host_rows[0].data),
+            category=category,
             host=host,
             path_prefix="",
             stats=stats,
             expandable=_host_has_path_children(host_rows, segments_by_id),
+            discard=discards.discard_at(host, (), category) if discards is not None else None,
         )
         entries.append((payload, stats, label))
     return entries
@@ -693,9 +726,10 @@ def _category_level(
     *,
     limit: int,
     offset: int,
+    discards: Any = None,
 ) -> dict[str, Any]:
     stats = _aggregate(rows, keys)
-    entries = _category_children(rows, keys, segments_of)
+    entries = _category_children(rows, keys, segments_of, discards)
     entries.sort(key=_child_sort_key)
     children = _paginate(entries, limit, offset)
     payload = _node_payload(
@@ -723,6 +757,7 @@ def _trie_level(
     node_payload: dict[str, Any],
     own_rows: Sequence[MergeRecord],
     trie_root: _TrieNode,
+    discards: Any = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], str]], list[MergeRecord]]:
     """Materialize the children of a host/path node from its path trie.
 
@@ -733,6 +768,8 @@ def _trie_level(
     """
     entries: list[tuple[dict[str, Any], dict[str, Any], str]] = []
     exposed: list[MergeRecord] = list(own_rows)
+    category = node_payload["category"]
+    host = node_payload["host"]
     for child in trie_root.children.values():
         if child.stats["endpoint_count"] == 1:
             exposed.append(_single_record(child))
@@ -740,16 +777,19 @@ def _trie_level(
         target = _compressed_child(child)
         prefix = prefix_from_segments(target.prefix)
         payload = _node_payload(
-            node_id=encode_node_id(
-                node_payload["category"], node_payload["host"], prefix
-            ),
+            node_id=encode_node_id(category, host, prefix),
             level=LEVEL_PATH,
             label=prefix,
-            category=node_payload["category"],
-            host=node_payload["host"],
+            category=category,
+            host=host,
             path_prefix=prefix,
             stats=target.stats,
             expandable=_has_materialized_children(target),
+            discard=(
+                discards.discard_at(host, target.prefix, category)
+                if discards is not None
+                else None
+            ),
         )
         entries.append((payload, target.stats, prefix))
     entries.sort(key=_child_sort_key)
@@ -767,6 +807,8 @@ def _host_or_path_level(
     chunk_loaded_from: Mapping[str, str | None],
     limit: int,
     offset: int,
+    discards: Any = None,
+    discarded_ids: AbstractSet[int] = frozenset(),
 ) -> dict[str, Any]:
     if node.level == LEVEL_HOST:
         prefix_segments: tuple[str, ...] = ()
@@ -807,11 +849,17 @@ def _host_or_path_level(
         path_prefix=canonical_prefix,
         stats=stats,
         expandable=_has_materialized_children(trie_root),
+        discard=(
+            discards.discard_at(node.host, prefix_segments, node.category)
+            if discards is not None
+            else None
+        ),
     )
     entries, exposed = _trie_level(
         node_payload=payload,
         own_rows=own_rows,
         trie_root=trie_root,
+        discards=discards,
     )
     children = _paginate(entries, limit, offset)
     exposed.sort(key=lambda record: _endpoint_sort_key(record, keys))
@@ -824,11 +872,31 @@ def _host_or_path_level(
         ghost_fields=ghost_fields,
         chunk_loaded_from=chunk_loaded_from,
     )
+    endpoints: list[dict[str, Any]] = []
+    for record in endpoint_page:
+        data = record.data
+        row_segments = segments_of.get(id(record))
+        if row_segments is None:
+            row_segments = canonical_segments(str(data.get("path_template") or ""))
+        category = _category_of(data)
+        host = _host_of(data)
+        endpoints.append(
+            _compact_endpoint(
+                data,
+                discarded=id(record) in discarded_ids,
+                discard=(
+                    discards.discard_at(host, row_segments, category)
+                    if discards is not None
+                    else None
+                ),
+                node=_row_node_id(data, row_segments, prefix_segments),
+            )
+        )
     return {
         "node": payload,
         "children": [entry[0] for entry in children],
         "total_children": len(entries),
-        "endpoints": [_compact_endpoint(record.data) for record in endpoint_page],
+        "endpoints": endpoints,
         "total_endpoints": len(exposed),
         "connections": connections,
     }
@@ -848,6 +916,8 @@ def build_tree_level(
     chunk_loaded_from: Mapping[str, str | None] | None = None,
     limit: int = 100,
     offset: int = 0,
+    discards: Any = None,
+    discarded_ids: AbstractSet[int] = frozenset(),
 ) -> dict[str, Any]:
     """Build ONE tree level from the already request-filtered endpoint rows.
 
@@ -867,6 +937,9 @@ def build_tree_level(
             (cached view evidence).
         limit/offset: pagination applied separately to ``children`` and
             ``endpoints``; totals are pre-pagination.
+        discards: discard index (D19) that annotates every node and row with
+            its ``discard``; ``None`` (unit tests) means no annotation.
+        discarded_ids: ``id(record)`` of the rows marked as discarded.
 
     Returns:
         The level payload (``node``, ``children``, ``total_children``,
@@ -898,7 +971,13 @@ def build_tree_level(
         raise NodeNotFound(node)
     if node.level == LEVEL_CATEGORY:
         return _category_level(
-            node, rows, keys, segments_of, limit=limit, offset=offset
+            node,
+            rows,
+            keys,
+            segments_of,
+            limit=limit,
+            offset=offset,
+            discards=discards,
         )
     return _host_or_path_level(
         node=node,
@@ -910,7 +989,65 @@ def build_tree_level(
         chunk_loaded_from=chunk_loaded_from or {},
         limit=limit,
         offset=offset,
+        discards=discards,
+        discarded_ids=discarded_ids,
     )
+
+
+def empty_node_level(node: NodeRef, *, discards: Any = None) -> dict[str, Any]:
+    """Level payload for a node that exists but has no rows in this placement (D19).
+
+    It answered ``200`` because the discard-free view still had rows inside the
+    node: lists empty, counters at zero, ``expandable: false`` and the node's
+    own ``discard`` annotation.
+    """
+    stats = _empty_aggregate()
+    if node.level == LEVEL_CATEGORY:
+        node_id = encode_node_id(node.category)
+        label = node.category
+        host = ""
+        path_prefix = ""
+        discard = None
+    elif node.level == LEVEL_HOST:
+        node_id = encode_node_id(node.category, node.host)
+        label = node.host or EMPTY_HOST_LABEL
+        host = node.host
+        path_prefix = ""
+        discard = (
+            discards.discard_at(node.host, (), node.category)
+            if discards is not None
+            else None
+        )
+    else:
+        prefix = canonical_segments(node.path_prefix)
+        canonical_prefix = prefix_from_segments(prefix)
+        node_id = encode_node_id(node.category, node.host, canonical_prefix)
+        label = canonical_prefix
+        host = node.host
+        path_prefix = canonical_prefix
+        discard = (
+            discards.discard_at(node.host, prefix, node.category)
+            if discards is not None
+            else None
+        )
+    return {
+        "node": _node_payload(
+            node_id=node_id,
+            level=node.level,
+            label=label,
+            category=node.category,
+            host=host,
+            path_prefix=path_prefix,
+            stats=stats,
+            expandable=False,
+            discard=discard,
+        ),
+        "children": [],
+        "total_children": 0,
+        "endpoints": [],
+        "total_endpoints": 0,
+        "connections": _empty_connections(),
+    }
 
 
 def empty_tree_envelope() -> dict[str, Any]:
@@ -925,4 +1062,6 @@ def empty_tree_envelope() -> dict[str, Any]:
         "endpoints": [],
         "total_endpoints": 0,
         "connections": _empty_connections(),
+        "discarded_count": 0,
+        "discarded_new_count": 0,
     }

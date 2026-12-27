@@ -215,6 +215,7 @@ async def get_cartographer_map(
     host: str | None = Query(default=None),
     category: str | None = Query(default=None),
     include_hidden: bool = Query(default=False),
+    include_discarded: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     run_id: str | None = Query(default=None),
@@ -234,7 +235,9 @@ async def get_cartographer_map(
     in the envelope's ``category_counts``. An unknown ``category`` answers
     ``400`` with the list of valid values instead of a ``500`` or a silent
     empty map. The ``host`` filter is delegated to storage (it matches the
-    row's ``host`` or any of its ``candidate_hosts``).
+    row's ``host`` or any of its ``candidate_hosts``). ``include_discarded``
+    (boolean, default ``false``) shows the rows and ghost fields covered by
+    an active discard (D19); placement never changes between the two modes.
     """
     if category is not None and category not in _VALID_CATEGORIES:
         raise HTTPException(
@@ -249,6 +252,7 @@ async def get_cartographer_map(
         host=host,
         category=category,
         include_hidden=include_hidden,
+        include_discarded=include_discarded,
         limit=limit,
         offset=offset,
         run_id=run_id,
@@ -262,6 +266,7 @@ async def get_cartographer_tree(
     node: str | None = Query(default=None),
     category: str | None = Query(default=None),
     include_hidden: bool = Query(default=False),
+    include_discarded: bool = Query(default=False),
     risk: Literal["high", "medium", "low"] | None = Query(default=None),
     host: str | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=1000),
@@ -280,7 +285,11 @@ async def get_cartographer_tree(
     an unknown ``run_id``) is ``200`` with ``has_run: false`` and empty lists
     — never an error. An unknown ``category`` or a malformed ``node``
     (including a path prefix deeper than 32 segments) is ``400``; a
-    well-formed ``node`` with no row under these filters is ``404``.
+    well-formed ``node`` with no row under these filters is ``404`` unless it
+    exists in the discard-free view (D19: then it is ``200`` with empty lists
+    and its ``discarded_count``). ``include_discarded`` (default ``false``)
+    shows rows covered by an active discard; a node wholly covered by one
+    opens as if it were ``true``.
     """
     if category is not None and category not in _VALID_CATEGORIES:
         raise HTTPException(
@@ -296,6 +305,7 @@ async def get_cartographer_tree(
             host=host,
             category=category,
             include_hidden=include_hidden,
+            include_discarded=include_discarded,
             limit=limit,
             offset=offset,
             run_id=run_id,
