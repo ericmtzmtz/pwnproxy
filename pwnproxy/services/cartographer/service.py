@@ -663,6 +663,17 @@ class CartographerService:
         )
 
         await self._progress(progress_cb, 80, "semantic")
+        # D19: active branch discards demote slices whose own endpoints are all
+        # discarded (or hidden). Read once, and only when the LLM pass runs.
+        is_discarded: Callable[[EndpointEntry], bool] | None = None
+        if config.use_llm:
+            discards = await self._storage.load_discards()
+            if discards.has_active:
+
+                def is_discarded_entry(entry: EndpointEntry) -> bool:
+                    return discards.covers_endpoint(entry.host, entry.path_template)
+
+                is_discarded = is_discarded_entry
         deduped_slices = _dedupe_slices(slices)
         semantic = await enrich_with_llm(
             deduped_slices,
@@ -674,6 +685,7 @@ class CartographerService:
             llm_client=self._llm_client,
             allow_config_fallback=self._allow_llm_config_fallback,
             is_cancelled=is_cancelled,
+            is_discarded=is_discarded,
         )
 
         # Cooperative cancellation checkpoint: an interrupted run is never

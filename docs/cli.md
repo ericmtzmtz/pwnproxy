@@ -225,7 +225,7 @@ truncated to 160 characters).
 
 Map the hidden application surface of the active session: endpoints found in JS bundles that were
 never seen in traffic, ghost fields, lazy chunks and source maps, WebSocket routes and trust
-boundaries. Both commands are clients of the API and need it running (`pwnproxy start`); they use
+boundaries. The commands are clients of the API and need it running (`pwnproxy start`); they use
 the `full` token (`api-token`, or `PWNPROXY_API_TOKEN` in the environment).
 
 ```bash
@@ -237,6 +237,10 @@ pwnproxy cartographer map
 
 # Only the high-risk endpoints, as JSON
 pwnproxy cartographer map --section endpoints --risk high --format json
+
+# Proposals an agent left waiting, and the decision on them
+pwnproxy cartographer discards list --status proposed
+pwnproxy cartographer discards confirm 7
 ```
 
 ### pwnproxy cartographer run
@@ -271,6 +275,7 @@ Print the structured app map recorded for the active session.
 | `--host` | — | Filter entries by host (or by one of the row's candidate hosts) |
 | `--category` | — | Filter endpoints by view category: `in_scope`, `related`, `unknown`, `third_party`, `static`, `noise`, `out_of_scope`. An explicit category wins over `--include-hidden` |
 | `--include-hidden` | — | Include the hidden categories (`third_party`, `static`, `noise`, `out_of_scope`) |
+| `--include-discarded` | — | Include the rows and ghost fields covered by an active branch discard |
 | `--limit` | `100` | Maximum rows per section |
 | `--offset` | `0` | Rows to skip before the page |
 | `--run-id` | — | Read one specific run instead of the merged view |
@@ -283,6 +288,72 @@ run, the table format prints:
 ```text
 No cartographer map recorded for this session yet — run 'pwnproxy cartographer run' first.
 ```
+
+After the `Hidden endpoints:` line the table adds the discard counters, with the same rule (no
+value or `0` prints nothing):
+
+```text
+Discarded endpoints: 42 (3 new since the decision)
+Discarded ghost fields: 2
+```
+
+The endpoint and ghost-field tables gain a `discarded` column only when a row comes back marked.
+Every server text the table format prints, **table cells included** (hosts, paths, field keys,
+`detail`, `llm_note`, error messages), is cleaned first: control characters, ESC sequences, bidi
+overrides and zero-width characters never reach the terminal. `--format json` is untouched.
+
+### pwnproxy cartographer discards
+
+Branch discards of the active session. A discard hides a branch that adds no value (third-party
+SDKs, static content, telemetry, framework internals, dead routes, routes already tested). **The
+branch is host + path prefix: it covers its rows in EVERY category, not only the category in the
+node id (a host node means the whole host). Open the branch first and propose the deepest node that
+fits.**
+
+An agent proposes them (MCP `propose_discard`); this command lists them and decides: confirm,
+reject or revoke. It has no command to create one: creating a discard directly as `active` with the
+`full` token is `POST /api/v1/cartographer/discards` (see [`api.md`](api.md#branch-discards)).
+
+| Command | What it does |
+|---|---|
+| `discards list [--status] [--limit 200] [--offset 0] [--format table\|json]` | `GET /api/v1/cartographer/discards` |
+| `discards confirm ID...` | `POST /api/v1/cartographer/discards/{id}/decision` `{"decision": "confirm"}` |
+| `discards reject ID...` | the same route with `{"decision": "reject"}` |
+| `discards revoke ID...` | `POST /api/v1/cartographer/discards/{id}/revoke` |
+
+`list --format json` prints the API answer verbatim. The table is:
+
+```text
+Proposed: 2  Active: 5  Rejected: 0  Revoked: 1
+  id  status    branch                         hides  shared  risk               new      reason          by
+  12  proposed  app.acme.example/static        42     5       high 1, medium 41  -        Static content  agent
+  9   active    app.acme.example (whole host)  3      0       low 3              2        Dead route      user
+  detail: Confirmed with the owner on 26/12
+  8   active    app.acme.example/api/legacy    1      0       high 1             unknown  Already tested  user
+```
+
+- `branch` is host + prefix; an empty host prints `(no host)` and an empty prefix
+  `<host> (whole host)`. `hides` is `endpoint_count`, `shared` is `shared_count`, `risk` lists only
+  the levels with rows, `new` is `new_since_count` (`unknown` while it is `null` in an `active` row,
+  `-` in the other statuses), `reason` is `reason_label` and `by` is `created_by`.
+- `detail`, when present, prints whole on its own line right under its row.
+- With more pages the last line is `Showing 200 of 340 - use --offset to see more`. Without rows:
+  `No discards recorded for this session.` (`No <status> discards.` with `--status`); an empty page
+  of a non-empty session says `No discards on this page (100 in total).`
+
+`confirm`, `reject` and `revoke` take one or more ids (a repeated id is sent once), in order, one
+request each. Each success prints one line:
+
+```text
+Confirmed 7: app.acme.example/static - hides 42 endpoints (5 more stay visible under another host)
+Rejected 7: app.acme.example/static
+Revoked 7: app.acme.example/static
+```
+
+A failure prints `<id>: <server message>` to stderr and the command exits `1`. Only a `404` or a
+`409` whose `detail` is the conflict object belongs to that id and the rest are still sent; any
+other error (no connection, token, no session) stops the loop at once, because the remaining ids
+would fail the same way.
 
 **Exit codes and errors.** `0` success; `1` when the API answers `4xx`/`5xx`, when the API cannot be
 reached (`Cannot reach the pwnproxy API (...)`), when the run fails or is cancelled, or when

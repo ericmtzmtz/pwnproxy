@@ -477,6 +477,9 @@ EXPECTED_TOOLS = frozenset(
         "run_cartographer",
         "get_app_map",
         "get_app_tree",
+        "propose_discard",
+        "list_discards",
+        "withdraw_discard",
         "health_check",
         "raw_send",
     }
@@ -621,6 +624,9 @@ UNIVERSAL_ARGS = {
     "scan_id": "s-1",
     "url": "http://example.test/",
     "raw_request": "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n",
+    "node": "in_scope|app.acme.example|/static",
+    "reason": "static_content",
+    "discard_id": 7,
 }
 
 

@@ -905,3 +905,114 @@ class TestCanTargetAttribute:
             ).can_target is True
         finally:
             await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# D19 (J2c): discarded rows of the reader
+# ---------------------------------------------------------------------------
+
+
+class TestIncludeDiscarded:
+    """The reader offers discards: default hides, include_discarded marks rows."""
+
+    @pytest_asyncio.fixture
+    async def discarded_manager(self, tmp_path):
+        engine = await _make_cartographer_engine(
+            tmp_path, "cart-discards.db", "run-1",
+            endpoints=[SHADOW_ENDPOINT, BLOCKED_ENDPOINT],
+            ghost_fields=[GHOST_FIELD],
+        )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            async with session.begin():
+                session.add_all(
+                    [
+                        DiscardORM(
+                            host="app.example.com",
+                            path_prefix="/api/admin",
+                            reason="static_content",
+                            status="active",
+                            created_by="user",
+                            created_at="2026-12-27T00:00:00+00:00",
+                        ),
+                        DiscardORM(
+                            host="app.example.com",
+                            path_prefix="/api/users",
+                            reason="already_tested",
+                            status="active",
+                            created_by="user",
+                            created_at="2026-12-27T00:00:01+00:00",
+                        ),
+                        DiscardORM(
+                            host="api.example.com",
+                            path_prefix="/public",
+                            reason="dead_route",
+                            status="proposed",
+                            created_by="agent",
+                            created_at="2026-12-27T00:00:02+00:00",
+                        ),
+                    ]
+                )
+        manager = FakeSessionManager(name="sess-a", cartographer_engine=engine)
+        try:
+            yield manager
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_default_omits_discarded_and_include_marks_them(self, discarded_manager):
+        reader = SessionReader(discarded_manager)
+        # Active discards hide the shadow endpoint and the ghost field; the
+        # proposed discard on api.example.com/public hides nothing.
+        assert await reader.list_endpoints() == [BLOCKED_SNAPSHOT]
+        assert await reader.list_ghost_fields() == []
+
+        with_discarded = await reader.list_endpoints(include_discarded=True)
+        assert with_discarded == [
+            MappedEndpoint(
+                kind="shadow", method="POST", host="app.example.com",
+                path_template="/api/admin/users/{id}", operation_key="adminUserWrite",
+                risk="high", body_keys=("role", "email"), query_keys=("verbose",),
+                required_gates=("isAdmin",), sink_tags=("admin",),
+                category="unknown", host_source="",
+                candidate_hosts=("app.example.com",), discarded=True,
+            ),
+            BLOCKED_SNAPSHOT,
+        ]
+        ghosts = await reader.list_ghost_fields(include_discarded=True)
+        assert ghosts == [
+            MappedGhostField(
+                direction="unsent_entity_field", entity_family="user",
+                write_method="PUT", write_host="app.example.com",
+                write_path_template="/api/users/{id}", read_host="api.example.com",
+                read_path_template="/v2/users/{id}", field_key="approval_state",
+                operation_key="userWrite", inferred_value_type="string",
+                classification="high", sample_write_flow_id=11,
+                sample_read_flow_id=12, discarded=True,
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_proposed_discard_does_not_mark_a_visible_row(self, discarded_manager):
+        """A proposal hides nothing: the covered row stays visible, unmarked."""
+        reader = SessionReader(discarded_manager)
+        endpoints = await reader.list_endpoints(include_discarded=True)
+        blocked = next(e for e in endpoints if e.kind == "blocked")
+        assert (blocked.host, blocked.path_template, blocked.discarded) == (
+            "api.example.com",
+            "/public/health",
+            False,
+        )
+
+    def test_discarded_is_the_last_field_and_defaults_false(self):
+        assert list(MappedEndpoint.__dataclass_fields__)[-1] == "discarded"
+        assert list(MappedGhostField.__dataclass_fields__)[-1] == "discarded"
+        assert MappedEndpoint(
+            kind="shadow", method="GET", host="app.example.com", path_template="/api/a"
+        ).discarded is False
+        assert MappedGhostField(
+            direction="unsent_entity_field", entity_family="user",
+            write_method="PUT", write_host="app.example.com",
+            write_path_template="/api/users/{id}", read_host="api.example.com",
+            read_path_template="/v2/users/{id}", field_key="approval_state",
+        ).discarded is False

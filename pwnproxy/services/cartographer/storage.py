@@ -1279,6 +1279,17 @@ class CartographerStorage:
                 latest_run_id=selection.run_ids[-1],
             )
 
+    async def load_discards(self) -> DiscardSet:
+        """Live discards (proposed or active) of the session, one query (D19).
+
+        Public read for consumers outside this module (the LLM slice selection
+        in :mod:`...cartographer.service`): opens its own session and reuses the
+        exact query the view build runs, so there is only one definition of
+        "live".
+        """
+        async with self._factory() as session:
+            return await self._load_discards(session)
+
     async def _load_discards(self, session: AsyncSession) -> DiscardSet:
         """Live discards (proposed or active) of the session, one query (D19).
 

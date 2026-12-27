@@ -6,6 +6,7 @@ import {
   sendGhostWriteToScanner,
 } from "./cartographerActions";
 import { ghostDirectionLabel, humanize } from "./cartographerLabels";
+import { DiscardedBadge, discardedRowClass } from "./cartographerDiscards";
 import { DataTable, EmptySection, RiskBadge } from "./cartographerBits";
 
 type GhostAction = "write-repeater" | "write-scanner" | "read-repeater";
@@ -57,16 +58,26 @@ export function GhostFieldsSection({ entries }: { entries: GhostFieldEntry[] }) 
     <DataTable headers={["Risk", "Field", "Direction", "Write target", "Paired read", "Actions"]}>
       {entries.map((entry, index) => {
         const rowKey = `${entry.entity_family}:${entry.field_key}:${index}`;
+        // Server flag (D19): hidden by an active discard whose write side
+        // covers this branch; listed only when `Show discarded` is on.
+        const discarded = entry.discarded === true;
         return (
-          <tr key={rowKey} class="border-t border-neutral-800 align-top">
+          <tr key={rowKey} class={`border-t border-neutral-800 align-top${discardedRowClass(discarded)}`}>
             <td class="px-3 py-2">
               <RiskBadge risk={entry.classification} />
             </td>
             <td class="px-3 py-2">
-              <span class="font-mono text-[11px] text-neutral-200">{entry.field_key}</span>
+              <span class={`font-mono text-[11px] ${discarded ? "text-neutral-300" : "text-neutral-200"}`}>
+                {entry.field_key}
+              </span>
               <span class="ml-1.5 inline-block rounded bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-400">
                 {humanize(entry.inferred_value_type)}
               </span>
+              {discarded && (
+                <span class="mt-1 block">
+                  <DiscardedBadge />
+                </span>
+              )}
             </td>
             <td class="px-3 py-2 text-neutral-300">{ghostDirectionLabel(entry.direction)}</td>
             <td class="px-3 py-2 font-mono text-[11px] text-neutral-400">

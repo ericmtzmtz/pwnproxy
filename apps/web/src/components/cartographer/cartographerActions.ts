@@ -39,7 +39,7 @@ interface BuiltRequest {
   tabName: string;
 }
 
-function toast(severity: "success" | "error" | "info", message: string, navTo?: string): void {
+export function toast(severity: "success" | "error" | "info", message: string, navTo?: string): void {
   window.dispatchEvent(
     new CustomEvent("pwnproxy-toast", {
       detail: {

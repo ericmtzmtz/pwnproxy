@@ -345,17 +345,26 @@ def is_link_table_slice(text: str) -> bool:
 def _slice_targets_only_hidden_entries(
     slice_record: SliceRecord,
     endpoints_by_asset: Mapping[str, Sequence[EndpointEntry]],
+    is_discarded: Callable[[EndpointEntry], bool] | None = None,
 ) -> bool:
-    """D10 stage 2: every endpoint the slice owns is a hidden category.
+    """D10 stage 2: every endpoint the slice owns is hidden or discarded.
 
-    A slice that owns NO in-range endpoint is not demoted by this rule (that
-    would demote almost every slice vacuously): the check needs at least one
-    in-range endpoint and ALL of them in ``HIDDEN_CATEGORIES``.
+    An endpoint is hidden when its category is in ``HIDDEN_CATEGORIES`` or when
+    ``is_discarded`` says an active branch discard covers it (D19; the callback
+    comes from the caller so this module never imports ``discards``). A mix of
+    hidden and discarded endpoints counts. A slice that owns NO in-range
+    endpoint is not demoted by this rule (that would demote almost every slice
+    vacuously): the check needs at least one in-range endpoint and ALL of them
+    hidden or discarded.
     """
     owned = _slice_endpoint_entries(slice_record, endpoints_by_asset)
     if not owned:
         return False
-    return all(entry.category in HIDDEN_CATEGORIES for entry in owned)
+    return all(
+        entry.category in HIDDEN_CATEGORIES
+        or (is_discarded is not None and is_discarded(entry))
+        for entry in owned
+    )
 
 
 @dataclass
@@ -371,14 +380,15 @@ def _select_slices(
     slices: Sequence[SliceRecord],
     endpoints: Sequence[EndpointEntry],
     max_llm_slices: int,
+    is_discarded: Callable[[EndpointEntry], bool] | None = None,
 ) -> _SliceSelection:
     """D10 two-stage slice queue within the ``max_llm_slices`` budget.
 
     Stage 1 takes normal slices ordered by score (``-score, slice_sha1``),
     at most ``MAX_SLICES_PER_ASSET`` per ``source_asset``. Stage 2 runs only
     with LEFTOVER budget and always last: link tables and slices whose
-    in-range endpoints are all hidden categories. A candidate skipped because
-    its asset already spent its slots counts in
+    in-range endpoints are all hidden categories or discarded branches (D19).
+    A candidate skipped because its asset already spent its slots counts in
     ``slices_per_asset_capped``; every link table detected counts in
     ``link_table_slices_demoted``.
     """
@@ -393,7 +403,9 @@ def _select_slices(
         is_table = is_link_table_slice(slice_record.text or "")
         if is_table:
             link_tables += 1
-        if is_table or _slice_targets_only_hidden_entries(slice_record, endpoints_by_asset):
+        if is_table or _slice_targets_only_hidden_entries(
+            slice_record, endpoints_by_asset, is_discarded
+        ):
             stage_two.append(slice_record)
         else:
             stage_one.append(slice_record)
@@ -480,6 +492,7 @@ async def enrich_with_llm(
     model_id: str = "",
     allow_config_fallback: bool = True,
     is_cancelled: Callable[[], bool] | None = None,
+    is_discarded: Callable[[EndpointEntry], bool] | None = None,
 ) -> SemanticPassResult:
     """Annotate the top slices of one run, optionally via an LLM provider.
 
@@ -487,9 +500,11 @@ async def enrich_with_llm(
     a provider outage, an empty queue or a schema mismatch returns
     ``llm_status="degraded"`` with a readable note and leaves every endpoint
     and boundary intact. The queue is selected per D10 (``MAX_SLICES_PER_ASSET``
-    per asset, link tables and all-hidden-endpoint slices only with leftover
-    budget) and every annotation is applied per D8 (positional gate plus
-    ``MAX_ENTRIES_PER_SLICE``).
+    per asset, link tables and slices whose own endpoints are all hidden or
+    discarded only with leftover budget) and every annotation is applied per
+    D8 (positional gate plus ``MAX_ENTRIES_PER_SLICE``). ``is_discarded`` is
+    the caller's predicate for active branch discards (D19); ``None`` means no
+    active discards, leaving the selection as before.
     """
     if not use_llm:
         # Contract: never touch the client or the config factory when off.
@@ -528,7 +543,7 @@ async def enrich_with_llm(
 
     effective_model_id = _resolve_model_id(client, model_id)
 
-    selection = _select_slices(slices, endpoints, max_llm_slices)
+    selection = _select_slices(slices, endpoints, max_llm_slices, is_discarded)
     result = SemanticPassResult(
         llm_status="ok",
         slices_considered=len(selection.selected),

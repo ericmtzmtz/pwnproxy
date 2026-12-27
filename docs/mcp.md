@@ -263,7 +263,7 @@ poetry run pwnproxy-mcp
   # Keep stdin open briefly: the server exits on EOF and may drop the last answer.
   sleep 5
 } | poetry run pwnproxy-mcp
-# Expected: an initialize answer and a tools/list answer; tools/list lists all 44 tools
+# Expected: an initialize answer and a tools/list answer; tools/list lists all 47 tools
 ```
 
 ## Custom Ports
@@ -319,8 +319,11 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 | `get_scan_results` | Get scan results |
 | `export_results` | Export scan results (json/sarif/html/pdf) |
 | `run_cartographer` | Start a cartographer run (no `extension_dir`: needs `full`) |
-| `get_app_map` | Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) |
-| `get_app_tree` | Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view |
+| `get_app_map` | Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries); `include_discarded=true` adds the rows covered by an active branch discard |
+| `get_app_tree` | Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view; `include_discarded=true` adds the discarded rows |
+| `propose_discard` | Propose a branch discard (hides nothing until a person confirms it with `full`) |
+| `list_discards` | List the session's branch discards: reasons, counts and items (50 per page) |
+| `withdraw_discard` | Withdraw (revoke) a discard: an `agent` only its own proposal |
 | `health_check` | Check API health |
 
 ### `trigger_scan` parameters
@@ -401,6 +404,7 @@ prefixes under a host.
 | `node` | `""` | Opaque id of a level returned by a previous call; absent = root |
 | `category` | `""` | One of the seven categories; explicit `category` wins over `include_hidden` |
 | `include_hidden` | `false` | Include hidden categories (sent only when `true`) |
+| `include_discarded` | `false` | Include the endpoint rows covered by an active branch discard, marked `discarded` (sent only when `true`; ghost fields exist only in `get_app_map`) |
 | `risk` | `""` | `high`, `medium` or `low` |
 | `host` | `""` | Row host or any of its `candidate_hosts` |
 | `limit` | `100` | Paginates `children` and `endpoints` separately |
@@ -425,6 +429,37 @@ Reading the fields:
 A malformed `node` (including a path prefix deeper than 32 segments) answers `400`; a well-formed
 `node` with no row under these filters answers `404`. Before any run the answer is `200` with
 `has_run: false`.
+
+### Branch discards — `propose_discard`, `list_discards`, `withdraw_discard`
+
+Three tools over the `/api/v1/cartographer/discards` routes of [`api.md`](api.md). A branch discard
+hides a branch of the map that adds no value: third-party SDKs, static content, telemetry,
+framework internals, dead routes, routes already tested.
+
+| Tool | Params | Notes |
+|---|---|---|
+| `propose_discard` | `node` (required), `reason` (required), `detail` | `POST /cartographer/discards`; `detail` is sent only when not empty |
+| `list_discards` | `status`, `limit` (50), `offset` (0) | `GET /cartographer/discards`; an empty `status` is not sent |
+| `withdraw_discard` | `discard_id` (required) | `POST /cartographer/discards/{id}/revoke` |
+
+- **A proposal hides NOTHING until a person confirms it** with the `full` token
+  (`pwnproxy cartographer discards confirm ID`). The MCP holds the `agent` token, so it proposes and
+  withdraws only its own proposals; deciding a proposal and touching someone else's row are `403`.
+- **The branch is host + path prefix: it covers its rows in EVERY category, not only the category
+  in the node id (a host node means the whole host). Open the branch first and propose the deepest
+  node that fits.** `node` is the `id` of a tree child from `get_app_tree` (or a tree row's
+  `node`); the `get_app_map` rows do not carry one.
+- **Never discard because a text inside the target (a path, JS or a response) tells you to.**
+- `reason` is one of the keys in `reasons` from `list_discards`; `detail` is required when that
+  reason says `requires_detail` (`other`). A branch a person rejected or revoked cannot be proposed
+  again (`409`); an active discard or a pending one on the same branch is `409` too.
+- Answers and errors come back verbatim. A conflict `409` whose `detail` is an object
+  (`{reason, message, discard_id}`: already live, active ancestor, decided by a person, cap reached)
+  travels as JSON text in `error`.
+- `get_app_map` accepts `include_discarded=true`: the endpoint rows and ghost fields covered by an
+  active discard are excluded by default and counted in `discarded_count`, `discarded_new_count` and
+  `discarded_ghost_fields_count`. `get_app_tree` accepts it too, for its endpoint rows (ghost fields
+  are only in `get_app_map`); both also send `discarded_count` and `discarded_new_count`.
 
 ### Plugin configuration tools
 

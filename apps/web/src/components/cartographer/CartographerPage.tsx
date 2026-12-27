@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import { getCartographerMap, startCartographerRun } from "@/api/cartographer/calls";
+import { getCartographerDiscards, getCartographerMap, startCartographerRun } from "@/api/cartographer/calls";
 import type { CartographerMapResponse } from "@/api/cartographer/types";
 import { cancelTask, listTasks, pollTask } from "@/api/task/calls";
 import type { TaskStatus } from "@/api/task/types";
@@ -9,12 +9,15 @@ import { useCrawlPolicy } from "@/hooks/useCrawlPolicy";
 import { CartographerRunForm } from "./CartographerRunForm";
 import type { CartographerRunPayload } from "./CartographerRunForm";
 import { CartographerSummaryCards } from "./CartographerSummaryCards";
+import { CartographerEmptyState } from "./CartographerEmptyState";
 import { BoundariesSection } from "./BoundariesSection";
 import { GhostFieldsSection } from "./GhostFieldsSection";
 import { EndpointsSection } from "./EndpointsSection";
 import { WebSocketsSection } from "./WebSocketsSection";
 import { ChunksSection } from "./ChunksSection";
-import { HiddenEndpointsNotice, MapFilterBar } from "./cartographerBits";
+import { MapFilterBar } from "./cartographerBits";
+import { MapNotices, PendingDiscardsNotice } from "./cartographerDiscards";
+import { toast } from "./cartographerActions";
 
 type TabKey = "boundaries" | "ghost_fields" | "endpoints" | "websockets" | "chunks";
 
@@ -25,14 +28,6 @@ const TABS: { key: TabKey; label: string }[] = [
   { key: "websockets", label: "WebSockets" },
   { key: "chunks", label: "Chunks" },
 ];
-
-function toast(severity: "success" | "error" | "info", message: string): void {
-  window.dispatchEvent(
-    new CustomEvent("pwnproxy-toast", {
-      detail: { title: severity === "success" ? "Done" : severity === "error" ? "Error" : "Notice", message, severity },
-    }),
-  );
-}
 
 export function CartographerPage() {
   const [map, setMap] = useState<CartographerMapResponse | null>(null);
@@ -46,30 +41,65 @@ export function CartographerPage() {
   const [hostDraft, setHostDraft] = useState("");
   const [filtersOn, setFiltersOn] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
-  // Keeps the latest include_hidden choice available to the callbacks that
-  // refresh the map (polling completion, WebSocket event) without re-creating them.
-  const showHiddenRef = useRef(false);
+  const [showDiscarded, setShowDiscarded] = useState(false);
+  // `counts.proposed` of `GET /cartographer/discards` (D19); null = no line.
+  const [proposedCount, setProposedCount] = useState<number | null>(null);
+  // The filters that are APPLIED (never what is still being typed in the bar)
+  // plus the two switches. Every reload — run completion, WebSocket event,
+  // filter or switch change — reads them from here, so a background reload
+  // keeps them while the bar keeps showing them.
+  const appliedRef = useRef({
+    risk: undefined as string | undefined,
+    host: undefined as string | undefined,
+    includeHidden: false,
+    includeDiscarded: false,
+  });
+  // Sequence guard: when two reloads overlap, only the last one requested may
+  // write its answer (a slower, older response is dropped).
+  const mapSeqRef = useRef(0);
   const pollRef = useRef<number | null>(null);
   const policy = useCrawlPolicy();
 
-  const refreshMap = useCallback(async (risk?: string, host?: string, includeHidden?: boolean) => {
+  const loadProposedDiscards = useCallback(async (hasRun: boolean, mapRequestId: number) => {
+    if (!hasRun) {
+      setProposedCount(null);
+      return;
+    }
+    try {
+      const res = await getCartographerDiscards({ status: "proposed", limit: 1 });
+      if (mapRequestId !== mapSeqRef.current) return;
+      const proposed = res.counts?.proposed;
+      setProposedCount(typeof proposed === "number" ? proposed : null);
+    } catch {
+      // A failed read hides the line only; the map renders unchanged.
+      if (mapRequestId === mapSeqRef.current) setProposedCount(null);
+    }
+  }, []);
+
+  const refreshMap = useCallback(async () => {
+    const requestId = ++mapSeqRef.current;
+    const applied = appliedRef.current;
     setMapLoading(true);
     try {
       const result = await getCartographerMap({
         section: "all",
-        risk,
-        host,
-        includeHidden: includeHidden ?? showHiddenRef.current,
+        risk: applied.risk,
+        host: applied.host,
+        includeHidden: applied.includeHidden,
+        includeDiscarded: applied.includeDiscarded,
         limit: 200,
       });
+      if (requestId !== mapSeqRef.current) return;
       setMap(result);
       setMapError("");
+      void loadProposedDiscards(result.has_run, requestId);
     } catch (err) {
+      if (requestId !== mapSeqRef.current) return;
       setMapError(err instanceof Error ? err.message : "Failed to load the application map");
     } finally {
-      setMapLoading(false);
+      if (requestId === mapSeqRef.current) setMapLoading(false);
     }
-  }, []);
+  }, [loadProposedDiscards]);
 
   const stopPolling = useCallback(() => {
     if (pollRef.current) {
@@ -119,12 +149,17 @@ export function CartographerPage() {
   useWebSocket({
     url: wsUrl("/ws/events"),
     onMessage: (msg) => {
-      if (msg.type !== "cartographer.completed") return;
-      toast("success", "Cartographer run completed — the application map is up to date");
-      stopPolling();
-      setActiveTaskId(null);
-      setTask(null);
-      refreshMap();
+      if (msg.type === "cartographer.completed") {
+        toast("success", "Cartographer run completed — the application map is up to date");
+        stopPolling();
+        setActiveTaskId(null);
+        setTask(null);
+        refreshMap();
+        return;
+      }
+      // D19: a discard was proposed, confirmed, rejected or revoked (Web, CLI
+      // or MCP); re-read the map with the applied filters still in place.
+      if (msg.type === "cartographer.discards_changed") refreshMap();
     },
   });
 
@@ -158,21 +193,31 @@ export function CartographerPage() {
   }
 
   function applyFilters() {
-    setFiltersOn(Boolean(riskDraft.trim() || hostDraft.trim()));
-    refreshMap(riskDraft.trim() || undefined, hostDraft.trim() || undefined);
+    const risk = riskDraft.trim() || undefined;
+    const host = hostDraft.trim() || undefined;
+    appliedRef.current = { ...appliedRef.current, risk, host };
+    setFiltersOn(Boolean(risk || host));
+    refreshMap();
   }
 
   function resetFilters() {
     setRiskDraft("");
     setHostDraft("");
     setFiltersOn(false);
+    appliedRef.current = { ...appliedRef.current, risk: undefined, host: undefined };
     refreshMap();
   }
 
   function toggleHidden(next: boolean) {
-    showHiddenRef.current = next;
     setShowHidden(next);
-    refreshMap(riskDraft.trim() || undefined, hostDraft.trim() || undefined, next);
+    appliedRef.current = { ...appliedRef.current, includeHidden: next };
+    refreshMap();
+  }
+
+  function toggleDiscarded(next: boolean) {
+    setShowDiscarded(next);
+    appliedRef.current = { ...appliedRef.current, includeDiscarded: next };
+    refreshMap();
   }
 
   const counts: Record<TabKey, number> = {
@@ -193,6 +238,8 @@ export function CartographerPage() {
         </p>
       </div>
 
+      {map?.has_run && <PendingDiscardsNotice count={proposedCount} />}
+
       <CartographerRunForm
         policy={policy}
         running={activeTaskId !== null}
@@ -210,31 +257,7 @@ export function CartographerPage() {
 
       {mapLoading && !map && <p class="text-xs text-neutral-500">Loading application map…</p>}
 
-      {map && !map.has_run && (
-        <div class="rounded-lg border border-neutral-700 bg-neutral-900 p-10 text-center">
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            class="mx-auto h-10 w-10 text-neutral-600"
-            aria-hidden="true"
-          >
-            <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21" />
-            <line x1="9" y1="3" x2="9" y2="18" />
-            <line x1="15" y1="6" x2="15" y2="21" />
-          </svg>
-          <h2 class="mt-3 text-sm font-bold text-neutral-200">No application map recorded yet</h2>
-          <p class="mx-auto mt-2 max-w-md text-xs leading-relaxed text-neutral-400">
-            Cartographer reads the JavaScript your target ships — bundles, chunks, sourcemaps and unpacked extensions
-            — and extracts shadow endpoints, ghost fields, lazy chunks, WebSocket routes and dangerous runtime
-            boundaries, then diffs them against the traffic that actually flowed. Run a pass to build the map.
-          </p>
-        </div>
-      )}
+      {map && !map.has_run && <CartographerEmptyState />}
 
       {map && map.has_run && map.summary && (
         <>
@@ -253,14 +276,15 @@ export function CartographerPage() {
               onReset={resetFilters}
               resetDisabled={!filtersOn && !riskDraft && !hostDraft}
             />
-            {tab === "endpoints" && (
-              <HiddenEndpointsNotice
-                counts={map.category_counts}
-                includeHidden={showHidden}
-                onToggle={toggleHidden}
-                busy={mapLoading}
-              />
-            )}
+            <MapNotices
+              tab={tab}
+              map={map}
+              includeHidden={showHidden}
+              includeDiscarded={showDiscarded}
+              onToggleHidden={toggleHidden}
+              onToggleDiscarded={toggleDiscarded}
+              busy={mapLoading}
+            />
             <div class="p-1">
               {tab === "boundaries" && <BoundariesSection entries={map.boundaries} />}
               {tab === "ghost_fields" && <GhostFieldsSection entries={map.ghost_fields} />}

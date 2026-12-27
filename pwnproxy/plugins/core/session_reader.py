@@ -51,6 +51,10 @@ class MappedEndpoint:
     #: default of True keeps consumers built before the field unchanged; the
     #: server always publishes the accurate value. Never an authorization.
     can_target: bool = True
+    #: View-only: True when an active branch discard covers the row. Only
+    #: rows returned by ``list_endpoints(include_discarded=True)`` can be
+    #: marked; never an authorization.
+    discarded: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,10 @@ class MappedGhostField:
     classification: str = "medium"
     sample_write_flow_id: int | None = None
     sample_read_flow_id: int | None = None
+    #: View-only: True when an active branch discard covers the write side.
+    #: Only rows returned by ``list_ghost_fields(include_discarded=True)`` can
+    #: be marked; never an authorization.
+    discarded: bool = False
 
 
 def _url_hostname(url: str) -> str:
@@ -139,13 +147,15 @@ class SessionReader:
         risk: str | None = None,
         category: str | None = None,
         include_hidden: bool = False,
+        include_discarded: bool = False,
         limit: int = 200,
     ) -> list[MappedEndpoint]:
         """Mapped endpoints of the latest run (``kind`` filtered in Python).
 
-        ``category`` and ``include_hidden`` pass through to ``get_map``: hidden
-        categories (third-party, static, noise, out-of-scope) stay out of the
-        default answer and come back only when requested explicitly.
+        ``category``, ``include_hidden`` and ``include_discarded`` pass through
+        to ``get_map``: hidden categories (third-party, static, noise,
+        out-of-scope) and rows covered by an active branch discard stay out of
+        the default answer and come back only when requested explicitly.
         """
         engine = self._cartographer_engine() if self.has_active_session else None
         if engine is None:
@@ -160,6 +170,7 @@ class SessionReader:
             host=host,
             category=category,
             include_hidden=include_hidden,
+            include_discarded=include_discarded,
             limit=fetch_limit,
         )
         if not envelope.get("has_run"):
@@ -184,6 +195,7 @@ class SessionReader:
                     host_source=row.get("host_source", ""),
                     candidate_hosts=tuple(row.get("candidate_hosts") or ()),
                     can_target=bool(row.get("can_target", bool(row.get("host", "")))),
+                    discarded=bool(row.get("discarded", False)),
                 )
             )
         return endpoints[:capped_limit]
@@ -193,9 +205,15 @@ class SessionReader:
         *,
         host: str | None = None,
         risk: str | None = None,
+        include_discarded: bool = False,
         limit: int = 200,
     ) -> list[MappedGhostField]:
-        """Mapped ghost fields of the latest run (write host or read host)."""
+        """Mapped ghost fields of the latest run (write host or read host).
+
+        Ghost fields whose write side falls in an active branch discard stay
+        out of the default answer and come back only when
+        ``include_discarded=True``.
+        """
         engine = self._cartographer_engine() if self.has_active_session else None
         if engine is None:
             return []
@@ -203,6 +221,7 @@ class SessionReader:
             section="ghost_fields",
             risk=risk,
             host=host,
+            include_discarded=include_discarded,
             limit=max(1, min(limit, _MAP_LIMIT_MAX)),
         )
         if not envelope.get("has_run"):
@@ -222,6 +241,7 @@ class SessionReader:
                 classification=row.get("classification", "medium"),
                 sample_write_flow_id=row.get("sample_write_flow_id"),
                 sample_read_flow_id=row.get("sample_read_flow_id"),
+                discarded=bool(row.get("discarded", False)),
             )
             for row in envelope.get("ghost_fields", [])
         ]

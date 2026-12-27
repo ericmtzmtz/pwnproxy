@@ -220,9 +220,17 @@ and how many of its rows only answered `404` (`not_found_only_count`), and host 
 what they connect to from persisted evidence: which JS asset exposes them, which entity they write
 or read, and which identifier key names they share with routes outside the node.
 
-Exposed through the CLI (`pwnproxy cartographer run|map`), REST (`/api/v1/cartographer/run`,
-`/api/v1/cartographer/map`, `/api/v1/cartographer/tree`), MCP (`run_cartographer`, `get_app_map`,
-`get_app_tree`) and the Web UI page.
+Branches that add no value (a third-party SDK, static content, telemetry, routes already tested)
+can be discarded. A discard is **host + path prefix** and covers its rows in every category (a host
+node is the whole host). An `agent` only proposes one, which hides nothing until a person confirms
+it with the `full` token; the map counts what is hidden (`discarded_count`, `discarded_new_count`,
+`discarded_ghost_fields_count`), shows it with `include_discarded`, and an active discard keeps the
+LLM pass from spending its slice budget on the branch.
+
+Exposed through the CLI (`pwnproxy cartographer run|map|discards`), REST
+(`/api/v1/cartographer/run`, `/api/v1/cartographer/map`, `/api/v1/cartographer/tree`,
+`/api/v1/cartographer/discards`), MCP (`run_cartographer`, `get_app_map`, `get_app_tree`,
+`propose_discard`, `list_discards`, `withdraw_discard`) and the Web UI page.
 
 ### Intruder
 
@@ -418,7 +426,7 @@ escape backslashes, e.g. `C:\\tools\\pwnproxy`):
 The MCP server is a thin integration layer over the pwnproxy platform, covering the proxy
 lifecycle, flows (`search_flows`, `replay_flow`, `raw_send`), findings, sessions, repeater,
 intruder, tasks, plugins, scans, the cartographer (`run_cartographer`, `get_app_map`,
-`get_app_tree`) and `health_check`. It authenticates with `~/.pwnproxy/mcp-token` (scope `agent`), created by the
+`get_app_tree`, `propose_discard`, `list_discards`, `withdraw_discard`) and `health_check`. It authenticates with `~/.pwnproxy/mcp-token` (scope `agent`), created by the
 first `pwnproxy start`; `PWNPROXY_MCP_TOKEN` in the `env` block replaces it (`PWNPROXY_API_TOKEN`,
 scope `full`, is ignored). With the `agent` scope the server refuses (`403`) to write a plugin's
 secret fields, run an action declared `requires_scope="full"`, send a raw request for real
@@ -637,10 +645,13 @@ See the contribution documentation for architecture and development details.
 - JS application Cartographer (REST, MCP, CLI and Web UI page)
 - Per-scan coverage reporting and the manual `hunt` depth
 - Raw HTTP/1.1 wire mode and `raw_send`; MCP proxy controls, flow search/replay and cartographer tools
+- Cartographer branch discards: the rules and routes, and every consumer (session reader, LLM slice
+  selection, MCP `propose_discard`/`list_discards`/`withdraw_discard`, CLI `pwnproxy cartographer
+  discards`, Web page counters and switch)
 
 ### Next (post-hardening)
 
-- Cartographer: tree view in the Web UI, and branches an agent proposes to discard and a person confirms
+- Cartographer: node map in the Web UI (branches opened one at a time, discarded or confirmed in place)
 - Scanner SSTI with a 4xx/5xx error oracle (`scanner-ssti`, core)
 - HTTP desync scanner in `pwnproxy-pro` on top of the core raw wire transport
 - Marketplace API (curated PyPI index plus git-sourced plugins) and its Web UI

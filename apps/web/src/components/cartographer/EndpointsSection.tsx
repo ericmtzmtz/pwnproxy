@@ -9,6 +9,7 @@ import {
   targetUnavailableMessage,
 } from "./cartographerActions";
 import { shortAsset } from "./cartographerLabels";
+import { DiscardedBadge, discardedRowClass } from "./cartographerDiscards";
 import { CategoryBadge, DataTable, EmptySection, Notes, RiskBadge, Snippet } from "./cartographerBits";
 
 type EndpointAction = "repeater" | "scanner";
@@ -62,10 +63,13 @@ export function EndpointsSection({ entries }: { entries: EndpointEntry[] }) {
           ? entry.candidate_hosts.filter((candidate) => Boolean(candidate))
           : [];
         const otherCandidates = candidates.filter((candidate) => candidate !== host);
+        // Server flag (D19): the default view hides this row; it is only listed
+        // when `Show discarded` is on. The badge carries the word, never color alone.
+        const discarded = entry.discarded === true;
         const buttonCls =
           "rounded border border-primary-700 px-2 py-1 text-[11px] font-medium text-primary-300 transition-colors hover:bg-primary-900/30 hover:text-primary-200 disabled:cursor-not-allowed disabled:opacity-50";
         return (
-          <tr key={rowKey} class="border-t border-neutral-800 align-top">
+          <tr key={rowKey} class={`border-t border-neutral-800 align-top${discardedRowClass(discarded)}`}>
             <td class="px-3 py-2">
               <RiskBadge risk={entry.risk} />
             </td>
@@ -73,16 +77,19 @@ export function EndpointsSection({ entries }: { entries: EndpointEntry[] }) {
               <CategoryBadge category={entry.category} />
             </td>
             <td class="px-3 py-2">
-              <span
-                class={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                  entry.kind === "blocked" ? "bg-red-900/40 text-red-400" : "bg-blue-900/40 text-blue-400"
-                }`}
-              >
-                {entry.kind === "blocked" ? "Blocked in traffic" : "Shadow"}
+              <span class="flex flex-col items-start gap-1">
+                <span
+                  class={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    entry.kind === "blocked" ? "bg-red-900/40 text-red-400" : "bg-blue-900/40 text-blue-400"
+                  }`}
+                >
+                  {entry.kind === "blocked" ? "Blocked in traffic" : "Shadow"}
+                </span>
+                {discarded && <DiscardedBadge />}
               </span>
             </td>
             <td class="break-all px-3 py-2">
-              <span class="block font-mono text-[11px] text-neutral-200">
+              <span class={`block font-mono text-[11px] ${discarded ? "text-neutral-300" : "text-neutral-200"}`}>
                 {entry.method} {host}
                 {entry.path_template}
               </span>

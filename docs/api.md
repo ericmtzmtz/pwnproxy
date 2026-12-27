@@ -79,7 +79,10 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/auth/whoami
   `requires_scope="full"` (see [Plugin configuration](#plugin-configuration));
 - a real raw send through `POST /api/v1/repeater/send` with `wire_mode="raw_http1"` and
   `dry_run=false` (an `agent` token may only ask for the validated plan, see [Repeater](#repeater));
-- `POST /api/v1/cartographer/run` with an `extension_dir` (see [Cartographer](#cartographer)).
+- `POST /api/v1/cartographer/run` with an `extension_dir` (see [Cartographer](#cartographer));
+- `POST /api/v1/cartographer/discards/{id}/decision` (confirm or reject a proposed branch discard):
+  an `agent` token can only propose discards and withdraw its own proposals (see
+  [Branch discards](#branch-discards)).
 
 Every other route accepts both scopes.
 
@@ -916,6 +919,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 | `host` | — | Matches the row's `host` or any of its `candidate_hosts` |
 | `category` | — | One of the seven view categories (below) for the endpoint section; an explicit `category` wins over `include_hidden` |
 | `include_hidden` | `false` | Include the endpoint rows of the hidden categories |
+| `include_discarded` | `false` | Also return the rows and ghost fields covered by an active branch discard (marked `discarded`) |
 | `limit` | `100` | Rows per list section (`1`–`1000`) |
 | `offset` | `0` | Rows to skip before the page |
 | `run_id` | — | Read one specific run instead of the merged view |
@@ -949,7 +953,8 @@ Example (`section=endpoints`, one row shown). `summary` is only filled with `sec
       "sink_tags": [], "observed_statuses": [], "hit_count": 0,
       "slice_snippet": "", "semantic_notes": "", "category": "in_scope",
       "host_source": "config",
-      "candidate_hosts": ["api.acme.example"], "can_target": true
+      "candidate_hosts": ["api.acme.example"], "can_target": true,
+      "discarded": false
     }
   ],
   "ghost_fields": [],
@@ -959,7 +964,10 @@ Example (`section=endpoints`, one row shown). `summary` is only filled with `sec
   "category_counts": {
     "in_scope": 1, "related": 0, "unknown": 0,
     "third_party": 2, "static": 5, "noise": 1, "out_of_scope": 0
-  }
+  },
+  "discarded_count": 0,
+  "discarded_new_count": 0,
+  "discarded_ghost_fields_count": null
 }
 ```
 
@@ -993,6 +1001,16 @@ Example (`section=endpoints`, one row shown). `summary` is only filled with `sec
   `shared_worker`, `ipc_bridge`, `custom_event_bridge`), `source_asset`, `offset`, `callback_name`,
   `callback_resolved_hops`, `war_exposed`, `checks_origin`, `forwards_to_ipc`,
   `nullable_strict_equality_risk`, `risk`, `slice_snippet`, `semantic_notes`.
+- **Branch discards.** An `active` discard (see [Branch discards](#branch-discards)) hides the rows
+  and ghost fields it covers from `/map` by default. The envelope adds `discarded_count` (rows of the
+  endpoint section that pass the filters and the discard hides; the same with or without
+  `include_discarded`, and `null` when the read does not include endpoints), `discarded_new_count`
+  (`null` when `discarded_count` is, and also `null` when newness is unknown: an explicit `run_id`,
+  or a `decided_run_id` that is not among the runs read) and `discarded_ghost_fields_count` (`null`
+  unless the ghost fields section is read). `category_counts` keeps counting every row, discarded
+  included. Endpoint and ghost-field rows carry `discarded` (`true` when the default view hides
+  them) and nothing else: `/map` rows do not carry `node` or `discard`. No client recomputes any
+  of this: the server places the rows once and publishes the flags and the counts.
 
 #### Read the tree
 
@@ -1011,6 +1029,7 @@ grouping, `can_target`), so with the same filters the sum of the root's `endpoin
 | `node` | — | Opaque id taken from a previous response; absent reads the root. Clients neither build nor interpret it |
 | `category` | — | One of the seven view categories (same rule as `/map`: an explicit `category` wins over `include_hidden`) |
 | `include_hidden` | `false` | Include the endpoint rows of the hidden categories |
+| `include_discarded` | `false` | Also return the rows covered by an active branch discard (marked `discarded`) |
 | `risk` | — | `high`, `medium` or `low` |
 | `host` | — | Matches the row's `host` or any of its `candidate_hosts` |
 | `limit` | `100` | Rows per list (`1`–`1000`) |
@@ -1029,6 +1048,18 @@ sort at the end of `endpoints` and are never hidden. Opening a hidden-category n
 `category_counts` is the same seven-counter map as in `/map` (it respects `host` and `risk` and
 ignores `category` and `include_hidden`).
 
+An `active` branch discard hides the rows it covers; `include_discarded=true` returns them marked
+`discarded`, and a node covered by an active discard opens without asking for it. The envelope adds
+`discarded_count` (rows of the node the discard hides, the same with or without
+`include_discarded`) and `discarded_new_count` (`null` when unknown). Every node carries `discard`
+(`{id, status, reason, node}` of the closest live discard that covers the node whole, else `null`;
+`null` on categories and on the root). Every row of `endpoints` carries `discarded`, `discard` (as
+on the nodes, according to the host where it is shown) and `node`: the id of the branch that would
+discard that single row, with its full canonical path (`null` on the rows owned by the opened node,
+where the node itself is the discard target, and on rows without a path, whose branch would be the
+whole host). A node whose rows are all hidden by discards answers `200` with empty lists and its
+`discarded_count`, never `404`.
+
 `connections` is filled only on `host` and `path` nodes, only from persisted evidence. Each list
 is capped at 20 items and its pre-cap total travels in `connections.totals`:
 
@@ -1045,7 +1076,7 @@ is capped at 20 items and its pre-cap total travels in `connections.totals`:
 |---|---|---|
 | `400` | `category` is not one of the seven values | `category must be one of: in_scope, related, unknown, third_party, static, noise, out_of_scope` |
 | `400` | `node` is malformed | `node must be a tree node id`, `node category is unknown` or `node path prefix is invalid` |
-| `404` | well-formed `node` with no rows under these filters | `node not found` |
+| `404` | well-formed `node` with no rows under these filters, hidden or discarded included (a node whose rows exist but are all hidden by discards is `200` with empty lists and its `discarded_count`) | `node not found` |
 | `409` | no active session | `No active session — select or create a session first` |
 | `503` | the session has no cartographer storage engine | `Cartographer storage engine not available` |
 
@@ -1070,7 +1101,8 @@ Root call (one child shown):
       "endpoint_count": 1, "not_found_only_count": 0,
       "kind_counts": {"shadow": 1, "blocked": 0},
       "risk_counts": {"high": 1, "medium": 0, "low": 0},
-      "expandable": true
+      "expandable": true,
+      "discard": null
     }
   ],
   "total_children": 1,
@@ -1079,7 +1111,9 @@ Root call (one child shown):
   "connections": {
     "source_assets": [], "entities": [], "shared_id_keys": [],
     "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0}
-  }
+  },
+  "discarded_count": 0,
+  "discarded_new_count": 0
 }
 ```
 
@@ -1099,7 +1133,8 @@ Opening a host node (`node=in_scope%7Capi.acme.example`), with one row and its c
     "endpoint_count": 1, "not_found_only_count": 0,
     "kind_counts": {"shadow": 1, "blocked": 0},
     "risk_counts": {"high": 1, "medium": 0, "low": 0},
-    "expandable": false
+    "expandable": false,
+    "discard": null
   },
   "children": [],
   "total_children": 0,
@@ -1110,7 +1145,9 @@ Opening a host node (`node=in_scope%7Capi.acme.example`), with one row and its c
       "path_template": "/v2/admin/users/{id}", "operation_key": "users.update",
       "observed_statuses": [], "hit_count": 0, "can_target": true,
       "source_asset": "https://acme.example/assets/app.js",
-      "candidate_hosts": ["api.acme.example"]
+      "candidate_hosts": ["api.acme.example"],
+      "discarded": false, "discard": null,
+      "node": "in_scope|api.acme.example|/v2/admin/users/%7Bid%7D"
     }
   ],
   "total_endpoints": 1,
@@ -1132,9 +1169,105 @@ Opening a host node (`node=in_scope%7Capi.acme.example`), with one row and its c
       }
     ],
     "totals": {"source_assets": 1, "entities": 1, "shared_id_keys": 1}
-  }
+  },
+  "discarded_count": 0,
+  "discarded_new_count": 0
 }
 ```
+
+#### Branch discards
+
+A branch discard hides a part of the map that adds no value (third-party SDKs, static content,
+telemetry, framework internals, dead routes, routes already tested). It is **keyed by host + path
+prefix**, never by category (the category of a row can change between runs):
+
+- `path_prefix` `""` is the whole host; the prefix is stored as given and never recanonicalized.
+- **The branch is host + path prefix: it covers its rows in EVERY category, not only the category
+  in the node id (a host node means the whole host).** A request names the branch with the opaque
+  tree `node` and the server derives the key from it. A category node (`400`) and the whole hostless
+  node (`400`) cannot be discarded; a prefix under the hostless node can.
+- An `active` discard hides its rows from `/map`, `/tree`, the CLI and the plugin session reader; a
+  `proposed` one hides nothing.
+
+| Route | Who | Answer |
+|---|---|---|
+| `GET /api/v1/cartographer/discards?status=&limit=&offset=` | both scopes | `{reasons: [{key, label, requires_detail}], counts, total, items}` |
+| `POST /api/v1/cartographer/discards` `{node, reason, detail?}` | both: `agent` creates `proposed`, `full` creates `active` | `201` with the item |
+| `POST /api/v1/cartographer/discards/{id}/decision` `{decision: "confirm"\|"reject"}` | `full` only | `200` with the item |
+| `POST /api/v1/cartographer/discards/{id}/revoke` | `full`: any live row; `agent`: its own `proposed` | `200` with the item |
+
+Statuses: `proposed` (waiting for a person), `active` (hides), `rejected` and `revoked` (closed;
+never live again). No row is ever deleted: the table is the audit.
+
+| Action | `agent` | `full` |
+|---|---|---|
+| create | stays `proposed` | stays `active` |
+| confirm or reject a proposal | `403` | yes |
+| revoke | only its own `proposed` (`403` otherwise) | any live row |
+| propose again a key a person rejected or revoked | `409` | yes (created `active`) |
+
+Reasons, published in `reasons`: `third_party_service`, `static_content`, `telemetry`,
+`framework_internal`, `dead_route`, `already_tested`, `out_of_program`, `other` (`other` requires
+`detail`). `detail` is cleaned when stored (non-printable characters out, whitespace collapsed) and
+capped at 500 characters.
+
+Item (identical in all four answers):
+
+```json
+{
+  "id": 7,
+  "host": "app.acme.example",
+  "path_prefix": "/static",
+  "node": "in_scope|app.acme.example|/static",
+  "reason": "static_content",
+  "reason_label": "Static content",
+  "detail": "",
+  "status": "proposed",
+  "created_by": "agent",
+  "created_at": "2026-12-27T00:00:00+00:00",
+  "decided_by": null,
+  "decided_at": null,
+  "rows_at_decision": null,
+  "endpoint_count": 42,
+  "shared_count": 5,
+  "risk_counts": {"high": 1, "medium": 41, "low": 0},
+  "new_since_count": null,
+  "can_confirm": true,
+  "can_reject": true,
+  "can_revoke": true
+}
+```
+
+- `endpoint_count` = rows of the branch the discard hides today (or would hide on confirm, counting
+  the other actives); `risk_counts` splits those rows; `shared_count` = rows of the branch that stay
+  visible because another host is still free; `rows_at_decision` = `endpoint_count` when decided.
+- `node` = id of the branch in the category with the most rows today (`null` when no row covers the
+  branch today).
+- `new_since_count` = rows of `endpoint_count` whose first run is after `decided_run_id`; `null`
+  in the other statuses and also `null` in `active` when it cannot be known (the run of the
+  decision is not among the runs read).
+- `can_confirm`, `can_reject` and `can_revoke` come from the same rule the routes enforce.
+- `GET` without `status` returns every row (`proposed`, then `active`, then closed; newest first
+  inside each group). `limit` `1`–`1000` (default `200`). `counts` is the four-status tally of the
+  whole session (`status` not applied) and `total` counts the rows that pass `status`, before
+  pagination. An unknown `status` answers `400` with the valid values.
+
+Errors, in this order: body (`422`) → session and engine (`409`/`503`, as `/map`) → token scope
+(`403`) → `node` (`400`) → branch without rows (`404`) → conflicts (`409`). A `409` carries
+`detail = {reason, message, discard_id}`; `message` is display-ready and is shown verbatim:
+
+| `reason` | When | `discard_id` |
+|---|---|---|
+| `already_live` | the key already has a live discard | the live one |
+| `covered_by_active` | an active ancestor already covers the key | the most specific |
+| `decided_by_user` | an agent proposes a key a person rejected or revoked | that decision |
+| `too_many_proposed`, `too_many_live` | caps of 100 pending proposals and 500 live discards | `null` |
+| `not_proposed` | deciding a row that is not `proposed` | the same id |
+| `not_live` | revoking a row that is already closed | the same id |
+
+Every committed mutation publishes `cartographer.discards_changed` on the bus,
+`{session_id, id, status, counts, timestamp}` (no host, no path), relayed by `/ws/events` for the
+Web UI to refresh the map.
 
 ## Directory bruteforce
 

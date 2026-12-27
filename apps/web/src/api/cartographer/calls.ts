@@ -1,6 +1,7 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
 import type {
+  CartographerDiscardListResponse,
   CartographerMapResponse,
   CartographerRunRequest,
   CartographerRunResponse,
@@ -53,6 +54,14 @@ export interface CartographerMapParams {
   host?: string;
   category?: string;
   includeHidden?: boolean;
+  /** D19: show the rows and ghost fields an active discard covers (only sent when on). */
+  includeDiscarded?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface CartographerDiscardsParams {
+  status?: string;
   limit?: number;
   offset?: number;
 }
@@ -68,12 +77,35 @@ export async function getCartographerMap(params?: CartographerMapParams): Promis
   if (params?.category && params.category.trim()) search.set("category", params.category.trim());
   // Hidden categories are excluded by default; the flag is only sent when on.
   if (params?.includeHidden) search.set("include_hidden", "true");
+  // Discarded rows are excluded by default too (D19).
+  if (params?.includeDiscarded) search.set("include_discarded", "true");
   if (params?.limit !== undefined) search.set("limit", String(params.limit));
   if (params?.offset !== undefined) search.set("offset", String(params.offset));
   const res = await apiFetch(`${API_BASE}/cartographer/map?${search}`);
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
     throw new Error(runErrorMessage(err.detail, `Failed to load cartographer map: ${res.statusText}`));
+  }
+  return res.json();
+}
+
+/**
+ * Branch discards of the session (D19). Only what the page reads is used: the
+ * four-status `counts` tally, published by the server (the page never counts).
+ */
+export async function getCartographerDiscards(
+  params?: CartographerDiscardsParams,
+): Promise<CartographerDiscardListResponse> {
+  const search = new URLSearchParams();
+  // An empty status is "no filter", never sent: the server answers 400 for it.
+  if (params?.status && params.status.trim()) search.set("status", params.status.trim());
+  if (params?.limit !== undefined) search.set("limit", String(params.limit));
+  if (params?.offset !== undefined) search.set("offset", String(params.offset));
+  const query = search.toString();
+  const res = await apiFetch(`${API_BASE}/cartographer/discards${query ? `?${query}` : ""}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(runErrorMessage(err.detail, `Failed to load cartographer discards: ${res.statusText}`));
   }
   return res.json();
 }

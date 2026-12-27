@@ -128,6 +128,11 @@ class DiscardSet:
     def has_live(self) -> bool:
         return bool(self._active or self._proposed)
 
+    @property
+    def has_active(self) -> bool:
+        """Whether any ACTIVE discard exists (a live set may hold only proposals)."""
+        return bool(self._active)
+
     @staticmethod
     def _deepest(
         mapping: Mapping[tuple[str, tuple[str, ...]], LiveDiscard],
@@ -145,6 +150,14 @@ class DiscardSet:
         if not self._active:
             return False
         return self._deepest(self._active, host, tuple(segments)) is not None
+
+    def covers_endpoint(self, host: str, path_template: str) -> bool:
+        """Whether an ACTIVE discard covers this endpoint (host + path template).
+
+        Canonicalizes the template (``/users/123`` -> ``/users/{id}``) and
+        delegates to :meth:`is_covered`; the coverage rule lives here only.
+        """
+        return self.is_covered(host, canonical_segments(path_template))
 
     def has_active_cover(self, host: str, segments: Sequence[str]) -> bool:
         """Whether an active discard covers the whole node/row (same as covered)."""

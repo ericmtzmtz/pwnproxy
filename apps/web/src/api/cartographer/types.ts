@@ -91,6 +91,8 @@ export interface EndpointEntry {
   candidate_hosts?: string[];
   /** Server rule: true only for a concrete host (no placeholder) a URL can be built for. */
   can_target?: boolean;
+  /** D19: true when the default view (without `include_discarded`) hides this row. */
+  discarded?: boolean;
 }
 
 export interface GhostFieldEntry {
@@ -115,6 +117,8 @@ export interface GhostFieldEntry {
   classification: CartographerRisk | string;
   sample_write_flow_id: number | null;
   sample_read_flow_id: number | null;
+  /** D19: true when the write side falls in an active discarded branch. */
+  discarded?: boolean;
 }
 
 export interface BoundaryEntry {
@@ -167,4 +171,62 @@ export interface CartographerMapResponse {
    * no data for the section and absent on older servers.
    */
   category_counts?: CartographerCategoryCounts | null;
+  /**
+   * D19: endpoint rows the request filters mark as discarded (the same with or
+   * without `include_discarded`). `null` when the read has no endpoint data;
+   * absent on older servers.
+   */
+  discarded_count?: number | null;
+  /**
+   * D19: of `discarded_count`, the rows first seen after the decision.
+   * `null` means unknown (never a false 0); absent on older servers.
+   */
+  discarded_new_count?: number | null;
+  /** D19: ghost fields hidden by an active discard; `null` with no ghost-field data. */
+  discarded_ghost_fields_count?: number | null;
+}
+
+/** Tally of the session's discards by status (`proposed|active|rejected|revoked`). */
+export type CartographerDiscardCounts = Record<string, number>;
+
+/** One item of `GET /cartographer/discards` (D19). */
+export interface CartographerDiscardItem {
+  id: number;
+  host: string;
+  /** Empty string means the whole host. */
+  path_prefix: string;
+  /** Opaque tree id of the branch, or `null` when no row belongs to it today. */
+  node: string | null;
+  reason: string;
+  reason_label: string;
+  detail: string;
+  status: string;
+  created_by: string;
+  created_at: string;
+  decided_by: string | null;
+  decided_at: string | null;
+  rows_at_decision: number | null;
+  endpoint_count: number;
+  shared_count: number;
+  risk_counts: Record<string, number>;
+  new_since_count: number | null;
+  can_confirm: boolean;
+  can_reject: boolean;
+  can_revoke: boolean;
+}
+
+export interface CartographerDiscardReason {
+  key: string;
+  label: string;
+  requires_detail: boolean;
+}
+
+/** Envelope of `GET /cartographer/discards` (D19). */
+export interface CartographerDiscardListResponse {
+  reasons: CartographerDiscardReason[];
+  /** Four-status tally of the whole session (`status` filter not applied). */
+  counts: CartographerDiscardCounts;
+  /** Rows passing `status`, before pagination. */
+  total: number;
+  items: CartographerDiscardItem[];
 }
