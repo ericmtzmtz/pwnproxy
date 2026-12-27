@@ -36,6 +36,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from pwnproxy.services.cartographer.schemas import STATIC_EXTENSIONS, EndpointCategory
@@ -141,6 +142,15 @@ class ClassificationContext:
     brands: frozenset[str] = frozenset()
     in_scope_templates: frozenset[str] = frozenset()
     host_templates: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    #: ``registrable_domain -> templates`` derived once from ``host_templates``
+    #: so the ``related`` domain verdict is an O(1) lookup instead of walking
+    #: every host for each classification.
+    domain_templates: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    #: Per-context memo of ``(host, path_template) -> category`` (never part of
+    #: equality/hash/repr): the same endpoint key repeats across runs and rows.
+    _memo: dict[tuple[str, str], EndpointCategory] = field(
+        default_factory=dict, compare=False, repr=False, hash=False
+    )
 
 
 # ── Host normalisation and validation ────────────────────────────────────────
@@ -170,6 +180,7 @@ def _split_host_port(value: str) -> tuple[str, str]:
     return value, ""
 
 
+@lru_cache(maxsize=16384)
 def normalize_host(raw: str) -> str:
     """Return the persisted form of a host: lowercase ``host[:port]``.
 
@@ -203,12 +214,14 @@ def normalize_host(raw: str) -> str:
     return f"{host}:{port}" if port else host
 
 
+@lru_cache(maxsize=8192)
 def _hostname(host: str) -> str:
     """Hostname (port stripped) of a raw or normalised host."""
     name, _port = _split_host_port(normalize_host(host))
     return name
 
 
+@lru_cache(maxsize=8192)
 def _registrable_domain(hostname: str) -> str:
     labels = [label for label in hostname.lower().split(".") if label]
     if len(labels) < 2:
@@ -219,6 +232,7 @@ def _registrable_domain(hostname: str) -> str:
     return last_two
 
 
+@lru_cache(maxsize=8192)
 def _platform_for_host(hostname: str) -> str | None:
     for platform in MULTI_TENANT_PLATFORMS:
         if hostname == platform or hostname.endswith("." + platform):
@@ -226,6 +240,7 @@ def _platform_for_host(hostname: str) -> str | None:
     return None
 
 
+@lru_cache(maxsize=16384)
 def is_malformed_host(host: str) -> bool:
     """True when ``host`` is not a plausible DNS host to publish.
 
@@ -336,6 +351,7 @@ def _is_protocol_route(template: str) -> bool:
     return any(pattern.match(template) for pattern in _PROTOCOL_ROUTE_RES)
 
 
+@lru_cache(maxsize=16384)
 def _canonical_template(path_template: str) -> str | None:
     """Normalise a path into a comparable template, or ``None`` when it does
     not qualify (fewer than 2 literal segments or a standard protocol route).
@@ -441,6 +457,16 @@ def _collect_host_templates(
     return {host: frozenset(templates) for host, templates in collected.items()}
 
 
+def _collect_domain_templates(
+    host_templates: Mapping[str, frozenset[str]],
+) -> dict[str, frozenset[str]]:
+    """Group the host templates by registrable domain (for ``related``)."""
+    by_domain: dict[str, set[str]] = {}
+    for host, templates in host_templates.items():
+        by_domain.setdefault(_registrable_domain(host), set()).update(templates)
+    return {domain: frozenset(templates) for domain, templates in by_domain.items()}
+
+
 def _collect_in_scope_templates(
     scope: Any | None,
     host_templates: Mapping[str, frozenset[str]],
@@ -479,6 +505,7 @@ def build_classification_context(
         brands=brands,
         in_scope_templates=in_scope_templates,
         host_templates=host_templates,
+        domain_templates=_collect_domain_templates(host_templates),
     )
 
 
@@ -502,11 +529,14 @@ def _is_related(hostname: str, context: ClassificationContext) -> bool:
     registrable_label = domain.split(".", 1)[0]
     if any(brand in registrable_label for brand in context.brands):
         return True
-    domain_templates: set[str] = set()
-    for host, templates in context.host_templates.items():
-        if _registrable_domain(host) == domain:
-            domain_templates.update(templates)
-    return len(domain_templates & context.in_scope_templates) >= 3
+    domain_templates = context.domain_templates
+    if not domain_templates and context.host_templates:
+        # Manually constructed context (no builder): derive the domain map.
+        domain_templates = _collect_domain_templates(context.host_templates)
+    shared = domain_templates.get(domain)
+    if not shared:
+        return False
+    return len(shared & context.in_scope_templates) >= 3
 
 
 def classify_endpoint(
@@ -517,26 +547,35 @@ def classify_endpoint(
 ) -> EndpointCategory:
     """Return the exclusive view category of one endpoint (D1 order)."""
     del operation_key  # classification is host/path driven; kept for signature stability
+    memo_key = (host or "", path_template or "")
+    cached = context._memo.get(memo_key)
+    if cached is not None:
+        return cached
+    category: EndpointCategory
     if is_malformed_host(host):
-        return "noise"
-    normalized = normalize_host(host)
-    hostname, _port = _split_host_port(normalized)
-    defined = context.scope_defined
-    scope = context.scope
-    url = _endpoint_url(normalized, path_template) if defined and hostname else ""
-    if url and scope is not None and scope.is_out_of_scope(url):
-        return "out_of_scope"
-    if _is_static_path(path_template):
-        return "static"
-    if is_route_noise(path_template):
-        return "noise"
-    if url and scope is not None and scope.is_in_scope(url):
-        return "in_scope"
-    if defined and hostname and _is_related(hostname, context):
-        return "related"
-    if defined and hostname:
-        return "third_party"
-    return "unknown"
+        category = "noise"
+    else:
+        normalized = normalize_host(host)
+        hostname, _port = _split_host_port(normalized)
+        defined = context.scope_defined
+        scope = context.scope
+        url = _endpoint_url(normalized, path_template) if defined and hostname else ""
+        if url and scope is not None and scope.is_out_of_scope(url):
+            category = "out_of_scope"
+        elif _is_static_path(path_template):
+            category = "static"
+        elif is_route_noise(path_template):
+            category = "noise"
+        elif url and scope is not None and scope.is_in_scope(url):
+            category = "in_scope"
+        elif defined and hostname and _is_related(hostname, context):
+            category = "related"
+        elif defined and hostname:
+            category = "third_party"
+        else:
+            category = "unknown"
+    context._memo[memo_key] = category
+    return category
 
 
 __all__ = [

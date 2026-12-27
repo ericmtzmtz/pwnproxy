@@ -33,6 +33,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -78,6 +79,7 @@ def _is_get_flow(flow: Any) -> bool:
 # ── Host helpers ─────────────────────────────────────────────────────────────
 
 
+@lru_cache(maxsize=8192)
 def _hostname(host: str) -> str:
     """Hostname (port stripped) of a raw or normalized ``host[:port]``."""
     normalized = normalize_host(host)
@@ -93,6 +95,7 @@ def _host_category(host: str, context: ClassificationContext | None) -> Endpoint
     return classify_endpoint(host, "/", "", context)
 
 
+@lru_cache(maxsize=8192)
 def _normalized_evidence_host(raw: str) -> str:
     """Normalized host of an ``Origin``/``Referer`` value, or ``""`` when unusable."""
     text = (raw or "").strip()
@@ -111,6 +114,7 @@ def _normalized_evidence_host(raw: str) -> str:
 # ── Asset URL helpers ────────────────────────────────────────────────────────
 
 
+@lru_cache(maxsize=16384)
 def _asset_key(url: str) -> str:
     """Comparable key for an asset URL: lowercase authority, no query/fragment."""
     text = (url or "").strip()
@@ -127,12 +131,14 @@ def _asset_key(url: str) -> str:
     return parts.path
 
 
+@lru_cache(maxsize=16384)
 def _parse_asset_key(key: str) -> tuple[str, str]:
     """``(hostname, path)`` of an asset key; hostname is ``""`` for relative paths."""
     parts = urlsplit(key)
     return (parts.hostname or "").lower(), (parts.path or "/")
 
 
+@lru_cache(maxsize=8192)
 def _asset_host_from_source(asset_url: str) -> str:
     """Persisted host form of a ``source_asset`` URL, or ``""`` when it is not one."""
     text = (asset_url or "").strip()
@@ -222,11 +228,28 @@ def _resolve_page_chain(
     page_index: Mapping[tuple[str, str], Sequence[Any]],
     parent_map: Mapping[str, Sequence[str]],
     context: ClassificationContext | None,
+    cache: dict[str, tuple[str, HostSource]] | None = None,
 ) -> tuple[str, HostSource]:
     """Walk the asset and its ``from_asset`` ancestors for page evidence."""
     start = _asset_key(asset_url)
     if not start:
         return "", ""
+    if cache is not None:
+        cached = cache.get(start)
+        if cached is not None:
+            return cached
+    result = _walk_page_chain(start, page_index, parent_map, context)
+    if cache is not None:
+        cache[start] = result
+    return result
+
+
+def _walk_page_chain(
+    start: str,
+    page_index: Mapping[tuple[str, str], Sequence[Any]],
+    parent_map: Mapping[str, Sequence[str]],
+    context: ClassificationContext | None,
+) -> tuple[str, HostSource]:
     visited = {start}
     queue: deque[str] = deque([start])
     while queue:
@@ -254,6 +277,7 @@ def _resolve_page_endpoint(
     page_index: Mapping[tuple[str, str], Sequence[Any]],
     parent_map: Mapping[str, Sequence[str]],
     context: ClassificationContext | None,
+    page_cache: dict[str, tuple[str, HostSource]] | None = None,
 ) -> EndpointEntry:
     current_host = (getattr(endpoint, "host", "") or "").strip()
     if current_host:
@@ -262,7 +286,11 @@ def _resolve_page_endpoint(
             return replace(endpoint, host=normalized)
         return endpoint
     page_host, source = _resolve_page_chain(
-        getattr(endpoint, "source_asset", "") or "", page_index, parent_map, context
+        getattr(endpoint, "source_asset", "") or "",
+        page_index,
+        parent_map,
+        context,
+        page_cache,
     )
     if page_host:
         return replace(endpoint, host=page_host, host_source=source)
@@ -310,8 +338,9 @@ def resolve_page_hosts(
         page_context = build_classification_context(scope_config, traffic_catalog, endpoints)
     page_index = build_page_index(traffic_catalog)
     parent_map = _build_parent_map(chunk_manifest)
+    page_cache: dict[str, tuple[str, HostSource]] = {}
     return [
-        _resolve_page_endpoint(entry, page_index, parent_map, page_context)
+        _resolve_page_endpoint(entry, page_index, parent_map, page_context, page_cache)
         for entry in endpoints
     ]
 
