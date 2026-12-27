@@ -451,6 +451,19 @@ bridge is transport + gates; all scoring/desync logic lives in the private
 `pwnproxy-pro` (change `raw-wire-transport`, design D9). The `shared/` layer
 never imports `plugins/` (architecture guard unchanged).
 
+### 3.6 Session reader (`SessionReader.list_endpoints`)
+
+Plugins that hunt the cartographer's map read it through
+`SessionReader.list_endpoints` (`pwnproxy/plugins/core/session_reader.py`).
+Its `include_observed` flag (default `false`) drops the normal `observed`
+rows — routes that simply answer in the captured traffic — in the STORE before
+the page is cut, so a plugin scan never drowns in them; an explicit
+`kind="observed"` asks those rows back. Both filters run before paging on
+purpose: filtering after the fetch would leave thousands of normal routes ahead
+of the leads. `kind`, `host`, `risk`, `category`, `include_hidden` and
+`include_discarded` pass through to the same view the REST `/map` endpoint
+serves.
+
 ---
 
 ## 4. Lifecycle

@@ -282,6 +282,8 @@ def _summary_lines(summary: dict[str, Any]) -> list[str]:
                 [
                     ("shadow_endpoints_count", "shadow"),
                     ("blocked_endpoints_count", "blocked"),
+                    ("observed_endpoints_count", "observed"),
+                    ("unconfirmed_endpoints_count", "unconfirmed"),
                 ],
                 "Endpoints:",
             ),
@@ -295,6 +297,7 @@ def _summary_lines(summary: dict[str, Any]) -> list[str]:
             plain("lazy_chunks_hidden_count", "Lazy chunks hidden:"),
             plain("websockets_count", "WebSockets:"),
             plain("high_risk_boundaries_count", "High-risk boundaries:"),
+            plain("traffic_rows_dropped", "Routes left out:"),
         )
         if part is not None
     ]
@@ -312,6 +315,11 @@ def _host_cell(entry: dict[str, Any]) -> str:
 
 def _endpoints_table(entries: list[dict[str, Any]]) -> list[str]:
     headers = ["kind", "risk", "category", "method", "host", "path"]
+    # ``access`` appears only when some row carries it (like ``discarded``):
+    # an older response without the field must not grow a dead column.
+    varies = any(bool(entry.get("access_varies")) for entry in entries)
+    if varies:
+        headers.append("access")
     marked = any(bool(entry.get("discarded")) for entry in entries)
     if marked:
         headers.append("discarded")
@@ -325,6 +333,8 @@ def _endpoints_table(entries: list[dict[str, Any]]) -> list[str]:
             _host_cell(entry),
             _cell(entry.get("path_template")),
         ]
+        if varies:
+            row.append("varies" if entry.get("access_varies") else "")
         if marked:
             row.append(_cell(bool(entry.get("discarded"))))
         rows.append(row)
@@ -619,7 +629,10 @@ def show_map(
     kind: str | None = typer.Option(
         None,
         "--kind",
-        help="Filter by kind: shadow (in the JS, never requested in the captured traffic) or blocked (only 401/403/404 seen)",
+        help=(
+            "Filter by kind: shadow (in the JS; no response has confirmed it), "
+            "blocked (denied every useful response) or observed (seen answering in the traffic)"
+        ),
     ),
     host: str | None = typer.Option(None, "--host", help="Filter entries by host (or a candidate host)"),
     category: str | None = typer.Option(

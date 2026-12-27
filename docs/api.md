@@ -869,10 +869,10 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/discovered
 ## Cartographer
 
 The cartographer maps the hidden application surface of the active session from captured traffic
-and JS bundles: endpoints seen in JS but not in traffic (`shadow`), observed endpoints whose
-statuses are all `401`, `403` or `404` (`blocked`), ghost fields, lazy chunks and source maps,
-WebSocket routes and trust boundaries. All three routes need an active session and the session's
-`cartographer.db`.
+and JS bundles: endpoints mentioned in the JS that no response has confirmed (`shadow`), routes every useful response
+denied (`blocked`), routes seen answering in the captured traffic (`observed`), ghost fields, lazy
+chunks and source maps, WebSocket routes and trust boundaries. All three routes need an active
+session and the session's `cartographer.db`.
 
 #### Start a run
 
@@ -916,7 +916,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 |---|---|---|
 | `section` | `all` | `all`, `summary`, `endpoints`, `ghost_fields`, `chunks`, `websockets` or `boundaries` |
 | `risk` | — | `high`, `medium` or `low`; filters the matching sections |
-| `kind` | — | `shadow` (in the JS, never requested in the captured traffic) or `blocked` (only 401/403/404 seen); anything else answers `400`. Filters the endpoint rows; `kind_counts` counts what the same request would return WITHOUT `kind` |
+| `kind` | — | `shadow` (mentioned in the JS; no response has confirmed it — a mention whose traffic only answered `404` is still `shadow`), `blocked` (denied every useful response) or `observed` (seen answering in the captured traffic); anything else answers `400`. Filters the endpoint rows; `kind_counts` counts what the same request would return WITHOUT `kind` |
 | `host` | — | Matches the row's `host` or any of its `candidate_hosts` |
 | `category` | — | One of the eight view categories (below) for the endpoint section; an explicit `category` wins over `include_hidden` |
 | `include_hidden` | `false` | Include the endpoint rows of the hidden categories |
@@ -936,33 +936,46 @@ empty map is a valid state, never an error. An unknown `category` answers `400`:
 An unknown `kind` (including the empty string) answers `400`:
 
 ```json
-{"detail": "kind must be one of: shadow, blocked"}
+{"detail": "kind must be one of: shadow, blocked, observed"}
 ```
 
 Without `run_id` the list sections fuse every run of the session (latest non-empty value wins,
 collections are unioned); when more than one run contributes, the envelope adds `merged_run_ids`
 (oldest first) and `summary` describes the latest run.
 
-Example (`section=endpoints`, one row shown). `summary` is only filled with `section=all` or
+Example (`section=endpoints`, two of the five rows shown; captured from a real
+response over synthetic traffic). `summary` is only filled with `section=all` or
 `section=summary`; a single-section read returns it as `null`:
 
 ```json
 {
   "has_run": true,
-  "run_id": "b1f0c2a4",
+  "run_id": "ead8eb8b81374a8b83231f86911678b7",
   "summary": null,
   "endpoints": [
     {
-      "kind": "shadow", "method": "POST", "host": "api.acme.example",
-      "path_template": "/v2/admin/users/{id}", "operation_key": "users.update",
-      "source_asset": "https://acme.example/assets/app.js", "risk": "high",
-      "body_keys": ["id", "role"], "query_keys": [], "required_gates": [],
-      "sink_tags": [], "observed_statuses": [], "hit_count": 0,
-      "slice_snippet": "", "semantic_notes": "", "category": "in_scope",
+      "kind": "shadow", "method": "GET", "host": "app.example.com",
+      "path_template": "/api/admin/panel", "operation_key": "",
+      "source_asset": "https://app.example.com/static/app.js", "risk": "medium",
+      "body_keys": [], "query_keys": [], "required_gates": [],
+      "sink_tags": ["admin_mutation"], "observed_statuses": [], "hit_count": 0,
+      "slice_snippet": "fetch(\"https://app.example.com/api/admin/panel\", {method: \"GET\"});\n",
+      "semantic_notes": "", "category": "in_scope", "host_source": "literal",
       "evidence": "none", "in_js": true,
-      "host_source": "config",
-      "candidate_hosts": ["api.acme.example"], "can_target": true,
-      "discarded": false
+      "candidate_hosts": ["app.example.com"], "can_target": true,
+      "access_varies": false, "discarded": false
+    },
+    {
+      "kind": "observed", "method": "GET", "host": "app.example.com",
+      "path_template": "/api/me", "operation_key": "",
+      "source_asset": "", "risk": "medium",
+      "body_keys": [], "query_keys": [], "required_gates": [],
+      "sink_tags": [], "observed_statuses": [200, 401], "hit_count": 2,
+      "slice_snippet": "", "semantic_notes": "", "category": "in_scope",
+      "host_source": "",
+      "evidence": "confirmed", "in_js": false,
+      "candidate_hosts": ["app.example.com"], "can_target": true,
+      "access_varies": true, "discarded": false
     }
   ],
   "ghost_fields": [],
@@ -970,11 +983,11 @@ Example (`section=endpoints`, one row shown). `summary` is only filled with `sec
   "websockets": [],
   "boundaries": [],
   "category_counts": {
-    "in_scope": 1, "related": 0, "unknown": 0,
-    "third_party": 2, "static": 5, "noise": 1, "out_of_scope": 0,
-    "unconfirmed": 0
+    "in_scope": 5, "related": 0, "unknown": 0,
+    "third_party": 0, "static": 1, "noise": 0, "out_of_scope": 0,
+    "unconfirmed": 1
   },
-  "kind_counts": {"shadow": 1, "blocked": 0},
+  "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
   "discarded_count": 0,
   "discarded_new_count": 0,
   "discarded_ghost_fields_count": null
@@ -985,19 +998,30 @@ Example (`section=endpoints`, one row shown). `summary` is only filled with `sec
   `llm_status`, `llm_note`, `started_at`, `finished_at` and the counters `bundles_scanned`,
   `bundles_from_cache`, `bundles_truncated`,
   `static_assets_fetched`, `slices_total`, `shadow_endpoints_count`, `blocked_endpoints_count`,
-  `unsent_ghost_fields_count`, `blind_write_fields_count`, `lazy_chunks_hidden_count`,
-  `websockets_count`, `high_risk_boundaries_count`, `rules_version`.
-- Endpoint `kind`: `shadow` (in the JS, never requested in the captured traffic) or `blocked` (observed, every status in
-  `401`/`403`/`404`; high risk when any is `401`/`403`, medium when only `404`).
-  Rows also carry `evidence` (`confirmed`, `not_found`, `inconclusive`, `none`: what the observed
-  statuses prove about the route) and `in_js` (a script bundle mentions the route).
+  `observed_endpoints_count`, `unconfirmed_endpoints_count`, `unsent_ghost_fields_count`,
+  `blind_write_fields_count`, `lazy_chunks_hidden_count`,
+  `websockets_count`, `high_risk_boundaries_count`, `traffic_rows_dropped` and `rules_version`.
+  `observed_endpoints_count`, `unconfirmed_endpoints_count` and `traffic_rows_dropped` are
+  `null` on a run recorded by an older version (an old run keeps its day's data until it is
+  re-run); clients show nothing for a `null` counter, never a zero.
+  `traffic_rows_dropped` counts the traffic rows the run's budget cut (the run keeps 10,000).
+- Endpoint `kind`: `shadow` (mentioned in the JS and no response has confirmed it — a mention
+  whose traffic only answered `404` is still `shadow`; base risk `medium`), `blocked` (a `401` or
+  `403` was seen and nothing came back below `400`; base risk `high`) or `observed` (seen
+  answering in the captured traffic — the live surface; base risk `low`, or `medium` when
+  `access_varies`). The base risk is what the deterministic rule sets before any LLM upgrade.
+  Rows also carry `evidence` (`confirmed`, `generic_block` = one shared block page answers many
+  routes and says nothing about this one, `not_found`, `inconclusive`, `none`: what the observed
+  statuses prove about the route), `access_varies` (`true` when some requests got in and others
+  were denied) and `in_js` (a script bundle mentions the route).
   `category` is one of the eight view categories; `third_party`, `static`, `noise`,
   `out_of_scope` and `unconfirmed` are hidden from the endpoint section by default and only
   counted. `unconfirmed` is view-only: a visible-category row nobody confirmed that no script
   mentions leaves as `unconfirmed` with `risk = "low"` (its stored category and risk are
   untouched); routes the JS mentions are never hidden this way.
   `category_counts` always carries all eight category counts of the endpoint section; `kind_counts`
-  carries the per-kind counts of the SAME request without `kind` (before pagination; it does not
+  carries the per-kind counts (`shadow`, `blocked`, `observed`) of the SAME request without `kind`
+  (before pagination; it does not
   change when `kind` is set or cleared). When a run exists and the read does not include the
   endpoints section both are `null`.
 - `candidate_hosts` lists every host the row could belong to (inferred-host duplicates of one
@@ -1048,7 +1072,7 @@ grouping, `can_target`), so with the same filters the sum of the root's `endpoin
 | `include_hidden` | `false` | Include the endpoint rows of the hidden categories |
 | `include_discarded` | `false` | Also return the rows covered by an active branch discard (marked `discarded`) |
 | `risk` | — | `high`, `medium` or `low` |
-| `kind` | — | `shadow` (in the JS, never requested in the captured traffic) or `blocked`; anything else answers `400`. Filters the rows of the level; the envelope's `kind_counts` is the whole request without `kind` |
+| `kind` | — | `shadow` (mentioned in the JS; no response has confirmed it), `blocked` (denied every useful response) or `observed` (seen answering in the captured traffic); anything else answers `400`. Filters the rows of the level; the envelope's `kind_counts` is the whole request without `kind` |
 | `host` | — | Matches the row's `host` or any of its `candidate_hosts` |
 | `limit` | `100` | Rows per list (`1`–`1000`) |
 | `offset` | `0` | Rows to skip before the page |
@@ -1057,20 +1081,23 @@ grouping, `can_target`), so with the same filters the sum of the root's `endpoin
 `limit` and `offset` paginate `children` and `endpoints` separately, with the same pair of values;
 `total_children` and `total_endpoints` are the totals before pagination. A node carries `id`,
 `level` (`category`, `host` or `path`), `label`, `category`, `host`, `path_prefix`,
-`endpoint_count`, `not_found_only_count`, `kind_counts` (`shadow`, `blocked`), `risk_counts`
+`endpoint_count`, `not_found_only_count`, `kind_counts` (`shadow`, `blocked`, `observed`),
+`risk_counts`
 (`high`, `medium`, `low`) and `expandable`. `expandable: false` means the node has no child nodes,
 not that it is empty: every node has at least one row, read by opening it (`endpoints`).
 `not_found_only_count` counts the rows whose `evidence` is `not_found` (only `404`/`410` answered):
 those rows sort at the end of `endpoints`; the ones a script mentions stay visible, the rest leave
-as `unconfirmed` (hidden by default, counted). Every compact row carries `evidence` and `in_js`.
-Opening a hidden-category node needs no
+as `unconfirmed` (hidden by default, counted). Every compact row carries `evidence`, `in_js` and
+`access_varies` (`true` when some requests got in and others were denied). Opening a
+hidden-category node needs no
 `include_hidden` — the node itself is the explicit request — and the other filters still apply.
 `category_counts` is the same eight-counter map as in `/map` (it respects `host`, `risk` and
 `kind` and ignores `category` and `include_hidden`). The envelope's `kind_counts` is likewise the
 WHOLE request without `kind` (global even with `node`; each child carries its own `kind_counts`).
 
 An `active` branch discard hides the rows it covers; `include_discarded=true` returns them marked
-`discarded`, and a node covered by an active discard opens without asking for it. The envelope adds
+`discarded`, and a node covered by an active discard opens without asking for it. A child whose
+rows are ALL discarded does not appear in `children` without `include_discarded`. The envelope adds
 `discarded_count` (rows of the node the discard hides, the same with or without
 `include_discarded`) and `discarded_new_count` (`null` when unknown). Every node carries `discard`
 (`{id, status, reason, node}` of the closest live discard that covers the node whole, else `null`;
@@ -1096,7 +1123,7 @@ is capped at 20 items and its pre-cap total travels in `connections.totals`:
 | Code | When | `detail` |
 |---|---|---|
 | `400` | `category` is not one of the eight values | `category must be one of: in_scope, related, unknown, third_party, static, noise, out_of_scope, unconfirmed` |
-| `400` | `kind` is not one of `shadow`/`blocked` (the empty string included) | `kind must be one of: shadow, blocked` |
+| `400` | `kind` is not one of `shadow`/`blocked`/`observed` (the empty string included) | `kind must be one of: shadow, blocked, observed` |
 | `400` | `node` is malformed | `node must be a tree node id`, `node category is unknown` or `node path prefix is invalid` |
 | `404` | well-formed `node` with no rows under these filters, hidden or discarded included (a node whose rows exist but are all hidden by discards is `200` with empty lists and its `discarded_count`) | `node not found` |
 | `409` | no active session | `No active session — select or create a session first` |
@@ -1105,26 +1132,26 @@ is capped at 20 items and its pre-cap total travels in `connections.totals`:
 Without runs (or for an unknown `run_id`) the answer is `200` with `has_run: false`, `node: null`,
 empty lists and every `category_counts`/`kind_counts` counter at zero.
 
-Root call (one child shown):
+Root call, captured from a real response over synthetic traffic (one child shown):
 
 ```json
 {
   "has_run": true,
-  "run_id": "b1f0c2a4",
+  "run_id": "ead8eb8b81374a8b83231f86911678b7",
   "category_counts": {
-    "in_scope": 1, "related": 0, "unknown": 0,
-    "third_party": 2, "static": 5, "noise": 1, "out_of_scope": 0,
-    "unconfirmed": 0
+    "in_scope": 5, "related": 0, "unknown": 0,
+    "third_party": 0, "static": 1, "noise": 0, "out_of_scope": 0,
+    "unconfirmed": 1
   },
-  "kind_counts": {"shadow": 1, "blocked": 0},
+  "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
   "node": null,
   "children": [
     {
       "id": "in_scope", "level": "category", "label": "in_scope",
       "category": "in_scope", "host": "", "path_prefix": "",
-      "endpoint_count": 1, "not_found_only_count": 0,
-      "kind_counts": {"shadow": 1, "blocked": 0},
-      "risk_counts": {"high": 1, "medium": 0, "low": 0},
+      "endpoint_count": 5, "not_found_only_count": 0,
+      "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
+      "risk_counts": {"high": 1, "medium": 2, "low": 2},
       "expandable": true,
       "discard": null
     }
@@ -1141,61 +1168,90 @@ Root call (one child shown):
 }
 ```
 
-Opening a host node (`node=in_scope%7Capi.acme.example`), with one row and its connections:
+Opening the `/api` path node (`node=in_scope%7Capp.example.com%7C%2Fapi`): three compact rows —
+one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `/api/user` branch
+(its two rows materialize as a child, not as rows here) and the node's connections:
 
 ```json
 {
   "has_run": true,
-  "run_id": "b1f0c2a4",
+  "run_id": "ead8eb8b81374a8b83231f86911678b7",
   "category_counts": {
-    "in_scope": 1, "related": 0, "unknown": 0,
-    "third_party": 2, "static": 5, "noise": 1, "out_of_scope": 0,
-    "unconfirmed": 0
+    "in_scope": 5, "related": 0, "unknown": 0,
+    "third_party": 0, "static": 1, "noise": 0, "out_of_scope": 0,
+    "unconfirmed": 1
   },
-  "kind_counts": {"shadow": 1, "blocked": 0},
+  "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
   "node": {
-    "id": "in_scope|api.acme.example", "level": "host", "label": "api.acme.example",
-    "category": "in_scope", "host": "api.acme.example", "path_prefix": "",
-    "endpoint_count": 1, "not_found_only_count": 0,
-    "kind_counts": {"shadow": 1, "blocked": 0},
-    "risk_counts": {"high": 1, "medium": 0, "low": 0},
-    "expandable": false,
+    "id": "in_scope|app.example.com|/api", "level": "path", "label": "/api",
+    "category": "in_scope", "host": "app.example.com", "path_prefix": "/api",
+    "endpoint_count": 5, "not_found_only_count": 0,
+    "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
+    "risk_counts": {"high": 1, "medium": 2, "low": 2},
+    "expandable": true,
     "discard": null
   },
-  "children": [],
-  "total_children": 0,
-  "endpoints": [
+  "children": [
     {
-      "kind": "shadow", "risk": "high", "category": "in_scope",
-      "method": "POST", "host": "api.acme.example",
-      "path_template": "/v2/admin/users/{id}", "operation_key": "users.update",
-      "observed_statuses": [], "hit_count": 0, "can_target": true,
-      "evidence": "none", "in_js": true,
-      "source_asset": "https://acme.example/assets/app.js",
-      "candidate_hosts": ["api.acme.example"],
-      "discarded": false, "discard": null,
-      "node": "in_scope|api.acme.example|/v2/admin/users/%7Bid%7D"
+      "id": "in_scope|app.example.com|/api/user", "level": "path", "label": "/api/user",
+      "category": "in_scope", "host": "app.example.com", "path_prefix": "/api/user",
+      "endpoint_count": 2, "not_found_only_count": 0,
+      "kind_counts": {"shadow": 0, "blocked": 0, "observed": 2},
+      "risk_counts": {"high": 0, "medium": 0, "low": 2},
+      "expandable": false,
+      "discard": null
     }
   ],
-  "total_endpoints": 1,
+  "total_children": 1,
+  "endpoints": [
+    {
+      "kind": "blocked", "risk": "high", "category": "in_scope",
+      "evidence": "confirmed", "in_js": false, "access_varies": false,
+      "method": "GET", "host": "app.example.com",
+      "path_template": "/api/secret", "operation_key": "",
+      "observed_statuses": [403], "hit_count": 1, "can_target": true,
+      "source_asset": "",
+      "candidate_hosts": ["app.example.com"],
+      "discarded": false, "discard": null,
+      "node": "in_scope|app.example.com|/api/secret"
+    },
+    {
+      "kind": "shadow", "risk": "medium", "category": "in_scope",
+      "evidence": "none", "in_js": true, "access_varies": false,
+      "method": "GET", "host": "app.example.com",
+      "path_template": "/api/admin/panel", "operation_key": "",
+      "observed_statuses": [], "hit_count": 0, "can_target": true,
+      "source_asset": "https://app.example.com/static/app.js",
+      "candidate_hosts": ["app.example.com"],
+      "discarded": false, "discard": null,
+      "node": "in_scope|app.example.com|/api/admin/panel"
+    },
+    {
+      "kind": "observed", "risk": "medium", "category": "in_scope",
+      "evidence": "confirmed", "in_js": false, "access_varies": true,
+      "method": "GET", "host": "app.example.com",
+      "path_template": "/api/me", "operation_key": "",
+      "observed_statuses": [200, 401], "hit_count": 2, "can_target": true,
+      "source_asset": "",
+      "candidate_hosts": ["app.example.com"],
+      "discarded": false, "discard": null,
+      "node": "in_scope|app.example.com|/api/me"
+    }
+  ],
+  "total_endpoints": 3,
   "connections": {
     "source_assets": [
-      {"asset": "https://acme.example/assets/app.js", "loaded_from": null, "endpoint_count": 1}
+      {"asset": "https://app.example.com/static/app.js", "loaded_from": null, "endpoint_count": 1}
     ],
     "entities": [
       {
-        "entity_family": "user", "field_key": "role", "direction": "blind_write_field",
-        "write": {"method": "POST", "host": "api.acme.example", "path_template": "/v2/admin/users/{id}"},
-        "read": {"host": "api.acme.example", "path_template": "/v2/admin/users"}
+        "entity_family": "user", "field_key": "institutionAdmin", "direction": "unsent_entity_field",
+        "write": {"method": "POST", "host": "app.example.com", "path_template": "/api/user"},
+        "read": {"host": "app.example.com", "path_template": "/api/user"}
       }
     ],
-    "shared_id_keys": [
-      {
-        "key": "user_id", "inside_count": 1,
-        "outside": [{"host": "api.acme.example", "path_template": "/v1/users/{id}"}]
-      }
-    ],
-    "totals": {"source_assets": 1, "entities": 1, "shared_id_keys": 1}
+    "shared_id_keys": [],
+    "totals": {"source_assets": 1, "entities": 1, "shared_id_keys": 0}
   },
   "discarded_count": 0,
   "discarded_new_count": 0
@@ -1272,8 +1328,15 @@ Item (identical in all four answers):
   branch today).
 - `new_since_count` = rows of `endpoint_count` whose first run is after `decided_run_id`; `null`
   in the other statuses and also `null` in `active` when it cannot be known (the run of the
-  decision is not among the runs read).
-- `can_confirm`, `can_reject` and `can_revoke` come from the same rule the routes enforce.
+  decision is not among the runs read). A run recorded by an older version did not store the
+  `observed` endpoint rows: when a branch was discarded under such a run, the first run
+  after the update brings every one of those rows back at once, and `new_since_count` (likewise
+  `discarded_new_count`) counts them as new — they are new in the MAP, not new on the site.
+- `can_confirm`, `can_reject` and `can_revoke` come from the same rule the routes enforce, and they
+  depend on the token the question is asked WITH: a `full` token gets `true` on the decision flags
+  (and `can_revoke` on any live row); an `agent` token never gets `can_confirm`/`can_reject` and
+  only `can_revoke` on its own `proposed` rows. An unknown or missing scope fails closed like
+  `agent`.
 - `GET` without `status` returns every row (`proposed`, then `active`, then closed; newest first
   inside each group). `limit` `1`–`1000` (default `200`). `counts` is the four-status tally of the
   whole session (`status` not applied) and `total` counts the rows that pass `status`, before

@@ -51,10 +51,12 @@ export async function startCartographerRun(req: CartographerRunRequest): Promise
 export interface CartographerMapParams {
   section?: CartographerSection;
   risk?: string;
+  /** The endpoint kind filter (`shadow`, `blocked`, `observed`); empty = off. */
+  kind?: string;
   host?: string;
   category?: string;
   includeHidden?: boolean;
-  /** D19: show the rows and ghost fields an active discard covers (only sent when on). */
+  /** Rows covered by an active discard are shown only when this is on. */
   includeDiscarded?: boolean;
   limit?: number;
   offset?: number;
@@ -69,15 +71,16 @@ export interface CartographerDiscardsParams {
 export async function getCartographerMap(params?: CartographerMapParams): Promise<CartographerMapResponse> {
   const search = new URLSearchParams();
   search.set("section", params?.section ?? "all");
-  // Empty risk/host/category are "no filter", never sent: an empty category
-  // would be an invalid value (the server answers 400) and the host would
-  // match nothing.
+  // Empty risk/host/category/kind are "no filter", never sent: an empty
+  // category or kind would be an invalid value (the server answers 400) and
+  // the host would match nothing.
   if (params?.risk && params.risk.trim()) search.set("risk", params.risk.trim());
+  if (params?.kind && params.kind.trim()) search.set("kind", params.kind.trim());
   if (params?.host && params.host.trim()) search.set("host", params.host.trim());
   if (params?.category && params.category.trim()) search.set("category", params.category.trim());
   // Hidden categories are excluded by default; the flag is only sent when on.
   if (params?.includeHidden) search.set("include_hidden", "true");
-  // Discarded rows are excluded by default too (D19).
+  // Discarded rows are excluded by default too; the flag is only sent when on.
   if (params?.includeDiscarded) search.set("include_discarded", "true");
   if (params?.limit !== undefined) search.set("limit", String(params.limit));
   if (params?.offset !== undefined) search.set("offset", String(params.offset));

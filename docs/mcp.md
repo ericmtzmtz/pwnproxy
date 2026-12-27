@@ -406,7 +406,7 @@ prefixes under a host.
 | `include_hidden` | `false` | Include hidden categories (`third_party`, `static`, `noise`, `out_of_scope`, `unconfirmed`; sent only when `true`) |
 | `include_discarded` | `false` | Include the endpoint rows covered by an active branch discard, marked `discarded` (sent only when `true`; ghost fields exist only in `get_app_map`) |
 | `risk` | `""` | `high`, `medium` or `low` |
-| `kind` | `""` | `shadow` (in the JS, never requested in the captured traffic) or `blocked` (only 401/403/404 seen); omitted when empty |
+| `kind` | `""` | `shadow` (mentioned in the JS; no response has confirmed it), `blocked` (denied every useful response) or `observed` (seen answering in the captured traffic); omitted when empty |
 | `host` | `""` | Row host or any of its `candidate_hosts` |
 | `limit` | `100` | Paginates `children` and `endpoints` separately |
 | `offset` | `0` | Offset of both lists (`total_children`/`total_endpoints` are pre-pagination) |
@@ -414,7 +414,7 @@ prefixes under a host.
 
 Each level carries `node` (`null` at the root), `children`, the compact `endpoints` exposed at
 that node, `total_children`, `total_endpoints`, `category_counts`, `kind_counts` and
-`connections`. `kind_counts` (`{"shadow": n, "blocked": n}`) is the same request without `kind`,
+`connections`. `kind_counts` (`{"shadow": n, "blocked": n, "observed": n}`) is the same request without `kind`,
 before pagination — globally over the request on the envelope (even with `node`), and per node on
 each child. `node` ids
 are percent-encoded components joined by `|` and resolve by path-segment prefix, so an id stays
@@ -426,8 +426,13 @@ valid after the tree's compression changes; do not build or parse one yourself. 
 Reading the fields:
 
 - `expandable: false` means no child nodes, not that the node is empty: open it and read `endpoints`.
-- Rows carry `evidence` and `in_js`: `evidence` is `confirmed`, `not_found`, `inconclusive` or
-  `none`, and `in_js` says a script mentions the route. A visible route nobody confirmed that no
+- Rows carry `evidence` and `in_js`: `evidence` is `confirmed`, `generic_block` (one shared block
+  page answers many routes and says nothing about this one), `not_found`, `inconclusive` or
+  `none`, and `in_js` says a script mentions the route. Compact rows also carry `access_varies`
+  (`true` when some requests got in and others were denied). What each kind is for hunting:
+  `shadow` — probe whether it exists and what it asks; `blocked` or `access_varies` —
+  authorization testing with two identities; `observed` — the live surface, test what really
+  answers. A visible route nobody confirmed that no
   script mentions is hidden as the eighth category `unconfirmed` (`risk = "low"`), counted in
   `category_counts` and reachable with `category=unconfirmed`, `include_hidden=true` or by opening
   its node.

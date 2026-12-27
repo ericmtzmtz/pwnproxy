@@ -201,8 +201,10 @@ out-of-scope target answers `409` before any socket opens ([`docs/api.md`](docs/
 ### JS Application Cartographer
 
 Map the hidden application surface of the active session into a persisted map with five sections:
-**endpoints** (`shadow` — in JS, never seen in traffic; `blocked` — observed with every status in
-`401`/`403`/`404`; seven view categories, four of them hidden and counted), **ghost fields**
+**endpoints** (`shadow` — mentioned in the JS and no response has confirmed it; `blocked` — denied
+every useful response;
+`observed` — seen answering in the captured traffic; eight view categories, five of them hidden
+and counted), **ghost fields**
 (`unsent_entity_field` / `blind_write_field` between a paired write and read route), **chunks**,
 **websockets** and **boundaries** (postMessage, extension messaging, workers, IPC bridges and
 custom event bridges, with `checks_origin`, `forwards_to_ipc`, `war_exposed`,

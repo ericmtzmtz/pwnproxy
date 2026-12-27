@@ -8,7 +8,16 @@ import {
   sendEndpointToScanner,
   targetUnavailableMessage,
 } from "./cartographerActions";
-import { endpointKindLabel, shortAsset } from "./cartographerLabels";
+import {
+  accessVariesLabel,
+  accessVariesTitle,
+  endpointKindLabel,
+  endpointKindTitle,
+  evidenceLabel,
+  evidenceTitle,
+  formatCount,
+  shortAsset,
+} from "./cartographerLabels";
 import { DiscardedBadge, discardedRowClass } from "./cartographerDiscards";
 import { CategoryBadge, DataTable, EmptySection, Notes, RiskBadge, Snippet } from "./cartographerBits";
 
@@ -27,12 +36,27 @@ function keyList(label: string, keys: string[]): preact.JSX.Element {
   );
 }
 
+export interface EndpointsSectionProps {
+  entries: EndpointEntry[];
+  /**
+   * Pagination line under the table: how many rows are loaded (`shown`) out of
+   * the server's published total (`total`). `total` null/absent (older server,
+   * or no counts for this read) shows neither the line nor a Load more button:
+   * the client never guesses a total from the rows it holds.
+   */
+  shown?: number;
+  total?: number | null;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
+}
+
 /**
- * Shadow endpoints (present in JS, never seen in traffic) and blocked
- * endpoints (attempted, but stopped by a gate). Keys/gates/sinks are rendered
- * as readable words; the raw slice stays behind a details toggle.
+ * Endpoint rows of every kind (`shadow`, `blocked`, `observed`): keys/gates/
+ * sinks render as readable words, each badge carries its explanation in the
+ * `title`, the raw slice stays behind a details toggle, and the footer says
+ * how many of the total rows are loaded with a «Load more» for the rest.
  */
-export function EndpointsSection({ entries }: { entries: EndpointEntry[] }) {
+export function EndpointsSection({ entries, shown, total, loadingMore, onLoadMore }: EndpointsSectionProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   if (entries.length === 0) {
@@ -50,132 +74,177 @@ export function EndpointsSection({ entries }: { entries: EndpointEntry[] }) {
   }
 
   return (
-    <DataTable
-      headers={["Risk", "Category", "Kind", "Route", "Keys / gates / sinks", "Traffic", "Notes", "Actions"]}
-    >
-      {entries.map((entry, index) => {
-        const rowKey = `${entry.host}${entry.path_template}:${index}`;
-        const host = effectiveHost(entry);
-        // Server rule (`can_target`): rows without a concrete host stay readable
-        // but never build a URL nor trigger active actions.
-        const unavailable = targetUnavailableMessage(entry);
-        const candidates = Array.isArray(entry.candidate_hosts)
-          ? entry.candidate_hosts.filter((candidate) => Boolean(candidate))
-          : [];
-        const otherCandidates = candidates.filter((candidate) => candidate !== host);
-        // Server flag (D19): the default view hides this row; it is only listed
-        // when `Show discarded` is on. The badge carries the word, never color alone.
-        const discarded = entry.discarded === true;
-        const buttonCls =
-          "rounded border border-primary-700 px-2 py-1 text-[11px] font-medium text-primary-300 transition-colors hover:bg-primary-900/30 hover:text-primary-200 disabled:cursor-not-allowed disabled:opacity-50";
-        return (
-          <tr key={rowKey} class={`border-t border-neutral-800 align-top${discardedRowClass(discarded)}`}>
-            <td class="px-3 py-2">
-              <RiskBadge risk={entry.risk} />
-            </td>
-            <td class="px-3 py-2">
-              <CategoryBadge category={entry.category} />
-            </td>
-            <td class="px-3 py-2">
-              <span class="flex flex-col items-start gap-1">
-                <span
-                  class={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                    entry.kind === "blocked"
-                      ? "bg-red-900/40 text-red-400"
-                      : entry.kind === "observed"
-                        ? "bg-neutral-800 text-neutral-300"
-                        : "bg-blue-900/40 text-blue-400"
-                  }`}
-                >
-                  {endpointKindLabel(entry.kind)}
-                </span>
-                {discarded && <DiscardedBadge />}
-              </span>
-            </td>
-            <td class="break-all px-3 py-2">
-              <span class={`block font-mono text-[11px] ${discarded ? "text-neutral-300" : "text-neutral-200"}`}>
-                {entry.method} {host}
-                {entry.path_template}
-              </span>
-              {!host && (
-                <span class="mt-0.5 block text-[10px] text-warning-300" title={NO_HOST_MESSAGE}>
-                  No host resolved — cannot build a URL
-                </span>
-              )}
-              {host && unavailable !== null && (
-                <span
-                  class="mt-0.5 block text-[10px] text-warning-300"
-                  title={NOT_TARGETABLE_MESSAGE}
-                >
-                  Not a concrete destination
-                </span>
-              )}
-              {otherCandidates.length > 0 && (
-                <span
-                  class="mt-0.5 block font-mono text-[10px] text-neutral-500"
-                  title={`Candidate hosts: ${candidates.join(", ")}`}
-                >
-                  candidates: {otherCandidates.join(", ")}
-                </span>
-              )}
-              {entry.operation_key && (
-                <span class="block font-mono text-[10px] text-neutral-500" title={entry.operation_key}>
-                  operation: {entry.operation_key}
-                </span>
-              )}
-              <span class="mt-0.5 block font-mono text-[10px] text-neutral-600" title={entry.source_asset}>
-                {shortAsset(entry.source_asset)}
-              </span>
-            </td>
-            <td class="max-w-[220px] px-3 py-2">
-              {keyList("Body", entry.body_keys)}
-              {keyList("Query", entry.query_keys)}
-              {keyList("Gates", entry.required_gates)}
-              {keyList("Sinks", entry.sink_tags)}
-            </td>
-            <td class="px-3 py-2 text-[11px] text-neutral-400">
-              {entry.hit_count > 0 ? (
-                <>
-                  Seen {entry.hit_count}×
-                  {entry.observed_statuses.length > 0 && (
-                    <span class="block font-mono text-[10px] text-neutral-500">
-                      {entry.observed_statuses.join(", ")}
+    <>
+      <DataTable
+        headers={["Risk", "Category", "Kind", "Route", "Keys / gates / sinks", "Traffic", "Notes", "Actions"]}
+      >
+        {entries.map((entry, index) => {
+          const rowKey = `${entry.host}${entry.path_template}:${index}`;
+          const host = effectiveHost(entry);
+          // Server rule (`can_target`): rows without a concrete host stay readable
+          // but never build a URL nor trigger active actions.
+          const unavailable = targetUnavailableMessage(entry);
+          const candidates = Array.isArray(entry.candidate_hosts)
+            ? entry.candidate_hosts.filter((candidate) => Boolean(candidate))
+            : [];
+          const otherCandidates = candidates.filter((candidate) => candidate !== host);
+          // The default view hides this row; it is only listed when `Show
+          // discarded` is on. The badge carries the word, never color alone.
+          const discarded = entry.discarded === true;
+          // What the traffic proves about the route, in words; `confirmed`
+          // carries no word (the statuses already say it) and a missing field
+          // (older server) shows nothing rather than a guess.
+          const evidence = evidenceLabel(entry.evidence);
+          const buttonCls =
+            "rounded border border-primary-700 px-2 py-1 text-[11px] font-medium text-primary-300 transition-colors hover:bg-primary-900/30 hover:text-primary-200 disabled:cursor-not-allowed disabled:opacity-50";
+          return (
+            <tr key={rowKey} class={`border-t border-neutral-800 align-top${discardedRowClass(discarded)}`}>
+              <td class="px-3 py-2">
+                <RiskBadge risk={entry.risk} />
+              </td>
+              <td class="px-3 py-2">
+                <CategoryBadge category={entry.category} />
+              </td>
+              <td class="px-3 py-2">
+                <span class="flex flex-col items-start gap-1">
+                  <span
+                    class={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                      entry.kind === "blocked"
+                        ? "bg-red-900/40 text-red-400"
+                        : entry.kind === "observed"
+                          ? "bg-neutral-800 text-neutral-300"
+                          : "bg-blue-900/40 text-blue-400"
+                    }`}
+                    title={endpointKindTitle(entry.kind)}
+                  >
+                    {endpointKindLabel(entry.kind)}
+                  </span>
+                  {entry.access_varies === true && (
+                    <span
+                      class="inline-block whitespace-nowrap rounded-full border border-warning-700 bg-warning-900/30 px-2 py-0.5 text-[10px] font-semibold text-warning-300"
+                      title={accessVariesTitle()}
+                    >
+                      {accessVariesLabel()}
                     </span>
                   )}
-                </>
-              ) : (
-                <span class="text-neutral-600">Never observed</span>
-              )}
-            </td>
-            <td class="max-w-[240px] px-3 py-2">
-              <Notes text={entry.semantic_notes} />
-              <Snippet text={entry.slice_snippet} />
-            </td>
-            <td class="px-3 py-2">
-              <span class="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  class={buttonCls}
-                  title={unavailable ?? undefined}
-                  disabled={unavailable !== null || busyKey === `${rowKey}:repeater`}
-                  onClick={() => send(entry, "repeater", `${rowKey}:repeater`)}
-                >
-                  Repeater
-                </button>
-                <button
-                  type="button"
-                  class={buttonCls}
-                  title={unavailable ?? undefined}
-                  disabled={unavailable !== null || busyKey === `${rowKey}:scanner`}
-                  onClick={() => send(entry, "scanner", `${rowKey}:scanner`)}
-                >
-                  Scan
-                </button>
-              </span>
-            </td>
-          </tr>
-        );
-      })}
-    </DataTable>
+                  {discarded && <DiscardedBadge />}
+                </span>
+              </td>
+              <td class="break-all px-3 py-2">
+                <span class={`block font-mono text-[11px] ${discarded ? "text-neutral-300" : "text-neutral-200"}`}>
+                  {entry.method} {host}
+                  {entry.path_template}
+                </span>
+                {!host && (
+                  <span class="mt-0.5 block text-[10px] text-warning-300" title={NO_HOST_MESSAGE}>
+                    No host resolved — cannot build a URL
+                  </span>
+                )}
+                {host && unavailable !== null && (
+                  <span
+                    class="mt-0.5 block text-[10px] text-warning-300"
+                    title={NOT_TARGETABLE_MESSAGE}
+                  >
+                    Not a concrete destination
+                  </span>
+                )}
+                {otherCandidates.length > 0 && (
+                  <span
+                    class="mt-0.5 block font-mono text-[10px] text-neutral-500"
+                    title={`Candidate hosts: ${candidates.join(", ")}`}
+                  >
+                    candidates: {otherCandidates.join(", ")}
+                  </span>
+                )}
+                {entry.operation_key && (
+                  <span class="block font-mono text-[10px] text-neutral-500" title={entry.operation_key}>
+                    operation: {entry.operation_key}
+                  </span>
+                )}
+                <span class="mt-0.5 block font-mono text-[10px] text-neutral-600" title={entry.source_asset}>
+                  {shortAsset(entry.source_asset)}
+                </span>
+              </td>
+              <td class="max-w-[220px] px-3 py-2">
+                {keyList("Body", entry.body_keys)}
+                {keyList("Query", entry.query_keys)}
+                {keyList("Gates", entry.required_gates)}
+                {keyList("Sinks", entry.sink_tags)}
+              </td>
+              <td class="px-3 py-2 text-[11px] text-neutral-400">
+                {entry.hit_count > 0 ? (
+                  <>
+                    Seen {entry.hit_count}×
+                    {entry.observed_statuses.length > 0 && (
+                      <span class="block font-mono text-[10px] text-neutral-500">
+                        {entry.observed_statuses.join(", ")}
+                      </span>
+                    )}
+                    {evidence && (
+                      <span
+                        class="mt-1 inline-block rounded bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-300"
+                        title={evidenceTitle(entry.evidence)}
+                      >
+                        {evidence}
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span class="text-neutral-600">
+                    {evidence || "Never observed"}
+                  </span>
+                )}
+              </td>
+              <td class="max-w-[240px] px-3 py-2">
+                <Notes text={entry.semantic_notes} />
+                <Snippet text={entry.slice_snippet} />
+              </td>
+              <td class="px-3 py-2">
+                <span class="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    class={buttonCls}
+                    title={unavailable ?? undefined}
+                    disabled={unavailable !== null || busyKey === `${rowKey}:repeater`}
+                    onClick={() => send(entry, "repeater", `${rowKey}:repeater`)}
+                  >
+                    Repeater
+                  </button>
+                  <button
+                    type="button"
+                    class={buttonCls}
+                    title={unavailable ?? undefined}
+                    disabled={unavailable !== null || busyKey === `${rowKey}:scanner`}
+                    onClick={() => send(entry, "scanner", `${rowKey}:scanner`)}
+                  >
+                    Scan
+                  </button>
+                </span>
+              </td>
+            </tr>
+          );
+        })}
+      </DataTable>
+      {typeof total === "number" && typeof shown === "number" && (
+        <div
+          class="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-neutral-800 px-3 py-2 text-xs text-neutral-400"
+          aria-live="polite"
+        >
+          <span>
+            Showing {formatCount(shown)} of {formatCount(total)}
+          </span>
+          {shown < total && onLoadMore && (
+            <button
+              type="button"
+              disabled={loadingMore === true}
+              onClick={onLoadMore}
+              class="rounded-md border border-neutral-700 px-3 py-1 text-xs font-medium text-neutral-300 transition-colors hover:bg-neutral-800 hover:text-neutral-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {loadingMore ? "Loading…" : "Load more"}
+            </button>
+          )}
+        </div>
+      )}
+    </>
   );
 }

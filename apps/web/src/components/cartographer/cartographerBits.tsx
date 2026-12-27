@@ -4,7 +4,7 @@
  * the per-section empty state.
  */
 import type { CartographerCategory, CartographerCategoryCounts } from "@/api/cartographer/types";
-import { humanize } from "./cartographerLabels";
+import { formatCount, humanize } from "./cartographerLabels";
 
 const RISK_CLASSES: Record<string, string> = {
   high: "bg-red-900/40 text-red-400",
@@ -41,7 +41,7 @@ const CATEGORY_TITLES: Record<string, string> = {
   noise: "Malformed host or a path that is code, not a route",
   out_of_scope: "Explicitly excluded by the session scope",
   unconfirmed:
-    "Nothing confirmed this route: it only answered 404/410 or a temporary error, or never answered, and no script mentions it",
+    "Nothing confirmed this route (only 404/410, a shared block page, temporary errors, only OPTIONS, or no answer) and no script mentions it",
 };
 
 const CATEGORY_CLASSES: Record<string, string> = {
@@ -323,6 +323,64 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
           Reset
         </button>
       </div>
+    </div>
+  );
+}
+
+export interface KindFilterItem {
+  /** Empty key = no kind filter (`All`). */
+  key: string;
+  label: string;
+  /** Published count of this kind; `undefined` shows no number (never a fake zero). */
+  count?: number;
+  title?: string;
+}
+
+/**
+ * The endpoint-kind filter: one exclusive toggle per kind plus `All`, each
+ * button carrying the server's published count. The choice is applied by the
+ * server (`kind=`), so the buttons only report state (`aria-pressed`) and ask
+ * for a reload; nothing here counts or filters rows itself.
+ */
+export function KindFilterBar({
+  items,
+  active,
+  onSelect,
+  busy = false,
+}: {
+  items: KindFilterItem[];
+  active: string;
+  onSelect: (key: string) => void;
+  busy?: boolean;
+}) {
+  return (
+    <div
+      class="flex flex-wrap items-center gap-1 border-b border-neutral-800 px-3 py-2"
+      role="group"
+      aria-label="Endpoint kind filter"
+    >
+      {items.map((item) => (
+        <button
+          key={item.key}
+          type="button"
+          aria-pressed={active === item.key}
+          disabled={busy}
+          title={item.title}
+          onClick={() => onSelect(item.key)}
+          class={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+            active === item.key
+              ? "bg-primary-800/40 text-primary-200"
+              : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
+          }`}
+        >
+          {item.label}
+          {typeof item.count === "number" && (
+            <span class="ml-1.5 rounded-full bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-400">
+              {formatCount(item.count)}
+            </span>
+          )}
+        </button>
+      ))}
     </div>
   );
 }

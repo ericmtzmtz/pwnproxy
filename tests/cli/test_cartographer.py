@@ -669,7 +669,7 @@ def test_map_sends_kind_only_when_passed(api):
 def test_map_kind_rejects_unknown_values_with_the_server_message(api):
     """Same contract as ``--category``: the CLI forwards the value and prints
     the server's 400 message without a traceback."""
-    detail = "kind must be one of: shadow, blocked"
+    detail = "kind must be one of: shadow, blocked, observed"
     api.replies[("GET", MAP_PATH)] = (400, {"detail": detail})
 
     result = run("map", "--kind", "banana")
@@ -678,6 +678,21 @@ def test_map_kind_rejects_unknown_values_with_the_server_message(api):
     assert result.output == f"{detail}\n"
     assert "Traceback" not in result.output
     assert api.seen[0]["query"]["kind"] == "banana"
+
+
+def test_map_sends_observed_as_a_kind(api):
+    """The third kind travels like any other: the server validates it."""
+    api.replies[("GET", MAP_PATH)] = (200, EMPTY_MAP)
+
+    result = run("map", "--kind", "observed")
+
+    assert result.exit_code == 0
+    assert api.seen[0]["query"] == {
+        "section": "all",
+        "limit": "100",
+        "offset": "0",
+        "kind": "observed",
+    }
 
 
 def test_map_hidden_line_counts_unconfirmed_with_the_other_hidden_categories(api):
@@ -732,6 +747,117 @@ def test_map_table_without_category_counts_prints_no_hidden_line(api):
 
     assert table.exit_code == 0
     assert "Hidden endpoints" not in table.output
+
+
+#: Map whose endpoint rows carry the ``access_varies`` flag: one route got in
+#: sometimes and was denied others, one never varies.
+MAP_WITH_ACCESS = {
+    **MAP_WITH_CATEGORIES,
+    "endpoints": [
+        {
+            "kind": "observed",
+            "method": "GET",
+            "host": "app.acme.example",
+            "path_template": "/api/me",
+            "risk": "medium",
+            "category": "in_scope",
+            "host_source": "literal",
+            "candidate_hosts": ["app.acme.example"],
+            "can_target": True,
+            "required_gates": [],
+            "hit_count": 2,
+            "access_varies": True,
+        },
+        {
+            "kind": "blocked",
+            "method": "GET",
+            "host": "app.acme.example",
+            "path_template": "/api/admin",
+            "risk": "high",
+            "category": "in_scope",
+            "host_source": "literal",
+            "candidate_hosts": ["app.acme.example"],
+            "can_target": True,
+            "required_gates": [],
+            "hit_count": 1,
+            "access_varies": False,
+        },
+    ],
+}
+
+
+def test_map_table_access_column_appears_only_when_a_row_varies(api):
+    """The ``access`` column exists because a row carries the flag: the varying
+    route says ``varies``, the steady one stays empty."""
+    api.replies[("GET", MAP_PATH)] = (200, MAP_WITH_ACCESS)
+
+    table = run("map", "--format", "table")
+
+    assert table.exit_code == 0
+    lines = table.output.splitlines()
+    endpoint_header = next(line for line in lines if line.strip().startswith("kind"))
+    assert "access" in endpoint_header.split()
+    varies_row = next(line for line in lines if "/api/me" in line)
+    assert "varies" in varies_row
+    steady_row = next(line for line in lines if "/api/admin" in line)
+    assert "varies" not in steady_row
+
+
+def test_map_table_without_access_varies_has_no_access_column(api):
+    """An older answer whose rows carry no ``access_varies`` never grows the
+    dead column (same rule as ``discarded``)."""
+    api.replies[("GET", MAP_PATH)] = (200, MAP_WITH_CATEGORIES)
+
+    table = run("map", "--format", "table")
+
+    assert table.exit_code == 0
+    lines = table.output.splitlines()
+    endpoint_header = next(line for line in lines if line.strip().startswith("kind"))
+    assert "access" not in endpoint_header.split()
+
+
+#: A run summary of the new format: the three counters the update added.
+SUMMARY_WITH_OBSERVED = {
+    **SUMMARY,
+    "observed_endpoints_count": 3,
+    "unconfirmed_endpoints_count": 1,
+    "traffic_rows_dropped": 12,
+}
+
+
+def test_run_summary_reports_observed_unconfirmed_and_dropped(api):
+    """The counters the run recorded join the ``Endpoints:`` line, and the
+    traffic budget cut gets its own line."""
+    api.replies[("POST", RUN_PATH)] = (202, {"task_id": "task-1", "status": "queued"})
+    api.replies[("GET", TASK_PATH)] = (
+        200,
+        {"task_id": "task-1", "status": "completed", "result": SUMMARY_WITH_OBSERVED},
+    )
+
+    result = run("run", "--poll-interval", "0.01")
+
+    assert result.exit_code == 0
+    lines = result.output.splitlines()
+    assert f"{'Endpoints:':<22}4 shadow, 2 blocked, 3 observed, 1 unconfirmed" in lines
+    assert f"{'Routes left out:':<22}12" in lines
+
+
+def test_run_summary_of_an_old_run_says_nothing_about_the_new_counters(api):
+    """The fixture ``SUMMARY`` predates the update (no keys at all): the
+    ``Endpoints:`` line keeps its two counts and no dropped line appears —
+    the same assertion :func:`EXPECTED_SUMMARY` makes over the whole block."""
+    api.replies[("POST", RUN_PATH)] = (202, {"task_id": "task-1", "status": "queued"})
+    api.replies[("GET", TASK_PATH)] = (
+        200,
+        {"task_id": "task-1", "status": "completed", "result": SUMMARY},
+    )
+
+    result = run("run", "--poll-interval", "0.01")
+
+    assert result.exit_code == 0
+    lines = result.output.splitlines()
+    assert f"{'Endpoints:':<22}4 shadow, 2 blocked" in lines
+    assert not any(line.startswith("Routes left out:") for line in lines)
 
 
 def test_map_json_with_hidden_categories_is_the_verbatim_body(api):

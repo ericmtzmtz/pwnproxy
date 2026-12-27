@@ -35,7 +35,8 @@ export type CartographerCategory =
 /** The eight per-category endpoint counts of the server's `category_counts`. */
 export type CartographerCategoryCounts = Record<string, number>;
 
-/** Per-kind endpoint counts (the server's `kind_counts`): `shadow`, `blocked`. */
+/** Per-kind endpoint counts (the server's `kind_counts`): `shadow`, `blocked`,
+ *  `observed`. The three sum to the total of the same request without `kind`. */
 export type CartographerKindCounts = Record<string, number>;
 
 export interface CartographerRunRequest {

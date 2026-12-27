@@ -223,8 +223,8 @@ truncated to 160 characters).
 
 ## pwnproxy cartographer
 
-Map the hidden application surface of the active session: endpoints found in JS bundles that were
-never seen in traffic, ghost fields, lazy chunks and source maps, WebSocket routes and trust
+Map the hidden application surface of the active session: endpoints mentioned in the JS that no
+response has confirmed (`shadow`), ghost fields, lazy chunks and source maps, WebSocket routes and trust
 boundaries. The commands are clients of the API and need it running (`pwnproxy start`); they use
 the `full` token (`api-token`, or `PWNPROXY_API_TOKEN` in the environment).
 
@@ -261,8 +261,12 @@ Start a run over the active session and report its map. The command posts to
 
 With `--wait`, a completed run prints the summary counters (`Run:`, `Status:`, `LLM:`, `Bundles:`,
 `Endpoints:`, `Ghost fields:`, `WebSockets:`, `High-risk boundaries:`, ...), one
-`Hidden endpoints: N (...)` line when hidden categories have rows, and nothing else; `--format json`
-prints the run summary as JSON. A failed or cancelled run prints the server's error and exits `1`.
+`Hidden endpoints: N (...)` line when hidden categories have rows, and nothing else. The
+`Endpoints:` line adds the `observed` and `unconfirmed` counts. `Routes left out: N` reports the
+traffic rows the run's budget cut (the run keeps 10,000). Both only appear when the run recorded
+those counters: a run recorded by an older version leaves them `null` — the `Endpoints:` line
+still prints, without those two counts, and no `Routes left out:` line appears;
+`--format json` prints the run summary as JSON. A failed or cancelled run prints the server's error and exits `1`.
 
 ### pwnproxy cartographer map
 
@@ -272,7 +276,7 @@ Print the structured app map recorded for the active session.
 |--------|---------|-------------|
 | `--section` | `all` | What to read: `all`, `summary`, `endpoints`, `ghost_fields`, `chunks`, `websockets`, `boundaries` |
 | `--risk` | — | Filter entries by risk: `high`, `medium` or `low` |
-| `--kind` | — | Filter endpoint rows by kind: `shadow` (in the JS, never requested in the captured traffic) or `blocked` (only 401/403/404 seen). Any other value answers the server's `400` message without a traceback |
+| `--kind` | — | Filter endpoint rows by kind: `shadow` (mentioned in the JS; no response has confirmed it), `blocked` (denied every useful response) or `observed` (seen answering in the captured traffic). Any other value answers the server's `400` message without a traceback |
 | `--host` | — | Filter entries by host (or by one of the row's candidate hosts) |
 | `--category` | — | Filter endpoints by view category: `in_scope`, `related`, `unknown`, `third_party`, `static`, `noise`, `out_of_scope`, `unconfirmed`. An explicit category wins over `--include-hidden` |
 | `--include-hidden` | — | Include the hidden categories (`third_party`, `static`, `noise`, `out_of_scope`, `unconfirmed`) |
@@ -298,7 +302,9 @@ Discarded endpoints: 42 (3 new since the decision)
 Discarded ghost fields: 2
 ```
 
-The endpoint and ghost-field tables gain a `discarded` column only when a row comes back marked.
+The endpoint and ghost-field tables gain a `discarded` column only when a row comes back marked,
+and the endpoint table gains an `access` column (`varies`, empty otherwise) only when some row
+comes back with `access_varies` — an older answer without the field never grows a dead column.
 Every server text the table format prints, **table cells included** (hosts, paths, field keys,
 `detail`, `llm_note`, error messages), is cleaned first: control characters, ESC sequences, bidi
 overrides and zero-width characters never reach the terminal. `--format json` is untouched.

@@ -31,8 +31,11 @@ call: categories -> hosts -> paths, with connections on host/path nodes),
 then get_app_map(section=...) for detail:
 - boundaries: postMessage/IPC without checks_origin (forwards_to_ipc=True)
   -> DOM XSS / token theft.
-- endpoints: shadow (paths seen in JS, never in traffic) and blocked (401/403
-  with required_gates / sink_tags). Beware third-party SDKs (Turnkey,
+- endpoints: shadow (paths seen in JS that no response has confirmed — a
+  mention that only answered 404 is still shadow: probe whether it exists
+  and what it asks), blocked or access_varies (denied or mixed answers:
+  authorization testing with two identities), observed (seen answering:
+  the live surface). Beware third-party SDKs (Turnkey,
   Firebase): check whether your own backend proxies the signer before
   reporting the provider's direct route.
 - ghost_fields: unsent / blind_write (high/medium) for mass assignment and

@@ -834,6 +834,57 @@ class TestTreeToolDocumentation:
         assert "47 tools" in doc
 
 
+class TestKindVocabularyDocumentation:
+    """Every agent-facing site names the three kinds, ``access_varies``
+    and what each kind is for hunting — and none keeps the retired
+    two-kind wording."""
+
+    PHRASES = (
+        "observed",
+        "access_varies",
+        "two identities",
+        "live surface",
+        # A site may explain ``shadow`` only with the contract's words: the
+        # JS mentions it and NO RESPONSE has confirmed it (a mention whose
+        # traffic only answered 404 is still shadow).
+        "no response has confirmed",
+    )
+
+    #: Retired wordings for ``shadow`` / the two-kind era; a source keeping
+    #: any of them fails.
+    STALE = (
+        "only 401/403/404 seen",
+        "never requested in the captured traffic",
+        "never answered:",
+        "never seen in traffic",
+    )
+
+    def test_map_and_tree_docs_name_the_three_kinds(self, api):
+        from pwnproxy_mcp import server
+        from pwnproxy_mcp.instructions import MCP_INSTRUCTIONS
+
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+        map_definition = next(t for t in server.TOOL_DEFINITIONS if t["name"] == "get_app_map")
+        tree_definition = next(t for t in server.TOOL_DEFINITIONS if t["name"] == "get_app_tree")
+        doc = (_REPO_ROOT / "docs" / "mcp.md").read_text(encoding="utf-8")
+
+        sources = {
+            "get_app_map docstring": recorder.tools["get_app_map"].__doc__ or "",
+            "get_app_tree docstring": recorder.tools["get_app_tree"].__doc__ or "",
+            "get_app_map definition": map_definition["description"],
+            "get_app_tree definition": tree_definition["description"],
+            "docs/mcp.md": doc,
+            "MCP_INSTRUCTIONS": MCP_INSTRUCTIONS,
+        }
+        for name, source in sources.items():
+            normalized = _normalized_text(source)
+            for phrase in self.PHRASES:
+                assert phrase in normalized, f"{name} lacks {phrase!r}"
+            for stale in self.STALE:
+                assert stale not in normalized, f"{name} keeps the stale wording {stale!r}"
+
+
 # ── D19 (J2c): discard tools ────────────────────────────────────────────────
 
 DISCARDS_PATH = "/api/v1/cartographer/discards"
