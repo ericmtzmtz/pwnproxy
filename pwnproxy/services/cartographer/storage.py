@@ -22,21 +22,28 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, get_args
 
 from sqlalchemy import Boolean, Integer, String, Text, select
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import text
 
 from pwnproxy.services.cartographer.merge import (
     MergeRecord,
+    group_inferred_hosts,
     merge_boundaries,
     merge_chunks,
     merge_endpoints,
     merge_ghost_fields,
     merge_websockets,
+    sort_endpoints,
+)
+from pwnproxy.services.cartographer.merge_sections import (
+    is_visible_category,
+    signal_frequencies,
 )
 from pwnproxy.services.cartographer.schemas import (
     LLM_PROMPT_VERSION,
@@ -44,6 +51,7 @@ from pwnproxy.services.cartographer.schemas import (
     BoundaryEntry,
     CartographerRunSummary,
     ChunkManifestEntry,
+    EndpointCategory,
     EndpointEntry,
     GhostFieldEntry,
     WebSocketRouteEntry,
@@ -53,6 +61,64 @@ logger = logging.getLogger(__name__)
 
 #: Sections accepted by :meth:`CartographerStorage.get_map`.
 MAP_SECTIONS = ("all", "summary", "endpoints", "ghost_fields", "chunks", "websockets", "boundaries")
+
+#: The seven view categories, in the frozen vocabulary order (D1/D13): every
+#: ``category_counts`` map carries exactly these keys.
+_ALL_CATEGORIES: tuple[str, ...] = tuple(get_args(EndpointCategory))
+
+#: Row ids per primary-key snippet lookup batch (SQLite bind limits).
+_SNIPPET_ID_CHUNK = 500
+
+#: D9 write-back: always writes ``category``; fills ``host`` ONLY when the
+#: stored host is empty, and writes ``host_source`` only when it filled (a row
+#: that already had a host keeps its host AND its host_source). Never deletes
+#: rows and never rewrites any other column (the snippet is not touched). The
+#: WHERE guard skips rows whose row is already identical (SQLite rewrites the
+#: whole row — snippet included — on every UPDATE it doesn't skip).
+_WRITE_BACK_SQL = text(
+    """
+    UPDATE cartographer_endpoints
+    SET category = :category,
+        host = CASE WHEN host = '' THEN :host ELSE host END,
+        host_source = CASE
+            WHEN host = '' AND :host <> '' THEN :host_source
+            ELSE host_source
+        END
+    WHERE id = :row_id
+      AND (category <> :category OR (host = '' AND :host <> ''))
+    """
+)
+
+
+@dataclass(frozen=True)
+class SessionEndpointRow:
+    """One persisted endpoint row of a session (read side of the D9 write-back).
+
+    The entry never carries ``slice_snippet`` (the light read does not load
+    the column): the write-back only resolves host and classifies, it never
+    rewrites snippets.
+    """
+
+    row_id: int
+    run_id: str
+    entry: EndpointEntry
+
+
+@dataclass(frozen=True)
+class EndpointRewrite:
+    """Write-back instruction for one persisted endpoint row (D9).
+
+    ``save_run`` applies it in the SAME transaction as the new run: it writes
+    ``category`` on every row, fills ``host`` only if the stored host is empty
+    (and only then writes ``host_source``). :class:`CartographerStorage`
+    enforces those guards in SQL, so a rewrite that computes a different host
+    for a row that already has one never changes it.
+    """
+
+    row_id: int
+    category: str
+    host: str = ""
+    host_source: str = ""
 
 
 class CartographerBase(DeclarativeBase):
@@ -84,6 +150,8 @@ class RunORM(CartographerBase):
     lazy_chunks_hidden_count: Mapped[int] = mapped_column(Integer, default=0)
     websockets_count: Mapped[int] = mapped_column(Integer, default=0)
     high_risk_boundaries_count: Mapped[int] = mapped_column(Integer, default=0)
+    #: D9 view-rules version (``""`` in legacy rows; additive column).
+    rules_version: Mapped[str] = mapped_column(Text, default="")
 
 
 class EndpointORM(CartographerBase):
@@ -106,6 +174,11 @@ class EndpointORM(CartographerBase):
     hit_count: Mapped[int] = mapped_column(Integer, default=0)
     slice_snippet: Mapped[str] = mapped_column(Text, default="")
     semantic_notes: Mapped[str] = mapped_column(Text, default="")
+    #: D1/D2 view classification and host provenance (additive columns; a
+    #: legacy row gets ``unknown`` / ``""``), plus the anchor position D8.
+    category: Mapped[str] = mapped_column(String(20), default="unknown")
+    host_source: Mapped[str] = mapped_column(String(20), default="")
+    bundle_offset: Mapped[int] = mapped_column(Integer, default=-1)
 
 
 class GhostFieldORM(CartographerBase):
@@ -194,6 +267,32 @@ class SliceLLMCacheORM(CartographerBase):
     updated_at: Mapped[str] = mapped_column(String(40), default="")
 
 
+#: Endpoint columns read by the map view: everything EXCEPT ``slice_snippet``
+#: (snippets are ~3 KB per row in real sessions and are only fetched for the
+#: rows of the returned page).
+_LIGHT_ENDPOINT_COLUMNS = (
+    EndpointORM.id,
+    EndpointORM.run_id,
+    EndpointORM.kind,
+    EndpointORM.method,
+    EndpointORM.host,
+    EndpointORM.path_template,
+    EndpointORM.operation_key,
+    EndpointORM.source_asset,
+    EndpointORM.risk,
+    EndpointORM.body_keys,
+    EndpointORM.query_keys,
+    EndpointORM.required_gates,
+    EndpointORM.sink_tags,
+    EndpointORM.observed_statuses,
+    EndpointORM.hit_count,
+    EndpointORM.semantic_notes,
+    EndpointORM.category,
+    EndpointORM.host_source,
+    EndpointORM.bundle_offset,
+)
+
+
 #: Every cartographer table, in creation order.
 _ALL_TABLES = (
     RunORM.__table__,
@@ -222,8 +321,8 @@ def _column_ddl(column) -> str:
         base = "INTEGER"
         if column.nullable:
             return base
-        default = " DEFAULT 0"
-        return f"{base} NOT NULL{default}"
+        value = column.default.arg if column.default is not None else 0
+        return f"{base} NOT NULL DEFAULT {value}"
     # String / Text family.
     base = "TEXT"
     if column.nullable:
@@ -236,7 +335,7 @@ def _column_ddl(column) -> str:
 
 def _load_json_list(raw: Any) -> list:
     """Deserialize a JSON text column defensively (bad blob -> empty list)."""
-    if not raw:
+    if not raw or raw == "[]":
         return []
     try:
         value = json.loads(raw)
@@ -310,8 +409,16 @@ class CartographerStorage:
         chunks: Sequence[ChunkManifestEntry] = (),
         websockets: Sequence[WebSocketRouteEntry] = (),
         boundaries: Sequence[BoundaryEntry] = (),
+        endpoint_rewrites: Sequence[EndpointRewrite] = (),
     ) -> None:
-        """Persist a run and all of its entries in ONE atomic transaction."""
+        """Persist a run and all of its entries in ONE atomic transaction.
+
+        ``endpoint_rewrites`` is the D9 write-back computed by the service
+        over every persisted endpoint row of the session; it runs inside the
+        same transaction (a failure rolls back the run and the write-back
+        together) and never deletes rows or rewrites anything but ``category``,
+        and ``host``/``host_source`` when the stored host is empty.
+        """
         run_row = RunORM(**summary.to_dict())
         async with self._factory() as session:
             async with session.begin():
@@ -336,6 +443,9 @@ class CartographerStorage:
                             hit_count=data["hit_count"],
                             slice_snippet=data["slice_snippet"],
                             semantic_notes=data["semantic_notes"],
+                            category=data["category"],
+                            host_source=data["host_source"],
+                            bundle_offset=data["bundle_offset"],
                         )
                     )
                 for entry in ghost_fields:
@@ -404,6 +514,19 @@ class CartographerStorage:
                             slice_snippet=data["slice_snippet"],
                             semantic_notes=data["semantic_notes"],
                         )
+                    )
+                if endpoint_rewrites:
+                    await session.execute(
+                        _WRITE_BACK_SQL,
+                        [
+                            {
+                                "row_id": rewrite.row_id,
+                                "category": rewrite.category,
+                                "host": rewrite.host,
+                                "host_source": rewrite.host_source,
+                            }
+                            for rewrite in endpoint_rewrites
+                        ],
                     )
 
     # -- caches ---------------------------------------------------------------
@@ -488,12 +611,44 @@ class CartographerStorage:
                 return None
             return _row_to_summary(rows[0])
 
+    async def read_session_endpoints(
+        self, *, session_id: str | None = None
+    ) -> list[SessionEndpointRow]:
+        """Every persisted endpoint row of a session, without its snippet.
+
+        Read side of the D9 write-back: the service resolves hosts (D6) and
+        classifies (D2) these rows with the context of the new run and hands
+        the resulting :class:`EndpointRewrite` list back to :meth:`save_run`,
+        which applies it in the same transaction. ``slice_snippet`` is never
+        loaded (the entry carries the default ``""``): the write-back never
+        rewrites snippets.
+        """
+        async with self._factory() as session:
+            query = select(*_LIGHT_ENDPOINT_COLUMNS).join(
+                RunORM, RunORM.run_id == EndpointORM.run_id
+            )
+            if session_id is not None:
+                query = query.where(RunORM.session_id == session_id)
+            query = query.order_by(EndpointORM.id)
+            rows = (await session.execute(query)).all()
+            return [
+                SessionEndpointRow(
+                    row_id=row.id,
+                    run_id=row.run_id,
+                    entry=_endpoint_entry_light(row),
+                )
+                for row in rows
+            ]
+
     async def get_map(
         self,
         *,
         section: str = "all",
         risk: str | None = None,
+        kind: str | None = None,
         host: str | None = None,
+        category: str | None = None,
+        include_hidden: bool = False,
         limit: int = 100,
         offset: int = 0,
         run_id: str | None = None,
@@ -508,23 +663,48 @@ class CartographerStorage:
         run contributes, the additive envelope key ``merged_run_ids`` lists
         them oldest-first. ``summary`` always describes the latest run.
 
+        Endpoint view (D9/D12/D13), in this order: persisted classification →
+        normal merge over the UNION of every run → grouping of inferred-host
+        duplicates (skipped for an explicit ``run_id``, which is raw history)
+        → ``category``/``include_hidden`` filter → host/kind/risk filter →
+        D12 order (rarity computed over the visible, already grouped set) →
+        ``limit``/``offset``. ``category_counts`` carries the seven category
+        counts of the endpoint section after grouping, respecting host (by
+        host or ``candidate_hosts``), kind and risk, and ignoring ``category``,
+        ``include_hidden``, ``limit`` and ``offset``; with an existing run and
+        a ``section`` that does not include ``endpoints`` it is ``None`` (no
+        data, not a false zero). Endpoint snippets are fetched only for the
+        returned page (by primary key, from the rows the light read already
+        identified).
+
         Args:
             section: ``"all"`` or exactly one of the other
                 :data:`MAP_SECTIONS`; anything else raises ``ValueError``.
             risk: Filter applied to ``endpoints.risk``,
                 ``ghost_fields.classification`` and ``boundaries.risk``.
-            host: Filter applied to ``endpoints.host``,
-                ``ghost_fields.write_host``/``read_host`` and the hostname of
-                every ``chunks``/``websockets`` URL.
-            limit/offset: Pagination applied to each list section.
-            run_id: Explicit run anchored view (no coalescing); an unknown id
-                yields the empty envelope (``has_run: False``), never an error.
+            kind: Filter applied to ``endpoints.kind`` only.
+            host: Filter applied to ``endpoints.host`` (it also matches any
+                element of ``candidate_hosts``), ``ghost_fields.write_host``/
+                ``read_host`` and the hostname of every ``chunks``/
+                ``websockets`` URL.
+            category: Explicit endpoint category (one of the seven); an
+                explicit category wins over ``include_hidden``.
+            include_hidden: When false (default), hidden categories are
+                excluded from the returned endpoint rows (counted in
+                ``category_counts``, never deleted).
+            limit/offset: Pagination applied to each list section, after
+                filtering.
+            run_id: Explicit run anchored view (no coalescing, no grouping);
+                an unknown id yields the empty envelope (``has_run: False``),
+                never an error.
             session_id: Restricts the runs considered for the coalesced view.
 
         Returns:
             Envelope dict; ``has_run`` is ``False`` when there is no run at
             all (or the requested one does not exist), in which case every
-            other field is empty/``None``.
+            other field is empty/``None`` and ``category_counts`` has all
+            seven counters at zero; with a run and no ``endpoints`` section,
+            ``category_counts`` is ``None``.
         """
         if section not in MAP_SECTIONS:
             raise ValueError(f"Unknown cartographer section: {section!r}")
@@ -537,6 +717,7 @@ class CartographerStorage:
             "chunks": [],
             "websockets": [],
             "boundaries": [],
+            "category_counts": _zero_category_counts(),
         }
         async with self._factory() as session:
             # Runs are collected oldest-first. The summary keeps describing the
@@ -570,6 +751,9 @@ class CartographerStorage:
                 "chunks": [],
                 "websockets": [],
                 "boundaries": [],
+                # ``None`` (no data, not a false zero) unless the endpoint
+                # section is part of this read (D13).
+                "category_counts": None,
             }
             if len(run_rows) > 1:
                 # Additive provenance of the coalesced view; single-run reads
@@ -586,17 +770,22 @@ class CartographerStorage:
                 ]
 
             if include("endpoints"):
-                # Risk-first ordering: the map is consumed top-down, so the
-                # most dangerous endpoints must survive pagination and reach
-                # the top of the list. Tiers: high < medium < everything else
-                # (low/unknown); within a tier, blocked (observed in traffic)
-                # before shadow; then most-hit first; row id keeps it stable.
-                merged = merge_endpoints(await records_for(EndpointORM, _endpoint_dict))
-                if risk is not None:
-                    merged = [m for m in merged if m.data.get("risk") == risk]
-                if host is not None:
-                    merged = [m for m in merged if m.data.get("host") == host]
-                envelope["endpoints"] = [m.data for m in merged[offset : offset + limit]]
+                endpoints, category_counts = await self._read_endpoints(
+                    session,
+                    run_rows=run_rows,
+                    ordinals=ordinals,
+                    run_ids=run_ids,
+                    explicit_run=run_id is not None,
+                    risk=risk,
+                    kind=kind,
+                    host=host,
+                    category=category,
+                    include_hidden=include_hidden,
+                    limit=limit,
+                    offset=offset,
+                )
+                envelope["endpoints"] = endpoints
+                envelope["category_counts"] = category_counts
 
             if include("ghost_fields"):
                 merged = merge_ghost_fields(await records_for(GhostFieldORM, _ghost_dict))
@@ -640,6 +829,142 @@ class CartographerStorage:
                 envelope["boundaries"] = [m.data for m in merged[offset : offset + limit]]
             return envelope
 
+    async def _read_endpoints(
+        self,
+        session: AsyncSession,
+        *,
+        run_rows: Sequence[RunORM],
+        ordinals: dict[str, int],
+        run_ids: list[str],
+        explicit_run: bool,
+        risk: str | None,
+        kind: str | None,
+        host: str | None,
+        category: str | None,
+        include_hidden: bool,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[dict[str, Any]], dict[str, int]]:
+        """Endpoint section of :meth:`get_map` plus its ``category_counts``.
+
+        Rows are read WITHOUT ``slice_snippet``; only the returned page gets
+        its winning snippet resolved afterwards (API output is unchanged).
+        """
+        rows = (
+            await session.execute(
+                select(*_LIGHT_ENDPOINT_COLUMNS).where(EndpointORM.run_id.in_(run_ids))
+            )
+        ).all()
+        run_versions = {row.run_id: row.rules_version for row in run_rows}
+        records = [
+            MergeRecord(
+                data=_endpoint_data_light(row),
+                row_id=row.id,
+                run_ordinal=ordinals[row.run_id],
+                run_rules_version=run_versions.get(row.run_id, ""),
+            )
+            for row in rows
+        ]
+        merged = merge_endpoints(records)
+        if explicit_run:
+            # Raw run history: read as stored, never grouped (D9).
+            pipeline = [
+                MergeRecord(
+                    data=_ensure_candidate_hosts(record.data),
+                    row_id=record.row_id,
+                    run_ordinal=record.run_ordinal,
+                    run_rules_version=record.run_rules_version,
+                )
+                for record in merged
+            ]
+        else:
+            pipeline = group_inferred_hosts(merged)
+
+        counts = _zero_category_counts()
+        frequencies = signal_frequencies(
+            [record.data for record in pipeline if is_visible_category(record.data.get("category"))]
+        )
+        scoped = [
+            record
+            for record in pipeline
+            if (risk is None or record.data.get("risk") == risk)
+            and (kind is None or record.data.get("kind") == kind)
+            and (host is None or _matches_endpoint_host(record.data, host))
+        ]
+        for record in scoped:
+            name = _category_of(record.data)
+            counts[name] += 1
+        if category is not None:
+            scoped = [r for r in scoped if _category_of(r.data) == category]
+        elif not include_hidden:
+            scoped = [r for r in scoped if is_visible_category(r.data.get("category"))]
+        ordered = sort_endpoints(scoped, frequencies)
+        page = ordered[offset : offset + limit]
+        if not page:
+            return [], counts
+        # The light read already knows every row's id, run and endpoint key,
+        # so the candidate rows of each page key are known without touching
+        # the table again (no per-batch full scan).
+        page_keys = {_endpoint_key_of(record.data) for record in page}
+        candidates: dict[tuple[str, str, str, str], list[tuple[int, int]]] = {}
+        for row in rows:
+            key = _row_endpoint_key(row)
+            if key in page_keys:
+                candidates.setdefault(key, []).append((ordinals[row.run_id], row.id))
+        snippets = await self._snippets_for_page(session, candidates)
+        endpoints: list[dict[str, Any]] = []
+        for record in page:
+            data = dict(record.data)
+            data["slice_snippet"] = snippets.get(_endpoint_key_of(data), "")
+            data.pop("bundle_offset", None)
+            endpoints.append(data)
+        return endpoints, counts
+
+    async def _snippets_for_page(
+        self,
+        session: AsyncSession,
+        candidates: dict[tuple[str, str, str, str], list[tuple[int, int]]],
+    ) -> dict[tuple[str, str, str, str], str]:
+        """Winning ``slice_snippet`` per endpoint key of the returned page.
+
+        The merge policy is ``latest_nonempty``: the latest non-empty snippet
+        in (run order, row id) order wins. ``candidates`` maps each page key to
+        its ``(run ordinal, row id)`` rows, so snippets are fetched by PRIMARY
+        KEY — walking each key's rows newest-first and stopping at the first
+        non-empty one. Every row outside the page (or older than a winning
+        snippet) is never read.
+        """
+        pending: dict[tuple[str, str, str, str], list[tuple[int, int]]] = {
+            key: sorted(entries, reverse=True)
+            for key, entries in candidates.items()
+            if entries
+        }
+        resolved: dict[tuple[str, str, str, str], str] = {}
+        while pending:
+            ids = [entries[0][1] for entries in pending.values()]
+            found: dict[int, str] = {}
+            for start in range(0, len(ids), _SNIPPET_ID_CHUNK):
+                chunk = ids[start : start + _SNIPPET_ID_CHUNK]
+                result = await session.execute(
+                    select(EndpointORM.id, EndpointORM.slice_snippet).where(
+                        EndpointORM.id.in_(chunk)
+                    )
+                )
+                for row_id, snippet in result.all():
+                    if snippet:
+                        found[row_id] = snippet
+            for key in list(pending):
+                entries = pending[key]
+                snippet = found.get(entries[0][1], "")
+                if snippet:
+                    resolved[key] = snippet
+                    del pending[key]
+                    continue
+                entries.pop(0)
+                if not entries:
+                    del pending[key]
+        return resolved
+
 
 # ── Row helpers ───────────────────────────────────────────────────────────────
 
@@ -674,10 +999,87 @@ def _row_to_summary(row: RunORM) -> CartographerRunSummary:
         lazy_chunks_hidden_count=row.lazy_chunks_hidden_count,
         websockets_count=row.websockets_count,
         high_risk_boundaries_count=row.high_risk_boundaries_count,
+        rules_version=row.rules_version,
     )
 
 
-def _endpoint_dict(row: EndpointORM) -> dict[str, Any]:
+def _zero_category_counts() -> dict[str, int]:
+    """The seven category counters, all zero, in vocabulary order."""
+    return {name: 0 for name in _ALL_CATEGORIES}
+
+
+def _category_of(data: dict[str, Any]) -> str:
+    """Row category; absent/blank/unknown values count as ``unknown``."""
+    value = data.get("category")
+    if isinstance(value, str) and value in _ALL_CATEGORIES:
+        return value
+    return "unknown"
+
+
+def _matches_endpoint_host(data: dict[str, Any], host: str) -> bool:
+    """D9 host filter: the row host OR any of its ``candidate_hosts``."""
+    if data.get("host") == host:
+        return True
+    candidates = data.get("candidate_hosts")
+    return isinstance(candidates, list) and host in candidates
+
+
+def _ensure_candidate_hosts(data: dict[str, Any]) -> dict[str, Any]:
+    """Every exposed endpoint row carries ``candidate_hosts`` (never missing)."""
+    if isinstance(data.get("candidate_hosts"), list):
+        return data
+    output = dict(data)
+    host = data.get("host")
+    output["candidate_hosts"] = [host] if isinstance(host, str) and host else []
+    return output
+
+
+def _endpoint_key_of(data: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Stable endpoint identity, matching :func:`merge_sections.endpoint_key`."""
+    return (
+        str(data.get("method") or ""),
+        str(data.get("host") or ""),
+        str(data.get("operation_key") or ""),
+        str(data.get("path_template") or ""),
+    )
+
+
+def _row_endpoint_key(row: Any) -> tuple[str, str, str, str]:
+    """Endpoint key of a light-read row (same shape as :func:`_endpoint_key_of`)."""
+    return (
+        str(row.method or ""),
+        str(row.host or ""),
+        str(row.operation_key or ""),
+        str(row.path_template or ""),
+    )
+
+
+def _endpoint_data_light(row: Any) -> dict[str, Any]:
+    """Endpoint row as a merge dict WITHOUT ``slice_snippet`` (never loaded)."""
+    return {
+        "kind": row.kind,
+        "method": row.method,
+        "host": row.host,
+        "path_template": row.path_template,
+        "operation_key": row.operation_key,
+        "source_asset": row.source_asset,
+        "risk": row.risk,
+        "body_keys": _load_json_list(row.body_keys),
+        "query_keys": _load_json_list(row.query_keys),
+        "required_gates": _load_json_list(row.required_gates),
+        "sink_tags": _load_json_list(row.sink_tags),
+        "observed_statuses": [int(value) for value in _load_json_list(row.observed_statuses)],
+        "hit_count": row.hit_count,
+        "slice_snippet": "",
+        "semantic_notes": row.semantic_notes,
+        "category": row.category,
+        "host_source": row.host_source,
+        "bundle_offset": row.bundle_offset,
+    }
+
+
+def _endpoint_entry_light(row: Any) -> EndpointEntry:
+    """Endpoint row as an :class:`EndpointEntry` without ``slice_snippet``."""
     return EndpointEntry(
         kind=row.kind,
         method=row.method,
@@ -692,9 +1094,11 @@ def _endpoint_dict(row: EndpointORM) -> dict[str, Any]:
         sink_tags=_load_json_list(row.sink_tags),
         observed_statuses=[int(value) for value in _load_json_list(row.observed_statuses)],
         hit_count=row.hit_count,
-        slice_snippet=row.slice_snippet,
         semantic_notes=row.semantic_notes,
-    ).to_dict()
+        category=row.category,
+        host_source=row.host_source,
+        bundle_offset=row.bundle_offset,
+    )
 
 
 def _chunk_dict(row: ChunkORM) -> dict[str, Any]:

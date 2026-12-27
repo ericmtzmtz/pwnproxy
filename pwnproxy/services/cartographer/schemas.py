@@ -342,6 +342,10 @@ class CartographerRunSummary:
     lazy_chunks_hidden_count: int = 0
     websockets_count: int = 0
     high_risk_boundaries_count: int = 0
+    #: View-rules version of the run (D9): ``""`` on legacy rows, the service
+    #: writes ``CART_RULES_VERSION``. Persisted in the additive column
+    #: ``cartographer_runs.rules_version`` (task F2).
+    rules_version: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
