@@ -38,6 +38,7 @@ reports-pdf = ["weasyprint"]
 pytest = "^9.0"
 pytest-asyncio = "^1.3"
 httpx = ">=0.28,<0.30"
+basedpyright = "^1.40.3"
 
 [tool.poetry.scripts]
 pwnproxy = "apps.terminal.cli:app"
@@ -63,6 +64,44 @@ ignore = [
     "B008",   # FastAPI Depends()/Query()/Body() in argument defaults is idiomatic
     "SIM117", # nested with-statements: explicit nesting is preferred here
     "UP042",  # str+Enum -> StrEnum changes str()/format semantics
+]
+
+# Static types: basedpyright only (Eric, 24/12 — never mypy, never npm pyright).
+# Standard mode over all Python packages; the current debt is frozen in
+# .basedpyright/baseline.json (run `poetry run basedpyright --writebaseline`
+# to re-freeze after an intentional fix; the baseline only shrinks). CI runs
+# `poetry run basedpyright --baselinefile .basedpyright/baseline.json`.
+[tool.basedpyright]
+typeCheckingMode = "standard"
+# CI runs Python 3.12; local may be newer — pin so both resolve the same stdlib.
+pythonVersion = "3.12"
+include = [
+    "pwnproxy",
+    "apps/terminal",
+    "apps/mcp/src/pwnproxy_mcp",
+]
+exclude = [
+    "**/__pycache__",
+    "venv",
+    ".venv",
+    "apps/web",
+    "deploy",
+    "**/*.egg-info",
+]
+# apps/mcp is a separate project (its own pyproject) whose src layout is not
+# on the root package path.
+extraPaths = ["apps/mcp/src"]
+# Strict where a type error can hide a security hole; justified per module.
+strict = [
+    # API token generation/validation for the REST layer (auth secret material).
+    "pwnproxy/shared/api_token.py",
+    # Auth middleware guarding every /api/v1 route.
+    "pwnproxy/transport/rest/auth.py",
+    # Token issue/revoke endpoints.
+    "pwnproxy/transport/rest/tokens.py",
+    # Scope policy: the single rule for what self-generated outbound traffic
+    # may touch (scope gate + outgoing-traffic verdicts shared by every layer).
+    "pwnproxy/services/session/target_policy.py",
 ]
 
 [build-system]
