@@ -1,26 +1,26 @@
-"""Route evidence and JS-mention flags of the cartographer view (D20, J3a).
+"""The ONE evidence/kind/risk table of the cartographer view and run (D20).
 
-Pure module: no SQLAlchemy, no database, no network. It is the SINGLE
-definition of ``evidence`` and ``in_js`` for the map view (``storage.py``
-applies the rule when it builds the cached view, ``tree.py`` and
-``discards.py`` read what the rule stored, never statuses on their own), and
-the rule that turns a visible row nobody confirmed into the hidden
-``unconfirmed`` view category.
+Pure module: no SQLAlchemy, no database, no network. Every consumer reads the
+vocabulary and the rules from here: the run decides ``evidence`` per method+route
+(``traffic_routes``), the cross-run fusion settles it (:mod:`run_merge`), the
+view derives what the stored rows still lack (:func:`evidence_from_statuses`,
+applied when it builds the cached view) and the D12 order counts the leads
+(:func:`is_lead`). ``tree.py`` and ``discards.py`` read what the rule stored,
+never statuses on their own.
 
-Evidence vocabulary (``EndpointEvidence`` in ``schemas.py``). With mixed
-observed statuses the first rule that applies wins:
+Evidence vocabulary (``EndpointEvidence`` in ``schemas.py``, strongest first):
 
 - any status outside ``{404, 410, 429, 502, 503, 504}`` -> ``confirmed``;
+- otherwise a repeated block page (response bodies are its only source; the
+  run rules decide it) -> ``generic_block``;
 - otherwise any ``404`` or ``410`` -> ``not_found``;
 - otherwise any ``429``/``502``/``503``/``504`` -> ``inconclusive``;
 - no observed status at all -> ``none``.
 
-Values that are not integers (``bool`` included) are ignored. The
-``generic_block`` evidence of D20 needs response bodies and belongs to the
-run rules (J3b/J3c); the vocabulary of this lot has the four values above.
-
-``in_js`` is true when the row's ``kind`` is ``shadow`` or it carries a
-non-empty ``source_asset`` (a bundle mentions the route).
+Values that are not integers (``bool`` included) are ignored. On joining, the
+JS-mention exemption settles a stored value (:func:`settle_evidence`); the
+kind table (:func:`route_kind`), its base risk (:func:`base_risk`) and the
+D12 lead flag (:func:`is_lead`) all read the settled evidence.
 
 The view rule (D20): a row whose category is visible, whose evidence is not
 ``confirmed`` and which is NOT mentioned by the JS is published as
@@ -35,9 +35,11 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from pwnproxy.services.cartographer.merge_sections import is_visible_category
 from pwnproxy.services.cartographer.schemas import (
     EndpointEvidence,
+    EndpointKind,
+    RiskLevel,
+    is_visible_category,
 )
 
 #: Statuses that do NOT confirm a route on their own (D20 table).
@@ -45,6 +47,9 @@ UNCONFIRMED_STATUSES: frozenset[int] = frozenset({404, 410, 429, 502, 503, 504})
 
 #: Statuses that mean "the route does not exist".
 NOT_FOUND_STATUSES: frozenset[int] = frozenset({404, 410})
+
+#: Statuses that mean "access denied" (the blocked edge of the kind table).
+DENIED_STATUSES: frozenset[int] = frozenset({401, 403})
 
 #: View-only category of a visible row nobody confirmed (D20).
 UNCONFIRMED_CATEGORY = "unconfirmed"
@@ -90,6 +95,74 @@ def evidence_from_statuses(statuses: Iterable[object]) -> EndpointEvidence:
         if code in NOT_FOUND_STATUSES:
             return "not_found"
     return "inconclusive"
+
+
+def settle_evidence(evidence: EndpointEvidence, in_js: bool) -> EndpointEvidence:
+    """Apply the JS-mention exemption to a stored ``evidence`` value (D20).
+
+    A ``generic_block`` label on a route a script mentions is own evidence —
+    the repeat-block rule only labels what nobody mentioned — so it settles
+    to ``confirmed``. Every other value passes through unchanged.
+    """
+    if evidence == "generic_block" and in_js:
+        return "confirmed"
+    return evidence
+
+
+def route_kind(evidence: EndpointEvidence, statuses: Iterable[object], in_js: bool) -> EndpointKind:
+    """The D20 kind table, in its order.
+
+    ``shadow`` when the JS mentions the route and no response confirms it (a
+    404-only traffic included); else ``blocked`` when a 401/403 was seen and
+    nothing below 400; else ``observed``. Non-integer status values are
+    ignored.
+    """
+    codes = _status_codes(statuses)
+    if in_js and evidence != "confirmed":
+        return "shadow"
+    if any(code in DENIED_STATUSES for code in codes) and not any(code < 400 for code in codes):
+        return "blocked"
+    return "observed"
+
+
+def access_varies(kind: EndpointKind | str, statuses: Iterable[object]) -> bool:
+    """Whether an ``observed`` route sometimes answers 401/403 and sometimes succeeds."""
+    if kind != "observed":
+        return False
+    codes = _status_codes(statuses)
+    return any(code in DENIED_STATUSES for code in codes) and any(code < 400 for code in codes)
+
+
+def base_risk(kind: str, statuses: Iterable[object]) -> RiskLevel:
+    """Base risk of a kind (D20 table): the risk column before any LLM upgrade.
+
+    ``observed`` rises to ``medium`` when the route sometimes answers
+    401/403 and sometimes succeeds (:func:`access_varies`). A ``blocked`` row
+    without a 401/403 — which only old-format runs stored — keeps ``medium``.
+    An empty or unknown kind keeps the deterministic middle.
+    """
+    codes = _status_codes(statuses)
+    if kind == "shadow":
+        return "medium"
+    if kind == "blocked":
+        return "high" if any(code in DENIED_STATUSES for code in codes) else "medium"
+    if kind == "observed":
+        return "medium" if access_varies("observed", codes) else "low"
+    return "medium"
+
+
+def is_lead(data: Mapping[str, Any]) -> bool:
+    """Whether a row is a signal lead for the D12 rarity population.
+
+    Leads are ``shadow``, ``blocked`` and ``observed`` rows whose access
+    varies; normal rows use the leads' frequencies without adding to them, so
+    hundreds of normal routes carrying a word never erase the rarity of the
+    single lead that carries it.
+    """
+    kind = data.get("kind")
+    if kind in ("shadow", "blocked"):
+        return True
+    return access_varies(kind if isinstance(kind, str) else "", data.get("observed_statuses") or ())
 
 
 def in_js_from_data(data: Mapping[str, Any]) -> bool:

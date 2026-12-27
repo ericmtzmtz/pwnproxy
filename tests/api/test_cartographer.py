@@ -201,7 +201,7 @@ class TestMapBeforeAnyRun:
             "out_of_scope": 0,
             "unconfirmed": 0,
         }
-        assert body["kind_counts"] == {"shadow": 0, "blocked": 0}
+        assert body["kind_counts"] == {"shadow": 0, "blocked": 0, "observed": 0}
         assert (
             body["discarded_count"],
             body["discarded_new_count"],
@@ -374,11 +374,13 @@ class TestCategoryContract:
         }
 
     def test_invalid_kind_is_400_in_words_on_both_routes(self, cartographer_app):
+        # ``observed`` joined the vocabulary with D20, so the invalid probe is
+        # a value the table never had.
         for path in ("/api/v1/cartographer/map", "/api/v1/cartographer/tree"):
-            resp = cartographer_app.client.get(path, params={"kind": "observed"})
+            resp = cartographer_app.client.get(path, params={"kind": "banana"})
             assert resp.status_code == 400, path
             assert resp.json() == {
-                "detail": "kind must be one of: shadow, blocked"
+                "detail": "kind must be one of: shadow, blocked, observed"
             }, path
 
     def test_empty_kind_is_400_like_empty_category_today(self, cartographer_app):
@@ -387,7 +389,7 @@ class TestCategoryContract:
             resp = cartographer_app.client.get(path, params={"kind": ""})
             assert resp.status_code == 400, path
             assert resp.json() == {
-                "detail": "kind must be one of: shadow, blocked"
+                "detail": "kind must be one of: shadow, blocked, observed"
             }, path
 
     def test_kind_filters_rows_on_both_routes_without_a_spy(self, cartographer_app):
@@ -437,7 +439,7 @@ class TestCategoryContract:
         assert [ep["path_template"] for ep in shadow["endpoints"]] == [
             "/other/seen-in-js"
         ]
-        assert plain["kind_counts"] == {"shadow": 1, "blocked": 1}
+        assert plain["kind_counts"] == {"shadow": 1, "blocked": 1, "observed": 0}
         assert blocked["kind_counts"] == plain["kind_counts"]
         assert shadow["kind_counts"] == plain["kind_counts"]
 
@@ -446,7 +448,7 @@ class TestCategoryContract:
         root_blocked = client.get(
             "/api/v1/cartographer/tree", params={"kind": "blocked"}
         ).json()
-        assert root["kind_counts"] == {"shadow": 1, "blocked": 1}
+        assert root["kind_counts"] == {"shadow": 1, "blocked": 1, "observed": 0}
         assert root_blocked["kind_counts"] == root["kind_counts"]
         assert sum(child["endpoint_count"] for child in root["children"]) == 2
         assert sum(child["endpoint_count"] for child in root_blocked["children"]) == 1
@@ -798,7 +800,7 @@ class TestTreeEndpoint:
                 "out_of_scope": 0,
                 "unconfirmed": 0,
             },
-            "kind_counts": {"shadow": 0, "blocked": 0},
+            "kind_counts": {"shadow": 0, "blocked": 0, "observed": 0},
             "node": None,
             "children": [],
             "total_children": 0,
@@ -845,7 +847,7 @@ class TestTreeEndpoint:
         }
         # kind_counts is the same request without kind: the hidden third_party
         # row is not counted here (category_counts does count it).
-        assert body["kind_counts"] == {"shadow": 5, "blocked": 0}
+        assert body["kind_counts"] == {"shadow": 5, "blocked": 0, "observed": 0}
         assert (body["discarded_count"], body["discarded_new_count"]) == (0, 0)
         assert [child["id"] for child in body["children"]] == [
             "in_scope",
@@ -863,7 +865,7 @@ class TestTreeEndpoint:
             "path_prefix": "",
             "endpoint_count": 3,
             "not_found_only_count": 1,
-            "kind_counts": {"shadow": 3, "blocked": 0},
+            "kind_counts": {"shadow": 3, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 2, "medium": 1, "low": 0},
             "expandable": True,
             "discard": None,
@@ -1449,7 +1451,7 @@ class TestDiscardEndpointContract:
             "path_prefix": "",
             "endpoint_count": 0,
             "not_found_only_count": 0,
-            "kind_counts": {"shadow": 0, "blocked": 0},
+            "kind_counts": {"shadow": 0, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 0, "medium": 0, "low": 0},
             "expandable": False,
             "discard": None,

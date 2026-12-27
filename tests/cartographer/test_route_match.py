@@ -21,6 +21,7 @@ from pwnproxy.services.cartographer.route_match import (
     ConcreteRoute,
     RoutePattern,
     match_routes,
+    mention_pattern,
 )
 
 SCOPE = "app.acme.example"
@@ -356,3 +357,45 @@ class TestOutputShape:
     def test_empty_inputs(self):
         assert match_routes([], [route(SCOPE, "/x")]) == []
         assert match_routes([pattern("/x", hosts=(SCOPE,))], []) == [()]
+
+
+class TestMentionPattern:
+    """One stored JS mention reduced to its matcher pattern (D20)."""
+
+    def test_host_with_literal_source_claims_that_host_strictly(self):
+        result = mention_pattern("/api/x", "GET", "", SCOPE, "literal")
+        assert result == RoutePattern(
+            path_template="/api/x", method="GET", operation_key="", hosts=(SCOPE,), other_hosts=False
+        )
+
+    def test_host_with_config_source_is_also_strict(self):
+        assert mention_pattern("/api/x", "GET", "", SCOPE, "config").other_hosts is False
+
+    def test_page_and_asset_sources_open_the_foreign_branch(self):
+        for source in ("page", "asset"):
+            result = mention_pattern("/api/x", "GET", "", SCOPE, source)
+            assert result.hosts == (SCOPE,)
+            assert result.other_hosts is True
+
+    def test_unknown_source_is_strict_like_literal(self):
+        # A host with no known source ranks as unknown: strict, port included.
+        assert mention_pattern("/api/x", "GET", "", SCOPE, "").other_hosts is False
+        assert mention_pattern("/api/x", "GET", "", SCOPE, "banana").other_hosts is False
+
+    def test_no_host_opens_only_the_foreign_branch(self):
+        result = mention_pattern("/api/x", "GET", "", "", "page")
+        assert result.hosts == ()
+        assert result.other_hosts is True
+
+    def test_method_is_normalized_and_empty_means_unknown(self):
+        assert mention_pattern("/api/x", " post ", "op", "", "page").method == "POST"
+        assert mention_pattern("/api/x", "", "op", "", "page").method == "UNKNOWN"
+        assert mention_pattern("/api/x", None, "op", "", "page").method == "UNKNOWN"  # type: ignore[arg-type]
+
+    def test_operation_key_travels(self):
+        assert mention_pattern("/api/x", "GET", "getItem", SCOPE, "literal").operation_key == "getItem"
+
+    def test_negative_different_source_branches_stay_separate_patterns(self):
+        literal = mention_pattern("/api/x", "GET", "", SCOPE, "literal")
+        page = mention_pattern("/api/x", "GET", "", SCOPE, "page")
+        assert literal != page  # one claims the foreign branch too

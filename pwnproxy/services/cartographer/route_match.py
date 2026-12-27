@@ -1,7 +1,8 @@
-"""Pure matching of JS mentions against concrete traffic routes (D20, J3b).
+"""Pure matching of JS mentions against concrete traffic routes (D20).
 
-One function, :func:`match_routes`, is THE matcher of the product: the run
-(J3c), the view and D21 all use it, never their own copy. A *pattern* (what a
+One function, :func:`match_routes`, is THE matcher of the product: the
+cross-run fusion today, the view and the tree next all go through it, never
+their own copy. A *pattern* (what a
 JS bundle mentions) claims a *concrete route* (a traffic group) when:
 
 - **Host**: ``literal``/``config`` (or a host with no known source) patterns
@@ -108,6 +109,41 @@ class ConcreteRoute:
     method: str
     operation_key: str = ""
     confirmed: bool = False
+
+
+def mention_pattern(
+    path_template: str,
+    method: str,
+    operation_key: str,
+    host: str,
+    host_source: str,
+) -> RoutePattern:
+    """One stored JS mention reduced to its matcher pattern (D20).
+
+    The run and the view build patterns ONLY through this function, so both
+    sides read the host branch the same way. With a host the pattern claims
+    that host alone (port included) when the source is ``literal``/``config``
+    or unknown; ``page``/``asset`` sources also open the foreign-host branch
+    (a foreign route joins only when confirmed). Without a host there are no
+    own hosts and the foreign branch is always open. An empty method means
+    ``UNKNOWN``.
+    """
+    if host:
+        hosts: tuple[str, ...] = (host,)
+        # literal / config / host with no known source: strict, port
+        # included; page/asset mentions also try confirmed foreign hosts.
+        other_hosts = host_source in ("page", "asset")
+    else:
+        # Empty host: no own hosts, foreign ones only when confirmed.
+        hosts = ()
+        other_hosts = True
+    return RoutePattern(
+        path_template=path_template,
+        method=(method or "").strip().upper() or "UNKNOWN",
+        operation_key=operation_key,
+        hosts=hosts,
+        other_hosts=other_hosts,
+    )
 
 
 def _is_marker(segment: str) -> bool:

@@ -1688,9 +1688,7 @@ def _build_endpoint_view(
         record.data["can_target"] = is_targetable_host(
             str(record.data.get("host") or "")
         )
-    frequencies = signal_frequencies(
-        [record.data for record in pipeline if is_visible_category(record.data.get("category"))]
-    )
+    frequencies = signal_frequencies(record.data for record in pipeline)
     return EndpointView(
         rows=tuple(pipeline),
         key_rows={key: tuple(entries) for key, entries in key_rows.items()},

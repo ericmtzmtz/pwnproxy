@@ -45,6 +45,7 @@ from pwnproxy.services.cartographer.merge_sections import (
     endpoint_sort_key,
     is_visible_category,
     row_signals,
+    signal_frequencies,
 )
 from pwnproxy.services.cartographer.schemas import (
     CART_RULES_VERSION,
@@ -149,6 +150,52 @@ class TestSignalRarityOrder:
             ["/api/admin/x", "/api/mcp/y"],
             ["/api/mcp/y", "/api/admin/x"],
         )
+
+
+class TestLeadOnlyRarityPopulation:
+    def test_six_hundred_normal_routes_never_steal_the_leads_rarity(self):
+        # One lead carries "token"; 600 normal observed routes carry it too.
+        # The population counts VISIBLE LEADS only, so the lead keeps the
+        # rarity 1 instead of being diluted to 601 (which would drop it below
+        # the sandbox lead and bury it under the herd).
+        lead = _record(1, path_template="/api/token/vault", category="in_scope")
+        sandbox_lead = _record(2, path_template="/api/sandbox/run", category="in_scope")
+        normals = [
+            _record(
+                i + 3,
+                kind="observed",
+                observed_statuses=[200],
+                path_template=f"/api/token/page{i}",
+                category="in_scope",
+            )
+            for i in range(600)
+        ]
+        records = [lead, sandbox_lead, *normals]
+        assert signal_frequencies([record.data for record in records]) == {"token": 1, "sandbox": 1}
+        ordered = merge_endpoints(records)
+        assert len(ordered) == 602
+        assert _paths(ordered)[0] == "/api/token/vault"
+
+    def test_hidden_and_normal_rows_stay_out_of_the_counts(self):
+        records = [
+            _record(1, path_template="/api/token/lead", category="in_scope"),
+            _record(2, kind="observed", observed_statuses=[200], path_template="/api/token/normal"),
+            _record(3, path_template="/api/token/hidden", category="static"),
+        ]
+        # Only the visible lead counts: the normal carrier and the hidden
+        # shadow both stay out of the population.
+        assert signal_frequencies([record.data for record in records]) == {"token": 1}
+
+    def test_callers_pass_every_row_and_stop_filtering(self):
+        # sort_endpoints computes the population itself over ALL rows it gets
+        # (visible leads decide the counts); passing hidden rows changes
+        # nothing because the function filters internally.
+        visible = _record(1, path_template="/api/admin/users", category="in_scope")
+        hidden = _record(2, path_template="/api/admin/hidden", category="third_party")
+        alone = sort_endpoints([visible])
+        together = sort_endpoints([visible, hidden])
+        assert _paths(together)[:1] == _paths(alone)[:1]
+        assert signal_frequencies([visible.data, hidden.data]) == {"admin": 1}
 
 
 class TestCategoryAndObservedOrder:

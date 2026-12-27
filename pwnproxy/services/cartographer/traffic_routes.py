@@ -1,7 +1,8 @@
-"""Run rules turning ALL traffic and ALL JS mentions into route rows (D20, J3b).
+"""Run rules turning ALL traffic and ALL JS mentions into route rows (D20).
 
-Pure module (no SQLAlchemy, no database, no network) and NOTHING calls it yet:
-J3c wires the run to these rules. What lives here, per the D20 contract:
+Pure module (no SQLAlchemy, no database, no network): nothing in the product
+calls it yet — the run adopts these rules when it starts saving its rows.
+What lives here, per the D20 contract:
 
 - **Groups**: traffic flows grouped by ``(authority, normalized path,
   operation_key, method)`` — the method counts now (today ``compute_traffic_diff``
@@ -16,24 +17,26 @@ J3c wires the run to these rules. What lives here, per the D20 contract:
   except ``OPTIONS``, counting also the rows the JS mentions and the requests
   a page made — those only escape the label). The fingerprint itself is the
   sha256 computed in ``traffic_diff`` (never the body).
-- **Matching**: mentions become ``RoutePattern``s (strict host for
-  ``literal``/``config``/unknown-source, ``other_hosts`` for ``page``/
-  ``asset``/empty) and the groups become ``ConcreteRoute``s whose ``confirmed``
-  flag is the group's evidence computed WITHOUT the JS mentions (what a page
-  asked already counts). ONE function computes it both here and for each
-  row; ``match_routes`` decides who joins whom (most-specific-wins, method,
-  evidence tiers). On joining, the evidence is recomputed WITH the JS
+- **Matching**: mentions become ``RoutePattern``s through
+  :func:`~pwnproxy.services.cartographer.route_match.mention_pattern` (strict
+  host for ``literal``/``config``/unknown-source, ``other_hosts`` for
+  ``page``/``asset``/empty) and the groups become ``ConcreteRoute``s whose
+  ``confirmed`` flag is the group's evidence computed WITHOUT the JS mentions
+  (what a page asked already counts). ONE function computes it both here and
+  for each row; ``match_routes`` decides who joins whom (most-specific-wins,
+  method, evidence tiers). On joining, the evidence is recomputed WITH the JS
   exemption: a repeat-block 403 on a route the JS mentions (or a page asked)
   is own evidence and the row comes out ``blocked``.
-- **Rows**: one row per surviving group (field NAMES are the union of its
-  flows' request/query keys and its mentions' sanitized keys, ordered by
-  levels then alphabetically and capped at :data:`MAX_NAMES_PER_ROW`, never
-  values; ``source_asset``/``bundle_offset``/``slice_snippet`` of the FIRST
-  joined mention by ``(source_asset, bundle_offset)``; ``host_source`` empty —
-  seen in traffic) plus
-  one row per mention that joined no group (the ``_compute_shadow`` shape with
-  ``evidence="none"``, ``in_js=True``, the method normalized like groups do —
-  ``UNKNOWN`` when empty; duplicates kept, the view merges them).
+- **Rows**: one ``EndpointEntry`` per surviving group (field NAMES are the
+  union of its flows' request/query keys and its mentions' sanitized keys,
+  ordered by levels then alphabetically and capped at
+  :data:`MAX_NAMES_PER_ROW`, never values; ``source_asset``/``bundle_offset``/
+  ``slice_snippet`` of the FIRST joined mention by ``(source_asset,
+  bundle_offset)``; ``host_source`` empty — seen in traffic; ``evidence`` and
+  ``in_js`` carried, the category decided later by classification and the
+  view) plus one row per mention that joined no group (the ``_compute_shadow``
+  shape with ``evidence="none"``, ``in_js=True``, the method normalized like
+  groups do — ``UNKNOWN`` when empty; duplicates kept, the view merges them).
   Traffic rows first sorted by host, path, operation and method; then the
   mentions in input order. Same input, same output.
 - **Cap**: :data:`MAX_TRAFFIC_ROWS` counts ONLY what can be trimmed — rows
@@ -48,15 +51,19 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Literal
 
-from pwnproxy.services.cartographer.route_evidence import evidence_from_statuses
+from pwnproxy.services.cartographer.route_evidence import (
+    base_risk,
+    evidence_from_statuses,
+    route_kind,
+)
 from pwnproxy.services.cartographer.route_match import (
     ConcreteRoute,
     RoutePattern,
     match_routes,
+    mention_pattern,
 )
-from pwnproxy.services.cartographer.schemas import EndpointEntry, RiskLevel
+from pwnproxy.services.cartographer.schemas import EndpointEntry, EndpointEvidence
 from pwnproxy.services.cartographer.traffic_diff import (
     CatalogFlow,
     TrafficCatalog,
@@ -74,46 +81,12 @@ MIN_BLOCK_PAGE_ROUTES = 10
 #: Field names kept per row (request bodies and queries; never values).
 MAX_NAMES_PER_ROW = 100
 
-#: Type of a route row (D20 kind table; ``EndpointKind`` stays untouched —
-#: J3c merges the vocabularies).
-RouteKind = Literal["shadow", "blocked", "observed"]
-
-#: Type of a route row's evidence (5 values; ``EndpointEvidence`` stays
-#: untouched until J3c).
-RouteEvidence = Literal["confirmed", "generic_block", "not_found", "inconclusive", "none"]
-
-
-@dataclass
-class RouteRow:
-    """One row of the run: an ``EndpointEntry`` shape (minus ``category``)
-    plus ``evidence`` and ``in_js``. The category is decided later (view)."""
-
-    kind: RouteKind
-    method: str
-    host: str
-    path_template: str
-    operation_key: str = ""
-    source_asset: str = ""
-    risk: RiskLevel = "medium"
-    body_keys: list[str] = field(default_factory=list)
-    query_keys: list[str] = field(default_factory=list)
-    required_gates: list[str] = field(default_factory=list)
-    sink_tags: list[str] = field(default_factory=list)
-    observed_statuses: list[int] = field(default_factory=list)
-    hit_count: int = 0
-    slice_snippet: str = ""
-    semantic_notes: str = ""
-    host_source: str = ""
-    bundle_offset: int = -1
-    evidence: RouteEvidence = "none"
-    in_js: bool = False
-
 
 @dataclass
 class TrafficRoutes:
     """Output of :func:`build_traffic_routes`: the rows and what the cap cut."""
 
-    rows: list[RouteRow] = field(default_factory=list)
+    rows: list[EndpointEntry] = field(default_factory=list)
     dropped: int = 0
 
 
@@ -147,16 +120,6 @@ def _row_names(raw_names: Sequence[str]) -> list[str]:
     names = set(_sanitize_list(raw_names))
     ordered = sorted(names, key=lambda name: (name.count("."), name))
     return ordered[:MAX_NAMES_PER_ROW]
-
-
-def _base_risk(kind: RouteKind, access_varies: bool) -> RiskLevel:
-    """Base risk of a kind (D20 table): ``observed`` rises to medium when the
-    route sometimes answers 401/403 and sometimes succeeds (access_varies)."""
-    if kind == "shadow":
-        return "medium"
-    if kind == "blocked":
-        return "high"
-    return "medium" if access_varies else "low"
 
 
 def build_traffic_routes(
@@ -211,7 +174,7 @@ def build_traffic_routes(
             return False
         return (flow.authority, flow.status_code, flow.block_page) in repeated_fingerprints
 
-    def _route_evidence(group_flows: Sequence[CatalogFlow], in_js: bool) -> RouteEvidence:
+    def _route_evidence(group_flows: Sequence[CatalogFlow], in_js: bool) -> EndpointEvidence:
         """The group's D20 evidence — the ONE function both sites use.
 
         ``in_js`` toggles the JS-mention exemption; page-requested flows
@@ -255,26 +218,16 @@ def build_traffic_routes(
         group_statuses.append(sorted({flow.status_code for flow in group_flows if flow.status_code is not None}))
 
     # ── Mentions -> patterns, then THE matcher ───────────────────────────────
-    patterns: list[RoutePattern] = []
-    for entry in mentions:
-        if entry.host:
-            hosts: tuple[str, ...] = (entry.host,)
-            # literal / config / host with no known source: strict, port
-            # included; page/asset mentions also try confirmed foreign hosts.
-            other_hosts = entry.host_source in ("page", "asset")
-        else:
-            # Empty host: no own hosts, foreign ones only when confirmed.
-            hosts = ()
-            other_hosts = True
-        patterns.append(
-            RoutePattern(
-                path_template=entry.path_template,
-                method=(entry.method or "").strip().upper() or "UNKNOWN",
-                operation_key=entry.operation_key,
-                hosts=hosts,
-                other_hosts=other_hosts,
-            )
+    patterns: list[RoutePattern] = [
+        mention_pattern(
+            entry.path_template,
+            entry.method,
+            entry.operation_key,
+            entry.host,
+            entry.host_source,
         )
+        for entry in mentions
+    ]
     matches = match_routes(patterns, concrete_routes)
 
     joined_by_group: dict[int, list[int]] = {index: [] for index in range(len(group_keys))}
@@ -288,7 +241,7 @@ def build_traffic_routes(
     # ── One row per surviving group ──────────────────────────────────────────
     # Each record keeps its trim rank ALONGSIDE its row: sorting can never
     # cross indices (a rank that describes another row trims the wrong ones).
-    traffic_records: list[tuple[tuple[int, int, int, str, str, str, str], RouteRow]] = []
+    traffic_records: list[tuple[tuple[int, int, int, str, str, str, str], EndpointEntry]] = []
     for route_index, key in enumerate(group_keys):
         authority, normalized_path, operation_key, method = key
         if method == "OPTIONS" and (authority, normalized_path) in sibling_auth_paths:
@@ -301,17 +254,10 @@ def build_traffic_routes(
 
         # Evidence WITH the JS exemption — the SAME function the matcher used
         # with ``in_js=False`` (what a page asked already counted there too).
-        evidence: RouteEvidence = "inconclusive" if method == "OPTIONS" else _route_evidence(group_flows, in_js)
+        evidence: EndpointEvidence = "inconclusive" if method == "OPTIONS" else _route_evidence(group_flows, in_js)
 
-        has_auth_block = any(status in (401, 403) for status in statuses)
-        has_success = any(status < 400 for status in statuses)
-        if in_js and evidence != "confirmed":
-            kind: RouteKind = "shadow"
-        elif has_auth_block and not has_success:
-            kind = "blocked"
-        else:
-            kind = "observed"
-        access_varies = kind == "observed" and has_auth_block and has_success
+        # Kind and base risk come from the ONE D20 table (route_evidence).
+        kind = route_kind(evidence, statuses, in_js)
 
         # First joined mention BY (source_asset, bundle_offset) (D20) feeds
         # asset/offset/snippet.
@@ -345,14 +291,14 @@ def build_traffic_routes(
                     operation_key,
                     method,
                 ),
-                RouteRow(
+                EndpointEntry(
                     kind=kind,
                     method=method,
                     host=authority,
                     path_template=normalized_path,
                     operation_key=operation_key,
                     source_asset=first.source_asset if first else "",
-                    risk=_base_risk(kind, access_varies),
+                    risk=base_risk(kind, statuses),
                     body_keys=_row_names(raw_body_names),
                     query_keys=_row_names(raw_query_names),
                     required_gates=sorted(gates),
@@ -395,14 +341,14 @@ def build_traffic_routes(
     removed = set(excess_positions)
     dropped = len(excess_positions)
 
-    rows: list[RouteRow] = [row for position, (_, row) in enumerate(traffic_records) if position not in removed]
+    rows: list[EndpointEntry] = [row for position, (_, row) in enumerate(traffic_records) if position not in removed]
 
     # ── One row per mention that joined no group (the _compute_shadow shape) ─
     for mention_index, entry in enumerate(mentions):
         if mention_index in matched_mentions:
             continue
         rows.append(
-            RouteRow(
+            EndpointEntry(
                 kind="shadow",
                 method=(entry.method or "").strip().upper() or "UNKNOWN",
                 host=entry.host,

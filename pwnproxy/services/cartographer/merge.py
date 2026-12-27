@@ -33,9 +33,8 @@ Endpoint specifics (D9/D6/D12):
 - ``bundle_offset`` keeps a known (>= 0) position over ``-1`` (unknown);
 - when ANY run of the read is current (``run_rules_version ==
   CART_RULES_VERSION``), rows of legacy runs stay in the view but contribute
-  no LLM annotations: empty ``semantic_notes`` and the deterministic base risk
-  (``blocked`` by observed status, ``shadow`` back to ``medium``). Nothing is
-  ever dropped;
+  no LLM annotations: empty ``semantic_notes`` and the base risk of the D20
+  table (:func:`route_evidence.base_risk`). Nothing is ever dropped;
 - the merged view is ordered by the D12 tuple (:func:`endpoint_sort_key`),
   replacing the retired risk -> blocked -> hits order;
 - :func:`group_inferred_hosts` collapses inferred-host duplicates of one
@@ -82,6 +81,7 @@ from pwnproxy.services.cartographer.merge_sections import (
     websocket_key,
     websocket_policies,
 )
+from pwnproxy.services.cartographer.route_evidence import base_risk
 from pwnproxy.services.cartographer.schemas import CART_RULES_VERSION
 
 #: Host sources that mark an INFERRED host (D9 grouping eligibility). A
@@ -167,30 +167,11 @@ def merge_section(
 # ── Endpoint ordering and grouping (D9/D12) ──────────────────────────────────
 
 
-def deterministic_base_risk(data: dict[str, Any]) -> str:
-    """Risk of a row without any LLM upgrade (D9).
-
-    ``blocked`` keeps its status-driven tier — ``high`` when a 401/403 was
-    observed, ``medium`` otherwise — and ``shadow`` goes back to ``medium``.
-    """
-    if data.get("kind") == "blocked":
-        for status in data.get("observed_statuses") or ():
-            if isinstance(status, bool):
-                continue
-            try:
-                code = int(status)
-            except (TypeError, ValueError):
-                continue
-            if code in (401, 403):
-                return "high"
-    return "medium"
-
-
 def _without_legacy_llm(record: MergeRecord) -> MergeRecord:
     """Legacy row as seen from a merged view with a current run: no LLM notes, base risk."""
     data = dict(record.data)
     data["semantic_notes"] = ""
-    data["risk"] = deterministic_base_risk(data)
+    data["risk"] = base_risk(str(data.get("kind") or ""), data.get("observed_statuses") or ())
     return MergeRecord(
         data=data,
         row_id=record.row_id,
@@ -218,15 +199,15 @@ def sort_endpoints(
     """Order endpoint rows with the D12 tuple.
 
     When *frequencies* is omitted they are computed from the rows received:
-    callers pass the visible, already grouped view (D12: the rarity
-    population is the visible set AFTER grouping and BEFORE filtering by host,
-    kind or risk).
+    callers pass ALL the already grouped view rows and ``signal_frequencies``
+    picks the population itself — the VISIBLE LEADS (``shadow``, ``blocked``
+    and access-varying ``observed``) among them, AFTER grouping and BEFORE
+    filtering by host, kind or risk. Normal rows borrow those frequencies
+    without adding to them (D12).
     """
     items = list(records)
     if frequencies is None:
-        frequencies = signal_frequencies(
-            [r.data for r in items if is_visible_category(r.data.get("category"))]
-        )
+        frequencies = signal_frequencies([r.data for r in items])
     return sorted(items, key=lambda record: endpoint_sort_key(record, frequencies))
 
 

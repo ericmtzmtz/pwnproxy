@@ -49,13 +49,17 @@ MAX_SLICES_PER_ASSET = 4
 
 # ── Vocabulary ───────────────────────────────────────────────────────────────
 
-EndpointKind = Literal["shadow", "blocked"]
+#: Type of an endpoint row, in the order of the D20 kind table: ``shadow``
+#: (the JS mentions it and no response confirms it), ``blocked`` (a 401/403
+#: and nothing below 400) and ``observed`` (the rest of what traffic saw).
+EndpointKind = Literal["shadow", "blocked", "observed"]
 
-#: What the captured traffic proves about one method+route (D20). ``confirmed``
-#: means some response other than 404/410/429/502/503/504; the view of this lot
-#: derives it from ``observed_statuses`` only (``generic_block``, which needs
-#: response bodies, arrives with the run rules).
-EndpointEvidence = Literal["confirmed", "not_found", "inconclusive", "none"]
+#: What the captured traffic proves about one method+route (D20), strongest
+#: first. ``confirmed`` means some response other than 404/410/429/502/503/504;
+#: ``generic_block`` a repeated block page — response bodies are its only
+#: source, so only the run rules produce it; the view derives the remaining
+#: values from ``observed_statuses`` (``evidence_from_statuses``).
+EndpointEvidence = Literal["confirmed", "generic_block", "not_found", "inconclusive", "none"]
 
 GhostFieldDirection = Literal["unsent_entity_field", "blind_write_field"]
 RiskLevel = Literal["high", "medium", "low"]
@@ -85,6 +89,12 @@ HIDDEN_CATEGORIES = frozenset(
 
 #: Categories shown by default.
 VISIBLE_CATEGORIES = frozenset({"in_scope", "related", "unknown"})
+
+
+def is_visible_category(category: Any) -> bool:
+    """Visible unless it is one of the hidden vocabulary categories (D1)."""
+    value = category if isinstance(category, str) and category else "unknown"
+    return value not in HIDDEN_CATEGORIES
 
 #: Which step of the host-resolution chain produced a host.
 HostSource = Literal["literal", "config", "page", "asset", ""]
@@ -224,6 +234,8 @@ class EndpointEntry:
     category: str = "unknown"
     host_source: str = ""
     bundle_offset: int = -1
+    evidence: EndpointEvidence = "none"
+    in_js: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

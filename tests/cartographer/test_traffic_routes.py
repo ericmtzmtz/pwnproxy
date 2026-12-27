@@ -28,7 +28,6 @@ from pwnproxy.services.cartographer.traffic_diff import (
 )
 from pwnproxy.services.cartographer.traffic_routes import (
     MAX_NAMES_PER_ROW,
-    RouteRow,
     build_traffic_routes,
 )
 
@@ -121,7 +120,7 @@ class TestGroupingAndMethods:
         )
         result = build_traffic_routes(catalog, [])
         assert result.rows == [
-            RouteRow(
+            EndpointEntry(
                 kind="observed",
                 method="GET",
                 host=SCOPE,
@@ -327,7 +326,7 @@ class TestMentions:
         rows = build_traffic_routes(catalog, [mention("/api/x", method="POST")]).rows
         assert len(rows) == 2
         # Traffic first (sorted), then the unmatched mention in input order.
-        assert rows[0] == RouteRow(
+        assert rows[0] == EndpointEntry(
             kind="observed",
             method="GET",
             host=SCOPE,
@@ -403,7 +402,7 @@ class TestMentions:
         )
         rows = build_traffic_routes(TrafficCatalog(flows=[]), [entry]).rows
         assert rows == [
-            RouteRow(
+            EndpointEntry(
                 kind="shadow",
                 method="POST",
                 host=SCOPE,

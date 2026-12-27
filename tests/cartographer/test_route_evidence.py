@@ -8,9 +8,14 @@ import pytest
 
 from pwnproxy.services.cartographer.merge import MergeRecord
 from pwnproxy.services.cartographer.route_evidence import (
+    access_varies,
     apply_view_evidence,
+    base_risk,
     evidence_from_statuses,
     in_js_from_data,
+    is_lead,
+    route_kind,
+    settle_evidence,
 )
 from pwnproxy.services.cartographer.schemas import EndpointEvidence
 
@@ -205,3 +210,102 @@ class TestApplyViewEvidence:
         apply_view_evidence(record)
         assert record.data["category"] == "in_scope"
         assert record.alternatives == alternatives
+
+
+# ── The ONE evidence/kind/risk table (D20) ────────────────────────────────────
+
+
+class TestSettleEvidence:
+    def test_generic_block_with_js_settles_to_confirmed(self):
+        assert settle_evidence("generic_block", True) == "confirmed"
+
+    def test_everything_else_passes_through(self):
+        for value in ("confirmed", "not_found", "inconclusive", "none"):
+            for flag in (True, False):
+                assert settle_evidence(value, flag) == value
+
+
+class TestRouteKind:
+    def test_js_mention_without_confirmation_is_shadow(self):
+        assert route_kind("none", [], True) == "shadow"
+        assert route_kind("not_found", [404], True) == "shadow"
+        # A 401/403 alone does NOT save a mentioned row from shadow.
+        assert route_kind("inconclusive", [403], True) == "shadow"
+
+    def test_confirmed_mention_is_not_shadow(self):
+        assert route_kind("confirmed", [404], True) == "observed"
+
+    def test_denied_without_success_is_blocked(self):
+        assert route_kind("none", [401], False) == "blocked"
+        assert route_kind("inconclusive", [403, 503], False) == "blocked"
+
+    def test_denied_with_success_is_observed(self):
+        assert route_kind("confirmed", [401, 200], False) == "observed"
+
+    def test_plain_traffic_is_observed(self):
+        assert route_kind("not_found", [404], False) == "observed"
+        assert route_kind("none", [], False) == "observed"
+
+    def test_weird_statuses_are_ignored(self):
+        assert route_kind("none", [None, True, "403"], False) == "observed"
+        assert route_kind("none", [True, 403], False) == "blocked"
+
+
+class TestAccessVaries:
+    def test_observed_with_denied_and_success_varies(self):
+        assert access_varies("observed", [401, 200]) is True
+        assert access_varies("observed", [200, 403]) is True
+
+    def test_other_kinds_never_vary(self):
+        assert access_varies("shadow", [401, 200]) is False
+        assert access_varies("blocked", [401, 200]) is False
+
+    def test_observed_single_tiers_do_not_vary(self):
+        assert access_varies("observed", [200]) is False
+        assert access_varies("observed", [403]) is False
+        assert access_varies("observed", []) is False
+
+    def test_weird_values_are_ignored(self):
+        assert access_varies("observed", [True, 403, None, 200]) is True
+        assert access_varies("observed", ["403", None, 200]) is False
+        assert access_varies("observed", [True, 403]) is False
+
+
+class TestBaseRisk:
+    def test_shadow_is_medium(self):
+        assert base_risk("shadow", []) == "medium"
+        assert base_risk("shadow", [403]) == "medium"
+
+    def test_blocked_with_denied_is_high(self):
+        assert base_risk("blocked", [401]) == "high"
+        assert base_risk("blocked", [403, 200]) == "high"
+
+    def test_blocked_without_denied_stays_medium(self):
+        # Only old-format runs stored such a row; the tier is preserved.
+        assert base_risk("blocked", []) == "medium"
+        assert base_risk("blocked", [404]) == "medium"
+
+    def test_observed_low_unless_access_varies(self):
+        assert base_risk("observed", [200]) == "low"
+        assert base_risk("observed", [404]) == "low"
+        assert base_risk("observed", [401, 200]) == "medium"
+
+    def test_empty_or_unknown_kind_keeps_the_middle(self):
+        assert base_risk("", [403]) == "medium"
+        assert base_risk("banana", [200]) == "medium"
+
+
+class TestIsLead:
+    def test_shadow_and_blocked_are_leads(self):
+        assert is_lead({"kind": "shadow"}) is True
+        assert is_lead({"kind": "blocked", "source_asset": ""}) is True
+
+    def test_observed_is_a_lead_only_when_access_varies(self):
+        assert is_lead({"kind": "observed", "observed_statuses": [401, 200]}) is True
+        assert is_lead({"kind": "observed", "observed_statuses": [200]}) is False
+        assert is_lead({"kind": "observed", "observed_statuses": []}) is False
+
+    def test_missing_or_odd_kind_is_not_a_lead(self):
+        assert is_lead({}) is False
+        assert is_lead({"kind": ""}) is False
+        assert is_lead({"kind": "banana", "observed_statuses": [401, 200]}) is False

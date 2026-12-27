@@ -59,7 +59,7 @@ _ZERO_COUNTS = {
     "unconfirmed": 0,
 }
 
-_ZERO_KIND_COUNTS = {"shadow": 0, "blocked": 0}
+_ZERO_KIND_COUNTS = {"shadow": 0, "blocked": 0, "observed": 0}
 
 EMPTY_ENVELOPE = {
     "has_run": False,
@@ -319,9 +319,9 @@ class TestSaveAndGetMap:
         assert result["category_counts"] == _counts(unknown=1, unconfirmed=1)
         # kind_counts is the same request without kind: the hidden row is not
         # returned by default, so ``blocked`` is 0; with include_hidden it is 1.
-        assert result["kind_counts"] == {"shadow": 1, "blocked": 0}
+        assert result["kind_counts"] == {"shadow": 1, "blocked": 0, "observed": 0}
         every = await storage.get_map(include_hidden=True)
-        assert every["kind_counts"] == {"shadow": 1, "blocked": 1}
+        assert every["kind_counts"] == {"shadow": 1, "blocked": 1, "observed": 0}
         assert len(every["endpoints"]) == 2
         assert result["discarded_count"] == 0
         assert result["discarded_new_count"] == 0
@@ -365,7 +365,7 @@ class TestSaveAndGetMap:
             "boundaries": [],
             # D20: the blocked row with no traffic evidence is ``unconfirmed``.
             "category_counts": _counts(unknown=1, unconfirmed=1),
-            "kind_counts": {"shadow": 1, "blocked": 0},
+            "kind_counts": {"shadow": 1, "blocked": 0, "observed": 0},
             "discarded_count": 0,
             "discarded_new_count": 0,
             "discarded_ghost_fields_count": None,
@@ -1919,7 +1919,7 @@ class TestGetTree:
             "path_prefix": "",
             "endpoint_count": 6,
             "not_found_only_count": 1,
-            "kind_counts": {"shadow": 6, "blocked": 0},
+            "kind_counts": {"shadow": 6, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 2, "medium": 2, "low": 2},
             "expandable": True,
             "discard": None,
@@ -3366,7 +3366,7 @@ class TestDiscardTreeEffect:
             "path_prefix": "/api/v1/users",
             "endpoint_count": 2,
             "not_found_only_count": 0,
-            "kind_counts": {"shadow": 2, "blocked": 0},
+            "kind_counts": {"shadow": 2, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 1, "medium": 1, "low": 0},
             "expandable": False,
             "discard": annotation,
@@ -3448,7 +3448,7 @@ class TestDiscardTreeEffect:
             "path_prefix": "/api/v1/orders",
             "endpoint_count": 0,
             "not_found_only_count": 0,
-            "kind_counts": {"shadow": 0, "blocked": 0},
+            "kind_counts": {"shadow": 0, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 0, "medium": 0, "low": 0},
             "expandable": False,
             "discard": None,
@@ -3642,7 +3642,7 @@ class TestDiscardEmptiedNodeStillExists:
             "path_prefix": "",
             "endpoint_count": 0,
             "not_found_only_count": 0,
-            "kind_counts": {"shadow": 0, "blocked": 0},
+            "kind_counts": {"shadow": 0, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 0, "medium": 0, "low": 0},
             "expandable": False,
             "discard": None,
@@ -3898,7 +3898,7 @@ class TestUnconfirmedViewRule:
         assert [row["path_template"] for row in default["endpoints"]] == ["/api/ok"]
         assert default["category_counts"] == _counts(in_scope=1, unconfirmed=1)
         # kind_counts is the same request without kind: only the visible row.
-        assert default["kind_counts"] == {"shadow": 1, "blocked": 0}
+        assert default["kind_counts"] == {"shadow": 1, "blocked": 0, "observed": 0}
 
         # The hidden row is reachable through an explicit category.
         by_category = await storage.get_map(session_id="sess-a", category="unconfirmed")
@@ -3906,7 +3906,7 @@ class TestUnconfirmedViewRule:
             ("/api/gone", "unconfirmed", "low", "not_found", False, "blocked", [404])
         ]
         assert by_category["category_counts"] == _counts(in_scope=1, unconfirmed=1)
-        assert by_category["kind_counts"] == {"shadow": 0, "blocked": 1}
+        assert by_category["kind_counts"] == {"shadow": 0, "blocked": 1, "observed": 0}
 
         # ... and through include_hidden: visible high-risk row first, the
         # unconfirmed one (risk low) after it.
@@ -3915,7 +3915,7 @@ class TestUnconfirmedViewRule:
             ("/api/ok", "in_scope", "high", "confirmed", True, "shadow", [200]),
             ("/api/gone", "unconfirmed", "low", "not_found", False, "blocked", [404]),
         ]
-        assert every["kind_counts"] == {"shadow": 1, "blocked": 1}
+        assert every["kind_counts"] == {"shadow": 1, "blocked": 1, "observed": 0}
 
         # kind filters rows and never moves kind_counts (invariant to kind).
         blocked = await storage.get_map(
@@ -3942,7 +3942,7 @@ class TestUnconfirmedViewRule:
         # The tree hides it too, counts it, and opens its node by its id.
         root = await storage.get_tree(session_id="sess-a")
         assert root["category_counts"] == _counts(in_scope=1, unconfirmed=1)
-        assert root["kind_counts"] == {"shadow": 1, "blocked": 0}
+        assert root["kind_counts"] == {"shadow": 1, "blocked": 0, "observed": 0}
         assert [child["id"] for child in root["children"]] == ["in_scope"]
         category_node = await storage.get_tree(session_id="sess-a", node="unconfirmed")
         assert category_node["node"]["category"] == "unconfirmed"
@@ -4199,12 +4199,12 @@ class TestUnconfirmedViewRule:
         # request asks for it (kind_counts never moves when kind is set).
         root = await storage.get_tree(session_id="sess-a", include_hidden=True)
         assert root["category_counts"] == _counts(unconfirmed=1)
-        assert root["kind_counts"] == {"shadow": 0, "blocked": 0}
+        assert root["kind_counts"] == {"shadow": 0, "blocked": 0, "observed": 0}
         assert root["discarded_count"] == 1
         root_shown = await storage.get_tree(
             session_id="sess-a", include_hidden=True, include_discarded=True
         )
-        assert root_shown["kind_counts"] == {"shadow": 0, "blocked": 1}
+        assert root_shown["kind_counts"] == {"shadow": 0, "blocked": 1, "observed": 0}
         assert root_shown["discarded_count"] == 1
 
         shown = await storage.get_map(
@@ -4214,5 +4214,5 @@ class TestUnconfirmedViewRule:
             ("/api/gone", "unconfirmed", "low", "not_found", False, "blocked", [404])
         ]
         assert shown["endpoints"][0]["discarded"] is True
-        assert shown["kind_counts"] == {"shadow": 0, "blocked": 1}
+        assert shown["kind_counts"] == {"shadow": 0, "blocked": 1, "observed": 0}
         await engine.dispose()

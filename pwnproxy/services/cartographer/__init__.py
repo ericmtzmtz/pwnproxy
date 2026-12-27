@@ -43,6 +43,7 @@ from pwnproxy.services.cartographer.route_match import (
     RoutePattern,
     match_routes,
 )
+from pwnproxy.services.cartographer.run_merge import MergedRows, merge_session_rows
 from pwnproxy.services.cartographer.schemas import (
     LLM_PROMPT_VERSION,
     SLICER_VERSION,
@@ -76,9 +77,6 @@ from pwnproxy.services.cartographer.traffic_routes import (
     MAX_NAMES_PER_ROW,
     MAX_TRAFFIC_ROWS,
     MIN_BLOCK_PAGE_ROUTES,
-    RouteEvidence,
-    RouteKind,
-    RouteRow,
     TrafficRoutes,
     build_traffic_routes,
 )
@@ -103,10 +101,8 @@ __all__ = [
     "MAX_NAMES_PER_ROW",
     "MAX_TRAFFIC_ROWS",
     "MIN_BLOCK_PAGE_ROUTES",
-    "RouteEvidence",
-    "RouteKind",
+    "MergedRows",
     "RoutePattern",
-    "RouteRow",
     "SLICER_VERSION",
     "SemanticPassResult",
     "SliceRecord",
@@ -128,6 +124,7 @@ __all__ = [
     "load_traffic_catalog_from_engine",
     "load_traffic_catalog_from_sqlite",
     "match_routes",
+    "merge_session_rows",
     "normalize_path_template",
     "resolve_callback_hops",
     "scan_extension_dir",
