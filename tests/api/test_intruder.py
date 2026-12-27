@@ -3,6 +3,7 @@ import contextlib
 import http.server
 import tempfile
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -79,6 +80,27 @@ class _FixedResponseHandler(http.server.BaseHTTPRequestHandler):
         """Keep the attack's per-request log out of the test output."""
 
 
+class _BodyRecordingHandler(http.server.BaseHTTPRequestHandler):
+    """Answers ``200 ok`` and records the body of every request received."""
+
+    protocol_version = "HTTP/1.1"
+
+    def _record(self):
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        body = self.rfile.read(length) if length else b""
+        self.server.received.append((self.command, self.path, body))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    do_GET = do_POST = _record
+
+    def log_message(self, *args):
+        """Keep the attack's per-request log out of the test output."""
+
+
 class TestIntruder:
     def test_run_sniper(self, test_app):
         """The attack runs against a loopback server this test starts — no network.
@@ -133,6 +155,68 @@ class TestIntruder:
             "wordlist_path": wl,
         })
         assert r.status_code == 400
+
+    def test_run_sniper_json_body(self, test_app):
+        """End to end through the API: a JSON body with markers survives the run.
+
+        The captured request carries the ``Content-Length`` of its original
+        body; every payload changes its size, so this only completes when the
+        engine recomputes the header instead of forwarding the stale one.
+        Same loopback rationale as ``test_run_sniper`` above.
+        """
+        client, wl = test_app
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BodyRecordingHandler)
+        server.received = []
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            port = server.server_address[1]
+            original_body = '{"user":"admin"}'
+            r = client.post("/api/v1/intruder/run", json={
+                "raw_request": (
+                    "POST /login HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    "X-Forwarded-Proto: http\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"Content-Length: {len(original_body)}\r\n"
+                    "\r\n"
+                    '{"user":"§admin§"}'
+                ),
+                "mode": "sniper",
+                "wordlist_path": wl,
+                "concurrency": 1,
+            })
+            assert r.status_code == 200
+            task_id = r.json()["task_id"]
+
+            deadline = time.monotonic() + 30
+            poll = {}
+            while time.monotonic() < deadline:
+                poll = client.get(f"/api/v1/intruder/attack/{task_id}").json()
+                if poll["status"] in ("completed", "failed", "cancelled"):
+                    break
+                time.sleep(0.2)
+            else:
+                pytest.fail("attack did not reach a terminal status in time")
+
+            assert poll["status"] == "completed", poll.get("error")
+            results = sorted(poll["results"], key=lambda item: item["request_id"])
+            assert [(item["payload"], item["status_code"], item["error"]) for item in results] == [
+                ("admin", 200, None),
+                ("root", 200, None),
+                ("test", 200, None),
+            ]
+            expected_bodies = [b'{"user":"admin"}', b'{"user":"root"}', b'{"user":"test"}']
+            assert [body for _, _, body in sorted(server.received, key=lambda row: row[2])] == sorted(expected_bodies)
+            for item in results:
+                sent_body = f'{{"user":"{item["payload"]}"}}'.encode()
+                # The reported request carries the length really sent: the
+                # operator replays it in the Repeater.
+                assert f"Content-Length: {len(sent_body)}" in item["raw_request"]
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 _FIXED_RESPONSE = (

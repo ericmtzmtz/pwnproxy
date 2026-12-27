@@ -1,6 +1,33 @@
 import pytest
 
 from pwnproxy.services.intruder.generator import ClusterBombGenerator, SniperGenerator
+from pwnproxy.services.intruder.parser import parse_markers
+
+
+class TestFuzzesContentLengthAttribute:
+    """The engine reads the flag off the generator, not off rendered values."""
+
+    @pytest.mark.parametrize(
+        "generator_cls",
+        [SniperGenerator, ClusterBombGenerator],
+    )
+    def test_true_when_marker_sits_in_the_header(self, generator_cls):
+        template, markers = parse_markers(
+            "POST /x HTTP/1.1\r\nContent-Length: §n§\r\n\r\n{\"id\":§1§}"
+        )
+        wordlists = [["p"]] * len(markers)
+        gen = generator_cls(template, markers, wordlists if generator_cls is ClusterBombGenerator else wordlists[0])
+        assert gen.fuzzes_content_length is True
+
+    @pytest.mark.parametrize(
+        "generator_cls",
+        [SniperGenerator, ClusterBombGenerator],
+    )
+    def test_false_for_plain_headers(self, generator_cls):
+        template, markers = parse_markers("POST /x HTTP/1.1\r\nContent-Length: 9\r\n\r\n{\"id\":§1§}")
+        wordlists = [["p"]] * len(markers)
+        gen = generator_cls(template, markers, wordlists if generator_cls is ClusterBombGenerator else wordlists[0])
+        assert gen.fuzzes_content_length is False
 
 
 async def _collect(agen):
