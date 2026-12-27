@@ -35,8 +35,25 @@ def _make_storage(tmp_path):
     return engine, CartographerStorage(engine)
 
 
-def _slice(text: str = SLICE_TEXT, sha1: str = "sha1-a", score: int = 10) -> SliceRecord:
-    return SliceRecord(slice_sha1=sha1, score=score, text=text, source_asset="app.js")
+def _slice(
+    text: str = SLICE_TEXT,
+    sha1: str = "sha1-a",
+    score: int = 10,
+    *,
+    asset: str = "app.js",
+    start: int = 0,
+    end: int = 1000,
+) -> SliceRecord:
+    # D8 positional gating: the slice window must cover the fixture entry
+    # (``bundle_offset=100`` in ``_endpoint``) or nothing is ever annotated.
+    return SliceRecord(
+        slice_sha1=sha1,
+        score=score,
+        text=text,
+        source_asset=asset,
+        start_offset=start,
+        end_offset=end,
+    )
 
 
 def _endpoint(**overrides) -> EndpointEntry:
@@ -49,9 +66,17 @@ def _endpoint(**overrides) -> EndpointEntry:
         "risk": "medium",
         "body_keys": ["role"],
         "slice_snippet": SLICE_TEXT,
+        # D8: the entry sits inside the fixture slice window [0, 1000).
+        "bundle_offset": 100,
     }
     data.update(overrides)
     return EndpointEntry(**data)
+
+
+def _link_table_text(count: int = 10) -> str:
+    """JS array of distinct URL literals (the D10 «tabla de links» shape)."""
+    urls = ",".join(f'"/api/v1/resource-{index}/items"' for index in range(count))
+    return f"const ROUTES=[{urls}];"
 
 
 def _boundary(**overrides) -> BoundaryEntry:
@@ -175,6 +200,8 @@ class TestSuccess:
         assert result.slices_considered == 1
         assert result.slices_queried == 1
         assert result.slices_from_cache == 0
+        assert result.slices_per_asset_capped == 0
+        assert result.link_table_slices_demoted == 0
         # Endpoint enrichment: additive only.
         assert endpoint.required_gates == ["admin"]  # duplicate gate deduped
         assert endpoint.sink_tags == ["admin_mutation"]  # invalid tag dropped
@@ -508,4 +535,469 @@ class TestRedaction:
         assert jwt not in sent
         assert email not in sent
         assert "[REDACTED" in sent
+        await engine.dispose()
+
+
+# ── D8: positional gating of an annotation + per-slice cap ───────────────────
+
+NOTE = "Hidden admin mutation contract"
+
+
+class TestPositionGating:
+    @pytest.mark.asyncio
+    async def test_only_three_of_ten_endpoints_in_the_slice_receive_the_annotation(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        # 10 endpoints of the slice's own asset inside [1000, 2000); the last
+        # three carry hits, so they are the deterministic top of the cap.
+        inside = [
+            _endpoint(
+                path_template=f"/api/admin/panel/{index}",
+                bundle_offset=1000 + index * 100,
+                hit_count=hits,
+                sink_tags=["file_export"],  # deterministic signal of its own
+            )
+            for index, hits in enumerate([0, 0, 0, 0, 0, 0, 0, 1, 2, 3])
+        ]
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [_slice(start=1000, end=2000)],
+            endpoints=inside,
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert len(client.structured_calls) == 1  # one slice = one provider call
+        annotated = [entry for entry in inside if entry.semantic_notes]
+        assert sorted(entry.path_template for entry in annotated) == [
+            "/api/admin/panel/7",
+            "/api/admin/panel/8",
+            "/api/admin/panel/9",
+        ]
+        for entry in annotated:
+            assert entry.required_gates == ["admin"]
+            assert entry.sink_tags == ["file_export", "admin_mutation"]
+            assert entry.semantic_notes == NOTE
+            assert entry.risk == "high"
+        for entry in inside:
+            if entry in annotated:
+                continue
+            # The 7 over the cap keep ONLY their own deterministic signals.
+            assert entry.semantic_notes == ""
+            assert entry.required_gates == []
+            assert entry.sink_tags == ["file_export"]
+            assert entry.risk == "medium"
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_endpoints_outside_the_slice_window_receive_nothing(self, tmp_path):
+        # The retired token matcher matched these: same asset, identical
+        # snippet text. The positional gate does not (positions 500-900).
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        outside = [
+            _endpoint(
+                path_template=f"/api/outside/{index}",
+                bundle_offset=500 + index * 100,
+                slice_snippet=SLICE_TEXT,
+            )
+            for index in range(5)
+        ]
+        inside = _endpoint(
+            path_template="/api/inside", bundle_offset=1500, slice_snippet=SLICE_TEXT
+        )
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [_slice(start=1000, end=2000)],
+            endpoints=[*outside, inside],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert len(client.structured_calls) == 1
+        assert inside.semantic_notes == NOTE
+        assert inside.risk == "high"
+        for entry in outside:
+            assert entry.semantic_notes == ""
+            assert entry.required_gates == []
+            assert entry.sink_tags == []
+            assert entry.risk == "medium"
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_unknown_position_never_receives_a_note(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        blocked = _endpoint(path_template="/api/blocked", bundle_offset=-1)
+        in_range = _endpoint(path_template="/api/in-range", bundle_offset=1500)
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [_slice(start=0, end=2000)],
+            endpoints=[blocked, in_range],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert blocked.semantic_notes == ""
+        assert blocked.required_gates == []
+        assert blocked.sink_tags == []
+        assert blocked.risk == "medium"
+        assert in_range.semantic_notes == NOTE
+        assert in_range.risk == "high"
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_other_asset_at_the_same_position_gets_nothing(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        other_asset = _endpoint(
+            path_template="/api/other-asset", source_asset="vendor.js", bundle_offset=1500
+        )
+        own_asset = _endpoint(path_template="/api/own-asset", bundle_offset=1500)
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [_slice(asset="app.js", start=1000, end=2000)],
+            endpoints=[other_asset, own_asset],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert own_asset.semantic_notes == NOTE
+        assert other_asset.semantic_notes == ""
+        assert other_asset.required_gates == []
+        assert other_asset.risk == "medium"
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_boundary_gate_uses_its_offset(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        in_range = _boundary(offset=1500)
+        out_of_range = _boundary(offset=500)
+        other_asset = _boundary(offset=1500, source_asset="vendor.js")
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [_slice(start=1000, end=2000)],
+            endpoints=[],
+            boundaries=[in_range, out_of_range, other_asset],
+            storage=storage,
+            use_llm=True,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert in_range.semantic_notes == NOTE
+        assert in_range.risk == "high"
+        assert out_of_range.semantic_notes == ""
+        assert out_of_range.risk == "medium"
+        assert other_asset.semantic_notes == ""
+        assert other_asset.risk == "medium"
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_cap_ties_break_by_offset_then_endpoint_key(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        # All four are in range and same asset: two share hit_count 2 and
+        # offset 1100 → the endpoint key decides; the third slot goes to the
+        # lower offset at the same hit_count. The zero-hit one is left out.
+        entry_b = _endpoint(path_template="/api/b", hit_count=2, bundle_offset=1050)
+        entry_a = _endpoint(path_template="/api/a", hit_count=2, bundle_offset=1100)
+        entry_c = _endpoint(path_template="/api/c", hit_count=2, bundle_offset=1100)
+        entry_d = _endpoint(path_template="/api/d", hit_count=0, bundle_offset=1001)
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [_slice(start=1000, end=2000)],
+            endpoints=[entry_d, entry_c, entry_a, entry_b],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        annotated = sorted(
+            entry.path_template for entry in (entry_a, entry_b, entry_c, entry_d) if entry.semantic_notes
+        )
+        assert annotated == ["/api/a", "/api/b", "/api/c"]
+        assert entry_d.semantic_notes == ""
+        assert entry_d.risk == "medium"
+        await engine.dispose()
+
+
+# ── D10: slice budget (per-asset cap, two stages, counters) ──────────────────
+
+HIDDEN_SLICE_TEXT = 'fetch("/api/v1/third", {method: "GET", headers: {"X-Role": "admin"}})'
+
+
+class TestSliceBudget:
+    def test_link_table_detector(self):
+        assert semantic_module.is_link_table_slice(_link_table_text()) is True
+        # Below 8 distinct URLs the ratio alone is not enough.
+        assert semantic_module.is_link_table_slice(_link_table_text(count=7)) is False
+        # Ordinary code slice: one path literal among plenty of code.
+        assert semantic_module.is_link_table_slice(SLICE_TEXT) is False
+
+    def test_repeated_url_does_not_reach_eight_distinct_tokens(self):
+        text = "const A=[" + ",".join('"/api/v1/same/items"' for _ in range(12)) + "];"
+        assert semantic_module.is_link_table_slice(text) is False
+
+    def test_many_urls_buried_in_code_are_not_a_link_table(self):
+        urls = ",".join(f'"/api/v1/resource-{index}/items"' for index in range(8))
+        text = "const a=1;" * 30 + f"const U=[{urls}];"
+        assert semantic_module.is_link_table_slice(text) is False
+
+    @pytest.mark.asyncio
+    async def test_fifth_slice_of_the_same_asset_never_reaches_the_provider(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        slices = [
+            _slice(sha1=f"sha1-{index}", score=10 - index, asset="app.js") for index in range(5)
+        ]
+        # Only four answers are scripted: a fifth call would raise and degrade.
+        client = FakeLLMClient()
+        for _ in range(4):
+            client.push(_annotation())
+
+        result = await enrich_with_llm(
+            slices,
+            endpoints=[],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert (
+            result.slices_considered,
+            result.slices_queried,
+            result.slices_per_asset_capped,
+            result.link_table_slices_demoted,
+        ) == (4, 4, 1, 0)
+        assert len(client.structured_calls) == 4
+        # The fifth slice (lowest score) was never paid for nor cached.
+        assert await storage.get_cached_slice_annotation("sha1-4", "default") is None
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_link_table_never_runs_when_the_budget_is_filled_by_normal_slices(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        normal = _slice(text=SLICE_TEXT, sha1="sha1-normal", score=10, asset="app.js")
+        # Higher score than the normal slice: demotion beats the score.
+        table = _slice(
+            text=_link_table_text(), sha1="sha1-table", score=99, asset="cdn.globex.test/app.js"
+        )
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [table, normal],
+            endpoints=[],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=1,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert (
+            result.slices_considered,
+            result.slices_queried,
+            result.link_table_slices_demoted,
+            result.slices_per_asset_capped,
+        ) == (1, 1, 1, 0)
+        assert len(client.calls) == 1
+        assert SLICE_TEXT in client.calls[0].messages[-1].content
+        assert await storage.get_cached_slice_annotation("sha1-table", "default") is None
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_link_table_runs_with_leftover_budget_at_the_end(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        normal = _slice(text=SLICE_TEXT, sha1="sha1-normal", score=10, asset="app.js")
+        table = _slice(
+            text=_link_table_text(), sha1="sha1-table", score=99, asset="cdn.globex.test/app.js"
+        )
+        client = FakeLLMClient().push(_annotation()).push(_annotation())
+
+        result = await enrich_with_llm(
+            [table, normal],
+            endpoints=[],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=2,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert (
+            result.slices_considered,
+            result.slices_queried,
+            result.link_table_slices_demoted,
+        ) == (2, 2, 1)
+        assert len(client.calls) == 2
+        # Normal slice first, link table last (degraded, never excluded).
+        assert SLICE_TEXT in client.calls[0].messages[-1].content
+        assert "/api/v1/resource-0/items" in client.calls[1].messages[-1].content
+        assert await storage.get_cached_slice_annotation("sha1-table", "default") is not None
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_slice_of_only_hidden_endpoints_is_demoted_to_stage_two(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        hidden_asset = "cdn.globex.test/app.js"
+        hidden_endpoint = _endpoint(
+            path_template="/api/v1/third",
+            source_asset=hidden_asset,
+            bundle_offset=500,
+            category="third_party",
+        )
+        visible_endpoint = _endpoint(path_template="/api/admin/panel", bundle_offset=500, category="in_scope")
+        hidden_slice = _slice(
+            text=HIDDEN_SLICE_TEXT, sha1="sha1-hidden", score=99, asset=hidden_asset
+        )
+        visible_slice = _slice(text=SLICE_TEXT, sha1="sha1-visible", score=10, asset="app.js")
+
+        # Budget of 1: the in-scope slice wins over the hidden one despite
+        # its lower score.
+        first_client = FakeLLMClient().push(_annotation())
+        first = await enrich_with_llm(
+            [hidden_slice, visible_slice],
+            endpoints=[hidden_endpoint, visible_endpoint],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=1,
+            llm_client=first_client,
+        )
+        assert first.llm_status == "ok"
+        assert (first.slices_considered, first.link_table_slices_demoted) == (1, 0)
+        assert len(first_client.calls) == 1
+        assert SLICE_TEXT in first_client.calls[0].messages[-1].content
+        # No annotation leaked onto the hidden endpoint from the visible slice.
+        assert hidden_endpoint.semantic_notes == ""
+        assert hidden_endpoint.risk == "medium"
+
+        # Leftover budget: the hidden slice still runs, at the end (fresh
+        # sha1s so the cache of the first pass is not reused).
+        fresh_hidden = _slice(
+            text=HIDDEN_SLICE_TEXT, sha1="sha1-hidden", score=99, asset=hidden_asset
+        )
+        fresh_visible = _slice(text=SLICE_TEXT, sha1="sha1-visible-2", score=10, asset="app.js")
+        second_client = FakeLLMClient().push(_annotation()).push(_annotation())
+        second = await enrich_with_llm(
+            [fresh_hidden, fresh_visible],
+            endpoints=[hidden_endpoint, visible_endpoint],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=2,
+            llm_client=second_client,
+        )
+        assert second.llm_status == "ok"
+        assert second.slices_considered == 2
+        assert len(second_client.calls) == 2
+        assert SLICE_TEXT in second_client.calls[0].messages[-1].content
+        assert HIDDEN_SLICE_TEXT in second_client.calls[1].messages[-1].content
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_mixed_categories_do_not_demote_the_slice(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        mixed_asset = "cdn.globex.test/app.js"
+        mixed_slice = _slice(
+            text=HIDDEN_SLICE_TEXT, sha1="sha1-mixed", score=99, asset=mixed_asset
+        )
+        mixed_endpoints = [
+            _endpoint(
+                path_template="/api/mixed/a",
+                source_asset=mixed_asset,
+                bundle_offset=100,
+                category="in_scope",
+            ),
+            _endpoint(
+                path_template="/api/mixed/b",
+                source_asset=mixed_asset,
+                bundle_offset=200,
+                category="noise",
+            ),
+        ]
+        normal_slice = _slice(text=SLICE_TEXT, sha1="sha1-normal", score=10, asset="app.js")
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [mixed_slice, normal_slice],
+            endpoints=mixed_endpoints,
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=1,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert len(client.calls) == 1
+        # Not demoted: the mixed slice is a stage-one slice and its higher
+        # score takes the single slot.
+        assert HIDDEN_SLICE_TEXT in client.calls[0].messages[-1].content
+        assert result.link_table_slices_demoted == 0
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_hidden_endpoints_outside_the_window_do_not_demote_the_slice(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        hidden_asset = "cdn.globex.test/app.js"
+        out_of_range_hidden = _endpoint(
+            path_template="/api/v1/third",
+            source_asset=hidden_asset,
+            bundle_offset=1500,  # outside the slice window [0, 1000)
+            category="third_party",
+        )
+        hidden_slice = _slice(
+            text=HIDDEN_SLICE_TEXT, sha1="sha1-hidden", score=99, asset=hidden_asset
+        )
+        normal_slice = _slice(text=SLICE_TEXT, sha1="sha1-normal", score=10, asset="app.js")
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [hidden_slice, normal_slice],
+            endpoints=[out_of_range_hidden],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=1,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert len(client.calls) == 1
+        # The slice owns no in-range endpoint, so it is NOT demoted and its
+        # higher score takes the slot.
+        assert HIDDEN_SLICE_TEXT in client.calls[0].messages[-1].content
+        assert out_of_range_hidden.semantic_notes == ""
         await engine.dispose()

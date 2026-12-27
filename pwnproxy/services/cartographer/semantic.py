@@ -13,6 +13,23 @@ An answer that terminated at the OUTPUT CAP (``finish_reason=length``) is an
 explicit per-slice **skip**, not a degradation and never a schema retry: the
 slice is negative-cached (see :mod:`...cartographer.enhancement_cache`) so
 future runs stop paying for it, and the count lands in the run summary note.
+
+Two guard rails of ``cartographer-signal-map`` live here:
+
+- **D8 — positional gating with a per-slice cap.** An annotation applies only
+  to entries of the SAME ``source_asset`` whose position falls inside the
+  producer slice window (``start_offset <= bundle_offset < end_offset``;
+  boundaries use their ``offset``). ``bundle_offset == -1`` never matches. At
+  most ``MAX_ENTRIES_PER_SLICE`` endpoint entries receive one annotation,
+  chosen deterministically (``hit_count`` desc, ``bundle_offset`` asc,
+  endpoint key). The old token-overlap matcher is gone: one shared 4-character
+  token glued a single note onto hundreds of rows (443 notes pasted 12,640
+  times in a measured session).
+- **D10 — slice budget.** Within ``max_llm_slices`` no ``source_asset`` may
+  spend more than ``MAX_SLICES_PER_ASSET`` slices, and link tables (see
+  :func:`is_link_table_slice`) plus slices whose in-range endpoints are all
+  hidden categories are DEMOTED to a second stage that runs only with
+  leftover budget — degraded, never excluded.
 """
 
 from __future__ import annotations
@@ -20,7 +37,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -37,7 +55,10 @@ from pwnproxy.services.cartographer.enhancement_cache import (
 )
 from pwnproxy.services.cartographer.js_slicer import SliceRecord
 from pwnproxy.services.cartographer.schemas import (
+    HIDDEN_CATEGORIES,
     LLM_PROMPT_VERSION,
+    MAX_ENTRIES_PER_SLICE,
+    MAX_SLICES_PER_ASSET,
     BoundaryEntry,
     EndpointEntry,
     LLMStatus,
@@ -151,15 +172,15 @@ class SemanticPassResult:
     #: Slices explicitly skipped because the provider died at the output cap
     #: (negative-cached under the same key family; never schema-retried).
     slices_len_skipped: int = 0
+    #: D10: candidate slices dropped because their ``source_asset`` had
+    #: already spent its ``MAX_SLICES_PER_ASSET`` slots.
+    slices_per_asset_capped: int = 0
+    #: D10: link-table slices detected and demoted behind the normal ones
+    #: (they run only with leftover budget, never excluded).
+    link_table_slices_demoted: int = 0
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
-
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_$/{}.*+-]{4,}")
-
-
-def _token_set(text: str) -> set[str]:
-    return {token.lower() for token in _TOKEN_RE.findall(text)}
 
 
 def _resolve_model_id(llm_client: LLMClient | None, model_id: str) -> str:
@@ -196,16 +217,51 @@ def _resolve_model_id(llm_client: LLMClient | None, model_id: str) -> str:
     return "default"
 
 
-def _entry_matches(slice_record: SliceRecord, source_asset: str, snippet: str) -> bool:
-    """Same source asset AND overlapping snippet (substring or shared tokens)."""
-    if source_asset != slice_record.source_asset:
+def _slice_covers(slice_record: SliceRecord, source_asset: str, position: int) -> bool:
+    """D8 positional gate: one entry against one producer slice.
+
+    The annotation applies only to entries of the SAME ``source_asset`` whose
+    position falls inside the slice window
+    (``start_offset <= position < end_offset``; boundaries pass their
+    ``offset``). ``-1`` means "unknown position" (e.g. ``blocked`` rows born
+    from the traffic diff) and never matches. This replaces the old
+    token-overlap matcher: a single shared 4-character token glued one note
+    onto hundreds of unrelated rows.
+    """
+    if position < 0 or source_asset != slice_record.source_asset:
         return False
-    if not snippet:
-        return False
-    text = slice_record.text or ""
-    if snippet in text or text in snippet:
-        return True
-    return bool(_token_set(snippet) & _token_set(text))
+    return slice_record.start_offset <= position < slice_record.end_offset
+
+
+def _endpoint_key(entry: EndpointEntry) -> tuple[str, str, str, str]:
+    """Endpoint identity used as the deterministic tie-break of the D8 cap.
+
+    Same tuple as ``merge_sections.endpoint_key``:
+    ``(method, host, operation_key, path_template)``.
+    """
+    return (entry.method, entry.host, entry.operation_key, entry.path_template)
+
+
+def _index_endpoints_by_asset(
+    endpoints: Sequence[EndpointEntry],
+) -> dict[str, list[EndpointEntry]]:
+    """Group entries by ``source_asset`` (the D8 gate starts by equality)."""
+    by_asset: dict[str, list[EndpointEntry]] = {}
+    for entry in endpoints:
+        by_asset.setdefault(entry.source_asset, []).append(entry)
+    return by_asset
+
+
+def _slice_endpoint_entries(
+    slice_record: SliceRecord,
+    endpoints_by_asset: Mapping[str, Sequence[EndpointEntry]],
+) -> list[EndpointEntry]:
+    """Endpoints attributable to a slice: same asset and inside its window."""
+    return [
+        entry
+        for entry in endpoints_by_asset.get(slice_record.source_asset, ())
+        if _slice_covers(slice_record, entry.source_asset, entry.bundle_offset)
+    ]
 
 
 def _apply_annotation(
@@ -214,15 +270,27 @@ def _apply_annotation(
     endpoints: Sequence[EndpointEntry],
     boundaries: Sequence[BoundaryEntry],
 ) -> None:
-    """Merge one annotation into every matching entry — additive only."""
+    """Merge one annotation into the gated entries — additive only.
+
+    D8: only entries of the slice's own asset inside the slice window can
+    receive anything, and at most ``MAX_ENTRIES_PER_SLICE`` endpoint entries
+    do, picked deterministically (``hit_count`` desc, ``bundle_offset`` asc,
+    endpoint key). Excluded entries keep their own deterministic signals
+    untouched: they get no note, gate, sink tag or risk upgrade from THIS
+    annotation. Boundaries share the positional gate only (they carry no
+    ``hit_count`` and no endpoint key, so the cap's selection order does not
+    apply to them).
+    """
     gates = [gate.strip() for gate in annotation.inferred_gates if gate.strip()]
     sink_tags = [tag for tag in annotation.sink_tags if tag in _VALID_SINK_TAGS]
     note = annotation.contract_note.strip()
     upgrade = _RISK_ORDER.get(annotation.risk_upgrade, 0)
 
-    for entry in endpoints:
-        if not _entry_matches(slice_record, entry.source_asset, entry.slice_snippet):
-            continue
+    candidates = _slice_endpoint_entries(slice_record, _index_endpoints_by_asset(endpoints))
+    candidates.sort(
+        key=lambda entry: (-entry.hit_count, entry.bundle_offset, _endpoint_key(entry))
+    )
+    for entry in candidates[:MAX_ENTRIES_PER_SLICE]:
         for gate in gates:
             if gate not in entry.required_gates:
                 entry.required_gates.append(gate)
@@ -235,12 +303,121 @@ def _apply_annotation(
             entry.risk = annotation.risk_upgrade
 
     for entry in boundaries:
-        if not _entry_matches(slice_record, entry.source_asset, entry.slice_snippet):
+        if not _slice_covers(slice_record, entry.source_asset, entry.offset):
             continue
         if note and note not in entry.semantic_notes:
             entry.semantic_notes = f"{entry.semantic_notes}\n{note}".strip()
         if upgrade > _RISK_ORDER.get(entry.risk, 0):
             entry.risk = annotation.risk_upgrade
+
+
+# ── D10: deterministic link-table detector and slice budget ───────────────────
+
+#: Characters that can sit inside one URL-like token. Structural JS
+#: punctuation (quotes, commas, brackets, parens, ``;``) is deliberately NOT
+#: here: it breaks tokens and stays out of the URL coverage.
+_URL_TOKEN_RE = re.compile(r"[A-Za-z0-9._~%:?&=#@!$*+/\\{}-]+")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+#: Link-table thresholds (D10): URL coverage and distinct URL tokens.
+_LINK_TABLE_MIN_URL_RATIO = 0.70
+_LINK_TABLE_MIN_DISTINCT_TOKENS = 8
+
+
+def is_link_table_slice(text: str) -> bool:
+    """Deterministic D10 detector: a slice that is mostly a table of links.
+
+    ``>= 70 %`` of the non-whitespace characters belong to URL-like tokens (a
+    token that contains ``/``: an absolute URL, a protocol-relative URL or a
+    path literal) AND there are ``>= 8`` DISTINCT such tokens. A link table
+    is still signal (a list of RPC URLs): it is DEMOTED behind the normal
+    slices and reaches the provider only with leftover budget.
+    """
+    non_whitespace = len(_WHITESPACE_RE.sub("", text))
+    if non_whitespace == 0:
+        return False
+    url_tokens = [token for token in _URL_TOKEN_RE.findall(text) if "/" in token]
+    if len(set(url_tokens)) < _LINK_TABLE_MIN_DISTINCT_TOKENS:
+        return False
+    return sum(len(token) for token in url_tokens) / non_whitespace >= _LINK_TABLE_MIN_URL_RATIO
+
+
+def _slice_targets_only_hidden_entries(
+    slice_record: SliceRecord,
+    endpoints_by_asset: Mapping[str, Sequence[EndpointEntry]],
+) -> bool:
+    """D10 stage 2: every endpoint the slice owns is a hidden category.
+
+    A slice that owns NO in-range endpoint is not demoted by this rule (that
+    would demote almost every slice vacuously): the check needs at least one
+    in-range endpoint and ALL of them in ``HIDDEN_CATEGORIES``.
+    """
+    owned = _slice_endpoint_entries(slice_record, endpoints_by_asset)
+    if not owned:
+        return False
+    return all(entry.category in HIDDEN_CATEGORIES for entry in owned)
+
+
+@dataclass
+class _SliceSelection:
+    """Slices chosen for the pass, plus the D10 counters."""
+
+    selected: list[SliceRecord]
+    slices_per_asset_capped: int = 0
+    link_table_slices_demoted: int = 0
+
+
+def _select_slices(
+    slices: Sequence[SliceRecord],
+    endpoints: Sequence[EndpointEntry],
+    max_llm_slices: int,
+) -> _SliceSelection:
+    """D10 two-stage slice queue within the ``max_llm_slices`` budget.
+
+    Stage 1 takes normal slices ordered by score (``-score, slice_sha1``),
+    at most ``MAX_SLICES_PER_ASSET`` per ``source_asset``. Stage 2 runs only
+    with LEFTOVER budget and always last: link tables and slices whose
+    in-range endpoints are all hidden categories. A candidate skipped because
+    its asset already spent its slots counts in
+    ``slices_per_asset_capped``; every link table detected counts in
+    ``link_table_slices_demoted``.
+    """
+    ordered = sorted(
+        slices, key=lambda slice_record: (-slice_record.score, slice_record.slice_sha1)
+    )
+    endpoints_by_asset = _index_endpoints_by_asset(endpoints)
+    stage_one: list[SliceRecord] = []
+    stage_two: list[SliceRecord] = []
+    link_tables = 0
+    for slice_record in ordered:
+        is_table = is_link_table_slice(slice_record.text or "")
+        if is_table:
+            link_tables += 1
+        if is_table or _slice_targets_only_hidden_entries(slice_record, endpoints_by_asset):
+            stage_two.append(slice_record)
+        else:
+            stage_one.append(slice_record)
+
+    selected: list[SliceRecord] = []
+    per_asset: Counter[str] = Counter()
+    capped = 0
+    budget = max_llm_slices
+    for stage in (stage_one, stage_two):
+        for slice_record in stage:
+            if budget <= 0:
+                break
+            asset = slice_record.source_asset
+            if per_asset[asset] >= MAX_SLICES_PER_ASSET:
+                capped += 1
+                continue
+            per_asset[asset] += 1
+            selected.append(slice_record)
+            budget -= 1
+    return _SliceSelection(
+        selected=selected,
+        slices_per_asset_capped=capped,
+        link_table_slices_demoted=link_tables,
+    )
 
 
 def _build_request(slice_record: SliceRecord, model_id: str) -> LLMRequest:
@@ -309,7 +486,10 @@ async def enrich_with_llm(
     The pass is strictly additive on top of the deterministic map (Paso A):
     a provider outage, an empty queue or a schema mismatch returns
     ``llm_status="degraded"`` with a readable note and leaves every endpoint
-    and boundary intact.
+    and boundary intact. The queue is selected per D10 (``MAX_SLICES_PER_ASSET``
+    per asset, link tables and all-hidden-endpoint slices only with leftover
+    budget) and every annotation is applied per D8 (positional gate plus
+    ``MAX_ENTRIES_PER_SLICE``).
     """
     if not use_llm:
         # Contract: never touch the client or the config factory when off.
@@ -348,12 +528,16 @@ async def enrich_with_llm(
 
     effective_model_id = _resolve_model_id(client, model_id)
 
-    ordered = sorted(slices, key=lambda s: (-s.score, s.slice_sha1))
-    selected = ordered[:max_llm_slices]
-    result = SemanticPassResult(llm_status="ok", slices_considered=len(selected))
+    selection = _select_slices(slices, endpoints, max_llm_slices)
+    result = SemanticPassResult(
+        llm_status="ok",
+        slices_considered=len(selection.selected),
+        slices_per_asset_capped=selection.slices_per_asset_capped,
+        link_table_slices_demoted=selection.link_table_slices_demoted,
+    )
 
     degraded_note = ""
-    for slice_record in selected:
+    for slice_record in selection.selected:
         if is_cancelled is not None and is_cancelled():
             raise asyncio.CancelledError()
 
