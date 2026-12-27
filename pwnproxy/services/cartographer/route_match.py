@@ -56,10 +56,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from pwnproxy.services.cartographer.traffic_diff import (
-    _operation_tail,
-    normalize_path_template,
-)
+from pwnproxy.services.cartographer.traffic_diff import normalize_path_template
 
 #: Whole segment between braces with nothing else inside -> marker.
 _MARKER_SEGMENT_RE = re.compile(r"^\{[^{}]*\}$")
@@ -77,6 +74,20 @@ _MIN_LITERALS_FOREIGN_HOST = 3
 
 #: Shared empty set for missing postings (never mutated).
 _EMPTY_INDEX: frozenset[int] = frozenset()
+
+
+def _operation_tail(operation_key: str) -> str:
+    """Comparison form of an ``operation_key`` for the matcher ONLY.
+
+    The slicer publishes the full RPC suffix (``sessions.signIn``) while the
+    traffic extractor keeps only the method after the last dot (``signIn``),
+    so matching compares the trailing dotted segment of both sides. The
+    normalized path is already part of the comparison, so two different
+    routes never collide; a GraphQL operation name has no dot and compares
+    unchanged. The published ``operation_key`` of either side is never
+    rewritten.
+    """
+    return operation_key.rsplit(".", 1)[-1]
 
 
 @dataclass(frozen=True)

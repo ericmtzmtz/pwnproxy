@@ -2,7 +2,7 @@
 
 The service wires the deterministic pipeline (traffic catalog -> chunk
 manifest -> optional static-asset harvest -> per-bundle slicing -> traffic
-diff -> optional LLM semantic pass) into a single ``run()`` coroutine:
+route rows -> optional LLM semantic pass) into a single ``run()`` coroutine:
 
 - CPU-bound lexing/slicing never blocks the event loop: every bundle is
   processed through :func:`asyncio.to_thread`, with a cooperative
@@ -58,6 +58,7 @@ from pwnproxy.services.cartographer.host_resolver import (
 )
 from pwnproxy.services.cartographer.js_lexer import index_bundle
 from pwnproxy.services.cartographer.js_slicer import SliceRecord, slice_js_bundle
+from pwnproxy.services.cartographer.route_evidence import confirmed_or_in_js
 from pwnproxy.services.cartographer.schemas import (
     CART_RULES_VERSION,
     SLICER_VERSION,
@@ -65,7 +66,9 @@ from pwnproxy.services.cartographer.schemas import (
     CartographerRunSummary,
     ChunkManifestEntry,
     EndpointEntry,
+    GhostFieldEntry,
     WebSocketRouteEntry,
+    is_visible_category,
 )
 from pwnproxy.services.cartographer.semantic import enrich_with_llm
 from pwnproxy.services.cartographer.storage import (
@@ -75,10 +78,10 @@ from pwnproxy.services.cartographer.storage import (
 )
 from pwnproxy.services.cartographer.traffic_diff import (
     TrafficCatalog,
-    TrafficDiffResult,
-    compute_traffic_diff,
+    compute_ghost_fields,
     load_traffic_catalog_from_engine,
 )
+from pwnproxy.services.cartographer.traffic_routes import TrafficRoutes, build_traffic_routes
 from pwnproxy.services.session.target_policy import (
     TARGET_SCOPE_OFF,
     build_target_blocked_message,
@@ -181,11 +184,19 @@ def _build_flows_cpu(rows: Sequence[Any]) -> list[CapturedFlow]:
     Gunzip + header scan + dataclass construction for every captured flow;
     kept off the event loop because on a real session it is seconds of work.
     Only JS/HTML manifest candidates are decompressed — the pipeline never
-    reads any other body.
+    reads any other body. A URL ``urlsplit`` cannot split (bad IPv6 brackets,
+    NFKC-invalid netloc) drops THIS request only: the ONE guard every
+    downstream ``urlsplit`` site trusts (``is_js``, ``_is_manifest_candidate``,
+    ``_is_fetchable_asset``, the static fetcher's origin list), so one weird
+    URL never takes the run down.
     """
     flows: list[CapturedFlow] = []
     for row in rows:
         url = row.url or ""
+        try:
+            urlsplit(url)
+        except ValueError:
+            continue  # unparsable URL: request out, the rest of the session goes on
         content_type = _content_type_of(row.response_headers)
         body: bytes | None = None
         if _is_manifest_candidate(content_type, url):
@@ -226,19 +237,22 @@ def _manifest_and_bundles_cpu(
     return manifest, hidden_chunks, bundle_sources
 
 
-def _resolve_and_diff_cpu(
+def _resolve_and_route_cpu(
     endpoints: Sequence[EndpointEntry],
     traffic_catalog: TrafficCatalog,
     chunk_manifest: Sequence[ChunkManifestEntry],
     scope_config: Any,
-) -> tuple[TrafficDiffResult, list[EndpointEntry], ClassificationContext]:
-    """CPU half of the D2 pipeline: host chain, diff, then classification.
+) -> tuple[TrafficRoutes, list[EndpointEntry], list[GhostFieldEntry], ClassificationContext]:
+    """CPU half of the D2/D20 pipeline: host chain, route rows, classification.
 
-    Order matches design D2/D6: (i) provisional context (traffic templates +
+    Order matches design D2/D6/D20: (i) provisional context (traffic templates +
     endpoints) and steps 1-3 of the host chain; (ii) ``asset`` step with the
-    context rebuilt from the page-resolved endpoints; (iii) traffic diff over
-    the resolved hosts; (iv) final context from the diff endpoints and one
-    classification of ``shadow + blocked`` (a ``blocked`` third-party row is
+    context rebuilt from the page-resolved endpoints; (iii) ``build_traffic_routes``
+    over the resolved mentions — EVERY catalog group becomes one row with its
+    own evidence, kind and base risk, and a mention that joined nothing stays a
+    shadow row; (iv) ghost-field pairing over the SAME catalog (same logic the
+    retired diff engine had); (v) final context from the NEW rows and one
+    classification of ALL of them (a ``blocked`` third-party row is
     ``third_party``, not ``unknown``). Pure and CPU-bound: the caller runs it
     inside ``asyncio.to_thread`` so the API event loop stays responsive.
     """
@@ -252,9 +266,10 @@ def _resolve_and_diff_cpu(
     asset_context = build_classification_context(scope_config, traffic_catalog, page_resolved)
     resolved = resolve_asset_hosts(page_resolved, context=asset_context)
 
-    diff = compute_traffic_diff(traffic_catalog, resolved)
-    map_endpoints = [*diff.shadow_endpoints, *diff.blocked_endpoints]
-    final_context = build_classification_context(scope_config, traffic_catalog, map_endpoints)
+    routes = build_traffic_routes(traffic_catalog, resolved)
+    ghost_fields = compute_ghost_fields(traffic_catalog)
+
+    final_context = build_classification_context(scope_config, traffic_catalog, routes.rows)
     classified = [
         replace(
             entry,
@@ -262,9 +277,9 @@ def _resolve_and_diff_cpu(
                 entry.host, entry.path_template, entry.operation_key, final_context
             ),
         )
-        for entry in map_endpoints
+        for entry in routes.rows
     ]
-    return diff, classified, final_context
+    return routes, classified, ghost_fields, final_context
 
 
 def _build_endpoint_rewrites_cpu(
@@ -653,9 +668,9 @@ class CartographerService:
             boundaries.extend(scan_result.boundaries)
             slices.extend(scan_result.slices)
 
-        await self._progress(progress_cb, 70, "diff")
-        diff, map_endpoints, final_context = await asyncio.to_thread(
-            _resolve_and_diff_cpu,
+        await self._progress(progress_cb, 70, "routes")
+        routes, map_endpoints, ghost_fields, final_context = await asyncio.to_thread(
+            _resolve_and_route_cpu,
             endpoints,
             catalog,
             manifest,
@@ -675,9 +690,13 @@ class CartographerService:
 
                 is_discarded = is_discarded_entry
         deduped_slices = _dedupe_slices(slices)
+        # D20: the LLM sees ONLY the signal rows — ``shadow`` + ``blocked``,
+        # hidden categories included — and they ARE the same objects that get
+        # saved below, so its notes and risk upgrades land on the stored rows.
+        llm_targets = [entry for entry in map_endpoints if entry.kind in ("shadow", "blocked")]
         semantic = await enrich_with_llm(
             deduped_slices,
-            endpoints=map_endpoints,
+            endpoints=llm_targets,
             boundaries=boundaries,
             storage=self._storage,
             use_llm=config.use_llm,
@@ -705,6 +724,19 @@ class CartographerService:
             chunk_manifest=manifest,
         )
 
+        # D20 counts: four NON-OVERLAPPING buckets that sum the stored rows.
+        # ``unconfirmed`` = visible category, evidence != confirmed and no JS
+        # mention; every other row counts by its kind (hidden categories
+        # included). ``traffic_rows_dropped`` travels apart.
+        counts = {"shadow": 0, "blocked": 0, "observed": 0, "unconfirmed": 0}
+        for entry in map_endpoints:
+            if is_visible_category(entry.category) and not confirmed_or_in_js(
+                entry.evidence, entry.in_js
+            ):
+                counts["unconfirmed"] += 1
+            else:
+                counts[entry.kind] += 1
+
         summary = CartographerRunSummary(
             run_id=run_id,
             session_id=self._session_id,
@@ -718,13 +750,16 @@ class CartographerService:
             bundles_truncated=truncated_count,
             static_assets_fetched=static_fetched,
             slices_total=len(deduped_slices),
-            shadow_endpoints_count=len(diff.shadow_endpoints),
-            blocked_endpoints_count=len(diff.blocked_endpoints),
+            shadow_endpoints_count=counts["shadow"],
+            blocked_endpoints_count=counts["blocked"],
+            observed_endpoints_count=counts["observed"],
+            unconfirmed_endpoints_count=counts["unconfirmed"],
+            traffic_rows_dropped=routes.dropped,
             unsent_ghost_fields_count=sum(
-                1 for g in diff.ghost_fields if g.direction == "unsent_entity_field"
+                1 for g in ghost_fields if g.direction == "unsent_entity_field"
             ),
             blind_write_fields_count=sum(
-                1 for g in diff.ghost_fields if g.direction == "blind_write_field"
+                1 for g in ghost_fields if g.direction == "blind_write_field"
             ),
             lazy_chunks_hidden_count=len(hidden_chunks),
             websockets_count=len(websockets),
@@ -734,7 +769,7 @@ class CartographerService:
         await self._storage.save_run(
             summary,
             endpoints=map_endpoints,
-            ghost_fields=diff.ghost_fields,
+            ghost_fields=ghost_fields,
             chunks=manifest,
             websockets=websockets,
             boundaries=boundaries,

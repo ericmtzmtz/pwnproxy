@@ -1,13 +1,13 @@
 """Run rules turning ALL traffic and ALL JS mentions into route rows (D20).
 
-Pure module (no SQLAlchemy, no database, no network): nothing in the product
-calls it yet — the run adopts these rules when it starts saving its rows.
-What lives here, per the D20 contract:
+Pure module (no SQLAlchemy, no database, no network): :meth:`CartographerService.run`
+builds every stored route row through these rules. What lives here, per the
+D20 contract:
 
 - **Groups**: traffic flows grouped by ``(authority, normalized path,
-  operation_key, method)`` — the method counts now (today ``compute_traffic_diff``
-  ignores it); an empty method groups as ``UNKNOWN``, like a mention without
-  one. An ``OPTIONS`` group absorbs no mention and confirms nothing:
+  operation_key, method)`` — the method counts now; an empty method groups as
+  ``UNKNOWN``, like a mention without one. An ``OPTIONS`` group absorbs no
+  mention and confirms nothing:
   if the same route on the same host has another method —whatever the
   operation, the ``/graphql`` preflight carries no body— it produces no row;
   otherwise ONE row whose evidence is forced ``inconclusive``. ``HEAD`` gets
@@ -34,8 +34,8 @@ What lives here, per the D20 contract:
   ``slice_snippet`` of the FIRST joined mention by ``(source_asset,
   bundle_offset)``; ``host_source`` empty — seen in traffic; ``evidence`` and
   ``in_js`` carried, the category decided later by classification and the
-  view) plus one row per mention that joined no group (the ``_compute_shadow``
-  shape with ``evidence="none"``, ``in_js=True``, the method normalized like
+  view) plus one row per mention that joined no group (a shadow-shaped row
+  with ``evidence="none"``, ``in_js=True``, the method normalized like
   groups do — ``UNKNOWN`` when empty; duplicates kept, the view merges them).
   Traffic rows first sorted by host, path, operation and method; then the
   mentions in input order. Same input, same output.
@@ -101,7 +101,7 @@ def _cached_sanitize_key(key: str) -> str | None:
 
 
 def _sanitize_list(raw_names: Sequence[str]) -> list[str]:
-    """Same output as ``traffic_diff._sanitize_keys``, through the cache."""
+    """Sanitized field names through the memoized cache (order preserved)."""
     sanitized: list[str] = []
     seen: set[str] = set()
     for key in raw_names:
@@ -343,7 +343,7 @@ def build_traffic_routes(
 
     rows: list[EndpointEntry] = [row for position, (_, row) in enumerate(traffic_records) if position not in removed]
 
-    # ── One row per mention that joined no group (the _compute_shadow shape) ─
+    # ── One row per mention that joined no group (shadow-shaped row) ────────
     for mention_index, entry in enumerate(mentions):
         if mention_index in matched_mentions:
             continue

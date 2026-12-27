@@ -8,8 +8,8 @@ Two halves:
 2. End-to-end level — secret VALUES seeded into ``FlowRecord`` bodies and
    headers (``sk-live-secret``, a bearer JWT, a session cookie) must never
    surface in any ``EndpointEntry``/``GhostFieldEntry`` field produced by
-   :func:`compute_traffic_diff`, nor anywhere in the ``CartographerStorage``
-   round-trip (``save_run`` -> ``get_map``).
+   :func:`build_traffic_routes` / :func:`compute_ghost_fields`, nor anywhere
+   in the ``CartographerStorage`` round-trip (``save_run`` -> ``get_map``).
 """
 
 from __future__ import annotations
@@ -25,11 +25,12 @@ from sqlalchemy.orm import sessionmaker
 from pwnproxy.services.cartographer.schemas import CartographerRunSummary, EndpointEntry
 from pwnproxy.services.cartographer.storage import CartographerStorage
 from pwnproxy.services.cartographer.traffic_diff import (
-    compute_traffic_diff,
+    compute_ghost_fields,
     load_traffic_catalog_from_engine,
     sanitize_field_key,
     sanitize_key_path,
 )
+from pwnproxy.services.cartographer.traffic_routes import build_traffic_routes
 from pwnproxy.shared.db import Base, FlowRecord
 
 SECRET_VALUE = "sk-live-secret"
@@ -137,15 +138,16 @@ class TestSecretsNeverLeak:
                 body_keys=["user", "victim@example.com"],
             )
         ]
-        result = compute_traffic_diff(catalog, js_endpoints)
+        routes = build_traffic_routes(catalog, js_endpoints)
+        ghosts = compute_ghost_fields(catalog)
 
-        assert result.shadow_endpoints[0].body_keys == ["user"]
+        shadow = [row for row in routes.rows if row.kind == "shadow"]
+        assert shadow[0].body_keys == ["user"]
 
         blob = _blob(
             {
-                "shadow": [asdict(ep) for ep in result.shadow_endpoints],
-                "blocked": [asdict(ep) for ep in result.blocked_endpoints],
-                "ghosts": [asdict(ghost) for ghost in result.ghost_fields],
+                "rows": [asdict(row) for row in routes.rows],
+                "ghosts": [asdict(ghost) for ghost in ghosts],
             }
         )
         for secret in (SECRET_VALUE, "eyJhbGciOiJIUzI1NiJ9", "abc123secretvalue"):
@@ -160,8 +162,8 @@ class TestSecretsNeverLeak:
         await _seed_secret_traffic(traffic_engine)
         catalog = await load_traffic_catalog_from_engine(traffic_engine)
         await traffic_engine.dispose()
-        result = compute_traffic_diff(catalog, [])
-        assert result.ghost_fields  # sanity: the pairing produced ghost fields
+        ghosts = compute_ghost_fields(catalog)
+        assert ghosts  # sanity: the pairing produced ghost fields
 
         storage = CartographerStorage(cartographer_engine)
         await storage.create_table()
@@ -180,7 +182,7 @@ class TestSecretsNeverLeak:
                     slice_snippet="fetch('/api/login')",
                 )
             ],
-            ghost_fields=result.ghost_fields,
+            ghost_fields=ghosts,
         )
         envelope = await storage.get_map()
         await cartographer_engine.dispose()

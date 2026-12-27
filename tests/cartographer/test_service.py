@@ -606,12 +606,14 @@ class TestStaticAssetHarvestRegression:
             "/_next/static/chunks/admin-panel.js"
         ]
         # The fetched chunk was sliced: exactly one bundle scanned and its
-        # endpoint reached the map as a shadow route.
+        # endpoint reached the map as a shadow route. The HTML page request
+        # itself is traffic too, so D20 stores it as its own (observed) row.
         assert summary.bundles_scanned == 1
         m = await storage.get_map(section="endpoints")
         by_path = {ep["path_template"]: ep for ep in m["endpoints"]}
-        assert set(by_path) == {"/api/internal/mint-token"}
+        assert set(by_path) == {"/", "/api/internal/mint-token"}
         assert by_path["/api/internal/mint-token"]["kind"] == "shadow"
+        assert by_path["/"]["kind"] == "observed"
 
         await traffic_engine.dispose()
         await cartographer_engine.dispose()
@@ -812,13 +814,16 @@ class TestResolvedSignalPipeline:
             ).scalar_one()
         assert stored_rules == CART_RULES_VERSION == "2.0"
 
-        # Mandatory negative: a 404 of a third party is blocked AND third_party
-        # (not unknown visible); the default view hides it.
+        # Mandatory negative: a 404 of a third party is third_party (not
+        # unknown visible); the default view hides it. D20 stores EVERY
+        # traffic group, so the bundle's own row is stored too, and a 404-only
+        # route is ``observed`` (blocked needs a 401/403 with nothing below
+        # 400) instead of the old diff's blocked.
         full = await storage.get_map(
             run_id=summary.run_id, include_hidden=True, limit=100
         )
         by_path = {row["path_template"]: row for row in full["endpoints"]}
-        assert set(by_path) == {"/api/admin/panel", "/api/missing"}
+        assert set(by_path) == {"/api/admin/panel", "/api/missing", "/assets/app.js"}
         shadow_row = by_path["/api/admin/panel"]
         assert (
             shadow_row["kind"],
@@ -833,13 +838,15 @@ class TestResolvedSignalPipeline:
             if row.run_id == summary.run_id
         }
         assert persisted["/api/admin/panel"].bundle_offset >= 0
-        blocked_row = by_path["/api/missing"]
+        missing_row = by_path["/api/missing"]
         assert (
-            blocked_row["kind"],
-            blocked_row["host"],
-            blocked_row["category"],
-            blocked_row["observed_statuses"],
-        ) == ("blocked", "cdn.globex.test", "third_party", [404])
+            missing_row["kind"],
+            missing_row["host"],
+            missing_row["category"],
+            missing_row["observed_statuses"],
+        ) == ("observed", "cdn.globex.test", "third_party", [404])
+        bundle_row = by_path["/assets/app.js"]
+        assert (bundle_row["kind"], bundle_row["host"]) == ("observed", "cdn.globex.test")
 
         visible = await storage.get_map(run_id=summary.run_id, limit=100)
         assert [row["path_template"] for row in visible["endpoints"]] == [
@@ -1051,10 +1058,11 @@ class TestResolvedSignalPipeline:
             run_id=summary.run_id, include_hidden=True, limit=100
         )
         categories = {row["category"] for row in full["endpoints"]}
-        # D20: the JS-mentioned route stays ``unknown`` (visible); the other
-        # row is a 404-only route no script mentions, so the view hides it as
-        # ``unconfirmed`` (the stored category stays ``unknown``).
-        assert categories == {"unknown", "unconfirmed"}
+        # D20: every traffic group is stored, so the bundle's own row comes
+        # out ``static`` (hidden by extension). The JS-mentioned route stays
+        # ``unknown`` (visible); the 404-only route no script mentions is
+        # hidden by the view as ``unconfirmed`` (stored category ``unknown``).
+        assert categories == {"unknown", "unconfirmed", "static"}
         assert categories & {"third_party", "related", "out_of_scope"} == set()
 
         await traffic_engine.dispose()

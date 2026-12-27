@@ -1,6 +1,6 @@
 """Optional LLM semantic pass over cartographer slices (design decision D9).
 
-The deterministic pipeline (lexer -> slicer -> traffic diff) never calls a
+The deterministic pipeline (lexer -> slicer -> route rows) never calls a
 provider. This module adds the opt-in enrichment on top: the top-scored slices
 are annotated by an LLM client, the annotations are cached per
 ``(slice_sha1, prompt_version, model_id)`` so a slice is never paid for twice,
@@ -223,8 +223,8 @@ def _slice_covers(slice_record: SliceRecord, source_asset: str, position: int) -
     The annotation applies only to entries of the SAME ``source_asset`` whose
     position falls inside the slice window
     (``start_offset <= position < end_offset``; boundaries pass their
-    ``offset``). ``-1`` means "unknown position" (e.g. ``blocked`` rows born
-    from the traffic diff) and never matches. This replaces the old
+    ``offset``). ``-1`` means "unknown position" (e.g. traffic-only route
+    rows) and never matches. This replaces the old
     token-overlap matcher: a single shared 4-character token glued one note
     onto hundreds of unrelated rows.
     """

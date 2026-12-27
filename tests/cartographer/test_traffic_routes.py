@@ -386,7 +386,7 @@ class TestMentions:
         assert tied_rows[0].bundle_offset == 3
         assert tied_rows[0].slice_snippet == "s-3"
 
-    def test_unmatched_mention_row_mirrors_compute_shadow(self):
+    def test_unmatched_mention_row_keeps_the_shadow_shape(self):
         entry = mention(
             "/api/x",
             method="POST",

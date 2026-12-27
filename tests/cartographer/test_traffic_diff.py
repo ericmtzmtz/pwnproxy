@@ -1,17 +1,18 @@
 """Contract tests for :mod:`pwnproxy.services.cartographer.traffic_diff`.
 
-Covers: shadow-vs-blocked classification (403-only traffic never seen in JS),
-GraphQL operations that must NOT collapse into one ``POST /graphql`` row
-(``UpdateRole`` vs ``GetViewer``), ghost fields (``unsent_entity_field`` with
-``institutionAdmin`` inferred as ``boolean`` — never ``number`` — and
-``blind_write_field``), entity-noun alias pairing (``user`` <-> ``userinfo``),
-the signal-map rules of task C1 (``Origin``/``Referer`` host-only catalog
-fields, the newest 2xx read sample, the read schema ignoring ``>= 400``
-responses, the single ``NON_RPC_SUFFIXES`` definition, the route-level shadow
-fallback for inferred hosts and the RPC operation-key tail comparison), and
-loading the catalog both from an
-``AsyncEngine`` and from a ``?mode=ro`` ``sqlite3`` connection with
-gzip-compressed bodies.
+Covers: the run's route rows built by ``build_traffic_routes`` (403-only
+traffic never seen in JS comes out ``blocked``, a 404-only group ``observed``
+per the D20 kind table), GraphQL operations that must NOT collapse into one
+``POST /graphql`` row (``UpdateRole`` vs ``GetViewer``), ghost fields
+(``unsent_entity_field`` with ``institutionAdmin`` inferred as ``boolean`` —
+never ``number`` — and ``blind_write_field``), entity-noun alias pairing
+(``user`` <-> ``userinfo``), the signal-map rules of task C1
+(``Origin``/``Referer`` host-only catalog fields, the newest 2xx read sample,
+the read schema ignoring ``>= 400`` responses, the single ``NON_RPC_SUFFIXES``
+definition, the route-level fallback for inferred hosts and the RPC
+operation-key tail comparison — now through the ONE matcher — and loading the
+catalog both from an ``AsyncEngine`` and from a ``?mode=ro`` ``sqlite3``
+connection with gzip-compressed bodies.
 
 New-test fixtures are synthetic (``*.acme.example`` scope, ``cdn.globex.test``
 third party); the pre-existing ``example.com`` fixtures above are untouched.
@@ -40,13 +41,14 @@ from pwnproxy.services.cartographer.traffic_diff import (
     TrafficCatalog,
     _build_catalog_flow,
     _remove_url_occurrences,
-    compute_traffic_diff,
+    compute_ghost_fields,
     extract_json_schema_keys,
     extract_operation_key,
     load_traffic_catalog_from_engine,
     load_traffic_catalog_from_sqlite,
     normalize_path_template,
 )
+from pwnproxy.services.cartographer.traffic_routes import build_traffic_routes
 from pwnproxy.shared.db import Base, FlowRecord
 
 
@@ -135,23 +137,33 @@ class TestShadowVsBlocked:
             _endpoint("POST", "app.example.com", "/api/known"),
             _endpoint("GET", "app.example.com", "/api/ghost-only"),
         ]
-        result = compute_traffic_diff(catalog, js_endpoints)
+        routes = build_traffic_routes(catalog, js_endpoints)
+        by_path = {row.path_template: row for row in routes.rows}
 
-        # Only the never-observed candidate is a shadow endpoint; the 403 one
-        # WAS observed (1 hit), so it is blocked, not shadow.
-        assert [ep.path_template for ep in result.shadow_endpoints] == ["/api/ghost-only"]
-        assert result.shadow_endpoints[0].kind == "shadow"
+        # Only the never-observed candidate is a shadow row; the 403 one WAS
+        # observed (1 hit), so it is blocked, not shadow.
+        assert [row.path_template for row in routes.rows if row.kind == "shadow"] == [
+            "/api/ghost-only"
+        ]
+        ghost_only = by_path["/api/ghost-only"]
+        assert ghost_only.kind == "shadow"
+        assert ghost_only.evidence == "none"  # no traffic ever asked it
+        assert ghost_only.in_js is True
 
-        blocked_by_path = {ep.path_template: ep for ep in result.blocked_endpoints}
-        assert set(blocked_by_path) == {"/api/secret", "/api/notfound"}
-        secret = blocked_by_path["/api/secret"]
+        secret = by_path["/api/secret"]
+        assert [row.path_template for row in routes.rows if row.kind == "blocked"] == [
+            "/api/secret"
+        ]
         assert secret.kind == "blocked"
         assert secret.risk == "high"  # 403
         assert secret.observed_statuses == [403]
         assert secret.hit_count == 1
         assert secret.method == "GET"
-        notfound = blocked_by_path["/api/notfound"]
-        assert notfound.risk == "medium"  # only 404
+        # D20 kind table: a 404-only group is NOT blocked (blocked needs a
+        # 401/403 with nothing below 400); it is observed, low risk.
+        notfound = by_path["/api/notfound"]
+        assert notfound.kind == "observed"
+        assert notfound.risk == "low"  # only 404, access does not vary
         assert notfound.observed_statuses == [404]
 
     @pytest.mark.asyncio
@@ -194,18 +206,18 @@ class TestShadowVsBlocked:
             _endpoint("POST", "app.example.com", "/v1/graphql", operation_key="UpdateRole"),
             _endpoint("POST", "app.example.com", "/v1/graphql", operation_key="GetViewer"),
         ]
-        result = compute_traffic_diff(catalog, js_endpoints)
+        routes = build_traffic_routes(catalog, js_endpoints)
 
         # Both operations were observed (one with 403) => neither is shadow.
-        assert result.shadow_endpoints == []
+        assert [row for row in routes.rows if row.kind == "shadow"] == []
         # Exactly ONE blocked row: GetViewer. If the two operations collapsed
         # into a single POST /graphql group, statuses would be {200, 403} and
         # NOTHING would be blocked.
-        assert len(result.blocked_endpoints) == 1
-        blocked = result.blocked_endpoints[0]
-        assert blocked.path_template == "/v1/graphql"
-        assert blocked.operation_key == "GetViewer"
-        assert blocked.risk == "high"
+        blocked = [row for row in routes.rows if row.kind == "blocked"]
+        assert len(blocked) == 1
+        assert blocked[0].path_template == "/v1/graphql"
+        assert blocked[0].operation_key == "GetViewer"
+        assert blocked[0].risk == "high"
 
     def test_extract_operation_key_rules(self):
         assert (
@@ -261,9 +273,9 @@ class TestGhostFields:
         catalog = await load_traffic_catalog_from_engine(engine)
         await engine.dispose()
 
-        result = compute_traffic_diff(catalog, [])
+        ghosts = compute_ghost_fields(catalog)
         by_direction = {}
-        for ghost in result.ghost_fields:
+        for ghost in ghosts:
             by_direction.setdefault(ghost.direction, {})[ghost.field_key] = ghost
 
         read_flow = next(flow for flow in catalog.flows if flow.method == "GET")
@@ -323,15 +335,15 @@ class TestGhostFields:
         catalog = await load_traffic_catalog_from_engine(engine)
         await engine.dispose()
 
-        result = compute_traffic_diff(catalog, [])
-        unsent = [ghost for ghost in result.ghost_fields if ghost.direction == "unsent_entity_field"]
+        ghosts = compute_ghost_fields(catalog)
+        unsent = [ghost for ghost in ghosts if ghost.direction == "unsent_entity_field"]
         assert [ghost.field_key for ghost in unsent] == ["id", "institutionAdmin"]
         paired = next(ghost for ghost in unsent if ghost.field_key == "institutionAdmin")
         assert paired.entity_family == "user"
         assert paired.write_path_template == "/auth/v3/user"
         assert paired.read_path_template == "/auth/v5/api/userinfo"
         # The other-host write route found no read counterpart: no ghost fields.
-        assert all(ghost.write_host == "app.example.com" for ghost in result.ghost_fields)
+        assert all(ghost.write_host == "app.example.com" for ghost in ghosts)
 
 
 class TestGhostFieldReadSampleAndReadSchema:
@@ -396,14 +408,13 @@ class TestGhostFieldReadSampleAndReadSchema:
         catalog = await load_traffic_catalog_from_engine(engine)
         await engine.dispose()
 
-        result = compute_traffic_diff(catalog, [])
+        ghosts = compute_ghost_fields(catalog)
         newest_2xx = max(
             flow.flow_id
             for flow in catalog.flows
             if flow.method == "GET" and flow.status_code == 200
         )
         write_id = min(flow.flow_id for flow in catalog.flows if flow.method == "POST")
-        ghosts = result.ghost_fields
 
         assert {
             "keys": sorted(g.field_key for g in ghosts),
@@ -465,10 +476,9 @@ class TestGhostFieldReadSampleAndReadSchema:
         catalog = await load_traffic_catalog_from_engine(engine)
         await engine.dispose()
 
-        result = compute_traffic_diff(catalog, [])
+        ghosts = compute_ghost_fields(catalog)
         latest_read = max(flow.flow_id for flow in catalog.flows if flow.method == "GET")
         write_id = min(flow.flow_id for flow in catalog.flows if flow.method == "POST")
-        ghosts = result.ghost_fields
 
         assert {
             "unsent": [g.field_key for g in ghosts if g.direction == "unsent_entity_field"],
@@ -630,6 +640,7 @@ class TestShadowWithResolvedHosts:
                     flow_id=1,
                     method="GET",
                     host="gateway.acme.example",
+                    authority="gateway.acme.example",
                     path="/api/items",
                     status_code=200,
                     operation_key="",
@@ -643,10 +654,15 @@ class TestShadowWithResolvedHosts:
             _endpoint("GET", "cfg.acme.example", "/api/items", host_source="config"),
             _endpoint("GET", "other.acme.example", "/api/items", host_source=""),
         ]
-        result = compute_traffic_diff(catalog, js_endpoints)
+        routes = build_traffic_routes(catalog, js_endpoints)
 
+        # The matcher keeps the inferred-host fallback: page/asset mentions
+        # join the confirmed foreign route; literal/config/unknown sources
+        # stay strict by their own host and remain shadows.
         assert [
-            (ep.host, ep.path_template, ep.host_source) for ep in result.shadow_endpoints
+            (row.host, row.path_template, row.host_source)
+            for row in routes.rows
+            if row.kind == "shadow"
         ] == [
             ("cdn.globex.test", "/api/items", "literal"),
             ("cfg.acme.example", "/api/items", "config"),
@@ -669,6 +685,7 @@ class TestShadowOperationKeyTail:
                     flow_id=1,
                     method="POST",
                     host=host,
+                    authority=host,
                     path=path,
                     status_code=200,
                     operation_key=operation_key,
@@ -683,9 +700,12 @@ class TestShadowOperationKeyTail:
         endpoint = _endpoint(
             "POST", "app.acme.example", "/v3/sessions.signIn", operation_key="sessions.signIn"
         )
-        result = compute_traffic_diff(catalog, [endpoint])
+        routes = build_traffic_routes(catalog, [endpoint])
 
-        assert (result.shadow_endpoints, result.blocked_endpoints) == ([], [])
+        assert (
+            [row for row in routes.rows if row.kind == "shadow"],
+            [row for row in routes.rows if row.kind == "blocked"],
+        ) == ([], [])
 
     def test_observed_rpc_route_matches_through_the_inferred_host_fallback(self):
         catalog = self._catalog(
@@ -699,9 +719,9 @@ class TestShadowOperationKeyTail:
             operation_key="sessions.signIn",
             host_source="page",
         )
-        result = compute_traffic_diff(catalog, [endpoint])
+        routes = build_traffic_routes(catalog, [endpoint])
 
-        assert result.shadow_endpoints == []
+        assert [row for row in routes.rows if row.kind == "shadow"] == []
 
     def test_same_tail_on_a_different_route_stays_shadow(self):
         catalog = self._catalog(
@@ -710,10 +730,12 @@ class TestShadowOperationKeyTail:
         endpoint = _endpoint(
             "POST", "app.acme.example", "/v4/sessions.signIn", operation_key="sessions.signIn"
         )
-        result = compute_traffic_diff(catalog, [endpoint])
+        routes = build_traffic_routes(catalog, [endpoint])
 
         assert [
-            (e.host, e.path_template, e.operation_key) for e in result.shadow_endpoints
+            (row.host, row.path_template, row.operation_key)
+            for row in routes.rows
+            if row.kind == "shadow"
         ] == [("app.acme.example", "/v4/sessions.signIn", "sessions.signIn")]
 
     def test_graphql_operations_still_compare_whole(self):
@@ -725,9 +747,17 @@ class TestShadowOperationKeyTail:
             _endpoint("POST", "app.acme.example", "/graphql", operation_key="GetViewer"),
             _endpoint("POST", "app.acme.example", "/graphql", operation_key=""),
         ]
-        result = compute_traffic_diff(catalog, endpoints)
+        routes = build_traffic_routes(catalog, endpoints)
 
-        assert [e.operation_key for e in result.shadow_endpoints] == ["UpdateRole", ""]
+        # Named operations still compare WHOLE (UpdateRole never joins the
+        # GetViewer traffic). The mention WITHOUT operation is the documented
+        # exception of the ONE matcher (route_match: "a mention WITHOUT
+        # operation matches any operation (/graphql)"), so it joins the
+        # GetViewer row and is not a shadow anymore — the retired diff engine
+        # compared tails literally and kept it out.
+        assert [row.operation_key for row in routes.rows if row.kind == "shadow"] == [
+            "UpdateRole"
+        ]
 
 
 class TestCatalogLoading:

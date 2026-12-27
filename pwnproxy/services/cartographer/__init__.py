@@ -8,9 +8,9 @@ Foundation: data contracts (:mod:`.schemas`), SQLite persistence
 
 Pipeline: structural slicing (:mod:`.js_slicer`), trust-boundary detection
 (:mod:`.boundary_slicer`), contained local-extension scanning
-(:mod:`.extension_scanner`), the traffic diff with ghost fields
-(:mod:`.traffic_diff`), the opt-in LLM semantic pass (:mod:`.semantic`) and
-the run orchestrator (:mod:`.service`).
+(:mod:`.extension_scanner`), traffic route rows (:mod:`.traffic_routes`), the
+traffic catalog with ghost fields (:mod:`.traffic_diff`), the opt-in LLM
+semantic pass (:mod:`.semantic`) and the run orchestrator (:mod:`.service`).
 """
 
 from pwnproxy.services.cartographer.asset_fetcher import (
@@ -67,8 +67,7 @@ from pwnproxy.services.cartographer.storage import CartographerStorage
 from pwnproxy.services.cartographer.traffic_diff import (
     CatalogFlow,
     TrafficCatalog,
-    TrafficDiffResult,
-    compute_traffic_diff,
+    compute_ghost_fields,
     load_traffic_catalog_from_engine,
     load_traffic_catalog_from_sqlite,
     normalize_path_template,
@@ -112,12 +111,11 @@ __all__ = [
     "StaticAssetPolicyError",
     "StaticRequestBudgetExceeded",
     "TrafficCatalog",
-    "TrafficDiffResult",
     "TrafficRoutes",
     "WebSocketRouteEntry",
     "balanced_window",
     "build_traffic_routes",
-    "compute_traffic_diff",
+    "compute_ghost_fields",
     "enrich_with_llm",
     "extract_manifest_entries",
     "index_bundle",

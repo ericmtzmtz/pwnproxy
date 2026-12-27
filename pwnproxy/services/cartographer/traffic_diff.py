@@ -1,9 +1,12 @@
-"""Traffic-vs-JS diff engine: shadow endpoints, blocked endpoints, ghost fields.
+"""Traffic catalog, PII-safe extraction and ghost-field pairing.
 
 Reads the proxy traffic catalog (``traffic.db`` via SQLAlchemy async engine or
 a read-only ``sqlite3`` connection), extracts ONLY field keys and inferred
-value types from request/response bodies, and compares them against the JS
-endpoint candidates produced by the slicers.
+value types from request/response bodies, and pairs Write routes with Read
+routes of the same entity family to surface the two ghost-field directions.
+The route rows of a run are built by :mod:`traffic_routes` from this catalog
+and the JS mentions; the shadow/blocked diff engine that used to live here is
+gone — every observed group is a row now, with its evidence and kind.
 
 PII-safe by construction (rule D8): scalar values are never extracted or
 returned, request/response headers (including ``Authorization``) are never
@@ -30,7 +33,7 @@ import string
 import zlib
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlsplit
@@ -40,7 +43,6 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from pwnproxy.services.cartographer.schemas import (
     NON_RPC_SUFFIXES,
-    EndpointEntry,
     GhostFieldEntry,
     InferredValueType,
     RiskLevel,
@@ -786,146 +788,7 @@ def _loads_headers(raw: Any) -> Any:
     return parsed if isinstance(parsed, dict) else None
 
 
-# ── diff ─────────────────────────────────────────────────────────────────────
-
-
-@dataclass
-class TrafficDiffResult:
-    """Output of :func:`compute_traffic_diff`."""
-
-    shadow_endpoints: list[EndpointEntry] = field(default_factory=list)
-    blocked_endpoints: list[EndpointEntry] = field(default_factory=list)
-    ghost_fields: list[GhostFieldEntry] = field(default_factory=list)
-
-
-_BLOCKED_STATUSES = frozenset({401, 403, 404})
-
-#: ``host_source`` values inferred after the bundle was sliced (not bundle facts):
-#: their route-level fallback in the diff mirrors the ``host == ""`` one.
-_INFERRED_HOST_SOURCES = frozenset({"page", "asset"})
-
-
-def compute_traffic_diff(
-    catalog: TrafficCatalog,
-    js_endpoints: Sequence[EndpointEntry],
-) -> TrafficDiffResult:
-    """Compare JS endpoint candidates against observed traffic.
-
-    - ``shadow_endpoints``: JS candidates whose
-      ``(host, normalized_path, operation_key)`` key has zero hits in the
-      catalog (host-less candidates — and candidates whose host was inferred,
-      ``host_source`` ``page``/``asset`` — fall back to
-      ``(normalized_path, operation_key)`` when NO host served that route;
-      ``literal``/``config`` stay strict by their own host).
-      ``body_keys``/``query_keys`` are re-sanitized on the way out.
-    - ``blocked_endpoints``: observed groups whose statuses are all in
-      ``{401, 403, 404}`` — ``high`` risk when any ``401/403``, ``medium``
-      when only ``404`` — even when they never appear in ``js_endpoints``.
-    - ``ghost_fields``: Write routes (POST/PUT/PATCH) paired with Read routes
-      (GET) of the same ``(host, entity family)``; fields only ever sent by
-      the reader are ``unsent_entity_field``, fields only ever written are
-      ``blind_write_field``.
-    """
-    groups: dict[tuple[str, str, str], list[CatalogFlow]] = {}
-    for flow in catalog.flows:
-        key = (flow.host, normalize_path_template(flow.path), flow.operation_key)
-        groups.setdefault(key, []).append(flow)
-
-    shadow = _compute_shadow(js_endpoints, groups)
-    blocked = _compute_blocked(groups)
-    ghost_fields = _compute_ghost_fields(catalog)
-
-    return TrafficDiffResult(shadow_endpoints=shadow, blocked_endpoints=blocked, ghost_fields=ghost_fields)
-
-
-def _sanitize_keys(keys: Sequence[str]) -> list[str]:
-    sanitized: list[str] = []
-    for key in keys:
-        cleaned = sanitize_field_key(key)
-        if cleaned is not None and cleaned not in sanitized:
-            sanitized.append(cleaned)
-    return sanitized
-
-
-def _operation_tail(operation_key: str) -> str:
-    """Comparison form of an ``operation_key`` for the shadow lookup ONLY.
-
-    The slicer publishes the full RPC suffix (``sessions.signIn``) while the
-    traffic extractor keeps only the method after the last dot (``signIn``),
-    so the lookup compares the trailing dotted segment of both sides. The
-    normalized path is already part of the key, so two different routes never
-    collide; a GraphQL operation name has no dot and compares unchanged. The
-    published ``operation_key`` of either side is never rewritten.
-    """
-    return operation_key.rsplit(".", 1)[-1]
-
-
-def _compute_shadow(
-    js_endpoints: Sequence[EndpointEntry],
-    groups: dict[tuple[str, str, str], list[CatalogFlow]],
-) -> list[EndpointEntry]:
-    """Candidates with zero hits in the catalog, with the inferred-host fallback.
-
-    The discard by ``(host, normalized_path, operation_key)`` is STRICT for
-    ``host_source`` ``literal``/``config`` (and for a host with no known
-    source). When the host was inferred (``page``/``asset``) and has 0 hits,
-    the same route-level fallback used for ``host == ""`` applies: the API may
-    live on another host than the page that loaded the bundle. Operation keys
-    are compared by their trailing dotted segment (:func:`_operation_tail`).
-    """
-    host_hits: Counter[tuple[str, str, str]] = Counter()
-    route_hits: Counter[tuple[str, str]] = Counter()
-    for (host, path, operation), flows in groups.items():
-        tail = _operation_tail(operation)
-        host_hits[(host, path, tail)] += len(flows)
-        route_hits[(path, tail)] += len(flows)
-
-    shadow: list[EndpointEntry] = []
-    for endpoint in js_endpoints:
-        normalized = normalize_path_template(endpoint.path_template)
-        tail = _operation_tail(endpoint.operation_key)
-        hit_count = host_hits.get((endpoint.host, normalized, tail), 0)
-        if hit_count == 0 and (
-            endpoint.host == "" or endpoint.host_source in _INFERRED_HOST_SOURCES
-        ):
-            hit_count = route_hits.get((normalized, tail), 0)
-        if hit_count > 0:
-            continue
-        shadow.append(
-            replace(
-                endpoint,
-                kind="shadow",
-                body_keys=_sanitize_keys(endpoint.body_keys),
-                query_keys=_sanitize_keys(endpoint.query_keys),
-            )
-        )
-    return shadow
-
-
-def _compute_blocked(
-    groups: dict[tuple[str, str, str], list[CatalogFlow]],
-) -> list[EndpointEntry]:
-    blocked: list[EndpointEntry] = []
-    for (host, normalized, operation_key), flows in groups.items():
-        statuses = {flow.status_code for flow in flows if flow.status_code is not None}
-        if not statuses or not statuses.issubset(_BLOCKED_STATUSES):
-            continue
-        method = Counter(flow.method for flow in flows).most_common(1)[0][0]
-        risk: RiskLevel = "high" if statuses & {401, 403} else "medium"
-        blocked.append(
-            EndpointEntry(
-                kind="blocked",
-                method=method,
-                host=host,
-                path_template=normalized,
-                operation_key=operation_key,
-                risk=risk,
-                observed_statuses=sorted(statuses),
-                hit_count=len(flows),
-            )
-        )
-    blocked.sort(key=lambda entry: (entry.host, entry.path_template, entry.operation_key))
-    return blocked
+# ── ghost fields ──────────────────────────────────────────────────────────────
 
 
 def _merge_schemas(schemas: Sequence[dict[str, InferredValueType]]) -> dict[str, InferredValueType]:
@@ -984,14 +847,15 @@ def _sample_read_flow_id(read_flows: Sequence[CatalogFlow]) -> int:
     return max(flow.flow_id for flow in read_flows)
 
 
-def _compute_ghost_fields(catalog: TrafficCatalog) -> list[GhostFieldEntry]:
+def compute_ghost_fields(catalog: TrafficCatalog) -> list[GhostFieldEntry]:
     """Pair Write routes with Read routes and diff their field keys.
 
     Pairing prefers an exact ``(host, normalized_path)`` match; otherwise it
     falls back to the same host with a final-segment noun alias (``user`` /
     ``userinfo``). A write route without any read counterpart produces no
     ghost fields. Body keys only (query keys are tracked in the catalog but
-    entity fields live in bodies).
+    entity fields live in bodies). The run calls this over the same catalog
+    its route rows come from — same logic as the retired diff engine had.
     """
     write_groups: dict[tuple[str, str], list[CatalogFlow]] = {}
     read_groups: dict[tuple[str, str], list[CatalogFlow]] = {}
