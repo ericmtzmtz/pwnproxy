@@ -524,6 +524,21 @@ class _RunSelection:
     run_ids: list[str]
 
 
+@dataclass(frozen=True)
+class DiscardView:
+    """Everything the discard counters need from ONE read (D19, J2b).
+
+    ``view`` is the cached endpoint view over every run of the session (all
+    categories, no request filters), ``ordinals`` maps each run id to its
+    ordinal in ``_select_runs`` order (oldest first) and ``latest_run_id`` is
+    the newest run — the ``decided_run_id`` a fresh decision stores.
+    """
+
+    view: EndpointView
+    ordinals: Mapping[str, int]
+    latest_run_id: str
+
+
 async def _select_runs(
     session: AsyncSession,
     *,
@@ -567,6 +582,11 @@ class CartographerStorage:
     def __init__(self, engine: AsyncEngine) -> None:
         self._engine = engine
         self._factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    @property
+    def engine(self) -> AsyncEngine:
+        """The async engine this repository reads and writes (D19, J2b)."""
+        return self._engine
 
     # -- schema ---------------------------------------------------------------
 
@@ -1221,6 +1241,43 @@ class CartographerStorage:
                 "discarded_count": picked.discarded_count,
                 "discarded_new_count": picked.discarded_new_count,
             }
+
+    async def load_discard_view(
+        self, *, session_id: str | None = None
+    ) -> DiscardView | None:
+        """Cached endpoint view of every run, for the discard counters (J2b).
+
+        ONE read for the discard routes: the same ``_select_runs`` and cached
+        view pipeline ``get_map``/``get_tree`` use (every run, every category,
+        no request filters), so an item's ``endpoint_count`` describes the
+        same rows the tree hides. Returns ``None`` when the session has no
+        run at all (items then carry zero counts and ``node: null``).
+
+        Args:
+            session_id: Session name filter for the run selection (same value
+                the map/tree routes pass).
+
+        Returns:
+            The view plus run ordinals and the newest run id, or ``None``.
+        """
+        async with self._factory() as session:
+            generation = cache_generation(self._engine)
+            selection = await _select_runs(session, run_id=None, session_id=session_id)
+            if selection is None:
+                return None
+            view = await self._load_endpoint_view(
+                session,
+                run_rows=selection.run_rows,
+                ordinals=selection.ordinals,
+                run_ids=selection.run_ids,
+                explicit_run_id=None,
+                generation=generation,
+            )
+            return DiscardView(
+                view=view,
+                ordinals=selection.ordinals,
+                latest_run_id=selection.run_ids[-1],
+            )
 
     async def _load_discards(self, session: AsyncSession) -> DiscardSet:
         """Live discards (proposed or active) of the session, one query (D19).

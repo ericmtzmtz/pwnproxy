@@ -13,16 +13,38 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from pwnproxy.services.cartographer.discards import (
+    CONFLICT_MESSAGES,
+    DISCARD_REASONS,
+    AllowedActions,
+    CountTarget,
+    DiscardCounts,
     DiscardSet,
+    InvalidDiscardDetail,
+    InvalidDiscardNode,
     LiveDiscard,
+    UnknownDiscardReason,
+    allowed_actions,
+    author_for_scope,
+    clean_detail,
+    count_discard_targets,
     count_new_discarded,
+    discard_key_from_node,
+    initial_status,
+    normalize_scope,
     place_rows,
     prefix_segments,
+    prepare_discard_detail,
+    reason_label,
 )
 from pwnproxy.services.cartographer.merge import MergeRecord
 from pwnproxy.services.cartographer.merge_sections import endpoint_sort_key
-from pwnproxy.services.cartographer.tree import canonical_segments
+from pwnproxy.services.cartographer.tree import (
+    InvalidNodeId,
+    canonical_segments,
+)
 
 
 def _discard(
@@ -594,3 +616,561 @@ class TestGhostFieldDiscarded:
                 "read_path_template": "",
             }
         )
+
+
+# ── J2b: key from a tree node ────────────────────────────────────────────────
+
+
+class TestDiscardKeyFromNode:
+    def test_host_node_keys_the_whole_host(self):
+        assert discard_key_from_node("in_scope|app.acme.example") == (
+            "app.acme.example",
+            "",
+        )
+
+    def test_path_node_canonicalizes_id_segments(self):
+        assert discard_key_from_node("in_scope|app.acme.example|/users/123") == (
+            "app.acme.example",
+            "/users/{id}",
+        )
+        assert discard_key_from_node(
+            "related|cdn.acme.test|/a/12345678-1234-4234-8234-123456789abc/b"
+        ) == ("cdn.acme.test", "/a/{id}/b")
+        assert discard_key_from_node("in_scope|app.acme.example|/static") == (
+            "app.acme.example",
+            "/static",
+        )
+
+    def test_prefix_under_the_hostless_node_is_a_valid_key(self):
+        assert discard_key_from_node("unknown||/vendor") == ("", "/vendor")
+
+    def test_category_node_is_refused_with_fixed_text(self):
+        with pytest.raises(InvalidDiscardNode) as excinfo:
+            discard_key_from_node("in_scope")
+        assert str(excinfo.value) == "a category node cannot be discarded"
+
+    def test_the_whole_hostless_node_is_refused_with_fixed_text(self):
+        with pytest.raises(InvalidDiscardNode) as excinfo:
+            discard_key_from_node("unknown|")
+        assert str(excinfo.value) == "the hostless node cannot be discarded as a whole"
+
+    @pytest.mark.parametrize(
+        "node",
+        [
+            "",
+            "a|b|c|d",
+            "nope|app.acme.example",
+            "in_scope|app.acme.example|/",
+            "in_scope|app.acme.example|no-slash",
+            "in_scope|app.acme.example|/api/extra/",
+        ],
+    )
+    def test_malformed_node_raises_invalid_node_id(self, node):
+        with pytest.raises(InvalidNodeId) as excinfo:
+            discard_key_from_node(node)
+        assert str(excinfo.value) in (
+            "node must be a tree node id",
+            "node category is unknown",
+            "node path prefix is invalid",
+        )
+
+
+# ── J2b: published reasons and detail cleaning ───────────────────────────────
+
+
+class TestReasonsAndDetail:
+    def test_published_reasons_are_the_eight_of_the_contract_in_order(self):
+        assert [reason.to_dict() for reason in DISCARD_REASONS] == [
+            {"key": "third_party_service", "label": "Third-party service", "requires_detail": False},
+            {"key": "static_content", "label": "Static content", "requires_detail": False},
+            {"key": "telemetry", "label": "Telemetry", "requires_detail": False},
+            {"key": "framework_internal", "label": "Framework internal", "requires_detail": False},
+            {"key": "dead_route", "label": "Dead route", "requires_detail": False},
+            {"key": "already_tested", "label": "Already tested", "requires_detail": False},
+            {"key": "out_of_program", "label": "Out of program", "requires_detail": False},
+            {"key": "other", "label": "Other", "requires_detail": True},
+        ]
+
+    def test_reason_label_of_a_stored_key(self):
+        assert reason_label("telemetry") == "Telemetry"
+        assert reason_label("other") == "Other"
+        assert reason_label("not-a-reason") == "not-a-reason"
+
+    def test_clean_detail_drops_non_printable_characters(self):
+        assert clean_detail("a\x00b\u200bc\u202ed\ufeffe\x7ff") == "abcdef"
+
+    def test_clean_detail_keeps_ascii_whitespace_until_the_collapse(self):
+        assert clean_detail("  a\t\n\r\v\f b  ") == "a b"
+
+    def test_clean_detail_collapses_spaces_and_strips(self):
+        assert clean_detail("  a   b\tc ") == "a b c"
+        assert clean_detail("\u00a0x\u00a0") == "x"
+
+    def test_clean_detail_keeps_non_ascii_whitespace_in_the_cleanup(self):
+        assert (
+            clean_detail("a\u00a0b\u2003c\u2028d\u202ee\u200bf\ng")
+            == "a b c def g"
+        )
+
+    def test_prepare_accepts_the_clean_result(self):
+        assert prepare_discard_detail("static_content", None) == ""
+        assert prepare_discard_detail("static_content", "   ") == ""
+        assert prepare_discard_detail("static_content", "  x\t\n y  ") == "x y"
+        assert prepare_discard_detail("other", "  why  ") == "why"
+
+    def test_unknown_reason_is_refused_with_the_valid_list_and_no_echo(self):
+        with pytest.raises(UnknownDiscardReason) as excinfo:
+            prepare_discard_detail("secret-reason", None)
+        assert str(excinfo.value) == (
+            "reason must be one of: third_party_service, static_content, telemetry, "
+            "framework_internal, dead_route, already_tested, out_of_program, other"
+        )
+
+    @pytest.mark.parametrize("raw", [None, "", "   ", "\x00\u200b\t\n"])
+    def test_other_requires_a_detail(self, raw):
+        with pytest.raises(InvalidDiscardDetail) as excinfo:
+            prepare_discard_detail("other", raw)
+        assert str(excinfo.value) == "detail is required for this reason"
+
+    def test_raw_limit_is_checked_before_cleaning(self):
+        with pytest.raises(InvalidDiscardDetail) as excinfo:
+            prepare_discard_detail("static_content", "a" * 4097)
+        assert str(excinfo.value) == "detail must be at most 4096 characters"
+        # 4096 raw characters that collapse to "a b": raw passes, clean is short.
+        assert prepare_discard_detail("static_content", "a" + " " * 4094 + "b") == "a b"
+
+    def test_clean_limit_applies_after_cleaning(self):
+        assert prepare_discard_detail("static_content", "a" * 500) == "a" * 500
+        with pytest.raises(InvalidDiscardDetail) as excinfo:
+            prepare_discard_detail("static_content", "a" * 501)
+        assert str(excinfo.value) == "detail must be at most 500 characters"
+        # Raw text under the raw cap whose cleaned form still exceeds 500.
+        with pytest.raises(InvalidDiscardDetail) as excinfo:
+            prepare_discard_detail("static_content", " ".join(["ab"] * 251))
+        assert str(excinfo.value) == "detail must be at most 500 characters"
+
+
+# ── J2b: who may do what ─────────────────────────────────────────────────────
+
+
+class TestAllowedActions:
+    @pytest.mark.parametrize(
+        ("status", "created_by", "scope", "expected"),
+        [
+            ("proposed", "agent", "full", AllowedActions(True, True, True)),
+            ("proposed", "user", "full", AllowedActions(True, True, True)),
+            ("active", "agent", "full", AllowedActions(False, False, True)),
+            ("active", "user", "full", AllowedActions(False, False, True)),
+            ("rejected", "agent", "full", AllowedActions(False, False, False)),
+            ("revoked", "user", "full", AllowedActions(False, False, False)),
+            ("proposed", "agent", "agent", AllowedActions(False, False, True)),
+            ("proposed", "user", "agent", AllowedActions(False, False, False)),
+            ("active", "agent", "agent", AllowedActions(False, False, False)),
+            ("active", "user", "agent", AllowedActions(False, False, False)),
+            ("rejected", "agent", "agent", AllowedActions(False, False, False)),
+            ("revoked", "agent", "agent", AllowedActions(False, False, False)),
+            ("proposed", "agent", None, AllowedActions(False, False, True)),
+            ("proposed", "agent", "bogus", AllowedActions(False, False, True)),
+            ("active", "user", None, AllowedActions(False, False, False)),
+            ("proposed", "user", "bogus", AllowedActions(False, False, False)),
+        ],
+    )
+    def test_matrix(self, status, created_by, scope, expected):
+        assert (
+            allowed_actions(status=status, created_by=created_by, scope=scope)
+            == expected
+        )
+
+    def test_scope_helpers_fail_closed_to_agent(self):
+        assert normalize_scope("full") == "full"
+        assert normalize_scope("agent") == "agent"
+        assert normalize_scope(None) == "agent"
+        assert normalize_scope("director") == "agent"
+        assert author_for_scope("full") == "user"
+        assert author_for_scope("agent") == "agent"
+        assert author_for_scope(None) == "agent"
+        assert initial_status("full") == "active"
+        assert initial_status("agent") == "proposed"
+        assert initial_status(None) == "proposed"
+
+    def test_every_conflict_reason_has_a_fixed_sentence(self):
+        assert sorted(CONFLICT_MESSAGES) == [
+            "already_live",
+            "covered_by_active",
+            "decided_by_user",
+            "not_live",
+            "not_proposed",
+            "too_many_live",
+            "too_many_proposed",
+        ]
+        assert all(
+            isinstance(message, str) and message and message[0].isupper()
+            for message in CONFLICT_MESSAGES.values()
+        )
+
+
+# ── J2b: per-item counts in ONE pass ─────────────────────────────────────────
+
+_ZERO_RISK = {"high": 0, "medium": 0, "low": 0}
+
+
+def _target(
+    target_id: int,
+    host: str = "app.acme.example",
+    prefix: str = "",
+    *,
+    status: str = "proposed",
+    decided_run_id: str | None = None,
+) -> CountTarget:
+    return CountTarget(
+        id=target_id,
+        host=host,
+        path_prefix=prefix,
+        status=status,
+        decided_run_id=decided_run_id,
+    )
+
+
+def _counts(
+    targets: list[CountTarget],
+    rows: list[MergeRecord],
+    *,
+    discards: list[LiveDiscard] = (),
+    ordinals: dict[str, int] | None = None,
+) -> dict[int, DiscardCounts]:
+    return count_discard_targets(
+        targets,
+        rows=rows,
+        segments=_segments(*rows),
+        discards=DiscardSet(discards),
+        ordinals=ordinals,
+    )
+
+
+class TestCountDiscardTargets:
+    def test_no_targets_is_empty_and_no_rows_is_zero(self):
+        row = _record(1, path="/static/a")
+        assert _counts([], [row]) == {}
+        assert _counts([_target(1, prefix="/static")], []) == {
+            1: DiscardCounts(
+                endpoint_count=0,
+                shared_count=0,
+                risk_counts=dict(_ZERO_RISK),
+                new_since_count=None,
+                node=None,
+            )
+        }
+
+    def test_single_host_rows_give_endpoint_count_risk_and_node(self):
+        rows = [
+            _record(1, path="/static/a", risk="low"),
+            _record(2, path="/static/b", risk="high"),
+            _record(3, path="/api/users", risk="medium"),
+        ]
+        result = _counts(
+            [_target(7, prefix="/static")],
+            rows,
+            discards=[_discard(7, prefix="/static", status="proposed")],
+        )
+        assert result == {
+            7: DiscardCounts(
+                endpoint_count=2,
+                shared_count=0,
+                risk_counts={"high": 1, "medium": 0, "low": 1},
+                new_since_count=None,
+                node="in_scope|app.acme.example|/static",
+            )
+        }
+
+    def test_host_key_covers_every_path_of_the_host_and_has_no_prefix_in_node(self):
+        rows = [
+            _record(1, path="/x", risk="high"),
+            _record(2, host="other.acme.example", path="/x", risk="low"),
+        ]
+        result = _counts([_target(1, prefix="")], rows)
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=1,
+                shared_count=0,
+                risk_counts={"high": 1, "medium": 0, "low": 0},
+                new_since_count=None,
+                node="in_scope|app.acme.example",
+            )
+        }
+
+    def test_a_row_with_another_free_host_is_shared_not_hidden(self):
+        rows = [
+            _record(1, path="/api/a"),
+            _record(
+                2,
+                path="/api/b",
+                candidates=["app.acme.example", "cdn.acme.test"],
+            ),
+        ]
+        result = _counts([_target(1, prefix="/api")], rows)
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=1,
+                shared_count=1,
+                risk_counts={"high": 0, "medium": 1, "low": 0},
+                new_since_count=None,
+                node="in_scope|app.acme.example|/api",
+            )
+        }
+
+    def test_endpoint_count_is_the_same_just_before_and_after_confirming(self):
+        rows = [
+            _record(1, path="/api/a"),
+            _record(2, path="/api/b", candidates=["app.acme.example", "cdn.acme.test"]),
+            _record(3, path="/api/c", candidates=["app.acme.example", "cdn.acme.test"]),
+        ]
+        before = _counts(
+            [_target(1, prefix="/api", status="proposed")],
+            rows,
+            discards=[_discard(1, prefix="/api", status="proposed")],
+        )
+        after = _counts(
+            [_target(1, prefix="/api", status="active", decided_run_id="run-2")],
+            rows,
+            discards=[_discard(1, prefix="/api", status="active")],
+            ordinals={"run-2": 1},
+        )
+        assert before == {
+            1: DiscardCounts(
+                endpoint_count=1,
+                shared_count=2,
+                risk_counts={"high": 0, "medium": 1, "low": 0},
+                new_since_count=None,
+                node="in_scope|app.acme.example|/api",
+            )
+        }
+        assert after == {
+            1: DiscardCounts(
+                endpoint_count=1,
+                shared_count=2,
+                risk_counts={"high": 0, "medium": 1, "low": 0},
+                new_since_count=0,
+                node="in_scope|app.acme.example|/api",
+            )
+        }
+
+    def test_another_active_covering_the_other_host_turns_the_row_into_hidden(self):
+        rows = [
+            _record(1, path="/api/b", candidates=["app.acme.example", "cdn.acme.test"]),
+        ]
+        result = _counts(
+            [_target(1, prefix="/api", status="proposed")],
+            rows,
+            discards=[
+                _discard(1, prefix="/api", status="proposed"),
+                _discard(2, host="cdn.acme.test", prefix="", status="active"),
+            ],
+        )
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=1,
+                shared_count=0,
+                risk_counts={"high": 0, "medium": 1, "low": 0},
+                new_since_count=None,
+                node="in_scope|app.acme.example|/api",
+            )
+        }
+
+    def test_node_uses_the_category_of_the_row_at_the_key_host(self):
+        row = _record(
+            1,
+            host="app.acme.example",
+            path="/api/x",
+            category="related",
+            candidates=["app.acme.example", "cdn.acme.test"],
+            alternatives=(
+                ("app.acme.example", "page", "related", ""),
+                ("cdn.acme.test", "asset", "in_scope", ""),
+            ),
+        )
+        result = _counts([_target(1, host="cdn.acme.test", prefix="/api")], [row])
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=0,
+                shared_count=1,
+                risk_counts=dict(_ZERO_RISK),
+                new_since_count=None,
+                node="in_scope|cdn.acme.test|/api",
+            )
+        }
+
+    def test_node_is_the_category_with_most_rows_and_ties_go_by_category_rank(self):
+        rows = [
+            _record(1, path="/a/1", category="related"),
+            _record(2, path="/a/2", category="related"),
+            _record(3, path="/a/3", category="in_scope"),
+        ]
+        assert _counts([_target(1, prefix="/a")], rows)[1].node == (
+            "related|app.acme.example|/a"
+        )
+        tie_rows = [
+            _record(1, path="/a/1", category="related"),
+            _record(2, path="/a/2", category="in_scope"),
+        ]
+        assert _counts([_target(1, prefix="/a")], tie_rows)[1].node == (
+            "in_scope|app.acme.example|/a"
+        )
+
+    def test_no_covering_row_has_no_node(self):
+        rows = [_record(1, path="/a/x")]
+        result = _counts([_target(1, prefix="/nope")], rows)
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=0,
+                shared_count=0,
+                risk_counts=dict(_ZERO_RISK),
+                new_since_count=None,
+                node=None,
+            )
+        }
+
+    def test_active_new_since_count_only_counts_hidden_rows_after_the_decided_run(self):
+        rows = [
+            _record(1, path="/api/old", first_run_ordinal=0),
+            _record(2, path="/api/mid", first_run_ordinal=1),
+            _record(3, path="/api/new", first_run_ordinal=2),
+            _record(
+                4,
+                path="/api/shared",
+                first_run_ordinal=2,
+                candidates=["app.acme.example", "cdn.acme.test"],
+            ),
+        ]
+        ordinals = {"run-1": 0, "run-2": 1, "run-3": 2}
+        result = _counts(
+            [_target(1, prefix="/api", status="active", decided_run_id="run-2")],
+            rows,
+            discards=[_discard(1, prefix="/api", decided_run_id="run-2")],
+            ordinals=ordinals,
+        )
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=3,
+                shared_count=1,
+                risk_counts={"high": 0, "medium": 3, "low": 0},
+                new_since_count=1,
+                node="in_scope|app.acme.example|/api",
+            )
+        }
+
+    def test_proposed_target_has_no_new_since_count(self):
+        rows = [_record(1, path="/api/x", first_run_ordinal=2)]
+        result = _counts(
+            [_target(1, prefix="/api", status="proposed")],
+            rows,
+            ordinals={"run-1": 0, "run-2": 1, "run-3": 2},
+        )
+        assert result[1].endpoint_count == 1
+        assert result[1].new_since_count is None
+
+    def test_active_with_unknown_decided_run_reports_null_not_zero(self):
+        rows = [_record(1, path="/api/x", first_run_ordinal=2)]
+        unknown_run = _counts(
+            [_target(1, prefix="/api", status="active", decided_run_id="run-gone")],
+            rows,
+            ordinals={"run-1": 0},
+        )
+        no_ordinals = _counts(
+            [_target(1, prefix="/api", status="active", decided_run_id="run-1")],
+            rows,
+            ordinals=None,
+        )
+        no_decided_run = _counts(
+            [_target(1, prefix="/api", status="active", decided_run_id=None)],
+            rows,
+            ordinals={"run-1": 0},
+        )
+        assert unknown_run[1].endpoint_count == 1
+        assert unknown_run[1].new_since_count is None
+        assert no_ordinals[1].new_since_count is None
+        assert no_decided_run[1].new_since_count is None
+
+    def test_active_with_nothing_hidden_is_zero_even_without_the_run(self):
+        rows = [_record(1, path="/other/x")]
+        result = _counts(
+            [_target(1, prefix="/api", status="active", decided_run_id="run-gone")],
+            rows,
+        )
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=0,
+                shared_count=0,
+                risk_counts=dict(_ZERO_RISK),
+                new_since_count=0,
+                node=None,
+            )
+        }
+
+    def test_two_targets_sharing_a_key_are_each_counted_once(self):
+        rows = [
+            _record(1, path="/api/a", risk="high"),
+            _record(2, path="/api/b", risk="low"),
+        ]
+        targets = [
+            _target(1, prefix="/api", status="revoked"),
+            _target(2, prefix="/api", status="active", decided_run_id="run-1"),
+        ]
+        result = _counts(
+            targets,
+            rows,
+            discards=[_discard(2, prefix="/api", decided_run_id="run-1")],
+            ordinals={"run-1": 0},
+        )
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=2,
+                shared_count=0,
+                risk_counts={"high": 1, "medium": 0, "low": 1},
+                new_since_count=None,
+                node="in_scope|app.acme.example|/api",
+            ),
+            2: DiscardCounts(
+                endpoint_count=2,
+                shared_count=0,
+                risk_counts={"high": 1, "medium": 0, "low": 1},
+                new_since_count=0,
+                node="in_scope|app.acme.example|/api",
+            ),
+        }
+
+    def test_nested_targets_each_count_the_row_once(self):
+        rows = [_record(1, path="/api/users/x", risk="low")]
+        targets = [
+            _target(1, prefix="/api"),
+            _target(2, prefix="/api/users"),
+        ]
+        result = _counts(targets, rows)
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=1,
+                shared_count=0,
+                risk_counts={"high": 0, "medium": 0, "low": 1},
+                new_since_count=None,
+                node="in_scope|app.acme.example|/api",
+            ),
+            2: DiscardCounts(
+                endpoint_count=1,
+                shared_count=0,
+                risk_counts={"high": 0, "medium": 0, "low": 1},
+                new_since_count=None,
+                node="in_scope|app.acme.example|/api/users",
+            ),
+        }
+
+    def test_hostless_path_key_counts_rows_without_a_host(self):
+        rows = [_record(1, host="", path="/vendor/x", category="unknown", candidates=[])]
+        result = _counts([_target(1, host="", prefix="/vendor")], rows)
+        assert result == {
+            1: DiscardCounts(
+                endpoint_count=1,
+                shared_count=0,
+                risk_counts={"high": 0, "medium": 1, "low": 0},
+                new_since_count=None,
+                node="unknown||/vendor",
+            )
+        }

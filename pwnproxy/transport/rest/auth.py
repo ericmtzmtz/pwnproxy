@@ -146,9 +146,11 @@ async def api_auth_middleware(
 def require_scope(scope: str):
     """Return a dependency that rejects tokens with a smaller scope.
 
-    Usable as ``Depends(require_scope("full"))``. Today no route uses it: the
-    plugin-configuration routes of the next change will, so an ``agent`` token
-    (the MCP) cannot read or write client credentials.
+    Usable as ``Depends(require_scope("full"))``. Used today by
+    ``POST /api/v1/cartographer/discards/{id}/decision`` (D19: only a person
+    with the full token confirms a branch discard; an ``agent`` token — the
+    MCP's — never may): a route that must be restricted to ``full`` declares
+    it here instead of re-implementing the 403.
 
     Args:
         scope: Required scope, ``"full"`` or ``"agent"``.

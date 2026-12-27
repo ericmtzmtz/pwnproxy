@@ -1,6 +1,7 @@
 """REST API routers."""
 from pwnproxy.transport.rest.auth import router as auth
 from pwnproxy.transport.rest.cartographer import router as cartographer
+from pwnproxy.transport.rest.cartographer_discards import router as cartographer_discards
 from pwnproxy.transport.rest.crawler import router as crawler
 from pwnproxy.transport.rest.docs import router as docs
 from pwnproxy.transport.rest.findings import router as findings
@@ -23,6 +24,7 @@ from pwnproxy.transport.rest.workers import router as workers
 __all__ = [
     "auth",
     "cartographer",
+    "cartographer_discards",
     "crawler",
     "docs",
     "findings",

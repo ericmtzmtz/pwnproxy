@@ -9,6 +9,7 @@ from pwnproxy.shared.ports import DEFAULT_WEB_PORT
 from pwnproxy.transport.rest import (
     auth,
     cartographer,
+    cartographer_discards,
     crawler,
     docs,
     findings,
@@ -103,6 +104,7 @@ app.include_router(tasks)
 app.include_router(reports)
 app.include_router(crawler)
 app.include_router(cartographer)
+app.include_router(cartographer_discards)
 app.include_router(proxy)
 app.include_router(health)
 app.include_router(workers)

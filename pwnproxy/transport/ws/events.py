@@ -7,7 +7,12 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
-from pwnproxy.shared.bus.topics import CARTOGRAPHER_COMPLETED, FINDING_STORED, PLUGIN_CONFIG_CHANGED
+from pwnproxy.shared.bus.topics import (
+    CARTOGRAPHER_COMPLETED,
+    CARTOGRAPHER_DISCARDS_CHANGED,
+    FINDING_STORED,
+    PLUGIN_CONFIG_CHANGED,
+)
 from pwnproxy.transport.rest.auth import authorize_websocket
 
 logger = logging.getLogger(__name__)
@@ -100,6 +105,7 @@ class RoomDispatcher:
         "scan.completed",
         "scan.coverage",
         CARTOGRAPHER_COMPLETED,
+        CARTOGRAPHER_DISCARDS_CHANGED,
         "autoscan.started",
         "autoscan.completed",
         "crawl.started",
@@ -173,6 +179,10 @@ class RoomDispatcher:
         # Cartographer runs may finish without a task tag (CLI/MCP origins):
         # fall back to the session room so the UI still hears about them.
         if channel == CARTOGRAPHER_COMPLETED and not job_id and session_id:
+            return f"session:{session_id}"
+        # Discard changes carry no job at all: they always go to the session
+        # room of the session whose audit log changed (D19, J2b).
+        if channel == CARTOGRAPHER_DISCARDS_CHANGED and session_id:
             return f"session:{session_id}"
         prefix = self._ROOM_PREFIX.get(channel)
         if prefix and session_id:
@@ -335,6 +345,7 @@ async def ws_events(ws: WebSocket):
     scan_completed_queue = hook_bus.register("scan.completed")
     scan_coverage_queue = hook_bus.register("scan.coverage")
     cartographer_completed_queue = hook_bus.register(CARTOGRAPHER_COMPLETED)
+    discards_changed_queue = hook_bus.register(CARTOGRAPHER_DISCARDS_CHANGED)
     autoscan_started_queue = hook_bus.register("autoscan.started")
     autoscan_completed_queue = hook_bus.register("autoscan.completed")
     triage_queue = hook_bus.register("triage.updated")
@@ -362,6 +373,7 @@ async def ws_events(ws: WebSocket):
             completed_task = asyncio.create_task(scan_completed_queue.get())
             coverage_task = asyncio.create_task(scan_coverage_queue.get())
             cartographer_completed_task = asyncio.create_task(cartographer_completed_queue.get())
+            discards_changed_task = asyncio.create_task(discards_changed_queue.get())
             autoscan_started_task = asyncio.create_task(autoscan_started_queue.get())
             autoscan_completed_task = asyncio.create_task(autoscan_completed_queue.get())
             triage_task = asyncio.create_task(triage_queue.get())
@@ -379,7 +391,7 @@ async def ws_events(ws: WebSocket):
 
             done, pending = await asyncio.wait(
                 [flow_task, finding_task, started_task, completed_task, coverage_task,
-                 cartographer_completed_task,
+                 cartographer_completed_task, discards_changed_task,
                  autoscan_started_task, autoscan_completed_task, triage_task,
                  crawler_task, crawl_started_task, crawl_progress_task,
                  crawl_completed_task, crawl_failed_task, crawl_blocked_task,
@@ -427,6 +439,14 @@ async def ws_events(ws: WebSocket):
                         # run_id, summary, timestamp}.
                         if isinstance(result, dict):
                             payload = json.dumps({"type": CARTOGRAPHER_COMPLETED, **result}, default=str)
+                    elif task is discards_changed_task:
+                        # A branch discard was created/decided/revoked:
+                        # {session_id, id, status, counts, timestamp}.
+                        if isinstance(result, dict):
+                            payload = json.dumps(
+                                {"type": CARTOGRAPHER_DISCARDS_CHANGED, **result},
+                                default=str,
+                            )
                     elif task is autoscan_started_task:
                         if isinstance(result, dict):
                             payload = json.dumps({"type": "autoscan.started", **result}, default=str)

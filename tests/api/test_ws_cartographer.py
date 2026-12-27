@@ -1,10 +1,14 @@
-"""``cartographer.completed`` reaches ``/ws/events`` and routes to rooms.
+"""``cartographer.completed`` and ``cartographer.discards_changed`` reach
+``/ws/events`` and route to rooms.
 
 Same envelope discipline as every other event: the global stream forwards
-``{"type": "cartographer.completed", **payload}``. The RoomDispatcher fans the
-tagged payload out to the job room (its ``task_id``), falls back to the
-session room when there is no ``task_id`` but a ``session_id`` is present, and
-does NOT fan out (counted as untagged) when neither tag is present.
+``{"type": "cartographer.completed", **payload}`` (and the same for
+``cartographer.discards_changed``). The RoomDispatcher fans the
+``cartographer.completed`` payload out to the job room (its ``task_id``), falls
+back to the session room when there is no ``task_id`` but a ``session_id`` is
+present, and does NOT fan out (counted as untagged) when neither tag is
+present. ``cartographer.discards_changed`` (D19, J2b) carries no job at all:
+it always goes to the session room of the session whose audit log changed.
 """
 
 import asyncio
@@ -15,6 +19,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from pwnproxy.shared.bus.topics import CARTOGRAPHER_DISCARDS_CHANGED
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.transport.rest.app import app
 
@@ -167,4 +172,80 @@ class TestRoomRouting:
         assert len(ws_demo.sent) == 0
         assert disp._untagged == 1
 
+        await disp.stop()
+
+
+# ── cartographer.discards_changed (D19, J2b) ─────────────────────────────────
+
+DISCARDS_PAYLOAD = {
+    "session_id": "demo",
+    "id": 7,
+    "status": "active",
+    "counts": {"proposed": 0, "active": 1, "rejected": 0, "revoked": 0},
+    "timestamp": "2026-12-27T00:00:00+00:00",
+}
+
+
+class TestDiscardsChangedStream:
+    def test_discards_changed_envelope_is_relayed(self, events_app):
+        client, bus = events_app
+        with client.websocket_connect("/ws/events") as ws:
+            _wait_for_subscriber(bus, CARTOGRAPHER_DISCARDS_CHANGED)
+            bus.publish(CARTOGRAPHER_DISCARDS_CHANGED, DISCARDS_PAYLOAD)
+            event = ws.receive_json()
+
+        assert event == {"type": CARTOGRAPHER_DISCARDS_CHANGED, **DISCARDS_PAYLOAD}
+
+
+class TestDiscardsRoomRouting:
+    @pytest.mark.asyncio
+    async def test_discards_changed_goes_to_the_session_room_only(self):
+        from pwnproxy.transport.ws.events import RoomDispatcher, RoomManager
+
+        hook_bus = HookBus()
+        rm = RoomManager()
+        disp = RoomDispatcher(hook_bus, rm)
+        await disp.start()
+
+        ws_session = _FakeWS()
+        ws_other = _FakeWS()
+        ws_job = _FakeWS()
+        await rm.connect("session:demo", ws_session)
+        await rm.connect("session:other", ws_other)
+        await rm.connect("job:7", ws_job)
+
+        hook_bus.publish(CARTOGRAPHER_DISCARDS_CHANGED, DISCARDS_PAYLOAD)
+        await asyncio.sleep(0.3)
+
+        assert (
+            len(ws_session.sent),
+            len(ws_other.sent),
+            len(ws_job.sent),
+        ) == (1, 0, 0)
+        envelope = json.loads(ws_session.sent[0])
+        assert envelope == {
+            "type": CARTOGRAPHER_DISCARDS_CHANGED,
+            "session_id": "demo",
+            "job_id": None,
+            "data": DISCARDS_PAYLOAD,
+        }
+        await disp.stop()
+
+    @pytest.mark.asyncio
+    async def test_discards_changed_without_session_is_not_fanned_out(self):
+        from pwnproxy.transport.ws.events import RoomDispatcher, RoomManager
+
+        hook_bus = HookBus()
+        rm = RoomManager()
+        disp = RoomDispatcher(hook_bus, rm)
+        await disp.start()
+
+        ws_demo = _FakeWS()
+        await rm.connect("session:demo", ws_demo)
+        untagged = {k: v for k, v in DISCARDS_PAYLOAD.items() if k != "session_id"}
+
+        hook_bus.publish(CARTOGRAPHER_DISCARDS_CHANGED, untagged)
+        await asyncio.sleep(0.2)
+
+        assert (len(ws_demo.sent), disp._untagged) == (0, 1)
         await disp.stop()
