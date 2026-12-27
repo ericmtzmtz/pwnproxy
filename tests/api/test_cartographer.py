@@ -966,6 +966,7 @@ class TestTreeEndpoint:
             "observed_statuses": [200],
             "hit_count": 3,
             "can_target": True,
+            "access_varies": False,
             "source_asset": "https://app.acme.example/main.js",
             "candidate_hosts": ["app.acme.example"],
             "discarded": False,

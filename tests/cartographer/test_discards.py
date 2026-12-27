@@ -80,7 +80,15 @@ def _record(
     run_ordinal: int = 0,
     risk: str = "medium",
     sink_tags: list[str] | None = None,
+    evidence: str = "none",
+    in_js: bool | None = None,
 ) -> MergeRecord:
+    # The view stores ``evidence``/``in_js`` on EVERY row and the J3c2 novelty
+    # rule reads them: a shadow carrying an asset is mentioned by the JS; a
+    # view-only ``unconfirmed`` row never carries the mark (the D20 rule
+    # guarantees it), so the fixture stays coherent with the pipeline.
+    if in_js is None:
+        in_js = False if category == "unconfirmed" else bool(source_asset)
     data: dict[str, Any] = {
         "kind": "shadow",
         "method": "GET",
@@ -102,6 +110,8 @@ def _record(
         "bundle_offset": -1,
         "candidate_hosts": list(candidates) if candidates is not None else [host],
         "can_target": True,
+        "evidence": evidence,
+        "in_js": in_js,
     }
     return MergeRecord(
         data=data,

@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, get_args
 
-from sqlalchemy import Boolean, Index, Integer, String, Text, func, select
+from sqlalchemy import Boolean, Index, Integer, String, Text, and_, func, insert, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import text
@@ -58,7 +58,15 @@ from pwnproxy.services.cartographer.merge_sections import (
     is_visible_category,
     signal_frequencies,
 )
-from pwnproxy.services.cartographer.route_evidence import apply_view_evidence
+from pwnproxy.services.cartographer.route_evidence import (
+    access_varies,
+    apply_fused_verdict,
+    apply_view_evidence,
+    confirmed_or_in_js,
+    evidence_from_statuses,
+    in_js_from_data,
+)
+from pwnproxy.services.cartographer.run_merge import merge_session_rows
 from pwnproxy.services.cartographer.schemas import (
     HIDDEN_CATEGORIES,
     LLM_PROMPT_VERSION,
@@ -112,6 +120,16 @@ _ALL_KINDS: tuple[str, ...] = tuple(get_args(EndpointKind))
 
 #: Row ids per primary-key snippet lookup batch (SQLite bind limits).
 _SNIPPET_ID_CHUNK = 500
+
+#: Bulk-write batch size (Core inserts and the D9 rewrite run in batches of
+#: 500 parameter sets: tens of thousands of rows never cross the event loop
+#: in one piece — D20/J3c budget keeps every stall under 100 ms).
+_INSERT_BATCH = 500
+
+#: Row-read batch for the first-run search inside ``save_run``: materializing
+#: every historic row of a session in the event loop at once stalled it for
+#: ~100 ms; each batch is folded in a worker thread instead.
+_READ_BATCH = 2000
 
 #: D9 write-back: always writes ``category``; fills ``host`` ONLY when the
 #: stored host is empty, and writes ``host_source`` only when it filled (a row
@@ -196,6 +214,18 @@ class RunORM(CartographerBase):
     high_risk_boundaries_count: Mapped[int] = mapped_column(Integer, default=0)
     #: D9 view-rules version (``""`` in legacy rows; additive column).
     rules_version: Mapped[str] = mapped_column(Text, default="")
+    #: D20 run totals (additive columns, NULL in old-format runs — a run whose
+    #: ``observed_endpoints_count`` is NULL writes NULL in the three endpoint
+    #: D20 columns too; readers decide the view path by this field).
+    observed_endpoints_count: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, default=None
+    )
+    unconfirmed_endpoints_count: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, default=None
+    )
+    traffic_rows_dropped: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, default=None
+    )
 
 
 class EndpointORM(CartographerBase):
@@ -223,6 +253,14 @@ class EndpointORM(CartographerBase):
     category: Mapped[str] = mapped_column(String(20), default="unknown")
     host_source: Mapped[str] = mapped_column(String(20), default="")
     bundle_offset: Mapped[int] = mapped_column(Integer, default=-1)
+    #: D20 evidence trio (additive columns; NULL in old-format rows). Note
+    #: ``in_js`` is THREE-state in SQL: ``IS NULL`` (old format / unknown),
+    #: ``= 1`` and ``= 0`` are different cases — NULL is not False.
+    #: ``first_run_id`` answers "was this row on the map when the branch was
+    #: discarded?" (D19); it is never published by ``/map`` nor ``/tree``.
+    evidence: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
+    in_js: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
+    first_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
 
 
 class GhostFieldORM(CartographerBase):
@@ -369,6 +407,9 @@ _LIGHT_ENDPOINT_COLUMNS = (
     EndpointORM.category,
     EndpointORM.host_source,
     EndpointORM.bundle_offset,
+    EndpointORM.evidence,
+    EndpointORM.in_js,
+    EndpointORM.first_run_id,
 )
 
 #: Field names of ``_LIGHT_ENDPOINT_COLUMNS`` in the same order: the light read
@@ -395,6 +436,9 @@ _LIGHT_ROW_FIELDS = (
     "category",
     "host_source",
     "bundle_offset",
+    "evidence",
+    "in_js",
+    "first_run_id",
 )
 
 #: Ghost-field and chunk columns read with the view (D17.5): the connection
@@ -661,34 +705,24 @@ class CartographerStorage:
         and ``host``/``host_source`` when the stored host is empty.
         """
         run_row = RunORM(**summary.to_dict())
+        # An old-format run (null observed count) stores NULL in the three
+        # endpoint D20 columns even though ``EndpointEntry`` defaults them.
+        new_format = summary.observed_endpoints_count is not None
+        prepared = (
+            await asyncio.to_thread(
+                _prepare_endpoint_rows, summary.run_id, endpoints, new_format=new_format
+            )
+            if endpoints
+            else []
+        )
         async with self._factory() as session:
             async with session.begin():
+                # FIRST WRITE of the transaction: SQLite opens the transaction
+                # and takes the write lock WITH it, so the D9 rewrite and the
+                # first-run search below all run inside. Everything preparable
+                # was prepared before this point (worker thread).
                 session.add(run_row)
-                for entry in endpoints:
-                    data = entry.to_dict()
-                    session.add(
-                        EndpointORM(
-                            run_id=summary.run_id,
-                            kind=data["kind"],
-                            method=data["method"],
-                            host=data["host"],
-                            path_template=data["path_template"],
-                            operation_key=data["operation_key"],
-                            source_asset=data["source_asset"],
-                            risk=data["risk"],
-                            body_keys=json.dumps(data["body_keys"]),
-                            query_keys=json.dumps(data["query_keys"]),
-                            required_gates=json.dumps(data["required_gates"]),
-                            sink_tags=json.dumps(data["sink_tags"]),
-                            observed_statuses=json.dumps(data["observed_statuses"]),
-                            hit_count=data["hit_count"],
-                            slice_snippet=data["slice_snippet"],
-                            semantic_notes=data["semantic_notes"],
-                            category=data["category"],
-                            host_source=data["host_source"],
-                            bundle_offset=data["bundle_offset"],
-                        )
-                    )
+                await session.flush()
                 for entry in ghost_fields:
                     data = entry.to_dict()
                     session.add(
@@ -757,22 +791,162 @@ class CartographerStorage:
                         )
                     )
                 if endpoint_rewrites:
-                    await session.execute(
-                        _WRITE_BACK_SQL,
-                        [
-                            {
-                                "row_id": rewrite.row_id,
-                                "category": rewrite.category,
-                                "host": rewrite.host,
-                                "host_source": rewrite.host_source,
-                            }
-                            for rewrite in endpoint_rewrites
-                        ],
-                    )
+                    rewrites = [
+                        {
+                            "row_id": rewrite.row_id,
+                            "category": rewrite.category,
+                            "host": rewrite.host,
+                            "host_source": rewrite.host_source,
+                        }
+                        for rewrite in endpoint_rewrites
+                    ]
+                    # The D9 rewrite goes in batches too (same stall budget).
+                    for start in range(0, len(rewrites), _INSERT_BATCH):
+                        await session.execute(
+                            _WRITE_BACK_SQL, rewrites[start : start + _INSERT_BATCH]
+                        )
+                # Order inside the transaction: run row -> D9 rewrite ->
+                # first-run search (it must see the hosts the rewrite filled)
+                # -> endpoint rows. Rows are inserted with Core in batches, in
+                # the order received.
+                if prepared and new_format:
+                    await self._assign_first_run_ids(session, summary, prepared)
+                if prepared:
+                    statement = insert(EndpointORM)
+                    params_only = [params for params, _, _ in prepared]
+                    for start in range(0, len(params_only), _INSERT_BATCH):
+                        await session.execute(statement, params_only[start : start + _INSERT_BATCH])
         # New run rows and the D9 write-back (which rewrites rows of older
         # runs in the same transaction) both invalidate every cached view of
         # this engine.
         bump_generation(self._engine)
+
+    async def _assign_first_run_ids(
+        self,
+        session: AsyncSession,
+        summary: CartographerRunSummary,
+        prepared: list[tuple[dict[str, Any], tuple[str, str, str, str], bool]],
+    ) -> None:
+        """Fill ``first_run_id`` of the qualified rows of a NEW-format run.
+
+        Runs INSIDE the save transaction, AFTER the D9 write-back (which can
+        fill the host of a previous run's key — the search must see it). P is
+        the run before this one in ``_select_runs`` order (the view's order);
+        the just-inserted run row is excluded by id so it never reads itself
+        as P.
+
+        - P new-format: inherit the ``first_run_id`` of its row with the same
+          view key (several rows of the run sharing the key: the oldest one);
+          with no row or a null value, this run.
+        - P old-format (or no earlier run at all): the OLDEST run of the
+          session where the key was confirmed or in the JS, derived as in J3a
+          over ONE pass of the historic rows (never a query per key); with no
+          hit, this run.
+
+        Rows that are neither confirmed nor in the JS keep NULL (an image
+        that only ever answered 404 carries no origin: without this rule it
+        would surface as new in every run). Keys are the view's, with the
+        path collapsed, on BOTH sides.
+        """
+        own_run_id = summary.run_id
+        qualified = [(params, key) for params, key, qualifies in prepared if qualifies]
+        if not qualified:
+            return
+        earlier = (
+            await session.execute(
+                select(RunORM.run_id, RunORM.observed_endpoints_count)
+                .where(
+                    RunORM.session_id == summary.session_id,
+                    RunORM.run_id != own_run_id,
+                )
+                .order_by(RunORM.started_at, RunORM.run_id)
+            )
+        ).all()
+        if earlier and earlier[-1].observed_endpoints_count is not None:
+            run_order = [row.run_id for row in earlier]
+            previous_cols = (
+                EndpointORM.id,
+                EndpointORM.method,
+                EndpointORM.host,
+                EndpointORM.path_template,
+                EndpointORM.operation_key,
+                EndpointORM.first_run_id,
+            )
+            # Batched read: materializing every row of P in the loop at once
+            # stalled it for ~100 ms; each batch is folded in a worker thread
+            # and only the small partial maps cross back.
+            key_map: dict[tuple[str, str, str, str], tuple[tuple[int, int], str]] = {}
+            last_id = 0
+            while True:
+                batch = (
+                    await session.execute(
+                        select(*previous_cols)
+                        .where(
+                            EndpointORM.run_id == earlier[-1].run_id,
+                            EndpointORM.id > last_id,
+                        )
+                        .order_by(EndpointORM.id)
+                        .limit(_READ_BATCH)
+                    )
+                ).all()
+                if not batch:
+                    break
+                last_id = batch[-1].id
+                partial = await asyncio.to_thread(
+                    _previous_run_key_batch, batch, run_order
+                )
+                for key, candidate in partial.items():
+                    current = key_map.get(key)
+                    if current is None or candidate < current:
+                        key_map[key] = candidate
+            for params, key in qualified:
+                found = key_map.get(key)
+                inherited = found[1] if found is not None else None
+                params["first_run_id"] = inherited if inherited is not None else own_run_id
+            return
+        earlier_ids = [row.run_id for row in earlier]
+        history_cols = (
+            EndpointORM.id,
+            EndpointORM.run_id,
+            EndpointORM.kind,
+            EndpointORM.source_asset,
+            EndpointORM.observed_statuses,
+            EndpointORM.method,
+            EndpointORM.host,
+            EndpointORM.path_template,
+            EndpointORM.operation_key,
+        )
+        # Same batched read for the old-P walk: one pass over the historic
+        # rows, but never tens of thousands of Row objects assembled in the
+        # event loop at once.
+        rank = {run_id: index for index, run_id in enumerate(earlier_ids)}
+        earliest_index: dict[tuple[str, str, str, str], int] = {}
+        last_id = 0
+        while earlier_ids:
+            batch = (
+                await session.execute(
+                    select(*history_cols)
+                    .where(
+                        EndpointORM.run_id.in_(earlier_ids),
+                        EndpointORM.id > last_id,
+                    )
+                    .order_by(EndpointORM.id)
+                    .limit(_READ_BATCH)
+                )
+            ).all()
+            if not batch:
+                break
+            last_id = batch[-1].id
+            partial = await asyncio.to_thread(_signal_batch_fold, batch, rank)
+            for key, index in partial.items():
+                current = earliest_index.get(key)
+                if current is None or index < current:
+                    earliest_index[key] = index
+        earliest = {
+            key: earlier_ids[index] for key, index in earliest_index.items()
+        }
+        for params, key in qualified:
+            params["first_run_id"] = earliest.get(key, own_run_id)
 
     # -- caches ---------------------------------------------------------------
 
@@ -867,6 +1041,13 @@ class CartographerStorage:
         which applies it in the same transaction. ``slice_snippet`` is never
         loaded (the entry carries the default ``""``): the write-back never
         rewrites snippets.
+
+        Only rows whose ``in_js`` is NULL or true are read: those are the only
+        old rows the fused view still uses (traffic rows without the mark are
+        withdrawn), so the rewrite skips the rest. In SQL the three states
+        stay distinct — ``IS NULL`` (old format / unknown), ``= 1`` and
+        ``= 0``; NULL is not False. The row objects are built in a worker
+        thread (a real session carries up to 39,000 of them).
         """
         async with self._factory() as session:
             query = select(*_LIGHT_ENDPOINT_COLUMNS).join(
@@ -874,16 +1055,12 @@ class CartographerStorage:
             )
             if session_id is not None:
                 query = query.where(RunORM.session_id == session_id)
+            query = query.where(
+                or_(EndpointORM.in_js.is_(None), EndpointORM.in_js == 1)
+            )
             query = query.order_by(EndpointORM.id)
             rows = (await session.execute(query)).all()
-            return [
-                SessionEndpointRow(
-                    row_id=row.id,
-                    run_id=row.run_id,
-                    entry=_endpoint_entry_light(row),
-                )
-                for row in rows
-            ]
+            return await asyncio.to_thread(_assemble_session_rows, rows)
 
     async def get_map(
         self,
@@ -895,6 +1072,7 @@ class CartographerStorage:
         category: str | None = None,
         include_hidden: bool = False,
         include_discarded: bool = False,
+        exclude_kinds: AbstractSet[str] | None = None,
         limit: int = 100,
         offset: int = 0,
         run_id: str | None = None,
@@ -946,6 +1124,10 @@ class CartographerStorage:
                 lists (counted in ``discarded_count`` /
                 ``discarded_ghost_fields_count``, never deleted). Turning it
                 on never moves a row: placement is the same in both modes.
+            exclude_kinds: INTERNAL kind-exclusion set applied before the
+                page is cut (plugin readers keep leads behind thousands of
+                normal rows; D20/J3c2). Neither REST nor MCP publishes it and
+                it changes neither counter: ``kind_counts`` ignores it.
             limit/offset: Pagination applied to each list section, after
                 filtering.
             run_id: Explicit run anchored view (no coalescing, no grouping);
@@ -1062,6 +1244,7 @@ class CartographerStorage:
                     category=category,
                     include_hidden=include_hidden,
                     include_discarded=include_discarded,
+                    exclude_kinds=exclude_kinds,
                     limit=limit,
                     offset=offset,
                     discards=discards,
@@ -1365,9 +1548,35 @@ class CartographerStorage:
             cached = get_cached_view(self._engine, key)
             if cached is not None:
                 return cached
-            result = await session.execute(
-                select(*_LIGHT_ENDPOINT_COLUMNS).where(EndpointORM.run_id.in_(run_ids))
+            # The fused path is decided by N (the newest run of THIS read),
+            # never by the presence of a new-format run somewhere: an explicit
+            # ``run_id`` anchors on its own run, a coalesced read on the last
+            # one in ``_select_runs`` order. Decided BEFORE the read because
+            # it also shapes the SQL below.
+            newest_row = run_rows[-1]
+            fusion_newest_ordinal = (
+                ordinals[newest_row.run_id]
+                if newest_row.observed_endpoints_count is not None
+                else None
             )
+            endpoint_query = select(*_LIGHT_ENDPOINT_COLUMNS).where(
+                EndpointORM.run_id.in_(run_ids)
+            )
+            if fusion_newest_ordinal is not None and explicit_run_id is None:
+                # Push the fused-view selection into SQL: everything of N
+                # plus, from the older runs, only the rows the fusion keeps
+                # (JS marks and shadow mentions, the latter with the mark
+                # still NULL). Same answer ``merge_session_rows`` would give
+                # dropping the rest, without reading tens of thousands of
+                # withdrawn traffic rows on every read.
+                endpoint_query = endpoint_query.where(
+                    or_(
+                        EndpointORM.run_id == newest_row.run_id,
+                        EndpointORM.in_js == 1,
+                        and_(EndpointORM.in_js.is_(None), EndpointORM.kind == "shadow"),
+                    )
+                )
+            result = await session.execute(endpoint_query)
             raw_rows = [tuple(row) for row in result.all()]
             ghost_result = await session.execute(
                 select(*_LIGHT_GHOST_COLUMNS).where(GhostFieldORM.run_id.in_(run_ids))
@@ -1385,6 +1594,7 @@ class CartographerStorage:
                 {run_id: version for run_id, version in run_versions_list},
                 ordinals,
                 explicit_run_id is not None,
+                fusion_newest_ordinal=fusion_newest_ordinal,
             )
             put_cached_view(self._engine, key, view)
             return view
@@ -1404,6 +1614,7 @@ class CartographerStorage:
         category: str | None,
         include_hidden: bool,
         include_discarded: bool,
+        exclude_kinds: AbstractSet[str] | None = None,
         limit: int,
         offset: int,
         discards: DiscardSet | None = None,
@@ -1440,6 +1651,7 @@ class CartographerStorage:
             category=category,
             include_hidden=include_hidden,
             include_discarded=include_discarded,
+            exclude_kinds=exclude_kinds,
             ordinals=ordinals,
             explicit_read=explicit_run_id is not None,
         )
@@ -1549,6 +1761,9 @@ def _row_to_summary(row: RunORM) -> CartographerRunSummary:
         websockets_count=row.websockets_count,
         high_risk_boundaries_count=row.high_risk_boundaries_count,
         rules_version=row.rules_version,
+        observed_endpoints_count=row.observed_endpoints_count,
+        unconfirmed_endpoints_count=row.unconfirmed_endpoints_count,
+        traffic_rows_dropped=row.traffic_rows_dropped,
     )
 
 
@@ -1616,6 +1831,136 @@ def _row_endpoint_key(row: Any) -> tuple[str, str, str, str]:
     )
 
 
+def _endpoint_view_key(entry: EndpointEntry) -> tuple[str, str, str, str]:
+    """View key of an entry being saved — the SAME collapse as :func:`_row_endpoint_key`."""
+    return _row_endpoint_key(
+        SimpleNamespace(
+            method=entry.method,
+            host=entry.host,
+            path_template=entry.path_template,
+            operation_key=entry.operation_key,
+        )
+    )
+
+
+def _prepare_endpoint_rows(
+    run_id: str,
+    endpoints: Sequence[EndpointEntry],
+    *,
+    new_format: bool,
+) -> list[tuple[dict[str, Any], tuple[str, str, str, str], bool]]:
+    """One INSERT param dict per entry + its view key + its novelty flag.
+
+    Pure CPU work meant for ``asyncio.to_thread`` (the JSON serialization of
+    tens of thousands of rows must never block the event loop). An old-format
+    run (``new_format=False``) stores NULL in the three D20 columns even
+    though ``EndpointEntry`` defaults ``evidence="none"``/``in_js=False``:
+    readers tell the formats apart by the STORED value. ``first_run_id``
+    stays None here; :meth:`CartographerStorage.save_run` fills it inside the
+    transaction. The novelty flag is the ``confirmed_or_in_js`` test on the
+    entry's own values.
+    """
+    prepared: list[tuple[dict[str, Any], tuple[str, str, str, str], bool]] = []
+    for entry in endpoints:
+        data = entry.to_dict()
+        params = {
+            "run_id": run_id,
+            "kind": data["kind"],
+            "method": data["method"],
+            "host": data["host"],
+            "path_template": data["path_template"],
+            "operation_key": data["operation_key"],
+            "source_asset": data["source_asset"],
+            "risk": data["risk"],
+            "body_keys": json.dumps(data["body_keys"]),
+            "query_keys": json.dumps(data["query_keys"]),
+            "required_gates": json.dumps(data["required_gates"]),
+            "sink_tags": json.dumps(data["sink_tags"]),
+            "observed_statuses": json.dumps(data["observed_statuses"]),
+            "hit_count": data["hit_count"],
+            "slice_snippet": data["slice_snippet"],
+            "semantic_notes": data["semantic_notes"],
+            "category": data["category"],
+            "host_source": data["host_source"],
+            "bundle_offset": data["bundle_offset"],
+            "evidence": data["evidence"] if new_format else None,
+            "in_js": data["in_js"] if new_format else None,
+            "first_run_id": None,
+        }
+        qualifies = new_format and confirmed_or_in_js(data["evidence"], data["in_js"])
+        prepared.append((params, _endpoint_view_key(entry), bool(qualifies)))
+    return prepared
+
+
+def _previous_run_key_batch(
+    rows: Sequence[Any],
+    run_order: Sequence[str],
+) -> dict[tuple[str, str, str, str], tuple[tuple[int, int], str]]:
+    """View key -> best ``(rank, first_run_id)`` over ONE batch of P's rows.
+
+    Several rows of the run may share a view key. The inheritance takes the
+    OLDEST RUN among their ``first_run_id`` values, in the view's order
+    (``started_at``, ``run_id``) — never the row-id order — and a null never
+    masks a value another row carries. An id that no longer exists among the
+    session's runs cannot be placed in that order: it counts as the origin
+    only when no placeable candidate remains (any known run beats it).
+    Worker thread; the caller merges batches by keeping the strictly smaller
+    candidate, so ties resolve to the first row seen (ascending id).
+    """
+    rank = {run_id: index for index, run_id in enumerate(run_order)}
+    best: dict[tuple[str, str, str, str], tuple[tuple[int, int], str]] = {}
+    for row in rows:
+        fid = row.first_run_id
+        if fid is None:
+            continue  # a null never masks a value another row carries
+        position = (0, rank[fid]) if fid in rank else (1, 0)
+        candidate = (position, fid)
+        key = _row_endpoint_key(row)
+        current = best.get(key)
+        if current is None or candidate < current:
+            best[key] = candidate
+    return best
+
+
+def _signal_batch_fold(
+    rows: Sequence[Any],
+    rank: Mapping[str, int],
+) -> dict[tuple[str, str, str, str], int]:
+    """View key -> earliest signal-run index over ONE batch of historic rows.
+
+    Old-P ``first_run_id`` derivation (D19/D20), batched: every historic row
+    is judged AS IN J3A — evidence derived from statuses and ``in_js`` from
+    kind/source asset, NEVER the stored values, even on rows of newer-format
+    runs stored before — so what the map used to teach decides. Only the
+    smallest index per key crosses back to the loop; the caller merges the
+    batches by keeping the minimum. Worker thread; no query per key.
+    """
+    folded: dict[tuple[str, str, str, str], int] = {}
+    for row in rows:
+        evidence = evidence_from_statuses(_load_json_list(row.observed_statuses))
+        in_js = in_js_from_data({"kind": row.kind, "source_asset": row.source_asset})
+        if not confirmed_or_in_js(evidence, in_js):
+            continue
+        key = _row_endpoint_key(row)
+        index = rank.get(row.run_id, len(rank))
+        current = folded.get(key)
+        if current is None or index < current:
+            folded[key] = index
+    return folded
+
+
+def _assemble_session_rows(rows: Sequence[Any]) -> list[SessionEndpointRow]:
+    """Build the persisted-row objects in a worker thread (up to 39k today)."""
+    return [
+        SessionEndpointRow(
+            row_id=row.id,
+            run_id=row.run_id,
+            entry=_endpoint_entry_light(row),
+        )
+        for row in rows
+    ]
+
+
 def _build_endpoint_view(
     raw_rows: Sequence[tuple[Any, ...]],
     ghost_rows: Sequence[tuple[Any, ...]],
@@ -1623,6 +1968,7 @@ def _build_endpoint_view(
     run_versions: Mapping[str, str],
     ordinals: Mapping[str, int],
     explicit_run: bool,
+    fusion_newest_ordinal: int | None = None,
 ) -> EndpointView:
     """Merge, group and annotate the light rows (pure CPU, runs in a thread).
 
@@ -1634,20 +1980,37 @@ def _build_endpoint_view(
     read (D17.5). *raw_rows*, *ghost_rows* and *chunk_rows* are plain tuples
     in ``_LIGHT_*_FIELDS`` order: no SQLAlchemy object or session ever crosses
     the thread boundary.
+
+    The view path is decided by N (the newest run of the read), never by the
+    presence of a new-format run somewhere: with ``fusion_newest_ordinal``
+    set, N carries ``observed_endpoints_count`` and the rows fuse through
+    :func:`~pwnproxy.services.cartographer.run_merge.merge_session_rows`
+    (which keeps only the old rows the fused view still uses — traffic rows
+    with the JS mark and mentions — and derives evidence/kind/risk itself);
+    without it, the J3a path is unchanged and the evidence is derived from
+    statuses. ``first_run_ordinal`` comes from each row's ``first_run_id``
+    when that run is among the ones read, else its own run. Every published
+    row carries ``access_varies``; ``first_run_id`` never leaves this build.
     """
     records: list[MergeRecord] = []
     key_rows: dict[EndpointKey, list[tuple[int, int]]] = {}
     for raw in raw_rows:
         row = SimpleNamespace(**dict(zip(_LIGHT_ROW_FIELDS, raw, strict=True)))
         ordinal = ordinals[row.run_id]
-        records.append(
-            MergeRecord(
-                data=_endpoint_data_light(row),
-                row_id=row.id,
-                run_ordinal=ordinal,
-                run_rules_version=run_versions.get(row.run_id, ""),
-            )
+        record = MergeRecord(
+            data=_endpoint_data_light(row),
+            row_id=row.id,
+            run_ordinal=ordinal,
+            run_rules_version=run_versions.get(row.run_id, ""),
         )
+        # D19 provenance: a row inherited from an earlier run reports THAT
+        # run ("was this route seen before the discard was decided?"); a null
+        # id or one outside the read falls back to the row's own run.
+        if row.first_run_id is not None:
+            first = ordinals.get(row.first_run_id)
+            if first is not None:
+                record.first_run_ordinal = first
+        records.append(record)
         key_rows.setdefault(_row_endpoint_key(row), []).append((ordinal, row.id))
     ghost_records: list[MergeRecord] = []
     for raw in ghost_rows:
@@ -1669,7 +2032,20 @@ def _build_endpoint_view(
                 run_ordinal=ordinals[row.run_id],
             )
         )
-    merged = merge_endpoints(records)
+    if fusion_newest_ordinal is None:
+        merged = merge_endpoints(records)
+    else:
+        fused = merge_session_rows(records, newest_ordinal=fusion_newest_ordinal)
+        merged = fused.records
+        # Rows that reached an N row through the matcher (instead of through
+        # its key) join its snippet candidates, without repeats.
+        for key, pairs in fused.joined.items():
+            bucket = key_rows.setdefault(key, [])
+            present = set(bucket)
+            for pair in pairs:
+                if pair not in present:
+                    present.add(pair)
+                    bucket.append(pair)
     # Raw run history (explicit ``run_id``): read as stored, never grouped
     # (D9). It still publishes ``candidate_hosts`` and the aligned
     # ``alternatives`` (D19).
@@ -1678,15 +2054,25 @@ def _build_endpoint_view(
         if explicit_run
         else group_inferred_hosts(merged)
     )
-    # D20 view rule: AFTER merging and grouping (also for an explicit run_id —
+    # D20 verdict: AFTER merging and grouping (also for an explicit run_id —
     # it is the same view) and BEFORE the signal frequencies and the D12 sort
     # keys, so an ``unconfirmed`` row is not visible and never counts in the
-    # rarity of the visible set. Records are built here, then cached read-only.
+    # rarity of the visible set. Both paths decide through the ONE function
+    # of ``route_evidence``: the old one derives the inputs from statuses,
+    # the fused one reads the row's own settled values. Records are built
+    # here, then cached read-only.
     for record in pipeline:
-        apply_view_evidence(record)
+        if fusion_newest_ordinal is None:
+            apply_view_evidence(record)
+        else:
+            apply_fused_verdict(record)
     for record in pipeline:
         record.data["can_target"] = is_targetable_host(
             str(record.data.get("host") or "")
+        )
+        record.data["access_varies"] = access_varies(
+            str(record.data.get("kind") or ""),
+            record.data.get("observed_statuses") or (),
         )
     frequencies = signal_frequencies(record.data for record in pipeline)
     return EndpointView(
@@ -1743,6 +2129,7 @@ def _select_endpoint_rows(
     category: str | None,
     include_hidden: bool,
     include_discarded: bool,
+    exclude_kinds: AbstractSet[str] | None = None,
     ordinals: Mapping[str, int] | None,
     explicit_read: bool,
     opened_host: str | None = None,
@@ -1784,6 +2171,7 @@ def _select_endpoint_rows(
         category=category,
         include_hidden=include_hidden,
         include_discarded=include_discarded,
+        exclude_kinds=exclude_kinds,
         discarded_ids=discarded_ids,
     )
     if node_ref is not None:
@@ -1816,6 +2204,7 @@ def _select_endpoint_rows(
                 category=category,
                 include_hidden=include_hidden,
                 include_discarded=True,
+                exclude_kinds=exclude_kinds,
             )
             node_state = (
                 _NODE_EMPTY
@@ -1845,6 +2234,7 @@ def _filter_endpoint_rows(
     category: str | None,
     include_hidden: bool,
     include_discarded: bool = False,
+    exclude_kinds: AbstractSet[str] | None = None,
     discarded_ids: AbstractSet[int] = frozenset(),
 ) -> tuple[list[MergeRecord], dict[str, int], dict[str, int], list[MergeRecord]]:
     """Shared filters, counters and D12 order of map and tree (D17/D19/D20).
@@ -1859,6 +2249,9 @@ def _filter_endpoint_rows(
     last return value is every discarded row passing the request filters
     (``category``/``include_hidden`` and ``kind`` included), regardless of
     ``include_discarded``: that is the ``discarded_count`` population.
+    ``exclude_kinds`` is the internal plugin-reader exclusion (D20/J3c2): it
+    drops rows BEFORE the page is cut, alongside the ``kind`` filter, and both
+    counters ignore it (it must never change ``kind_counts``).
     """
 
     def passes_category(data: Mapping[str, Any]) -> bool:
@@ -1892,6 +2285,7 @@ def _filter_endpoint_rows(
         record
         for record in base
         if (kind is None or record.data.get("kind") == kind)
+        and (exclude_kinds is None or record.data.get("kind") not in exclude_kinds)
         and passes_category(record.data)
     ]
     discarded_rows = [r for r in scoped if id(r) in discarded_ids]
@@ -1933,6 +2327,12 @@ def _endpoint_data_light(row: Any) -> dict[str, Any]:
         "category": row.category,
         "host_source": row.host_source,
         "bundle_offset": row.bundle_offset,
+        # D20 trio as stored (NULL in old-format rows; the old view path
+        # re-derives both and overwrites them). ``first_run_id`` is deliberately
+        # NOT here: it feeds ``first_run_ordinal`` at build time only and is
+        # never published by /map nor /tree.
+        "evidence": row.evidence,
+        "in_js": row.in_js,
     }
 
 
@@ -1959,6 +2359,11 @@ def _endpoint_entry_light(row: Any) -> EndpointEntry:
         category=row.category,
         host_source=row.host_source,
         bundle_offset=row.bundle_offset,
+        # Stored values come back AS STORED: a null ``evidence`` means
+        # ``"none"`` and a null ``in_js`` means ``False`` — the same verdict
+        # the schema defaults to, so a re-read never upgrades or hides one.
+        evidence=row.evidence if row.evidence is not None else "none",
+        in_js=bool(row.in_js),
     )
 
 

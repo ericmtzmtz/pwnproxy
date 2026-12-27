@@ -370,6 +370,14 @@ class CartographerRunSummary:
     #: writes ``CART_RULES_VERSION``. Persisted in the additive column
     #: ``cartographer_runs.rules_version`` (task F2).
     rules_version: str = ""
+    #: D20 run totals, persisted in the additive columns
+    #: ``cartographer_runs.observed_endpoints_count`` /
+    #: ``unconfirmed_endpoints_count`` / ``traffic_rows_dropped``. ``None``
+    #: marks an old-format run (every run written before the new format):
+    #: readers decide the view path by THIS field, never by ``rules_version``.
+    observed_endpoints_count: int | None = None
+    unconfirmed_endpoints_count: int | None = None
+    traffic_rows_dropped: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

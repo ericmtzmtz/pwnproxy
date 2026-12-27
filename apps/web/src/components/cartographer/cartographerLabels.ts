@@ -43,6 +43,7 @@ export function ghostDirectionLabel(value: string): string {
 export function endpointKindLabel(value: string): string {
   if (value === "blocked") return "Blocked in traffic";
   if (value === "shadow") return "Shadow";
+  if (value === "observed") return "Observed";
   return humanize(value);
 }
 

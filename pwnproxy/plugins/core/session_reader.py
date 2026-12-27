@@ -148,9 +148,17 @@ class SessionReader:
         category: str | None = None,
         include_hidden: bool = False,
         include_discarded: bool = False,
+        include_observed: bool = False,
         limit: int = 200,
     ) -> list[MappedEndpoint]:
-        """Mapped endpoints of the latest run (``kind`` filtered in Python).
+        """Mapped endpoints of the latest run (``kind`` filtered in the store).
+
+        ``include_observed`` (default false) drops the normal ``observed``
+        rows so plugin scans never drown in them; an explicit
+        ``kind="observed"`` asks for them back. BOTH filters run in the STORE
+        before the page is cut (D20/J3c2): filtering here after the fetch
+        would leave thousands of normal routes ahead of the leads. An unknown
+        ``kind`` yields ``[]``.
 
         ``category``, ``include_hidden`` and ``include_discarded`` pass through
         to ``get_map``: hidden categories (third-party, static, noise,
@@ -162,9 +170,6 @@ class SessionReader:
         if engine is None:
             return []
         capped_limit = max(1, min(limit, _MAP_LIMIT_MAX))
-        # ``kind`` filters in Python: fetch the full map cap so the SQL page
-        # cannot starve the matching rows, then trim after filtering.
-        fetch_limit = _MAP_LIMIT_MAX if kind is not None else capped_limit
         envelope = await CartographerStorage(engine).get_map(
             section="endpoints",
             risk=risk,
@@ -172,34 +177,36 @@ class SessionReader:
             category=category,
             include_hidden=include_hidden,
             include_discarded=include_discarded,
-            limit=fetch_limit,
+            kind=kind,
+            exclude_kinds=(
+                None
+                if kind is not None or include_observed
+                else frozenset({"observed"})
+            ),
+            limit=capped_limit,
         )
         if not envelope.get("has_run"):
             return []
-        endpoints: list[MappedEndpoint] = []
-        for row in envelope.get("endpoints", []):
-            if kind is not None and row.get("kind") != kind:
-                continue
-            endpoints.append(
-                MappedEndpoint(
-                    kind=row.get("kind", ""),
-                    method=row.get("method", ""),
-                    host=row.get("host", ""),
-                    path_template=row.get("path_template", ""),
-                    operation_key=row.get("operation_key", ""),
-                    risk=row.get("risk", "medium"),
-                    body_keys=tuple(row.get("body_keys") or ()),
-                    query_keys=tuple(row.get("query_keys") or ()),
-                    required_gates=tuple(row.get("required_gates") or ()),
-                    sink_tags=tuple(row.get("sink_tags") or ()),
-                    category=row.get("category", "unknown"),
-                    host_source=row.get("host_source", ""),
-                    candidate_hosts=tuple(row.get("candidate_hosts") or ()),
-                    can_target=bool(row.get("can_target", bool(row.get("host", "")))),
-                    discarded=bool(row.get("discarded", False)),
-                )
+        return [
+            MappedEndpoint(
+                kind=row.get("kind", ""),
+                method=row.get("method", ""),
+                host=row.get("host", ""),
+                path_template=row.get("path_template", ""),
+                operation_key=row.get("operation_key", ""),
+                risk=row.get("risk", "medium"),
+                body_keys=tuple(row.get("body_keys") or ()),
+                query_keys=tuple(row.get("query_keys") or ()),
+                required_gates=tuple(row.get("required_gates") or ()),
+                sink_tags=tuple(row.get("sink_tags") or ()),
+                category=row.get("category", "unknown"),
+                host_source=row.get("host_source", ""),
+                candidate_hosts=tuple(row.get("candidate_hosts") or ()),
+                can_target=bool(row.get("can_target", bool(row.get("host", "")))),
+                discarded=bool(row.get("discarded", False)),
             )
-        return endpoints[:capped_limit]
+            for row in envelope.get("endpoints", [])
+        ]
 
     async def list_ghost_fields(
         self,

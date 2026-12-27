@@ -471,6 +471,10 @@ def _compact_endpoint(
         "category": _category_of(data),
         "evidence": compact_evidence(data),
         "in_js": compact_in_js(data),
+        # D20 published flag: the view build stores it on every row (both
+        # paths); an ``observed`` route that sometimes answers 401/403 and
+        # sometimes succeeds.
+        "access_varies": bool(data.get("access_varies")),
         "method": data.get("method") or "",
         "host": _host_of(data),
         "path_template": data.get("path_template") or "",

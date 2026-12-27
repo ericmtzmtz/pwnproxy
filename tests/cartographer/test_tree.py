@@ -615,6 +615,7 @@ class TestCompactEndpoints:
                 "observed_statuses": [200, 403],
                 "hit_count": 4,
                 "can_target": False,
+                "access_varies": False,
                 "source_asset": "https://app.acme.example/main.js",
                 "candidate_hosts": ["app.acme.example"],
                 "discarded": False,

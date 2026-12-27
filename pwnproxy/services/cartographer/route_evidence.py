@@ -177,32 +177,39 @@ def in_js_from_data(data: Mapping[str, Any]) -> bool:
     return isinstance(asset, str) and bool(asset)
 
 
-def apply_view_evidence(record: Any) -> None:
-    """Apply the D20 view rule to ONE merged/grouped record, in place.
+def confirmed_or_in_js(evidence: object, in_js: object) -> bool:
+    """Whether a row carries positive route evidence (D20 novelty population).
 
-    Writes ``evidence`` and ``in_js`` into ``record.data`` (so the cached view
-    already carries them and no read recomputes them) and, when the row is a
-    visible category whose evidence is not ``confirmed`` and which no script
-    mentions, turns it into the hidden ``unconfirmed`` category with
-    ``risk = "low"``. The category is also rewritten in
-    ``MergeRecord.alternatives`` (the candidate attrs of D19).
+    Confirmed by traffic OR mentioned by the JS. The discard novelty counters
+    (``discarded_new_count`` / ``new_since_count``) look only at these rows,
+    hidden categories included, and a row qualifies to carry ``first_run_id``
+    with the same test. ``None`` inputs are old-format values and never
+    qualify on their own.
+    """
+    return evidence == "confirmed" or bool(in_js)
 
-    Rows already hidden (``third_party``, ``static``, ``noise``,
-    ``out_of_scope``, ``unconfirmed``) keep their category and risk. The
-    stored ``kind``, ``risk`` and category of the database row are untouched:
-    this runs on the view record only, before frequencies and D12 sort keys.
+
+def _turn_unconfirmed(record: Any, evidence: object, in_js: object) -> None:
+    """The ONE decision of the view-only ``unconfirmed`` category (D20).
+
+    A row whose category is visible, whose evidence is not ``confirmed`` and
+    which no script mentions becomes the hidden ``unconfirmed`` category with
+    ``risk = "low"``; the category is rewritten in ``MergeRecord.alternatives``
+    too (the candidate attrs of D19), otherwise opening a discarded branch
+    would place the row back under its stored visible category. Rows already
+    hidden keep their category and risk. Both view paths reach this through
+    here — the old one derives the two inputs from statuses, the fused one
+    reads the row's own settled values.
 
     Args:
         record: A :class:`~pwnproxy.services.cartographer.merge.MergeRecord`
             (duck-typed: only ``data`` and ``alternatives`` are used).
+        evidence: The row's evidence value (may be ``None`` on old rows).
+        in_js: Whether the row carries the JS mark (may be ``None``).
     """
-    data = record.data
-    evidence = evidence_from_statuses(data.get("observed_statuses") or ())
-    in_js = in_js_from_data(data)
-    data["evidence"] = evidence
-    data["in_js"] = in_js
-    if evidence == "confirmed" or in_js:
+    if confirmed_or_in_js(evidence, in_js):
         return
+    data = record.data
     if not is_visible_category(data.get("category")):
         return
     data["category"] = UNCONFIRMED_CATEGORY
@@ -222,3 +229,44 @@ def apply_view_evidence(record: Any) -> None:
             )
             for host, host_source, category, source_asset in alternatives
         )
+
+
+def apply_view_evidence(record: Any) -> None:
+    """Apply the D20 view rule to ONE merged/grouped record, in place.
+
+    Writes ``evidence`` and ``in_js`` into ``record.data`` derived from the
+    observed statuses (the old-format path: the derivation runs even when the
+    row carries another stored value) and delegates the category decision to
+    :func:`_turn_unconfirmed`.
+
+    Rows already hidden (``third_party``, ``static``, ``noise``,
+    ``out_of_scope``, ``unconfirmed``) keep their category and risk. The
+    stored ``kind``, ``risk`` and category of the database row are untouched:
+    this runs on the view record only, before frequencies and D12 sort keys.
+
+    Args:
+        record: A :class:`~pwnproxy.services.cartographer.merge.MergeRecord`
+            (duck-typed: only ``data`` and ``alternatives`` are used).
+    """
+    data = record.data
+    evidence = evidence_from_statuses(data.get("observed_statuses") or ())
+    in_js = in_js_from_data(data)
+    data["evidence"] = evidence
+    data["in_js"] = in_js
+    _turn_unconfirmed(record, evidence, in_js)
+
+
+def apply_fused_verdict(record: Any) -> None:
+    """Apply the D20 verdict to ONE FUSED record, in place (new-format path).
+
+    The fusion already settled ``evidence`` and ``in_js`` (the module's table,
+    strongest-first), so the row decides its own ``unconfirmed`` category
+    through the SAME single decision (:func:`_turn_unconfirmed`) instead of
+    deriving anything from statuses. Runs after grouping and BEFORE the signal
+    frequencies and the D12 sort keys, exactly like :func:`apply_view_evidence`.
+
+    Args:
+        record: A :class:`~pwnproxy.services.cartographer.merge.MergeRecord`
+            whose ``data`` carries the fused ``evidence``/``in_js`` values.
+    """
+    _turn_unconfirmed(record, record.data.get("evidence"), record.data.get("in_js"))

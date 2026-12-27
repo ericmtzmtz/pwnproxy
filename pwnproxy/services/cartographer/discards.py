@@ -60,6 +60,7 @@ from pwnproxy.services.cartographer.merge import MergeRecord
 from pwnproxy.services.cartographer.merge_sections import category_rank, endpoint_sort_key
 from pwnproxy.services.cartographer.route_evidence import (
     UNCONFIRMED_CATEGORY,
+    confirmed_or_in_js,
     is_unconfirmed,
 )
 from pwnproxy.services.cartographer.tree import (
@@ -479,14 +480,20 @@ def count_new_discarded(
 ) -> int | None:
     """``discarded_new_count`` over the discarded rows that pass the filters.
 
-    D20 amendment of D19: it looks only at rows that are NOT ``unconfirmed``.
-    If none of them remains the answer is ``0``, even when the decision run is
-    gone (``None`` is for real rows whose newness is unknown, never a false
-    zero). Rows that are all ``unconfirmed`` never count as new.
+    D20 novelty rule (J3c2, both view paths): it looks only at rows that are
+    ``confirmed`` or mentioned by the JS — hidden categories included, since
+    an image that only ever answered 404 carries no ``first_run_id`` and would
+    otherwise surface as new in every run. If none of them remains the answer
+    is ``0``, even when the decision run is gone (``None`` is for real rows
+    whose newness is unknown, never a false zero).
     """
     if not rows:
         return 0
-    real_rows = [record for record in rows if not is_unconfirmed(record.data)]
+    real_rows = [
+        record
+        for record in rows
+        if confirmed_or_in_js(record.data.get("evidence"), record.data.get("in_js"))
+    ]
     if not real_rows:
         return 0
     new_rows = 0
@@ -809,9 +816,10 @@ def count_discard_targets(
     of the branch today (category of the row AT THAT HOST; tie:
     ``category_rank``), ``None`` when no row covers the branch.
     ``new_since_count`` exists only for ``active`` targets (``None`` otherwise):
-    the hidden rows whose ``first_run_ordinal`` is strictly after the ordinal
-    of ``decided_run_id``; ``None`` when that run is not among the runs read
-    (and 0 when there are no rows).
+    the hidden rows that are ``confirmed`` or mentioned by the JS (D20 novelty
+    rule, J3c2 — hidden categories included) whose ``first_run_ordinal`` is
+    strictly after the ordinal of ``decided_run_id``; ``None`` when that run is
+    not among the runs read (and 0 when none of the covering rows qualifies).
 
     Args:
         targets: Discard rows to count (any status).
@@ -847,9 +855,10 @@ def count_discard_targets(
     endpoint: dict[int, int] = {target.id: 0 for target in targets}
     shared: dict[int, int] = {target.id: 0 for target in targets}
     new_rows: dict[int, int] = {target.id: 0 for target in targets}
-    # D20 amendment of D19: ``new_since_count`` and the item ``node`` look only
-    # at rows that are NOT ``unconfirmed``; ``endpoint_count``,
-    # ``shared_count`` and ``risk_counts`` count them too.
+    # D20 novelty rule (J3c2): ``new_since_count`` looks only at rows that
+    # are ``confirmed`` or mentioned by the JS — hidden categories included;
+    # ``node``/categories keep the J3a ``unconfirmed`` exclusion untouched.
+    # ``endpoint_count``, ``shared_count`` and ``risk_counts`` count them all.
     real_endpoint: dict[int, int] = {target.id: 0 for target in targets}
     any_row: dict[int, bool] = {target.id: False for target in targets}
     risk: dict[int, dict[str, int]] = {
@@ -865,6 +874,7 @@ def count_discard_targets(
         hosts = list(dict.fromkeys(row_hosts(data)))
         free = [host for host in hosts if not discards.is_covered(host, row_segments)]
         unconfirmed_row = is_unconfirmed(data)
+        novel_row = confirmed_or_in_js(data.get("evidence"), data.get("in_js"))
         matched: set[int] = set()
         for host in hosts:
             for depth in range(len(row_segments), -1, -1):
@@ -889,7 +899,7 @@ def count_discard_targets(
                     risk_value = data.get("risk")
                     if isinstance(risk_value, str) and risk_value in risk[tid]:
                         risk[tid][risk_value] += 1
-                    if unconfirmed_row:
+                    if not novel_row:
                         continue
                     real_endpoint[tid] += 1
                     ordinal = decided_ordinal[tid]

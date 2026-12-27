@@ -314,6 +314,7 @@ class TestSaveAndGetMap:
         expected_first["evidence"] = "confirmed"
         expected_first["in_js"] = True
         expected_first["can_target"] = True
+        expected_first["access_varies"] = False
         expected_first["discarded"] = False
         assert result["endpoints"][0] == expected_first
         assert result["category_counts"] == _counts(unknown=1, unconfirmed=1)
@@ -1268,6 +1269,7 @@ class TestInferredHostGroupingInView:
                 "in_js": True,
                 "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
                 "can_target": True,
+                "access_varies": False,
                 "discarded": False,
             }
         ]
@@ -2893,6 +2895,7 @@ def _items_row(**overrides) -> dict:
         "in_js": True,
         "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
         "can_target": True,
+        "access_varies": False,
         "discarded": False,
     }
     row.update(overrides)
@@ -2922,6 +2925,7 @@ def _users_row(**overrides) -> dict:
         "in_js": True,
         "candidate_hosts": ["app.acme.example"],
         "can_target": True,
+        "access_varies": False,
         "discarded": False,
     }
     row.update(overrides)
@@ -3387,6 +3391,7 @@ class TestDiscardTreeEffect:
                 "observed_statuses": [200],
                 "hit_count": 3,
                 "can_target": True,
+                "access_varies": False,
                 "source_asset": "https://app.acme.example/main.js",
                 "candidate_hosts": ["app.acme.example"],
                 "discarded": True,
@@ -3406,6 +3411,7 @@ class TestDiscardTreeEffect:
                 "observed_statuses": [],
                 "hit_count": 0,
                 "can_target": True,
+                "access_varies": False,
                 "source_asset": "https://app.acme.example/main.js",
                 "candidate_hosts": ["app.acme.example"],
                 "discarded": True,
@@ -3574,6 +3580,7 @@ class TestDiscardTreeEffect:
                 "observed_statuses": [],
                 "hit_count": 0,
                 "can_target": True,
+                "access_varies": False,
                 "source_asset": "https://acme.saashost.test/app.js",
                 "candidate_hosts": ["app.acme.example", "acme.saashost.test"],
                 "discarded": True,
@@ -3705,6 +3712,7 @@ class TestDiscardEmptiedNodeStillExists:
                 "observed_statuses": [],
                 "hit_count": 0,
                 "can_target": True,
+                "access_varies": False,
                 "source_asset": "",
                 "candidate_hosts": ["g.acme.example", "h.acme.test"],
                 "discarded": True,
@@ -4181,6 +4189,7 @@ class TestUnconfirmedViewRule:
                 "observed_statuses": [404],
                 "hit_count": 0,
                 "can_target": True,
+                "access_varies": False,
                 "source_asset": "",
                 "candidate_hosts": ["app.acme.example"],
                 "discarded": True,
@@ -4215,4 +4224,1081 @@ class TestUnconfirmedViewRule:
         ]
         assert shown["endpoints"][0]["discarded"] is True
         assert shown["kind_counts"] == {"shadow": 0, "blocked": 1, "observed": 0}
+        await engine.dispose()
+
+
+# ── Run-format columns, ``first_run_id`` origin and the fused view paths ────
+
+
+def _make_endpoint_entry(
+    *,
+    host: str = "app.acme.example",
+    path: str = "/api/v1/users",
+    method: str = "GET",
+    kind: str = "observed",
+    category: str = "unknown",
+    risk: str = "medium",
+    observed_statuses: list[int] | None = None,
+    source_asset: str = "",
+    evidence: str = "none",
+    in_js: bool = False,
+    hit_count: int = 1,
+    slice_snippet: str = "",
+) -> EndpointEntry:
+    return EndpointEntry(
+        kind=kind,  # type: ignore[arg-type]
+        method=method,
+        host=host,
+        path_template=path,
+        operation_key="",
+        source_asset=source_asset,
+        risk=risk,  # type: ignore[arg-type]
+        observed_statuses=list(observed_statuses or []),
+        hit_count=hit_count,
+        slice_snippet=slice_snippet,
+        category=category,
+        evidence=evidence,  # type: ignore[arg-type]
+        in_js=in_js,
+    )
+
+
+#: Duplicates one endpoint row with a forced ``first_run_id`` (test-only SQL:
+#: builds P rows whose same-key twins carry different inherited origins).
+_TWIN_ROW_SQL = """
+INSERT INTO cartographer_endpoints
+    (run_id, kind, method, host, path_template, operation_key, source_asset,
+     risk, body_keys, query_keys, required_gates, sink_tags, observed_statuses,
+     hit_count, slice_snippet, semantic_notes, category, host_source,
+     bundle_offset, evidence, in_js, first_run_id)
+SELECT run_id, kind, method, host, path_template, operation_key, source_asset,
+       risk, body_keys, query_keys, required_gates, sink_tags, observed_statuses,
+       hit_count, slice_snippet, semantic_notes, category, host_source,
+       bundle_offset, evidence, in_js, :fid
+FROM cartographer_endpoints
+WHERE id = :rid
+"""
+
+
+#: Today's tables MINUS the run-format columns: the additive migration must
+#: bring them back over pre-existing rows without touching a single value.
+_LEGACY_RUNS_DDL = """
+CREATE TABLE cartographer_runs (
+    run_id VARCHAR(64) NOT NULL PRIMARY KEY,
+    session_id VARCHAR(120) NOT NULL DEFAULT '',
+    status VARCHAR(20) NOT NULL DEFAULT 'running',
+    llm_status VARCHAR(20) NOT NULL DEFAULT 'skipped',
+    llm_note TEXT NOT NULL DEFAULT '',
+    started_at VARCHAR(40) NOT NULL DEFAULT '',
+    finished_at VARCHAR(40),
+    bundles_scanned INTEGER NOT NULL DEFAULT 0,
+    bundles_from_cache INTEGER NOT NULL DEFAULT 0,
+    bundles_truncated INTEGER NOT NULL DEFAULT 0,
+    static_assets_fetched INTEGER NOT NULL DEFAULT 0,
+    slices_total INTEGER NOT NULL DEFAULT 0,
+    shadow_endpoints_count INTEGER NOT NULL DEFAULT 0,
+    blocked_endpoints_count INTEGER NOT NULL DEFAULT 0,
+    unsent_ghost_fields_count INTEGER NOT NULL DEFAULT 0,
+    blind_write_fields_count INTEGER NOT NULL DEFAULT 0,
+    lazy_chunks_hidden_count INTEGER NOT NULL DEFAULT 0,
+    websockets_count INTEGER NOT NULL DEFAULT 0,
+    high_risk_boundaries_count INTEGER NOT NULL DEFAULT 0,
+    rules_version TEXT NOT NULL DEFAULT ''
+)
+"""
+
+_LEGACY_ENDPOINTS_DDL = """
+CREATE TABLE cartographer_endpoints (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    run_id VARCHAR(64) NOT NULL,
+    kind VARCHAR(20) NOT NULL DEFAULT 'shadow',
+    method VARCHAR(10) NOT NULL DEFAULT 'GET',
+    host VARCHAR(255) NOT NULL DEFAULT '',
+    path_template TEXT NOT NULL DEFAULT '',
+    operation_key VARCHAR(255) NOT NULL DEFAULT '',
+    source_asset TEXT NOT NULL DEFAULT '',
+    risk VARCHAR(10) NOT NULL DEFAULT 'medium',
+    body_keys TEXT NOT NULL DEFAULT '[]',
+    query_keys TEXT NOT NULL DEFAULT '[]',
+    required_gates TEXT NOT NULL DEFAULT '[]',
+    sink_tags TEXT NOT NULL DEFAULT '[]',
+    observed_statuses TEXT NOT NULL DEFAULT '[]',
+    hit_count INTEGER NOT NULL DEFAULT 0,
+    slice_snippet TEXT NOT NULL DEFAULT '',
+    semantic_notes TEXT NOT NULL DEFAULT '',
+    category VARCHAR(20) NOT NULL DEFAULT 'unknown',
+    host_source VARCHAR(20) NOT NULL DEFAULT '',
+    bundle_offset INTEGER NOT NULL DEFAULT -1
+)
+"""
+
+
+class TestD20ColumnsAndFirstRunId:
+    @staticmethod
+    async def _stored_columns(engine, path: str) -> list[tuple]:
+        """Raw stored D20 columns of every row with one path (the entry never
+        carries them): ``[(evidence, in_js, first_run_id), ...]`` oldest first."""
+        async with engine.connect() as conn:
+            result = await conn.execute(
+                text(
+                    "SELECT evidence, in_js, first_run_id FROM cartographer_endpoints"
+                    " WHERE path_template = :path ORDER BY id"
+                ),
+                {"path": path},
+            )
+            return list(result)
+
+    @pytest.mark.asyncio
+    async def test_new_format_sums_and_origin_round_trip(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                unconfirmed_endpoints_count=1,
+                traffic_rows_dropped=7,
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/api/ok",
+                    kind="observed",
+                    observed_statuses=[200],
+                    evidence="confirmed",
+                ),
+                _make_endpoint_entry(
+                    path="/api/gone",
+                    kind="blocked",
+                    observed_statuses=[404],
+                    category="unconfirmed",
+                    risk="low",
+                    evidence="not_found",
+                ),
+            ],
+        )
+        summary = await storage.get_latest_run(session_id="sess-a")
+        assert summary is not None
+        assert (
+            summary.observed_endpoints_count,
+            summary.unconfirmed_endpoints_count,
+            summary.traffic_rows_dropped,
+        ) == (1, 1, 7)
+
+        # Confirmed row: origin is this run; 404-only row: no origin at all.
+        assert await self._stored_columns(engine, "/api/ok") == [("confirmed", 0, "run-1")]
+        assert await self._stored_columns(engine, "/api/gone") == [("not_found", 0, None)]
+
+        merged = await storage.get_map(session_id="sess-a")
+        first = merged["endpoints"][0]
+        assert first["access_varies"] is False
+        assert "first_run_id" not in first
+        # The tree publishes access_varies on every leaf it returns: walk down
+        # to the deepest level that carries rows.
+        tree = await storage.get_tree(session_id="sess-a")
+        level = tree
+        while level.get("children"):
+            level = await storage.get_tree(
+                session_id="sess-a", node=level["children"][0]["id"]
+            )
+        assert level["endpoints"], "the walk found no endpoint rows"
+        assert all("access_varies" in row for row in level["endpoints"])
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_old_format_run_stores_nulls_despite_entry_defaults(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-old", session_id="sess-a"),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/api/ok",
+                    kind="observed",
+                    observed_statuses=[200],
+                    evidence="confirmed",
+                    in_js=True,
+                ),
+            ],
+        )
+        # The Entry defaults (``confirmed``/True) NEVER reach the table: an
+        # old-format run stores NULL in the three columns.
+        assert await self._stored_columns(engine, "/api/ok") == [(None, None, None)]
+        summary = await storage.get_latest_run(session_id="sess-a")
+        assert summary is not None
+        assert summary.observed_endpoints_count is None
+        assert summary.unconfirmed_endpoints_count is None
+        assert summary.traffic_rows_dropped is None
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_first_run_id_inherited_from_new_previous_run(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        # run-1 (new format) carries the key: its own origin is run-1.
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-22T10:00:00+00:00",
+                finished_at="2026-12-22T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(path="/api/users", observed_statuses=[200], evidence="confirmed"),
+            ],
+        )
+        # run-2 re-saves the same key plus a JS mention and a 404-only row.
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-2",
+                session_id="sess-a",
+                observed_endpoints_count=3,
+                started_at="2026-12-23T10:00:00+00:00",
+                finished_at="2026-12-23T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(path="/api/users", observed_statuses=[200], evidence="confirmed"),
+                _make_endpoint_entry(
+                    path="/api/track",
+                    kind="shadow",
+                    host="cdn.globex.test",
+                    source_asset="https://cdn.globex.test/app.js",
+                    observed_statuses=[],
+                    # What nobody asked for a script never carries traffic
+                    # evidence: a mention settles to ``none`` WITH the mark.
+                    evidence="none",
+                    in_js=True,
+                ),
+                _make_endpoint_entry(
+                    path="/api/gone",
+                    kind="blocked",
+                    observed_statuses=[404],
+                    evidence="not_found",
+                ),
+            ],
+        )
+        # /api/users inherits P's own first_run_id (run-1) on BOTH rows; the
+        # JS-mentioned key P did not carry takes THIS run; the 404-only row
+        # has no origin.
+        assert await self._stored_columns(engine, "/api/users") == [
+            ("confirmed", 0, "run-1"),
+            ("confirmed", 0, "run-1"),
+        ]
+        assert await self._stored_columns(engine, "/api/track") == [("none", 1, "run-2")]
+        assert await self._stored_columns(engine, "/api/gone") == [("not_found", 0, None)]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_first_run_id_walks_old_previous_runs_deriving_evidence(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        # P is old-format: its stored evidence stays NULL, but the walk must
+        # derive ``confirmed`` from the statuses J3a already knows.
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                started_at="2026-12-22T10:00:00+00:00",
+                finished_at="2026-12-22T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(path="/api/users", observed_statuses=[200]),
+            ],
+        )
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-2",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-23T10:00:00+00:00",
+                finished_at="2026-12-23T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(path="/api/users", observed_statuses=[200], evidence="confirmed"),
+            ],
+        )
+        # The newest run-2 row points at the OLDEST signal run (run-1), even
+        # though run-1 stored nothing (old format): the derivation is J3a's.
+        assert await self._stored_columns(engine, "/api/users") == [
+            (None, None, None),
+            ("confirmed", 0, "run-1"),
+        ]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_fusion_path_reads_only_js_or_null_in_js_old_rows(self, tmp_path):
+        """Newest run decides the fused path; old runs only come back when
+        ``in_js`` is NULL or true (never the ``= 0`` dead rows)."""
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        # Old-format run with one shadow carrying the asset mark (in_js
+        # derived at save time would be False... old format stores NULL, so
+        # BOTH old rows below come through the NULL branch).
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                started_at="2026-12-22T10:00:00+00:00",
+                finished_at="2026-12-22T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/legacy",
+                    kind="shadow",
+                    host="acme.saashost.test",
+                    source_asset="https://acme.saashost.test/app.js",
+                    observed_statuses=[],
+                ),
+            ],
+        )
+        # New-format run: the fused view takes everything of run-2.
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-2",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-23T10:00:00+00:00",
+                finished_at="2026-12-23T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(path="/fresh", observed_statuses=[200], evidence="confirmed"),
+            ],
+        )
+        merged = await storage.get_map(session_id="sess-a")
+        paths = [row["path_template"] for row in merged["endpoints"]]
+        # The old shadow row (NULL in_js) still enters the fusion.
+        assert sorted(paths) == ["/fresh", "/legacy"]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_sql_filter_stops_withdrawn_rows_before_the_view_builder(
+        self, tmp_path, monkeypatch
+    ):
+        """With N new-format and no explicit run_id the fused selection lives in
+        SQL: non-JS traffic rows of older new-format runs never even reach
+        ``_build_endpoint_view`` (the fusion withdraws them anyway)."""
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        # Older new-format run: one plain traffic row, one JS-mentioned row,
+        # one 404-only row. Only the JS mark may survive the SQL filter.
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                observed_endpoints_count=3,
+                started_at="2026-12-22T10:00:00+00:00",
+                finished_at="2026-12-22T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/old/api",
+                    kind="observed",
+                    observed_statuses=[200],
+                    evidence="confirmed",
+                ),
+                _make_endpoint_entry(
+                    path="/old/js",
+                    kind="shadow",
+                    host="cdn.globex.test",
+                    source_asset="https://cdn.globex.test/app.js",
+                    observed_statuses=[],
+                    evidence="none",
+                    in_js=True,
+                ),
+                _make_endpoint_entry(
+                    path="/old/dead",
+                    kind="blocked",
+                    observed_statuses=[404],
+                    evidence="not_found",
+                ),
+            ],
+        )
+        # Newest run decides the fused path.
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-2",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-23T10:00:00+00:00",
+                finished_at="2026-12-23T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(path="/fresh", observed_statuses=[200], evidence="confirmed"),
+            ],
+        )
+
+        seen_paths: list[str] = []
+        import pwnproxy.services.cartographer.storage as mod
+
+        original_builder = mod._build_endpoint_view
+
+        def spy(raw_rows, *args, **kwargs):
+            seen_paths.extend(row[5] for row in raw_rows)  # path_template index
+            return original_builder(raw_rows, *args, **kwargs)
+
+        monkeypatch.setattr(mod, "_build_endpoint_view", spy)
+
+        merged = await storage.get_map(session_id="sess-a")
+        # The withdrawn traffic rows of run-1 NEVER reach the builder.
+        assert "/old/api" not in seen_paths
+        assert "/old/dead" not in seen_paths
+        # Everything of N and the JS-marked old row still do.
+        assert "/fresh" in seen_paths
+        assert "/old/js" in seen_paths
+        # The published map is exactly what the full read + merge produced.
+        paths = sorted(row["path_template"] for row in merged["endpoints"])
+        assert paths == ["/fresh", "/old/js"]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_fid", "second_fid"),
+        [
+            (None, "run-z"),  # a null never masks a value ...
+            ("run-z", None),  # ... in EITHER insertion order
+            ("run-a", "run-z"),  # two placed values: the OLDEST RUN wins,
+            ("run-z", "run-a"),  # not the row order, not alphabetical
+            ("run-z", "ghost-9"),  # a vanished id loses to any placed run ...
+            ("ghost-9", "run-z"),  # ... in either position
+        ],
+    )
+    async def test_first_run_id_inheritance_follows_view_order_not_row_order(
+        self, tmp_path, first_fid, second_fid
+    ):
+        """Two rows of P sharing ONE view key carry different first_run_ids:
+        the inheritance keeps the OLDEST RUN among them in the view's order
+        (``started_at``, ``run_id``), never the smallest row id."""
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        # Two placed ancestors whose ALPHABETICAL order reverses the chronological
+        # one: ``run-z`` started first, yet sorts after ``run-a``.
+        for run_id, day in (("run-z", "20"), ("run-a", "21")):
+            await storage.save_run(
+                _sample_summary(
+                    run_id=run_id,
+                    session_id="sess-a",
+                    observed_endpoints_count=1,
+                    started_at=f"2026-12-{day}T10:00:00+00:00",
+                    finished_at=f"2026-12-{day}T10:05:00+00:00",
+                ),
+                endpoints=[
+                    _make_endpoint_entry(
+                        path="/api/users", observed_statuses=[200], evidence="confirmed"
+                    ),
+                ],
+            )
+        # P re-saves the key; its single row would inherit run-z.
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-p",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-22T10:00:00+00:00",
+                finished_at="2026-12-22T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/api/users", observed_statuses=[200], evidence="confirmed"
+                ),
+            ],
+        )
+        # Raw SQL: give P's two same-key rows the test's fid pair.
+        async with engine.connect() as conn:
+            row_id = (
+                await conn.execute(
+                    text(
+                        "SELECT id FROM cartographer_endpoints"
+                        " WHERE run_id = 'run-p' AND path_template = '/api/users'"
+                    )
+                )
+            ).scalar_one()
+            await conn.execute(
+                text(_TWIN_ROW_SQL),
+                {"fid": second_fid, "rid": row_id},
+            )
+            await conn.execute(
+                text(
+                    "UPDATE cartographer_endpoints SET first_run_id = :fid"
+                    " WHERE id = :rid"
+                ),
+                {"fid": first_fid, "rid": row_id},
+            )
+            await conn.commit()
+        # A newer run inheriting through P must land on the OLDEST placed run.
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-new",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-23T10:00:00+00:00",
+                finished_at="2026-12-23T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/api/users", observed_statuses=[200], evidence="confirmed"
+                ),
+            ],
+        )
+        async with engine.connect() as conn:
+            fid = (
+                await conn.execute(
+                    text(
+                        "SELECT first_run_id FROM cartographer_endpoints"
+                        " WHERE run_id = 'run-new' AND path_template = '/api/users'"
+                    )
+                )
+            ).scalar_one()
+        assert fid == "run-z"
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_event_loop_keeps_beating_while_15k_rows_are_saved(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        # 40,000 old-format rows for the D9 rewrite budget.
+        old_rows = [
+            _make_endpoint_entry(
+                path=f"/old/{i}",
+                host=f"h{i % 7}.acme.example",
+                kind="observed",
+                observed_statuses=[200],
+            )
+            for i in range(40_000)
+        ]
+        await storage.save_run(_sample_summary(run_id="run-old", session_id="sess-a"), endpoints=old_rows)
+
+        # Built BEFORE the beats start: the stall budget covers ``save_run``,
+        # not building the fixture entries in the loop.
+        new_rows = [
+            _make_endpoint_entry(
+                path=f"/new/{i}",
+                host=f"h{i % 7}.acme.example",
+                kind="observed",
+                observed_statuses=[200],
+                evidence="confirmed",
+            )
+            for i in range(15_000)
+        ]
+
+        beats: list[float] = []
+
+        async def _beat():
+            while True:
+                beats.append(time.monotonic())
+                await asyncio.sleep(0.005)
+
+        beat_task = asyncio.create_task(_beat())
+        try:
+            await storage.save_run(
+                _sample_summary(
+                    run_id="run-new",
+                    session_id="sess-a",
+                    observed_endpoints_count=15_000,
+                    started_at="2026-12-24T10:00:00+00:00",
+                    finished_at="2026-12-24T10:05:00+00:00",
+                ),
+                endpoints=new_rows,
+            )
+        finally:
+            beat_task.cancel()
+
+        # The loop keeps beating while a big run is saved: the heavy reads
+        # cross back in batches, so no single task holds it for long. The bar
+        # is generous on purpose — this must not fail on a loaded machine;
+        # the tight stall budget belongs to the dedicated measurements.
+        gaps = [b - a for a, b in zip(beats, beats[1:], strict=False)]
+        assert len(beats) > 20, f"only {len(beats)} beats during the write"
+        worst = max(gaps)
+        assert worst < 0.5, f"event loop stalled {worst:.3f}s during save_run"
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_read_session_endpoints_returns_stored_verdicts_and_filters_dead_marks(
+        self, tmp_path
+    ):
+        """The light read brings the STORED trio back — null ``evidence`` is
+        ``"none"``, null ``in_js`` is ``False`` — and only rows whose ``in_js``
+        is NULL or true come back: the explicit ``= 0`` dead mark never
+        re-enters the fusion."""
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        # Old-format run: the trio stays NULL in the table; the entry reports
+        # the schema defaults ("none"/False), never invented verdicts.
+        await storage.save_run(
+            _sample_summary(run_id="run-old", session_id="sess-a"),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/legacy", observed_statuses=[200], evidence="confirmed"
+                ),
+            ],
+        )
+        # New-format run: one confirmed row carrying the JS mark, one mention
+        # nobody asked for (settles to ``none`` WITH the mark) and one dead
+        # row explicitly marked not-in-JS.
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-new",
+                session_id="sess-a",
+                observed_endpoints_count=3,
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/marked",
+                    observed_statuses=[200],
+                    evidence="confirmed",
+                    in_js=True,
+                ),
+                _make_endpoint_entry(
+                    path="/js-mention",
+                    kind="shadow",
+                    host="cdn.globex.test",
+                    source_asset="https://cdn.globex.test/app.js",
+                    observed_statuses=[],
+                    evidence="none",
+                    in_js=True,
+                ),
+                _make_endpoint_entry(
+                    path="/dead",
+                    kind="blocked",
+                    observed_statuses=[404],
+                    evidence="not_found",
+                    in_js=False,
+                ),
+            ],
+        )
+        rows = await storage.read_session_endpoints(session_id="sess-a")
+        assert [
+            (row.entry.path_template, row.entry.evidence, row.entry.in_js) for row in rows
+        ] == [
+            ("/legacy", "none", False),
+            ("/marked", "confirmed", True),
+            ("/js-mention", "none", True),
+        ]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_access_varies_published_on_observed_rows_both_paths(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                observed_endpoints_count=2,
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/mixed",
+                    kind="observed",
+                    observed_statuses=[401, 200],
+                    evidence="confirmed",
+                ),
+                _make_endpoint_entry(
+                    path="/plain",
+                    kind="observed",
+                    observed_statuses=[200],
+                    evidence="confirmed",
+                ),
+            ],
+        )
+        merged = await storage.get_map(session_id="sess-a")
+        flags = {row["path_template"]: row["access_varies"] for row in merged["endpoints"]}
+        assert flags == {"/mixed": True, "/plain": False}
+        opened = await storage.get_tree(session_id="sess-a", node="unknown|app.acme.example")
+        tree_flags = {row["path_template"]: row["access_varies"] for row in opened["endpoints"]}
+        assert tree_flags == {"/mixed": True, "/plain": False}
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_base_without_the_new_columns_migrates_and_reads_as_before(self, tmp_path):
+        """A database that predates the run-format columns: one old-format run
+        with a confirmed route, a script mention and a 404-only row. The
+        migration must add the six columns as NULL and the readers must answer
+        exactly what an equivalent freshly created base answers."""
+        entries = [
+            _make_endpoint_entry(
+                path="/api/ok", observed_statuses=[200], risk="medium"
+            ),
+            _make_endpoint_entry(
+                path="/js/track",
+                kind="shadow",
+                host="cdn.globex.test",
+                source_asset="https://cdn.globex.test/app.js",
+                risk="high",
+            ),
+            _make_endpoint_entry(
+                path="/api/gone",
+                kind="blocked",
+                observed_statuses=[404],
+                risk="low",
+                hit_count=0,
+            ),
+        ]
+        legacy_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'legacy.db').as_posix()}"
+        )
+        async with legacy_engine.begin() as conn:
+            await conn.execute(text(_LEGACY_RUNS_DDL))
+            await conn.execute(text(_LEGACY_ENDPOINTS_DDL))
+            await conn.execute(
+                text(
+                    "INSERT INTO cartographer_runs (run_id, session_id, status,"
+                    " llm_status, started_at, finished_at, bundles_scanned,"
+                    " shadow_endpoints_count) VALUES ('run-1', 'sess-a',"
+                    " 'completed', 'ok', '2026-12-22T10:00:00+00:00',"
+                    " '2026-12-22T10:05:00+00:00', 3, 2)"
+                )
+            )
+            for entry in entries:
+                data = entry.to_dict()
+                await conn.execute(
+                    text(
+                        "INSERT INTO cartographer_endpoints (run_id, kind, method,"
+                        " host, path_template, operation_key, source_asset, risk,"
+                        " observed_statuses, hit_count, slice_snippet, category,"
+                        " bundle_offset) VALUES ('run-1', :kind, :method, :host,"
+                        " :path, '', :asset, :risk, :statuses, :hits, '',"
+                        " 'unknown', -1)"
+                    ),
+                    {
+                        "kind": data["kind"],
+                        "method": data["method"],
+                        "host": data["host"],
+                        "path": data["path_template"],
+                        "asset": data["source_asset"],
+                        "risk": data["risk"],
+                        "statuses": json.dumps(data["observed_statuses"]),
+                        "hits": data["hit_count"],
+                    },
+                )
+        storage = CartographerStorage(legacy_engine)
+        await storage.create_table()
+
+        # The six columns exist and every pre-existing value stays NULL.
+        async with legacy_engine.connect() as conn:
+            endpoint_cols = {
+                row[1]
+                for row in (
+                    await conn.execute(text("PRAGMA table_info(cartographer_endpoints)"))
+                ).fetchall()
+            }
+            run_cols = {
+                row[1]
+                for row in (await conn.execute(text("PRAGMA table_info(cartographer_runs)"))).fetchall()
+            }
+            trio = (
+                await conn.execute(
+                    text(
+                        "SELECT evidence, in_js, first_run_id FROM cartographer_endpoints ORDER BY id"
+                    )
+                )
+            ).all()
+            totals = (
+                await conn.execute(
+                    text(
+                        "SELECT observed_endpoints_count, unconfirmed_endpoints_count,"
+                        " traffic_rows_dropped FROM cartographer_runs"
+                    )
+                )
+            ).all()
+        assert {"evidence", "in_js", "first_run_id"} <= endpoint_cols
+        assert {"observed_endpoints_count", "unconfirmed_endpoints_count", "traffic_rows_dropped"} <= run_cols
+        assert trio == [(None, None, None)] * 3
+        assert totals == [(None, None, None)]
+        summary = await storage.get_latest_run(session_id="sess-a")
+        assert summary is not None
+        assert (
+            summary.observed_endpoints_count,
+            summary.unconfirmed_endpoints_count,
+            summary.traffic_rows_dropped,
+        ) == (None, None, None)
+        migrated = await storage.get_map(session_id="sess-a")
+
+        # The same run saved through the API on a fresh base answers the same.
+        fresh_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'fresh.db').as_posix()}"
+        )
+        fresh_storage = CartographerStorage(fresh_engine)
+        await fresh_storage.create_table()
+        await fresh_storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"), endpoints=entries
+        )
+        fresh = await fresh_storage.get_map(session_id="sess-a")
+
+        def _project(map_: dict) -> list:
+            return sorted(
+                (
+                    row["path_template"],
+                    row["kind"],
+                    row["risk"],
+                    row["category"],
+                    tuple(row["observed_statuses"]),
+                )
+                for row in map_["endpoints"]
+            )
+
+        assert _project(migrated) == _project(fresh)
+        assert len(migrated["endpoints"]) > 0
+        assert migrated["category_counts"] == fresh["category_counts"]
+        await legacy_engine.dispose()
+        await fresh_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_first_run_search_sees_the_host_the_rewrite_fills(self, tmp_path):
+        """The origin search runs AFTER the write-back: a previous row stored
+        with an empty host only joins its key once the rewrite fills it."""
+        from pwnproxy.services.cartographer.storage import EndpointRewrite
+
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-22T10:00:00+00:00",
+                finished_at="2026-12-22T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/api/orders",
+                    host="",
+                    observed_statuses=[200],
+                    evidence="confirmed",
+                ),
+            ],
+        )
+        async with engine.connect() as conn:
+            row_id = (
+                await conn.execute(
+                    text(
+                        "SELECT id FROM cartographer_endpoints WHERE run_id = 'run-1'"
+                    )
+                )
+            ).scalar_one()
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-2",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-23T10:00:00+00:00",
+                finished_at="2026-12-23T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/api/orders",
+                    host="app.acme.example",
+                    observed_statuses=[200],
+                    evidence="confirmed",
+                ),
+            ],
+            endpoint_rewrites=[
+                EndpointRewrite(
+                    row_id=row_id,
+                    category="in_scope",
+                    host="app.acme.example",
+                    host_source="page",
+                )
+            ],
+        )
+        async with engine.connect() as conn:
+            fid = (
+                await conn.execute(
+                    text(
+                        "SELECT first_run_id FROM cartographer_endpoints"
+                        " WHERE run_id = 'run-2' AND path_template = '/api/orders'"
+                    )
+                )
+            ).scalar_one()
+        assert fid == "run-1"
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_old_p_walk_judges_by_derivation_not_by_stored_values(self, tmp_path):
+        """P is old-format but a newer-format run sits BEFORE it: the walk
+        still judges EVERY historic row as in J3a. Run-1 stored a blocked
+        label with no JS mark; the statuses say ``confirmed``, so the map the
+        session taught is the one that decides the origin."""
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-22T10:00:00+00:00",
+                finished_at="2026-12-22T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/api/hidden",
+                    observed_statuses=[403],
+                    evidence="generic_block",
+                    in_js=False,
+                ),
+            ],
+        )
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-2",
+                session_id="sess-a",
+                started_at="2026-12-23T10:00:00+00:00",
+                finished_at="2026-12-23T10:05:00+00:00",
+            ),
+        )
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-3",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-24T10:00:00+00:00",
+                finished_at="2026-12-24T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/api/hidden", observed_statuses=[200], evidence="confirmed"
+                ),
+            ],
+        )
+        # The origin is run-1 (statuses derive ``confirmed``), never run-3 —
+        # the stored ``generic_block`` without the mark would have said so.
+        columns = await self._stored_columns(engine, "/api/hidden")
+        assert columns[-1] == ("confirmed", 0, "run-1")
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_discard_novelty_with_the_real_store(self, tmp_path):
+        """Both novelty counters — ``discarded_new_count`` of the map and
+        ``new_since_count`` of the discards listing — come from the same rule
+        over the real store: a route already there at the decision is not new,
+        a hidden image that only ever answered 404 is not new, a route that
+        turned from 404-only into 200 after the decision IS new."""
+        from pwnproxy.services.cartographer.discard_store import DiscardStore
+
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                observed_endpoints_count=3,
+                started_at="2026-12-22T10:00:00+00:00",
+                finished_at="2026-12-22T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(path="/api/users", observed_statuses=[200], evidence="confirmed"),
+                _make_endpoint_entry(
+                    path="/api/img",
+                    category="static",
+                    observed_statuses=[404],
+                    risk="low",
+                    evidence="not_found",
+                ),
+                _make_endpoint_entry(
+                    path="/api/flip",
+                    observed_statuses=[404],
+                    risk="low",
+                    hit_count=0,
+                    evidence="not_found",
+                ),
+            ],
+        )
+        store = DiscardStore(storage, session_id="sess-a")
+        await store.create(
+            host="app.acme.example",
+            path_prefix="/api",
+            reason="static_content",
+            detail="",
+            scope="full",
+        )
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-2",
+                session_id="sess-a",
+                observed_endpoints_count=3,
+                started_at="2026-12-23T10:00:00+00:00",
+                finished_at="2026-12-23T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(path="/api/users", observed_statuses=[200], evidence="confirmed"),
+                _make_endpoint_entry(
+                    path="/api/img",
+                    category="static",
+                    observed_statuses=[404],
+                    risk="low",
+                    evidence="not_found",
+                ),
+                _make_endpoint_entry(
+                    path="/api/flip", observed_statuses=[200], evidence="confirmed"
+                ),
+            ],
+        )
+        merged = await storage.get_map(session_id="sess-a")
+        listed = await store.list(status=None, limit=10, offset=0, scope="full")
+        # 0 (already there at the decision) + 0 (404-only twice — no signal)
+        # + 1 (turned confirmed after the decision). The hidden image never
+        # enters the visible discard set; either way both counters agree.
+        assert merged["discarded_new_count"] == 1
+        assert listed["items"][0]["new_since_count"] == 1
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_joined_mention_brings_its_snippet_to_the_traffic_row(self, tmp_path):
+        """An old mention folded onto a newer traffic row carries its snippet
+        and JS mark over; no loose shadow row leaks out beside it."""
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-1",
+                session_id="sess-a",
+                started_at="2026-12-22T10:00:00+00:00",
+                finished_at="2026-12-22T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/api/users/{param}",
+                    kind="shadow",
+                    source_asset="https://app.acme.example/app.js",
+                    slice_snippet="window.fetch('/api/users/'+id)",
+                ),
+            ],
+        )
+        await storage.save_run(
+            _sample_summary(
+                run_id="run-2",
+                session_id="sess-a",
+                observed_endpoints_count=1,
+                started_at="2026-12-23T10:00:00+00:00",
+                finished_at="2026-12-23T10:05:00+00:00",
+            ),
+            endpoints=[
+                _make_endpoint_entry(
+                    path="/api/users/{id}",
+                    observed_statuses=[200],
+                    evidence="confirmed",
+                ),
+            ],
+        )
+        merged = await storage.get_map(session_id="sess-a")
+        assert len(merged["endpoints"]) == 1
+        row = merged["endpoints"][0]
+        assert row["slice_snippet"] == "window.fetch('/api/users/'+id)"
+        assert row["in_js"] is True
+        assert row["source_asset"] == "https://app.acme.example/app.js"
+        assert row["kind"] != "shadow"
         await engine.dispose()

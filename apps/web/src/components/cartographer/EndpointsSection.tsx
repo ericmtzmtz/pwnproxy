@@ -8,7 +8,7 @@ import {
   sendEndpointToScanner,
   targetUnavailableMessage,
 } from "./cartographerActions";
-import { shortAsset } from "./cartographerLabels";
+import { endpointKindLabel, shortAsset } from "./cartographerLabels";
 import { DiscardedBadge, discardedRowClass } from "./cartographerDiscards";
 import { CategoryBadge, DataTable, EmptySection, Notes, RiskBadge, Snippet } from "./cartographerBits";
 
@@ -80,10 +80,14 @@ export function EndpointsSection({ entries }: { entries: EndpointEntry[] }) {
               <span class="flex flex-col items-start gap-1">
                 <span
                   class={`inline-block whitespace-nowrap rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                    entry.kind === "blocked" ? "bg-red-900/40 text-red-400" : "bg-blue-900/40 text-blue-400"
+                    entry.kind === "blocked"
+                      ? "bg-red-900/40 text-red-400"
+                      : entry.kind === "observed"
+                        ? "bg-neutral-800 text-neutral-300"
+                        : "bg-blue-900/40 text-blue-400"
                   }`}
                 >
-                  {entry.kind === "blocked" ? "Blocked in traffic" : "Shadow"}
+                  {endpointKindLabel(entry.kind)}
                 </span>
                 {discarded && <DiscardedBadge />}
               </span>

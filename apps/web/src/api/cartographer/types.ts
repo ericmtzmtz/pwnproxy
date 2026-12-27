@@ -71,10 +71,14 @@ export interface CartographerRunSummary {
   lazy_chunks_hidden_count: number;
   websockets_count: number;
   high_risk_boundaries_count: number;
+  /** D20 run totals; null on old-format runs (every run stored before the new format). */
+  observed_endpoints_count: number | null;
+  unconfirmed_endpoints_count: number | null;
+  traffic_rows_dropped: number | null;
 }
 
 export interface EndpointEntry {
-  kind: "shadow" | "blocked" | string;
+  kind: "shadow" | "blocked" | "observed" | string;
   method: string;
   host: string;
   path_template: string;
@@ -91,10 +95,12 @@ export interface EndpointEntry {
   semantic_notes: string;
   /** New contract fields; optional so an older server response still renders. */
   category?: CartographerCategory | string;
-  /** D20: what the traffic proves (`confirmed`, `not_found`, `inconclusive`, `none`). */
+  /** D20: what the traffic proves (`confirmed`, `generic_block`, `not_found`, `inconclusive`, `none`). */
   evidence?: string;
   /** D20: a script bundle mentions the route. */
   in_js?: boolean;
+  /** D20: an `observed` route sometimes answers 401/403 and sometimes succeeds. */
+  access_varies?: boolean;
   host_source?: string;
   /** Hosts of the inferred-host group, best candidate first (never null). */
   candidate_hosts?: string[];

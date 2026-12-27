@@ -1022,3 +1022,102 @@ class TestIncludeDiscarded:
             write_path_template="/api/users/{id}", read_host="api.example.com",
             read_path_template="/v2/users/{id}", field_key="approval_state",
         ).discarded is False
+
+
+# ---------------------------------------------------------------------------
+# ``include_observed`` — normal routes never starve the leads
+# ---------------------------------------------------------------------------
+
+
+def _observed_endpoint(index: int) -> EndpointEntry:
+    # A real run stores the settled verdict WITH the row: traffic that
+    # answered 200 is ``confirmed``. Storing ``none`` would make the fused
+    # verdict hide every row — correct behaviour, wrong fixture.
+    return EndpointEntry(
+        kind="observed",
+        method="GET",
+        host=f"h{index % 7}.acme.example",
+        path_template=f"/api/v1/resource/{index}",
+        risk="medium",
+        observed_statuses=[200],
+        hit_count=1,
+        evidence="confirmed",
+    )
+
+
+SHADOW_LEAD = EndpointEntry(
+    kind="shadow",
+    method="POST",
+    host="auth.initech.test",
+    path_template="/api/internal/token",
+    operation_key="issueToken",
+    risk="high",
+    source_asset="https://app.acme.example/main.js",
+    observed_statuses=[],
+    # A mention nobody asked for carries no traffic evidence: it settles to
+    # ``none`` WITH the JS mark, exactly as a real run stores it.
+    evidence="none",
+    in_js=True,
+)
+
+
+class TestIncludeObserved:
+    @pytest_asyncio.fixture
+    async def crowded_manager(self, tmp_path):
+        """1,500 normal routes + ONE lead, far ahead of any page cut."""
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'crowded.db').as_posix()}"
+        )
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        endpoints = [_observed_endpoint(i) for i in range(1_500)]
+        # The lead sits mid-list: if the exclusion ran AFTER a page cut over
+        # the first rows, it would never be reached.
+        endpoints.insert(750, SHADOW_LEAD)
+        await storage.save_run(
+            CartographerRunSummary(
+                run_id="run-1", session_id="sess", status="completed",
+                started_at="2026-12-23T10:00:00+00:00",
+                observed_endpoints_count=1_501,
+            ),
+            endpoints=endpoints,
+        )
+        manager = FakeSessionManager(name="sess", cartographer_engine=engine)
+        try:
+            yield manager
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_default_hides_observed_rows_and_keeps_the_lead(self, crowded_manager):
+        reader = SessionReader(crowded_manager)
+        # Only the lead survives the exclusion: 1,500 normal rows are gone
+        # BEFORE the page cut, so the lead is never starved behind them.
+        endpoints = await reader.list_endpoints(limit=200)
+        assert len(endpoints) == 1
+        lead = endpoints[0]
+        assert (lead.kind, lead.host, lead.path_template, lead.operation_key) == (
+            "shadow",
+            "auth.initech.test",
+            "/api/internal/token",
+            "issueToken",
+        )
+
+    @pytest.mark.asyncio
+    async def test_include_observed_brings_the_normal_routes_back(self, crowded_manager):
+        reader = SessionReader(crowded_manager)
+        endpoints = await reader.list_endpoints(limit=200, include_observed=True)
+        assert len(endpoints) == 200
+        assert any(endpoint.kind == "observed" for endpoint in endpoints)
+
+    @pytest.mark.asyncio
+    async def test_explicit_kind_observed_overrides_the_exclusion(self, crowded_manager):
+        reader = SessionReader(crowded_manager)
+        endpoints = await reader.list_endpoints(kind="observed", limit=50)
+        assert len(endpoints) == 50
+        assert all(endpoint.kind == "observed" for endpoint in endpoints)
+
+    @pytest.mark.asyncio
+    async def test_unknown_kind_still_yields_empty(self, crowded_manager):
+        reader = SessionReader(crowded_manager)
+        assert await reader.list_endpoints(kind="telepathy") == []
