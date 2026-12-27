@@ -527,7 +527,7 @@ class TestExtractionRejectionsAndHostSignal:
 
 class TestDenseBundlePerformance:
     def test_dense_routes_stay_fast_and_keep_every_endpoint(self):
-        """3000 densely packed routes must stay linear and lose no endpoint.
+        """Dense routes must stay linear in the route count and lose no endpoint.
 
         With anchors only ~25 chars apart (below ``merge_gap``) the pre-fix
         code merged them into ONE ~150 KB group and ran every endpoint
@@ -535,14 +535,33 @@ class TestDenseBundlePerformance:
         cap also truncated deterministic routes whenever more than
         ``max_slices`` groups existed. With ``MAX_GROUP_SPAN`` the groups stay
         bounded and endpoints are extracted from every ranked group.
+
+        The cost bound is RELATIVE: a 3x larger bundle is timed against the
+        small one, alternating the two sizes and comparing the minimum of each
+        so a one-off stall or a busy machine cannot fail the test. Linear
+        slicing measures ~3x; without the span bound every anchor re-scans the
+        whole bundle and the ratio grows quadratically (~9x for 1:3).
         """
         separator = ";const pad = 1;var x = "  # keeps anchors < merge_gap apart
-        source = separator.join(f'"/api/v1/item_{i}"' for i in range(3000))
 
-        started = time.perf_counter()
-        result = slice_js_bundle(source, "dense.js")
-        elapsed = time.perf_counter() - started
+        def _dense_source(route_count: int) -> str:
+            return separator.join(f'"/api/v1/item_{i}"' for i in range(route_count))
 
-        assert elapsed < 2.0
+        small_source = _dense_source(1000)
+        large_source = _dense_source(3000)
+
+        small_times: list[float] = []
+        large_times: list[float] = []
+        large_results = []
+        for _ in range(2):
+            started = time.perf_counter()
+            slice_js_bundle(small_source, "dense.js")
+            small_times.append(time.perf_counter() - started)
+            started = time.perf_counter()
+            large_results.append(slice_js_bundle(large_source, "dense.js"))
+            large_times.append(time.perf_counter() - started)
+
+        assert min(large_times) <= 5 * min(small_times)
+        result = large_results[-1]
         assert len(result.slices) <= 160
         assert len(result.endpoints) == 3000
