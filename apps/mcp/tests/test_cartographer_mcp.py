@@ -765,3 +765,15 @@ class TestTreeToolDocumentation:
             normalized = _normalized_text(source)
             for phrase in self.PHRASES:
                 assert phrase in normalized, phrase
+
+    def test_mcp_doc_examples_work_without_project_dependencies(self):
+        doc = (_REPO_ROOT / "docs" / "mcp.md").read_text(encoding="utf-8")
+
+        assert '"-m", "apps.mcp.src.pwnproxy_mcp.server"' not in doc
+        assert '"command": "poetry"' in doc
+        assert '"args": ["-C", "/path/to/pwnproxy", "run", "pwnproxy-mcp"]' in doc
+        assert "poetry run python -m pip install -e apps/mcp" in doc
+        assert "poetry run pwnproxy-mcp" in doc
+        assert "~26 tools" not in doc
+        assert '{"method":"list_tools","id":1}' not in doc
+        assert "44 tools" in doc

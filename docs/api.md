@@ -73,9 +73,15 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/auth/whoami
 ```
 
 `whoami` is how the MCP and the CLI diagnose "wrong token" without guessing. Routes that need
-`full` reject an `agent` token with the fixed `403` above. Today those routes are the ones that write
-a plugin's declared secret fields and those that run an action declared `requires_scope="full"`
-(see [Plugin configuration](#plugin-configuration)); every other route accepts both scopes.
+`full` reject an `agent` token with the fixed `403` above. Today those routes are:
+
+- those that write a plugin's declared secret fields and those that run an action declared
+  `requires_scope="full"` (see [Plugin configuration](#plugin-configuration));
+- a real raw send through `POST /api/v1/repeater/send` with `wire_mode="raw_http1"` and
+  `dry_run=false` (an `agent` token may only ask for the validated plan, see [Repeater](#repeater));
+- `POST /api/v1/cartographer/run` with an `extension_dir` (see [Cartographer](#cartographer)).
+
+Every other route accepts both scopes.
 
 **The honest limit.** The `agent` scope keeps secrets out of the MCP tools, but it does not contain
 an agent with a shell on the machine: such an agent can read `~/.pwnproxy/api-token` and get `full`.
@@ -575,13 +581,17 @@ The endpoint takes query params: `url` (required), `scanners` (comma-separated),
 
 | Param | Valid values | Default |
 |---|---|---|
-| `detection_depth` | `fast`, `standard`, `deep` | `fast` |
+| `detection_depth` | `fast`, `standard`, `deep`, `hunt` | `fast` |
 | `evasion_level` | `none`, `light`, `aggressive` | `none` |
+
+`hunt` is the manual mode: it runs every wave with no time ceiling per flow or point. It is
+accepted by this endpoint and by `pwnproxy scan url`; the proxy's automatic scan keeps to `fast`,
+`standard` and `deep`.
 
 An unknown value answers `400` with the exact list of valid values, and no task is created:
 
 ```json
-{"detail": "detection_depth must be one of: fast, standard, deep"}
+{"detail": "detection_depth must be one of: fast, standard, deep, hunt"}
 {"detail": "evasion_level must be one of: none, light, aggressive"}
 ```
 
@@ -590,6 +600,12 @@ An unknown value answers `400` with the exact list of valid values, and no task 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/scan/<scan_id>
 ```
+
+The response carries the findings and a `coverage` object keyed by scanner. Each entry reports
+`status` (`ran` | `skipped` | `failed`), `points_total`, `points_truncated`, `requests_sent`,
+`points` (the truncated points as `{name, location, truncated}`), `capped`, `skip_reason` (when
+the scanner had nothing injectable) and `error` (when it raised or a detection stage failed;
+paths are replaced by `[path]` and the text is capped at 160 characters).
 
 ## Burp Import (API)
 
@@ -845,6 +861,279 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/cra
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/discovered
+```
+
+## Cartographer
+
+The cartographer maps the hidden application surface of the active session from captured traffic
+and JS bundles: endpoints seen in JS but not in traffic (`shadow`), observed endpoints whose
+statuses are all `401`, `403` or `404` (`blocked`), ghost fields, lazy chunks and source maps,
+WebSocket routes and trust boundaries. All three routes need an active session and the session's
+`cartographer.db`.
+
+#### Start a run
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{}' http://127.0.0.1:17171/api/v1/cartographer/run
+# 202
+# {"task_id": "9f2c1a4e", "status": "queued"}
+```
+
+The body is optional; every knob is opt-in:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `fetch_static_assets` | `false` | Also fetch the target's JS assets over HTTPS. Off by default: the run reads only captured traffic |
+| `use_llm` | `false` | Annotate the top slices with the LLM. Degrades gracefully (`llm_status`: `skipped`, `ok`, `degraded`) |
+| `max_llm_slices` | `40` | Most slices the LLM pass may annotate (`1`–`200`) |
+| `max_static_requests` | `35` | Cap of static asset fetches (`1`–`100`) |
+| `extension_dir` | `null` | Local extension directory to scan |
+
+A `202` creates a `cartographer` task; progress and the run summary are read from
+`GET /api/v1/tasks/{task_id}`. Refusals happen before any task row is created, in this order:
+
+| Code | When | `detail` |
+|---|---|---|
+| `403` | `extension_dir` sent with a token that is not `full` | `This token does not grant access to this resource` |
+| `409` | no active session | `No active session — select or create a session first` |
+| `503` | the session has no cartographer or traffic engine | `Cartographer storage engine not available` |
+| `422` | `extension_dir` is empty or fails directory validation | the reason (`extension_dir must not be empty`, or the validation error) |
+| `409` | `fetch_static_assets` with the target gate closed (scope off or no include rules) | structured: `reason` (`scope_off` or `scope_no_rules`), display-ready `message`, `urls` |
+| `409` | a cartographer run is already queued or running in this session | `A cartographer run is already active in this session` |
+
+#### Read the map
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:17171/api/v1/cartographer/map?section=endpoints&risk=high&limit=50"
+```
+
+| Param | Default | Meaning |
+|---|---|---|
+| `section` | `all` | `all`, `summary`, `endpoints`, `ghost_fields`, `chunks`, `websockets` or `boundaries` |
+| `risk` | — | `high`, `medium` or `low`; filters the matching sections |
+| `host` | — | Matches the row's `host` or any of its `candidate_hosts` |
+| `category` | — | One of the seven view categories (below) for the endpoint section; an explicit `category` wins over `include_hidden` |
+| `include_hidden` | `false` | Include the endpoint rows of the hidden categories |
+| `limit` | `100` | Rows per list section (`1`–`1000`) |
+| `offset` | `0` | Rows to skip before the page |
+| `run_id` | — | Read one specific run instead of the merged view |
+
+Before any run (or for an unknown `run_id`) the answer is `200` with `has_run: false`,
+`run_id: null`, `summary: null`, empty lists and `category_counts` all zeros — an empty map is a
+valid state, never an error. An unknown `category` answers `400`:
+
+```json
+{"detail": "category must be one of: in_scope, related, unknown, third_party, static, noise, out_of_scope"}
+```
+
+Without `run_id` the list sections fuse every run of the session (latest non-empty value wins,
+collections are unioned); when more than one run contributes, the envelope adds `merged_run_ids`
+(oldest first) and `summary` describes the latest run.
+
+Example (`section=endpoints`, one row shown). `summary` is only filled with `section=all` or
+`section=summary`; a single-section read returns it as `null`:
+
+```json
+{
+  "has_run": true,
+  "run_id": "b1f0c2a4",
+  "summary": null,
+  "endpoints": [
+    {
+      "kind": "shadow", "method": "POST", "host": "api.acme.example",
+      "path_template": "/v2/admin/users/{id}", "operation_key": "users.update",
+      "source_asset": "https://acme.example/assets/app.js", "risk": "high",
+      "body_keys": ["id", "role"], "query_keys": [], "required_gates": [],
+      "sink_tags": [], "observed_statuses": [], "hit_count": 0,
+      "slice_snippet": "", "semantic_notes": "", "category": "in_scope",
+      "host_source": "config",
+      "candidate_hosts": ["api.acme.example"], "can_target": true
+    }
+  ],
+  "ghost_fields": [],
+  "chunks": [],
+  "websockets": [],
+  "boundaries": [],
+  "category_counts": {
+    "in_scope": 1, "related": 0, "unknown": 0,
+    "third_party": 2, "static": 5, "noise": 1, "out_of_scope": 0
+  }
+}
+```
+
+- `summary` (with `section=all` or `section=summary`) carries `run_id`, `session_id`, `status`,
+  `llm_status`, `llm_note`, `started_at`, `finished_at` and the counters `bundles_scanned`,
+  `bundles_from_cache`, `bundles_truncated`,
+  `static_assets_fetched`, `slices_total`, `shadow_endpoints_count`, `blocked_endpoints_count`,
+  `unsent_ghost_fields_count`, `blind_write_fields_count`, `lazy_chunks_hidden_count`,
+  `websockets_count`, `high_risk_boundaries_count`, `rules_version`.
+- Endpoint `kind`: `shadow` (in JS, never in traffic) or `blocked` (observed, every status in
+  `401`/`403`/`404`; high risk when any is `401`/`403`, medium when only `404`).
+  `category` is one of the seven view categories; `third_party`, `static`, `noise` and
+  `out_of_scope` are hidden from the endpoint section by default and only counted.
+  `category_counts` always carries all seven category counts of the endpoint section; when a run
+  exists and the read does not include the endpoints section it is `null`.
+- `candidate_hosts` lists every host the row could belong to (inferred-host duplicates of one
+  endpoint collapse into one row). `can_target` is computed by the server from the final `host`:
+  it is `false` when the host is empty, malformed or carries a `{param}` placeholder. It is view
+  metadata, not an authorization — the scope gate still decides whether a request goes out.
+- `ghost_fields` rows carry `direction` (`unsent_entity_field` or `blind_write_field`),
+  `entity_family`, `write_method`/`write_host`/`write_path_template`,
+  `read_host`/`read_path_template`, `field_key`, `operation_key`, `inferred_value_type`,
+  `classification`, `sample_write_flow_id` and `sample_read_flow_id` (the flow ids accepted by
+  `replay_flow`). A write endpoint without a read counterpart produces no ghost fields.
+- `chunks` rows carry `chunk_url`, `from_asset`, `chunk_label`, `priority_score`,
+  `loaded_in_traffic`, `fetched`, `truncated_in_traffic` and `sourcemap_status`
+  (`none`, `inline` or `remote`).
+- `websockets` rows carry `scheme`, `url_template`, `source_asset`, `inband_actions`, `auth_mode`
+  and `slice_snippet`.
+- `boundaries` rows carry `boundary_type` (`postmessage`, `chrome_runtime_on_message`,
+  `shared_worker`, `ipc_bridge`, `custom_event_bridge`), `source_asset`, `offset`, `callback_name`,
+  `callback_resolved_hops`, `war_exposed`, `checks_origin`, `forwards_to_ipc`,
+  `nullable_strict_equality_risk`, `risk`, `slice_snippet`, `semantic_notes`.
+
+#### Read the tree
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:17171/api/v1/cartographer/tree?limit=50"
+```
+
+`GET /api/v1/cartographer/tree` returns ONE level of the endpoint map per call — category, then
+host, then path segments — over the same view and filters as `/map` (merge, inferred-host
+grouping, `can_target`), so with the same filters the sum of the root's `endpoint_count` over its
+`children` equals the total rows of `/map?section=endpoints`.
+
+| Param | Default | Meaning |
+|---|---|---|
+| `node` | — | Opaque id taken from a previous response; absent reads the root. Clients neither build nor interpret it |
+| `category` | — | One of the seven view categories (same rule as `/map`: an explicit `category` wins over `include_hidden`) |
+| `include_hidden` | `false` | Include the endpoint rows of the hidden categories |
+| `risk` | — | `high`, `medium` or `low` |
+| `host` | — | Matches the row's `host` or any of its `candidate_hosts` |
+| `limit` | `100` | Rows per list (`1`–`1000`) |
+| `offset` | `0` | Rows to skip before the page |
+| `run_id` | — | Read one specific run instead of the merged view |
+
+`limit` and `offset` paginate `children` and `endpoints` separately, with the same pair of values;
+`total_children` and `total_endpoints` are the totals before pagination. A node carries `id`,
+`level` (`category`, `host` or `path`), `label`, `category`, `host`, `path_prefix`,
+`endpoint_count`, `not_found_only_count`, `kind_counts` (`shadow`, `blocked`), `risk_counts`
+(`high`, `medium`, `low`) and `expandable`. `expandable: false` means the node has no child nodes,
+not that it is empty: every node has at least one row, read by opening it (`endpoints`).
+`not_found_only_count` counts the `blocked` rows whose only observed status is `404`; those rows
+sort at the end of `endpoints` and are never hidden. Opening a hidden-category node needs no
+`include_hidden` — the node itself is the explicit request — and the other filters still apply.
+`category_counts` is the same seven-counter map as in `/map` (it respects `host` and `risk` and
+ignores `category` and `include_hidden`).
+
+`connections` is filled only on `host` and `path` nodes, only from persisted evidence. Each list
+is capped at 20 items and its pre-cap total travels in `connections.totals`:
+
+- `source_assets` — `{asset, loaded_from, endpoint_count}`: JS assets that expose rows of the
+  node; `loaded_from` is the chunk's `from_asset` (`null` when unknown).
+- `entities` — ghost fields whose write or read side falls in the node:
+  `{entity_family, field_key, direction, write: {method, host, path_template}, read: {host, path_template}}`.
+- `shared_id_keys` — identifier key NAMES (never values; the last dotted part ends in `_id`, `Id`,
+  `ID` or `uuid`) present inside the node and in 1 to 5 routes outside it:
+  `{key, inside_count, outside: [{host, path_template}]}`. A key present in more than 5 routes
+  outside is treated as generic and omitted.
+
+| Code | When | `detail` |
+|---|---|---|
+| `400` | `category` is not one of the seven values | `category must be one of: in_scope, related, unknown, third_party, static, noise, out_of_scope` |
+| `400` | `node` is malformed | `node must be a tree node id`, `node category is unknown` or `node path prefix is invalid` |
+| `404` | well-formed `node` with no rows under these filters | `node not found` |
+| `409` | no active session | `No active session — select or create a session first` |
+| `503` | the session has no cartographer storage engine | `Cartographer storage engine not available` |
+
+Without runs (or for an unknown `run_id`) the answer is `200` with `has_run: false`, `node: null`,
+empty lists and every `category_counts` counter at zero.
+
+Root call (one child shown):
+
+```json
+{
+  "has_run": true,
+  "run_id": "b1f0c2a4",
+  "category_counts": {
+    "in_scope": 1, "related": 0, "unknown": 0,
+    "third_party": 2, "static": 5, "noise": 1, "out_of_scope": 0
+  },
+  "node": null,
+  "children": [
+    {
+      "id": "in_scope", "level": "category", "label": "in_scope",
+      "category": "in_scope", "host": "", "path_prefix": "",
+      "endpoint_count": 1, "not_found_only_count": 0,
+      "kind_counts": {"shadow": 1, "blocked": 0},
+      "risk_counts": {"high": 1, "medium": 0, "low": 0},
+      "expandable": true
+    }
+  ],
+  "total_children": 1,
+  "endpoints": [],
+  "total_endpoints": 0,
+  "connections": {
+    "source_assets": [], "entities": [], "shared_id_keys": [],
+    "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0}
+  }
+}
+```
+
+Opening a host node (`node=in_scope%7Capi.acme.example`), with one row and its connections:
+
+```json
+{
+  "has_run": true,
+  "run_id": "b1f0c2a4",
+  "category_counts": {
+    "in_scope": 1, "related": 0, "unknown": 0,
+    "third_party": 2, "static": 5, "noise": 1, "out_of_scope": 0
+  },
+  "node": {
+    "id": "in_scope|api.acme.example", "level": "host", "label": "api.acme.example",
+    "category": "in_scope", "host": "api.acme.example", "path_prefix": "",
+    "endpoint_count": 1, "not_found_only_count": 0,
+    "kind_counts": {"shadow": 1, "blocked": 0},
+    "risk_counts": {"high": 1, "medium": 0, "low": 0},
+    "expandable": false
+  },
+  "children": [],
+  "total_children": 0,
+  "endpoints": [
+    {
+      "kind": "shadow", "risk": "high", "category": "in_scope",
+      "method": "POST", "host": "api.acme.example",
+      "path_template": "/v2/admin/users/{id}", "operation_key": "users.update",
+      "observed_statuses": [], "hit_count": 0, "can_target": true,
+      "source_asset": "https://acme.example/assets/app.js",
+      "candidate_hosts": ["api.acme.example"]
+    }
+  ],
+  "total_endpoints": 1,
+  "connections": {
+    "source_assets": [
+      {"asset": "https://acme.example/assets/app.js", "loaded_from": null, "endpoint_count": 1}
+    ],
+    "entities": [
+      {
+        "entity_family": "user", "field_key": "role", "direction": "blind_write_field",
+        "write": {"method": "POST", "host": "api.acme.example", "path_template": "/v2/admin/users/{id}"},
+        "read": {"host": "api.acme.example", "path_template": "/v2/admin/users"}
+      }
+    ],
+    "shared_id_keys": [
+      {
+        "key": "user_id", "inside_count": 1,
+        "outside": [{"host": "api.acme.example", "path_template": "/v1/users/{id}"}]
+      }
+    ],
+    "totals": {"source_assets": 1, "entities": 1, "shared_id_keys": 1}
+  }
+}
 ```
 
 ## Directory bruteforce

@@ -83,13 +83,15 @@ another user.
    pwnproxy start
    ```
 
-2. Configure your AI agent to use the MCP server:
+2. Configure your AI agent to use the MCP server. The MCP server has its own
+   dependencies (`mcp`, `httpx`), which the global Python does not have, so the
+   agent launches it through Poetry from the pwnproxy checkout:
    ```json
    {
      "mcpServers": {
        "pwnproxy": {
-         "command": "python",
-         "args": ["-m", "apps.mcp.src.pwnproxy_mcp.server"]
+         "command": "poetry",
+         "args": ["-C", "/path/to/pwnproxy", "run", "pwnproxy-mcp"]
        }
      }
    }
@@ -99,20 +101,28 @@ another user.
 
 ## Installation
 
-The MCP server lives at `apps/mcp/`. To use it on a new machine:
+The MCP server lives at `apps/mcp/`. In a pwnproxy checkout, install the package
+into Poetry's environment once, then run it through Poetry (the global Python
+lacks the dependencies):
+
+```bash
+poetry run python -m pip install -e apps/mcp
+poetry run pwnproxy-mcp
+```
+
+To use it on a new machine without the repo:
 
 ```bash
 # Copy the folder
 scp -r apps/mcp user@remote:~/.pwnproxy-mcp
 
-# Install dependencies
+# Install it with its dependencies (creates the pwnproxy-mcp command)
 cd ~/.pwnproxy-mcp
-pip install httpx mcp
-
-# Or install as a package (creates pwnproxy-mcp command)
 pip install -e .
 
 # Run
+pwnproxy-mcp
+# or
 python -m pwnproxy_mcp.server
 ```
 
@@ -179,7 +189,8 @@ A Docker image will be provided in future releases. For now:
 ```dockerfile
 FROM python:3.14-slim
 COPY apps/mcp /opt/pwnproxy-mcp
-RUN pip install httpx mcp
+# Installs the package AND its dependencies (mcp, httpx), so the module runs.
+RUN pip install /opt/pwnproxy-mcp
 CMD ["python", "-m", "pwnproxy_mcp.server"]
 ```
 
@@ -200,7 +211,7 @@ Add the JSON snippet above to your agent's MCP configuration file:
 
 | Agent | Config File | Location |
 |---|---|---|
-| **OpenCode** | `opencode.jsonc` | `~/.config/opencode/opencode.jsonc` — add under `"mcpServers"` object |
+| **OpenCode** | `opencode.jsonc` | `~/.config/opencode/opencode.jsonc` — own format, see the example below |
 | **Claude Desktop** | `claude_desktop_config.json` | macOS: `~/Library/Application Support/Claude/claude_desktop_config.json` |
 | | | Windows: `%APPDATA%\Claude\claude_desktop_config.json` |
 | **Cline / Roo** | `cline_mcp_settings.json` | `~/.config/cline/cline_mcp_settings.json` |
@@ -212,10 +223,13 @@ Add the JSON snippet above to your agent's MCP configuration file:
 File `~/.config/opencode/opencode.jsonc`:
 ```jsonc
 {
-  "mcpServers": {
-    "pwnproxy": {
-      "command": "python",
-      "args": ["-m", "apps.mcp.src.pwnproxy_mcp.server"]
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "pwnproxy": {
+        "type": "local",
+        "command": ["poetry", "-C", "/path/to/pwnproxy", "run", "pwnproxy-mcp"]
+      }
     }
   }
 }
@@ -228,8 +242,8 @@ File `%APPDATA%\Claude\claude_desktop_config.json`:
 {
   "mcpServers": {
     "pwnproxy": {
-      "command": "python",
-      "args": ["-m", "apps.mcp.src.pwnproxy_mcp.server"]
+      "command": "poetry",
+      "args": ["-C", "/path/to/pwnproxy", "run", "pwnproxy-mcp"]
     }
   }
 }
@@ -238,12 +252,18 @@ File `%APPDATA%\Claude\claude_desktop_config.json`:
 ### Test the connection
 
 ```bash
-# From the pwnproxy project root, run the MCP server directly:
-python -m apps.mcp.src.pwnproxy_mcp.server
+# From the pwnproxy checkout, run the MCP server directly:
+poetry run pwnproxy-mcp
 
-# It waits for JSON-RPC on stdin. Send a tools list request:
-echo '{"method":"list_tools","id":1}' | python -m apps.mcp.src.pwnproxy_mcp.server
-# Expected response lists all ~26 tools
+# It waits for JSON-RPC on stdin. A tools/list needs the initialize handshake:
+{
+  echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}'
+  echo '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  echo '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+  # Keep stdin open briefly: the server exits on EOF and may drop the last answer.
+  sleep 5
+} | poetry run pwnproxy-mcp
+# Expected: an initialize answer and a tools/list answer; tools/list lists all 44 tools
 ```
 
 ## Custom Ports
@@ -309,7 +329,7 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 |---|---|---|
 | `url` | — (required) | The target URL |
 | `scanners` | `""` | Comma-separated scanner names |
-| `detection_depth` | `fast` | `fast`, `standard` or `deep` |
+| `detection_depth` | `fast` | `fast`, `standard`, `deep` or `hunt` (`hunt` runs every stage with no time ceiling) |
 | `evasion_level` | `none` | `none`, `light` or `aggressive` |
 | `method` | `GET` | HTTP method of the target request |
 | `body` | `""` | Request body |

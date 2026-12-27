@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <sub>CI: <code>suite</code> · <code>goldens</code> · <code>perf-check</code> — baseline <code>281.9ms</code> / 19 pages (<code>tests/perf/baseline.json</code>) — <a href="https://github.com/ericmtzmtz/pwnproxy/actions/workflows/ci.yml"><code>.github/workflows/ci.yml</code></a></sub>
+  <sub>CI: <code>suite</code> · <code>types</code> · <code>goldens</code> · <code>perf-check</code> · <code>architecture</code> (always) · <code>web</code> — baseline <code>281.9ms</code> / 19 pages (<code>tests/perf/baseline.json</code>) — <a href="https://github.com/ericmtzmtz/pwnproxy/actions/workflows/ci.yml"><code>.github/workflows/ci.yml</code></a></sub>
 </p>
 
 <h1 align="center">pwnproxy</h1>
@@ -29,7 +29,7 @@
 
 Traditional security tools were designed around a single tester using a desktop interface.
 
-pwnproxy is built around a shared security testing engine that can be controlled through a terminal, TUI, REST API, WebSocket streams, CI/CD pipelines, or AI agents through MCP.
+pwnproxy is built around a shared security testing engine that can be controlled through a Web UI, terminal, TUI, REST API, WebSocket streams, CI/CD pipelines, or AI agents through MCP.
 
 ```text
                     ┌─────────────────────┐
@@ -143,7 +143,9 @@ Exit codes:
 | 1 | Scan completed, findings found |
 | 2 | Error |
 
-pwnproxy is currently installed from source using Poetry (`0.1.0` pre-release; `0.2.0-dev` in `CHANGELOG.md`). PyPI packaging is planned for a future release.
+pwnproxy is installed from source using Poetry. The project version is `0.2.0-dev`
+(`pyproject.toml`); versions are not tagged yet and `CHANGELOG.md` tracks the changes since the
+hardening cycle. PyPI packaging is planned for a future release.
 
 Configuration lives in `~/.pwnproxy/config.toml` — see `config.example.toml` for `[triage]` / `[llm]` / `max_llm_per_scan` and scope settings. Core testing (proxy, scanners, storage) works without an LLM API key; triage runs on heuristics by default.
 
@@ -171,16 +173,56 @@ Built-in scanners currently include:
 | LFI | Content signatures, traversal, and PHP wrappers |
 | XXE | Error-based, XInclude, JSON mutation, and OOB workflows |
 | SSRF | OOB/callback confirmation only (fail-closed; no speculative error-based SSRF) |
+| Command injection | Output signatures of injected OS commands (Unix and Windows payloads); the output must be added over the baseline response and the body must be textual |
 
 Findings use three confidence levels — **tentative**, **inferred**, and **confirmed** — so weak signals are not treated as exploits. LLM triage is opt-in; by default the pipeline stays on heuristics and **never sends `tentative` findings to the LLM judge**.
 
 Scanners consume captured flows and can also be executed directly in headless mode.
+
+Every scan reports per-scanner coverage — `ran`, `skipped` (with `skip_reason`) or `failed` (with a
+sanitized `error`), plus `points_total`, `points_truncated`, `requests_sent` and `capped` — printed
+by `pwnproxy scan url`, returned in `coverage` by the API and carried in the SARIF export.
+
+Detection depth is `fast`, `standard`, `deep` or `hunt`; `hunt` is manual-only (accepted by
+`pwnproxy scan url` and `POST /api/v1/scan`, not by the proxy's automatic scan) and runs every
+stage with no time ceiling. See [`docs/cli.md`](docs/cli.md) and [`docs/api.md`](docs/api.md).
 
 ### Repeater
 
 Replay and modify raw HTTP requests independently from the proxy.
 
 Findings preserve request data so detected issues can be manually validated.
+
+The opt-in `wire_mode="raw_http1"` sends the exact request bytes over its own socket (no header
+rewriting; byte-offset pause, early-response abort, optional follow-up) from the Web UI **Advanced
+raw** panel. It needs the `full` token (`agent` tokens may only pass `dry_run=true`) and an
+out-of-scope target answers `409` before any socket opens ([`docs/api.md`](docs/api.md#repeater)).
+
+### JS Application Cartographer
+
+Map the hidden application surface of the active session into a persisted map with five sections:
+**endpoints** (`shadow` — in JS, never seen in traffic; `blocked` — observed with every status in
+`401`/`403`/`404`; seven view categories, four of them hidden and counted), **ghost fields**
+(`unsent_entity_field` / `blind_write_field` between a paired write and read route), **chunks**,
+**websockets** and **boundaries** (postMessage, extension messaging, workers, IPC bridges and
+custom event bridges, with `checks_origin`, `forwards_to_ipc`, `war_exposed`,
+`nullable_strict_equality_risk`).
+
+A run reads only captured traffic by default; `fetch_static_assets` needs the session scope on with
+an include rule, `extension_dir` needs the `full` token, and `use_llm` annotation is opt-in. Runs
+are merged on read; the server computes `can_target` from the final host (never true for a
+placeholder) and lists `candidate_hosts`.
+
+The map can also be read one level at a time — category, then host, then path segments — through
+`GET /api/v1/cartographer/tree` (MCP `get_app_tree`), which lets a person or an agent open only the
+branch it needs. Each node carries its own counts (`endpoint_count`, `kind_counts`, `risk_counts`)
+and how many of its rows only answered `404` (`not_found_only_count`), and host and path nodes list
+what they connect to from persisted evidence: which JS asset exposes them, which entity they write
+or read, and which identifier key names they share with routes outside the node.
+
+Exposed through the CLI (`pwnproxy cartographer run|map`), REST (`/api/v1/cartographer/run`,
+`/api/v1/cartographer/map`, `/api/v1/cartographer/tree`), MCP (`run_cartographer`, `get_app_map`,
+`get_app_tree`) and the Web UI page.
 
 ### Intruder
 
@@ -264,6 +306,15 @@ Use an interactive terminal interface for:
 - repeater workflows
 - session inspection
 
+### Web UI
+
+An Astro + Preact app in `apps/web/`. `dev.ps1`/`dev.sh` start it on `http://127.0.0.1:17172` with
+the token in the URL fragment (`#token=<token>`). Pages: Dashboard, Proxy, Interceptor, Scanners,
+Repeater, Intruder, Crawler, Directory Bruteforce, Cartographer, Reports, Scope and Settings. The
+scan form has depth and per-scanner coverage, the Repeater the collapsed **Advanced raw** panel,
+the Cartographer page the map tabs (hidden categories off, rows sent to Repeater or a scan) and
+Settings the plugin configuration editor.
+
 ### REST API
 
 Control the platform programmatically.
@@ -345,29 +396,35 @@ Start pwnproxy:
 pwnproxy start
 ```
 
-Then configure your MCP-compatible agent:
+The MCP server is a separate package in `apps/mcp/` (own dependency, `mcp`), not installed by
+`poetry install`: run `poetry run python -m pip install -e apps/mcp` once. Then configure your
+MCP-compatible agent (replace `/path/to/pwnproxy` with the absolute path of your clone; on Windows
+escape backslashes, e.g. `C:\\tools\\pwnproxy`):
 
 ```json
 {
   "mcpServers": {
     "pwnproxy": {
-      "command": "python",
-      "args": [
-        "-m",
-        "apps.mcp.src.pwnproxy_mcp.server"
-      ]
+      "command": "poetry",
+      "args": ["-C", "/path/to/pwnproxy", "run", "pwnproxy-mcp"]
     }
   }
 }
 ```
 
-The MCP server acts as a thin integration layer over the pwnproxy platform.
+`PUBLIC_API_BASE` (API URL, default `http://127.0.0.1:17171/api/v1`) and `PWNPROXY_SESSION`
+(pins a session; when set, the server checks it exists at startup) can be set in the `env` block.
 
-It authenticates with `~/.pwnproxy/mcp-token` (scope `agent`), created by the first `pwnproxy
-start`; `PWNPROXY_MCP_TOKEN` in the `env` block replaces it (`PWNPROXY_API_TOKEN`, scope `full`,
-is ignored by the MCP). The `agent` scope keeps the credentials
-of your test accounts out of the agent's tools, but it does not contain an agent that has a shell on
-the same machine — see [`docs/mcp.md`](docs/mcp.md).
+The MCP server is a thin integration layer over the pwnproxy platform, covering the proxy
+lifecycle, flows (`search_flows`, `replay_flow`, `raw_send`), findings, sessions, repeater,
+intruder, tasks, plugins, scans, the cartographer (`run_cartographer`, `get_app_map`,
+`get_app_tree`) and `health_check`. It authenticates with `~/.pwnproxy/mcp-token` (scope `agent`), created by the
+first `pwnproxy start`; `PWNPROXY_MCP_TOKEN` in the `env` block replaces it (`PWNPROXY_API_TOKEN`,
+scope `full`, is ignored). With the `agent` scope the server refuses (`403`) to write a plugin's
+secret fields, run an action declared `requires_scope="full"`, send a raw request for real
+(`raw_send` accepts only `dry_run=true`) or point a cartographer run at a local `extension_dir`.
+The `agent` scope keeps the credentials of your test accounts out of the agent's tools, but it
+does not contain an agent that has a shell on the same machine — see [`docs/mcp.md`](docs/mcp.md).
 
 See:
 
@@ -428,7 +485,7 @@ pwnproxy focuses on a different architecture:
 | | Burp Suite | pwnproxy |
 |---|---|---|
 | Primary model | Desktop application | Shared testing engine |
-| Manual testing | GUI | TUI + API interfaces |
+| Manual testing | GUI | Web UI + TUI + API interfaces |
 | Automation | Extensions / integrations | CLI + REST + SARIF |
 | AI agents | External integrations | Native MCP server |
 | Plugins | Java ecosystem | Python-based plugins |
@@ -484,21 +541,25 @@ Example GitHub Actions workflow:
 
 ## Storage
 
-pwnproxy uses local SQLite storage per session.
-
-A session can contain:
+pwnproxy stores its data as local SQLite and JSON files under `~/.pwnproxy` (`PWNPROXY_CONFIG_DIR`
+overrides the directory):
 
 ```text
-~/.pwnproxy/sessions/<session>/
-├── traffic.db
-├── scanner_results.db
-├── sessions.db
-└── tasks.db
+~/.pwnproxy/
+├── api-token, mcp-token       # full-scope (Web UI, TUI, CLI) and agent-scope (MCP) tokens
+├── config.toml, sessions.db   # optional configuration, default token storage
+└── sessions/
+    ├── .last_session          # last active session name
+    └── <session>/
+        ├── session.json, scope.json, proxy.json, modules.json  # metadata, rules and config
+        ├── traffic.db, scanner_results.db, tokens.db  # flows/comments, findings, extracted tokens
+        ├── tasks.db, crawler.db   # tasks (scan, intruder, repeater, cartographer) and crawl jobs
+        └── cartographer.db, cartographer_cache/  # map entries, parse cache, static assets
 ```
 
 This keeps testing data isolated and portable.
 
-A complete session can be backed up or moved as a directory.
+A complete session is one directory and can be backed up or moved as such.
 
 For larger collaborative or infrastructure deployments, the storage layer is designed around SQLAlchemy async abstractions.
 
@@ -551,7 +612,7 @@ poetry run pytest
 - shared contracts between subsystems
 - deterministic tests and reproducible workflows
 
-Maturity signals: 17 golden E2E workflows (`tests/golden`), versioned perf baseline (`tests/perf/baseline.json`, `281.9ms` / 19 pages), and `correlation_id` observability.
+Maturity signals: 38 golden E2E tests (`pytest -m golden`, in `tests/golden`), a versioned perf baseline (`tests/perf/baseline.json`, `281.9ms` / 19 pages), a basedpyright `types` CI job with a frozen debt baseline (`.basedpyright/baseline.json`), and `correlation_id` observability.
 
 See the contribution documentation for architecture and development details.
 
@@ -570,16 +631,19 @@ See the contribution documentation for architecture and development details.
 - Architecture hardening: state ownership, JobState machine, shared contracts, golden E2E workflows
 - Event-bus backpressure / QoS (per-subscriber queues)
 - Operational observability (`correlation_id`) and extended LLM usage telemetry
-- CI: suite, goldens, versioned perf baseline (`281.9ms` / 19 pages, `tests/perf/baseline.json`)
-- WebSocket rooms v1
+- CI: suite, goldens, versioned perf baseline (`281.9ms` / 19 pages, `tests/perf/baseline.json`), basedpyright `types` job
+- WebSocket rooms v1; flow comments
+- Command-injection scanner
+- JS application Cartographer (REST, MCP, CLI and Web UI page)
+- Per-scan coverage reporting and the manual `hunt` depth
+- Raw HTTP/1.1 wire mode and `raw_send`; MCP proxy controls, flow search/replay and cartographer tools
 
 ### Next (post-hardening)
 
-- Comments on flows
-- Extended report templates
-- AI-assisted finding descriptions / payload assistance
-- Marketplace surface (PyPI / git-sourced plugins)
-- Self-describing plugin metadata (ongoing polish)
+- Cartographer: tree view in the Web UI, and branches an agent proposes to discard and a person confirms
+- Scanner SSTI with a 4xx/5xx error oracle (`scanner-ssti`, core)
+- HTTP desync scanner in `pwnproxy-pro` on top of the core raw wire transport
+- Marketplace API (curated PyPI index plus git-sourced plugins) and its Web UI
 
 ## Documentation
 
@@ -602,27 +666,40 @@ See the contribution documentation for architecture and development details.
 > [!WARNING]
 > **Security disclaimer — dependency advisories.** pwnproxy's proxy engine is built on `mitmproxy`, which pins several transitive dependencies to exact upper bounds. Some Dependabot advisories therefore **cannot be fixed from this repository** and stay open until upstream `mitmproxy` widens those constraints. They are documented below and re-evaluated on every `mitmproxy` upgrade. Everything else is kept on the latest patched release.
 
-### Open advisories blocked upstream (`mitmproxy 12.2.x`)
+### Pinned versions (`poetry.lock`)
 
-These are transitive runtime dependencies whose installable version is capped by mitmproxy:
+`mitmproxy 12.3.1` (which caps `tornado <=6.5.10`, `h2 <=4.4.1` and `cryptography <=50.0.2`),
+`weasyprint 70.0` and `pillow 13.0.0` (the last two only in the optional `reports-pdf` extra). As of
+2026-12-27 no open advisory affects `mitmproxy 12.3.1`, `h2 4.4.1` or `cryptography 50.0.2`.
 
-| Package | Advisories | Allowed by mitmproxy | Fixed in |
+### Open advisories
+
+| Package | Advisories | Fixed in | Where it ships |
 |---|---|---|---|
-| `tornado` | 7 — DoS, credential leak, gzip bomb, OOB read | `>=6.5.0,<=6.5.5` | `6.5.8` |
-| `h2` | 1 — duplicate `Host` request smuggling | `=4.3.0` | `4.4.1` |
-| `cryptography` | 1 — PKCS#7 Bleichenbacher oracle | `>=42.0,<=48.1` | `50.0.0` |
-| `msgpack` | 1 — OOB read on `Unpacker` reuse | `>=1.0.0,<=1.1.2` | `1.2.1` |
+| `tornado` | 4 — chunked-body event-loop blocking (`GHSA-r4j5-9xpp-3985`), open redirect in `RedirectHandler` (`GHSA-pw9p-v7r6-gx4p`), quadratic CPU on folded headers (`GHSA-pcg2-g6cj-q92c`), incomplete fix of the redirect (`GHSA-5cjw-f85j-cv6r`) | `6.6` (the first three) and `6.6.1` (the follow-up); `mitmproxy 12.3.1` pins `<=6.5.10` | runtime, via `mitmproxy` |
+| `pillow` | `GHSA-rr9w-vmjp-9cg9` — `ImageMath` integer division can raise a hardware exception; no patched release yet | none yet | only with the optional `reports-pdf` extra |
+
+`weasyprint` is not listed: `GHSA-jhhc-3hcp-qhm5` (CSS injection) is published for `<= 68.1` with no
+fixed version declared and the lock has `70.0`, outside that range, so GitHub shows no open alert for
+it in this repository — which is not a statement that `70.0` fixes it.
 
 **Impact & mitigation:** these paths handle HTTP controlled by the target being tested. As with any interception proxy, only run pwnproxy against systems you are authorized to test, keep it bound to loopback by default, and treat captured traffic as untrusted. Tracking: GitHub Dependabot alerts, reviewed on every `mitmproxy` release.
 
+### Web UI dependencies (`apps/web`)
+
+`npm audit --prefix apps/web` reports open advisories in the Astro toolchain: `astro`,
+`@astrojs/preact`, `svgo`, `css-select`, `domutils`, `node-html-parser`, `vite-prerender-plugin`
+and `semver`; npm only offers a major change of `astro`/`@astrojs/preact` for the `domutils` chain.
+They are not part of the Python install or the proxy.
+
 ### Fixed in this release
 
-- **npm** (`apps/web`): `astro` remote code execution (critical), `sharp`, `svgo` (×2), `js-yaml`, `smol-toml`.
-- **pip**: `weasyprint` SSRF (both variants) in the optional `reports-pdf` extra, now `^70`.
+- **npm** (`apps/web`): `astro` remote code execution (critical), `sharp`, `svgo` (×2), `js-yaml`, `smol-toml`; `css-what` pinned to `^8.1.0` through `overrides`.
+- **pip**: `weasyprint` SSRF (both variants) in the optional `reports-pdf` extra, now `^70`; `cryptography` raised to `50.0.2`.
 
 ### Residual
 
-- `weasyprint` CSS injection (`GHSA-jhhc-3hcp-qhm5`) has **no upstream patch** yet. The `reports-pdf` extra is optional and not installed by default, so it does not affect the core install.
+- `pillow` `GHSA-rr9w-vmjp-9cg9` has **no upstream patch** yet. The `reports-pdf` extra is optional and not installed by default, so it does not affect the core install.
 
 ### Checking locally
 
@@ -653,10 +730,12 @@ Before submitting a pull request:
 - Keep changes focused on a clear architectural responsibility.
 - Document public interfaces when necessary.
 
-Detailed architecture changes and specifications are tracked in:
+Architecture and contract documentation:
 
-- `openspec/`
-- `openspec/changes/`
+- [`docs/architecture.md`](docs/architecture.md) — components and layers
+- [`docs/ownership-matrix.md`](docs/ownership-matrix.md) — state ownership rules
+- [`docs/plugin-architecture.md`](docs/plugin-architecture.md) — plugin contracts and extension points
+- [`docs/development.md`](docs/development.md) — development workflow and tests
 
 ## Commercial Support
 
