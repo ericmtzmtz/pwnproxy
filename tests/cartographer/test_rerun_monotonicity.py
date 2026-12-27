@@ -6,8 +6,16 @@ read coalesces the runs of a session by stable entity keys and field-level
 run honestly. Covers: a degraded re-run keeping run-1 annotations, fresh
 non-empty values still replacing (selective fusion, not freezing), collection
 fields accumulating, child tables carrying forward by their natural keys,
-explicit ``run_id`` views staying single-run, and risk-first ordering plus
-pagination surviving the merge.
+explicit ``run_id`` views staying single-run, and pagination surviving the
+merge.
+
+Order note (task F1, D12): the retired risk -> blocked -> hits tuple became
+risk -> signal rarity -> category -> observed -> hits. Risk still leads, so
+the expectations here did not change; the D12 tuple itself is covered by
+``test_merge_signal_order.py``. The legacy-run suppression of D9 (notes and
+LLM risk upgrades dropped from legacy rows only when a current run exists)
+lives there too: with every row legacy (``run_rules_version=""``) the merged
+view keeps notes and risk as stored, which is what these tests pin.
 """
 
 from __future__ import annotations
@@ -324,6 +332,7 @@ class TestReadViewContract:
 
     @pytest.mark.asyncio
     async def test_merged_view_keeps_risk_order_and_pagination(self, tmp_path):
+        # Risk still leads the D12 tuple (F1): high before low, then pagination.
         engine = _make_engine(tmp_path)
         storage = CartographerStorage(engine)
         await storage.create_table()

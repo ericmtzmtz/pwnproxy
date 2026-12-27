@@ -7,7 +7,8 @@ algorithm and the public per-section helpers):
   contract bullets documented in ``merge.py``;
 - one stable entity **key** per section;
 - one field-**policies** table per section (every schema field covered);
-- one read-side **sort** per section reproducing the SQL ordering it replaced.
+- one read-side **sort** per section (the D12 tuple for endpoints, replacing
+  the retired risk -> blocked -> hits order).
 
 Import direction is deliberate: this module only TYPE-checks :class in
 ``merge``, never imports it at runtime, so ``merge`` -> ``merge_sections``
@@ -16,8 +17,15 @@ stays acyclic.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
+
+from pwnproxy.services.cartographer.schemas import (
+    HIDDEN_CATEGORIES,
+    HOST_SOURCE_PRECEDENCE,
+    INTEREST_WORDS,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, breaks the import cycle
     from pwnproxy.services.cartographer.merge import MergeRecord
@@ -109,14 +117,55 @@ def bool_or(prev: Any, incoming: Any) -> Any:
     return bool(prev) or bool(incoming)
 
 
+#: Host-source strength, strongest first, derived from the single vocabulary
+#: tuple in ``schemas``; a missing/unknown source ranks after ``""``.
+_HOST_SOURCE_RANK: dict[str, int] = {
+    name: index for index, name in enumerate(HOST_SOURCE_PRECEDENCE)
+}
+_HOST_SOURCE_UNKNOWN_RANK = len(_HOST_SOURCE_RANK)
+
+
+def _host_source_rank(value: Any) -> int:
+    if isinstance(value, str) and value in _HOST_SOURCE_RANK:
+        return _HOST_SOURCE_RANK[value]
+    return _HOST_SOURCE_UNKNOWN_RANK
+
+
+def host_source_strongest(prev: Any, incoming: Any) -> Any:
+    """``host_source`` merges by PRECEDENCE, never "newest wins" (D9/D6).
+
+    ``literal`` > ``config`` > ``page`` > ``asset`` > ``""``: a later guess
+    never degrades a fact, so an old ``literal`` host stays ``literal`` even
+    when a newer run says ``page``. Equal strengths keep the oldest sighting.
+    """
+    return incoming if _host_source_rank(incoming) < _host_source_rank(prev) else prev
+
+
+def latest_known_offset(prev: Any, incoming: Any) -> Any:
+    """``bundle_offset``: a known (>= 0) offset wins; ``-1`` means unknown."""
+    if isinstance(incoming, int) and not isinstance(incoming, bool) and incoming >= 0:
+        return incoming
+    return prev
+
+
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
 
 def endpoint_key(data: dict[str, Any]) -> tuple:
+    """Stable endpoint identity: ``(method, host, operation_key, path_template)``.
+
+    ``path_template`` ALWAYS travels in the key (27-dic-2026). The retired
+    ``operation_key or path_template`` key merged different routes that
+    happened to share one RPC key (bogus keys such as ``string``, ``is`` or an
+    ``.exe`` name): 10 real keys swallowed distinct paths and 19 rows vanished
+    from the merged view. With both fields in the key, two paths sharing an
+    ``operation_key`` stay two rows.
+    """
     return (
-        data.get("method", ""),
-        data.get("host", ""),
-        data.get("operation_key") or data.get("path_template", ""),
+        data.get("method") or "",
+        data.get("host") or "",
+        data.get("operation_key") or "",
+        data.get("path_template") or "",
     )
 
 
@@ -136,23 +185,111 @@ endpoint_policies = {
     "hit_count": latest_positive_int,
     "slice_snippet": latest_nonempty,
     "semantic_notes": lines_union,
+    # D9/D6: the view category is recomputed every run (freshest non-empty
+    # observation wins); host provenance by precedence, never newest-wins;
+    # a known bundle offset survives a later "-1 = unknown".
+    "category": latest_nonempty,
+    "host_source": host_source_strongest,
+    "bundle_offset": latest_known_offset,
 }
 
 
-def endpoint_sort(record: MergeRecord) -> tuple:
-    """Risk tier, blocked-before-shadow, most-hit first, insertion order last.
+#: D12 category order; every hidden category sorts after the visible ones with
+#: its own deterministic rank (they only show up when explicitly requested).
+_CATEGORY_RANK: dict[str, int] = {
+    "in_scope": 0,
+    "related": 1,
+    "unknown": 2,
+    "third_party": 3,
+    "out_of_scope": 4,
+    "static": 5,
+    "noise": 6,
+}
 
-    Risk-first ordering: the map is consumed top-down, so the most dangerous
-    endpoints must survive pagination and reach the top of the list. Tiers:
-    high < medium < everything else (low/unknown); within a tier, blocked
-    (observed in traffic) before shadow; then most-hit first; row id keeps it
-    stable.
+#: Risk rank of D12 (``high`` = 0); an absent/unknown risk sorts after ``low``.
+_RISK_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
+_RISK_UNKNOWN_RANK = len(_RISK_RANK)
+
+
+def category_rank(category: Any) -> int:
+    """D12 category rank; absent/blank counts as ``unknown`` (visible)."""
+    value = category if isinstance(category, str) and category else "unknown"
+    return _CATEGORY_RANK.get(value, _CATEGORY_RANK["unknown"])
+
+
+def is_visible_category(category: Any) -> bool:
+    """Visible unless it is one of the hidden vocabulary categories (D1)."""
+    value = category if isinstance(category, str) and category else "unknown"
+    return value not in HIDDEN_CATEGORIES
+
+
+def row_signals(data: dict[str, Any]) -> frozenset[str]:
+    """Interest words and sink tags carried by one row (the D12 signals).
+
+    ``INTEREST_WORDS`` is the single list in ``schemas``; each word matches
+    case-insensitively as a substring of ``path_template + host +
+    operation_key``. The row's ``sink_tags`` join the same signal vocabulary.
+    """
+    haystack = (
+        f"{data.get('path_template') or ''}"
+        f"{data.get('host') or ''}"
+        f"{data.get('operation_key') or ''}"
+    ).lower()
+    signals = {word for word in INTEREST_WORDS if word in haystack}
+    for tag in data.get("sink_tags") or ():
+        if isinstance(tag, str) and tag:
+            signals.add(tag)
+    return frozenset(signals)
+
+
+def signal_frequencies(rows: Iterable[dict[str, Any]]) -> dict[str, int]:
+    """Per signal, how many of *rows* carry it.
+
+    Callers pass the VISIBLE, already grouped rows: that is the population
+    D12 ranks rarity against (before filtering by host, kind or risk).
+    """
+    counts: dict[str, int] = {}
+    for data in rows:
+        for signal in row_signals(data):
+            counts[signal] = counts.get(signal, 0) + 1
+    return counts
+
+
+def signal_rarity(data: dict[str, Any], frequencies: Mapping[str, int]) -> float:
+    """Fewest visible rows sharing any of the row's signals; none = ``inf``.
+
+    A signal missing from *frequencies* (e.g. one only hidden rows carry)
+    counts as 0: no visible row shares it.
+    """
+    signals = row_signals(data)
+    if not signals:
+        return math.inf
+    return float(min(frequencies.get(signal, 0) for signal in signals))
+
+
+def endpoint_sort_key(record: MergeRecord, frequencies: Mapping[str, int] | None = None) -> tuple:
+    """D12 deterministic order tuple (smaller sorts first):
+
+    1. risk: ``high``=0, ``medium``=1, ``low``=2 (anything else after ``low``);
+    2. signal rarity: fewest visible rows sharing any interest word or sink
+       tag, no signal last (``infinity``) — *frequencies* come from the
+       visible, already grouped set;
+    3. category: ``in_scope``=0, ``related``=1, ``unknown``=2, hidden
+       categories follow with their own ranks;
+    4. observed before mentioned: ``kind == "blocked"`` or ``hit_count > 0``
+       before a shadow row without hits;
+    5. ``hit_count`` descending;
+    6. ``row_id`` as the stable tie-break.
     """
     data = record.data
-    risk_rank = {"high": 0, "medium": 1}.get(data.get("risk"), 2)
-    kind_rank = 0 if data.get("kind") == "blocked" else 1
+    risk = data.get("risk")
+    risk_rank = _RISK_RANK.get(risk if isinstance(risk, str) else "", _RISK_UNKNOWN_RANK)
+    rarity = signal_rarity(data, frequencies or {})
+    category = category_rank(data.get("category"))
     hits = data.get("hit_count")
-    return (risk_rank, kind_rank, -(hits if isinstance(hits, int) else 0), record.row_id)
+    hit_count = hits if isinstance(hits, int) and not isinstance(hits, bool) else 0
+    observed_rank = 0 if data.get("kind") == "blocked" or hit_count > 0 else 1
+    return (risk_rank, rarity, category, observed_rank, -hit_count, record.row_id)
 
 
 # ── Ghost fields ──────────────────────────────────────────────────────────────

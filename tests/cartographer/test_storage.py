@@ -378,9 +378,14 @@ class TestSaveAndGetMap:
 
     @pytest.mark.asyncio
     async def test_endpoints_come_back_in_risk_order(self, tmp_path):
-        # The map is consumed top-down, so ordering must be by risk tier
-        # (high < medium < low), then blocked-before-shadow within the tier,
-        # then hit_count DESC — NOT insertion order (id).
+        # The map is consumed top-down, so ordering follows the D12 tuple
+        # (task F1): risk tier (high < medium < low) -> signal rarity ->
+        # category -> observed before mentioned (``blocked`` OR ``hit_count``
+        # > 0) -> hit_count DESC -> row id. None of these rows carries an
+        # interest word or a sink tag, so rarity ties at infinity; the
+        # retired rule put ``blocked`` ahead of any shadow row of the tier
+        # regardless of hits, so ``/api/high-blocked`` (1 hit) now sorts
+        # after the two observed shadow rows (7 hits) instead of first.
         engine = _make_engine(tmp_path)
         storage = CartographerStorage(engine)
         await storage.create_table()
@@ -397,19 +402,20 @@ class TestSaveAndGetMap:
 
         endpoints = [
             ep("shadow", "low", "/api/low", 99),  # inserted first, must sort last
-            ep("blocked", "high", "/api/high-blocked", 1),  # blocked outranks shadow in tier
+            ep("blocked", "high", "/api/high-blocked", 1),  # observed, fewest hits
             ep("shadow", "high", "/api/high-b", 7),  # hit tie with high-a -> id order
             ep("shadow", "medium", "/api/medium", 50),
             ep("shadow", "high", "/api/high-a", 7),
         ]
         await storage.save_run(_sample_summary(), endpoints=endpoints)
         result = await storage.get_map(limit=10)
-        # Tie on risk+kind+hits breaks by id (insertion order): high-b was
-        # inserted before high-a.
+        # Within the high tier every row is "observed" (blocked or with hits),
+        # so hit_count DESC decides and the tie breaks by id (insertion order):
+        # high-b was inserted before high-a.
         assert [entry["path_template"] for entry in result["endpoints"]] == [
-            "/api/high-blocked",
             "/api/high-b",
             "/api/high-a",
+            "/api/high-blocked",
             "/api/medium",
             "/api/low",
         ]
