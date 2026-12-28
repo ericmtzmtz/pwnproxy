@@ -24,8 +24,19 @@ from pwnproxy.plugins.core.catalog import (
 )
 
 #: Built-in scanners shipped in ``pwnproxy/plugins/scanners``. Asserting the exact
-#: set on purpose: adding or losing one must be a deliberate change.
-BUILTIN_NAMES = ["command-injection", "lfi", "sqli", "ssrf", "xss", "xxe"]
+#: set on purpose: adding or losing one must be a deliberate change. ``hpp`` and
+#: ``header-pollution`` ship **disabled by default** (``enabled_by_default=False``):
+#: they are discovered and listed, but not loaded until the operator turns them on.
+BUILTIN_NAMES = [
+    "command-injection",
+    "header-pollution",
+    "hpp",
+    "lfi",
+    "sqli",
+    "ssrf",
+    "xss",
+    "xxe",
+]
 
 
 def _plugin_source(class_name: str, plugin_name: str, version: str = "1.0.0") -> str:

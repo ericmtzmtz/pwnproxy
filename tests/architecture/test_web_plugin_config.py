@@ -50,6 +50,8 @@ PLUGIN_NAMES = (
     "ssrf",
     "command-injection",
     "command_injection",
+    "hpp",
+    "header-pollution",
     "example-checker",
 )
 

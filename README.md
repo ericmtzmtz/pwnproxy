@@ -187,6 +187,16 @@ Detection depth is `fast`, `standard`, `deep` or `hunt`; `hunt` is manual-only (
 `pwnproxy scan url` and `POST /api/v1/scan`, not by the proxy's automatic scan) and runs every
 stage with no time ceiling. See [`docs/cli.md`](docs/cli.md) and [`docs/api.md`](docs/api.md).
 
+#### Pollution scanners (off by default)
+
+`hpp` and `header-pollution` ship disabled. Turn them on in Settings; their settings live in
+`<config dir>/plugin-settings/<name>.json`:
+
+| Setting | `hpp` | `header-pollution` | Meaning |
+|---|---|---|---|
+| `depth` | yes | yes | `fast` (no confirmation), `standard` (confirms each difference), `deep` (runs as `standard`) |
+| `max_requests_per_flow` | yes | yes | requests per flow, 1 to 20 (default 10) |
+| `pollute_headers` | no | yes | headers to duplicate |
 ### Repeater
 
 Replay and modify raw HTTP requests independently from the proxy.

@@ -25,7 +25,17 @@ SCANNED_ROOTS = (REPO_ROOT / "pwnproxy", REPO_ROOT / "apps")
 #: literal registry; the production list comes from
 #: :func:`pwnproxy.plugins.core.catalog.discover_plugins`.
 SCANNER_NAMES = frozenset(
-    {"sqli", "xss", "lfi", "xxe", "ssrf", "command-injection", "command_injection"}
+    {
+        "sqli",
+        "xss",
+        "lfi",
+        "xxe",
+        "ssrf",
+        "command-injection",
+        "command_injection",
+        "hpp",
+        "header-pollution",
+    }
 )
 
 #: Deliberate exceptions, ``"relative/path.py" -> reason``. Empty by design.

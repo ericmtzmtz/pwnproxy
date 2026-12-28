@@ -50,6 +50,7 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 ### Plugin Activation
 
 #### Added
+- **Scanners `hpp` and `header-pollution`** (duplicated parameters, duplicated headers and unstable cache keys) are now built in. They ship disabled; turn them on in Settings.
 - A built-in plugin can ship turned off (`PluginMetadata.enabled_by_default = False`) until the user enables it.
 
 #### Changed

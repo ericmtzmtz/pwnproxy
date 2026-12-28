@@ -23,8 +23,19 @@ from pwnproxy.plugins.core.loader import PluginLoader
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.transport.rest.app import app
 
-#: Built-ins shipped in the tree, in the order the catalog sorts them.
-BUILTIN_NAMES = ["command-injection", "lfi", "sqli", "ssrf", "xss", "xxe"]
+#: Built-ins shipped in the tree, in the order the catalog sorts them. ``hpp`` and
+#: ``header-pollution`` ship disabled by default: listed with ``enabled=False``,
+#: never loaded until the operator turns them on.
+BUILTIN_NAMES = [
+    "command-injection",
+    "header-pollution",
+    "hpp",
+    "lfi",
+    "sqli",
+    "ssrf",
+    "xss",
+    "xxe",
+]
 
 #: Fields ``GET /plugins`` must always return (spec: ``plugins-list``).
 OBLIGATORY_FIELDS = {"name", "source", "package", "version", "enabled", "error"}
@@ -94,12 +105,21 @@ def test_catalog_is_served_with_the_obligatory_fields(make_client):
         )
         for plugin in body["plugins"]
     ] == [
-        ("builtin", "pwnproxy", version, True, None, True, "scanner")
-        for version in ("0.1.0", "0.3.0", "0.3.0", "0.4.0", "0.3.0", "0.2.0")
+        ("builtin", "pwnproxy", version, enabled, None, loaded, "scanner")
+        for version, enabled, loaded in (
+            ("0.1.0", True, True),  # command-injection
+            ("0.2.0", False, False),  # header-pollution: disabled by default
+            ("0.2.0", False, False),  # hpp: disabled by default
+            ("0.3.0", True, True),  # lfi
+            ("0.3.0", True, True),  # sqli
+            ("0.4.0", True, True),  # ssrf
+            ("0.3.0", True, True),  # xss
+            ("0.2.0", True, True),  # xxe
+        )
     ]
     assert all(set(plugin) >= OBLIGATORY_FIELDS for plugin in body["plugins"])
     # Optional fields come from the metadata captured at discovery.
-    sqli = body["plugins"][2]
+    sqli = body["plugins"][4]
     assert (sqli["author"], sqli["consumes"], sqli["produces"]) == (
         "pwnproxy",
         ["flow"],
@@ -114,8 +134,15 @@ def test_two_calls_return_the_same_order(make_client):
     first = [(p["name"], p["source"], p["enabled"]) for p in client.get("/api/v1/plugins").json()["plugins"]]
     second = [(p["name"], p["source"], p["enabled"]) for p in client.get("/api/v1/plugins").json()["plugins"]]
 
-    assert first == second == [("command-injection", "builtin", True)] + [
-        (name, "builtin", True) for name in BUILTIN_NAMES[1:]
+    assert first == second == [
+        ("command-injection", "builtin", True),
+        ("header-pollution", "builtin", False),
+        ("hpp", "builtin", False),
+        ("lfi", "builtin", True),
+        ("sqli", "builtin", True),
+        ("ssrf", "builtin", True),
+        ("xss", "builtin", True),
+        ("xxe", "builtin", True),
     ]
 
 

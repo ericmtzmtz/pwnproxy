@@ -34,6 +34,10 @@ from pwnproxy.shared.models import Flow
 
 BUILTIN_SCANNERS = {"command-injection", "lfi", "sqli", "ssrf", "xss", "xxe"}
 
+#: Every built-in the catalog discovers: ``hpp`` and ``header-pollution`` ship
+#: disabled by default, so they are catalogued and listed but not loaded.
+BUILTIN_NAMES = BUILTIN_SCANNERS | {"header-pollution", "hpp"}
+
 #: A working installed scanner that records what the loader asked it to do.
 COUNTER_SOURCE = '''
 from pwnproxy.plugins.core.base import Finding, PluginMetadata, ScannerPlugin
@@ -153,7 +157,7 @@ class TestCatalogDrivesDiscovery:
         await loader.refresh_catalog()
 
         assert set(loader.list_plugins()) == BUILTIN_SCANNERS
-        assert {record.name for record in loader.catalog()} == BUILTIN_SCANNERS
+        assert {record.name for record in loader.catalog()} == BUILTIN_NAMES
         await loader.shutdown()
 
     @pytest.mark.asyncio
@@ -192,7 +196,9 @@ class TestCatalogDrivesDiscovery:
 
         assert set(loader.list_plugins()) == BUILTIN_SCANNERS - {"sqli"}
         assert loader.plugin_enabled("sqli") is False
-        assert loader.disabled_names() == ["sqli"]
+        # ``hpp`` and ``header-pollution`` ship off by default, so they join the
+        # configured-off ones (catalog order).
+        assert loader.disabled_names() == ["header-pollution", "hpp", "sqli"]
         await loader.shutdown()
 
 
@@ -392,7 +398,7 @@ class TestBrokenPluginKeepsOnlyWhatItsFailureAllows:
         ) == (
             False,
             sorted(BUILTIN_SCANNERS),
-            [],
+            ["header-pollution", "hpp"],
             False,
             sorted(BUILTIN_SCANNERS),
             None,

@@ -211,7 +211,8 @@ keeps working). Every scanner MUST emit fully populated `Finding` objects:
 
 **Technique vocabulary (recommended):** `error-based`, `boolean-blind`, `time-based`,
 `oob`, `reflected`, `stored`, `dom-based`, `path-traversal`, `command-injection`,
-`code-injection`, `template-injection`.
+`code-injection`, `template-injection`, `parameter-pollution`, `header-pollution`,
+`web-cache-poisoning`.
 
 **Evidence** MUST be a human-readable string with concrete values, e.g.
 `"Response length diff: TRUE=246, FALSE=158 (diff=88)"`.
@@ -736,9 +737,12 @@ Discovery lives in **one** place: `pwnproxy/plugins/core/catalog.py`
 
 The catalog has two sources:
 
-1. **Drop-in** — a package under `pwnproxy/plugins/scanners/<name>/plugin.py` (the six
-   built-ins: `command-injection`, `lfi`, `sqli`, `ssrf`, `xss`, `xxe`). `source` is
-   `"builtin"` and `package` is `pwnproxy`.
+1. **Drop-in** — a package under `pwnproxy/plugins/scanners/<name>/plugin.py` (the eight
+   built-ins: `command-injection`, `header-pollution`, `hpp`, `lfi`, `sqli`, `ssrf`,
+   `xss`, `xxe`). `source` is
+   `"builtin"` and `package` is `pwnproxy`. `header-pollution` and `hpp` ship with
+   `enabled_by_default=False`: they are discovered and listed (`enabled: false` in
+   `GET /api/v1/plugins`) but never loaded until the operator turns them on.
 2. **Installed package** — any distribution that declares an entry point in the
    `pwnproxy.plugins` group:
 
