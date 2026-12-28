@@ -414,7 +414,7 @@ def scan_config(
     }
 
 
-def _off_reason(name: str) -> str:
+def off_reason(name: str) -> str:
     """The exact text shown when ``name`` is requested but off.
 
     Neutral on purpose: the plugin may ship off or the user may have turned it
@@ -542,7 +542,7 @@ async def build_scan_loader(
         if not targets:
             raise ValueError(_all_off_error([record.name for record in off]))
         for record in off:
-            loader.record_plugin_skip(record.name, _off_reason(record.name))
+            loader.record_plugin_skip(record.name, off_reason(record.name))
         for record in targets:
             if record.factory is None:  # already rejected above; narrows the type
                 continue

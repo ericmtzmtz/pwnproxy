@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from typing import Any
 
 from pwnproxy.plugins.core.base import (
@@ -17,6 +18,7 @@ from pwnproxy.plugins.core.catalog import (
     SOURCE_BUILTIN,
     PluginRecord,
     discover_plugins,
+    off_reason,
     record_enabled,
 )
 from pwnproxy.plugins.core.config import (
@@ -54,6 +56,56 @@ class PluginUnavailableError(RuntimeError):
     Covers a plugin whose discovery failed and one whose ``on_load()`` fails at
     that moment. The API maps it to ``409`` with the reason.
     """
+
+
+class UnknownScannersError(ValueError):
+    """Raised by :meth:`UniversalPluginLoader.trigger_flow` for unknown names.
+
+    ``unknown`` keeps the raw spellings the caller sent (in request order) and
+    ``available`` is the sorted catalog: the API maps it to ``400`` with the
+    same detail sentence the trigger endpoint always answered.
+    """
+
+    def __init__(self, unknown: list[str], available: list[str]) -> None:
+        super().__init__(f"Unknown scanner(s): {unknown}. Available: {available}")
+        self.unknown = unknown
+        self.available = available
+
+
+class NoRunnableScannerError(RuntimeError):
+    """Raised by :meth:`UniversalPluginLoader.trigger_flow` when nothing can run.
+
+    Every requested scanner is off or broken, so nothing was launched; the API
+    maps it to ``409`` with ``message`` as the detail and ``skipped`` carrying
+    the per-scanner reason.
+    """
+
+    def __init__(self, message: str, skipped: dict[str, str]) -> None:
+        super().__init__(message)
+        self.skipped = skipped
+
+
+@dataclass(frozen=True)
+class TriggerOutcome:
+    """What :meth:`UniversalPluginLoader.trigger_flow` launched.
+
+    Args:
+        scanners: Canonical names of the plugins that were launched.
+        skipped: ``{name: reason}`` for requested plugins that did not run
+            (off or broken), in the caller's spelling-independent canonical
+            name.
+    """
+
+    scanners: list[str]
+    skipped: dict[str, str]
+
+
+def _plugin_name(plugin: PwnPlugin) -> str:
+    """Name of ``plugin`` for logs and locks, safe when metadata is missing."""
+    metadata = getattr(plugin, "metadata", None)
+    if metadata is not None and metadata.name:
+        return metadata.name
+    return plugin.__class__.__name__
 
 
 def _catalog_error(record: PluginRecord, error: str, *, phase: str) -> PluginRecord:
@@ -111,6 +163,12 @@ class UniversalPluginLoader:
         self._scanners_path = scanners_path
         self._plugins: dict[str, PwnPlugin] = {}
         self._plugin_tasks: dict[str, asyncio.Task] = {}
+        # Explicit trigger tasks (``trigger_flow``), keyed by plugin name.
+        # They bypass the shared flow queue and are cancelled with the plugin.
+        self._trigger_tasks: dict[str, set[asyncio.Task]] = {}
+        # One lock per plugin so a consumer and an explicit trigger never run
+        # the same plugin's ``on_flow`` at the same time.
+        self._flow_locks: dict[str, asyncio.Lock] = {}
         self._timeout = 0.1  # Short timeout for consumer loop responsiveness
         # Auto-scan batch tracker (optional; wired in server startup so the
         # proxy auto-scan path reports windowed started/completed events).
@@ -251,82 +309,121 @@ class UniversalPluginLoader:
             upstream_proxy=getattr(proxy_cfg, "upstream", None),
         )
 
+    def _flow_lock(self, name: str) -> asyncio.Lock:
+        """Return the per-plugin lock serializing ``on_flow`` work for ``name``."""
+        lock = self._flow_locks.get(name)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._flow_locks[name] = lock
+        return lock
+
+    async def _process_message(
+        self, plugin: PwnPlugin, consume_type: str, data: Any
+    ) -> None:
+        """Dispatch one message to the plugin handler and publish its results.
+
+        A ``flow`` message runs under the plugin's flow lock, so the consumer
+        and an explicit :meth:`trigger_flow` never execute the same plugin's
+        ``on_flow`` concurrently.
+
+        Args:
+            plugin: Plugin that consumes the message.
+            consume_type: Channel category (``flow``, ``finding``, ...).
+            data: Payload received from the queue/bus.
+        """
+        if consume_type == "flow" and hasattr(plugin, "on_flow"):
+            async with self._flow_lock(_plugin_name(plugin)):
+                async for result in self._handle_flow(plugin, data):
+                    if result is not None:
+                        await self._publish_results(plugin, result)
+            return
+        if consume_type in ("finding", "surface", "evidence"):
+            handler = getattr(plugin, f"on_{consume_type}", None)
+            if handler is not None:
+                result = await handler(data)
+                if result is not None:
+                    await self._publish_results(plugin, result)
+                return
+        logger.warning("Plugin %s has no handler for %s", _plugin_name(plugin), consume_type)
+
+    async def _consume_one(
+        self, plugin: PwnPlugin, consume_type: str, channel_name: str, data: Any
+    ) -> None:
+        """Handle one message, isolating any failure to that message.
+
+        An exception raised by the plugin handler or while publishing one of
+        its results is logged with the plugin name and the error **type** only
+        — the message text may echo the URL query, headers or body, which must
+        not reach the log — and the consumer keeps reading the next message.
+        Cancellation is always propagated.
+        """
+        try:
+            await self._process_message(plugin, consume_type, data)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(
+                "Plugin %s failed handling %s message: %s",
+                _plugin_name(plugin),
+                consume_type,
+                type(e).__name__,
+            )
+
     async def _run_consumer(
         self, 
         plugin: PwnPlugin, 
         consume_type: str, 
         channel_name: str
     ) -> None:
-        """Run a consumer task for a plugin on a specific channel."""
+        """Run a consumer task for a plugin on a specific channel.
+
+        One bad message never kills the consumer: the failure is logged and the
+        loop moves on to the next message (both the bus and the HookBus path).
+        If subscribing itself is broken, the consumer logs once and returns
+        instead of retrying in a tight loop.
+        """
         # New branch: use InProcessBus if available
         if self.bus is not None:
-            async for envelope in self.bus.subscribe(channel_name):
-                data = envelope.data
-                if consume_type == "flow" and hasattr(plugin, "on_flow"):
-                    async for result in self._handle_flow(plugin, data):
-                        if result is not None:
-                            await self._publish_results(plugin, result)
-                elif consume_type == "finding" and hasattr(plugin, "on_finding"):
-                    result = await plugin.on_finding(data)
-                    if result is not None:
-                        await self._publish_results(plugin, result)
-                elif consume_type == "surface" and hasattr(plugin, "on_surface"):
-                    result = await plugin.on_surface(data)
-                    if result is not None:
-                        await self._publish_results(plugin, result)
-                elif consume_type == "evidence" and hasattr(plugin, "on_evidence"):
-                    result = await plugin.on_evidence(data)
-                    if result is not None:
-                        await self._publish_results(plugin, result)
-                else:
-                    logger.warning("Plugin %s has no handler for %s", plugin.metadata.name, consume_type)
+            try:
+                async for envelope in self.bus.subscribe(channel_name):
+                    await self._consume_one(plugin, consume_type, channel_name, envelope.data)
+            except asyncio.CancelledError:
+                logger.debug("Consumer cancelled for %s on %s", _plugin_name(plugin), channel_name)
+                raise
+            except Exception as e:
+                logger.error(
+                    "Consumer %s on %s could not subscribe: %s",
+                    _plugin_name(plugin),
+                    channel_name,
+                    type(e).__name__,
+                )
         else:
             # Legacy: use HookBus
             try:
                 queue = self.hook_bus.register(channel_name)
-                
+
                 while True:
                     try:
                         # Wait for data with a timeout to allow graceful shutdown
                         data = await asyncio.wait_for(queue.get(), timeout=self._timeout)
-                        
-                        if consume_type == "flow" and hasattr(plugin, "on_flow"):
-                            async for result in self._handle_flow(plugin, data):
-                                if result is not None:
-                                    await self._publish_results(plugin, result)
-                        
-                        elif consume_type == "finding" and hasattr(plugin, "on_finding"):
-                            result = await plugin.on_finding(data)
-                            if result is not None:
-                                await self._publish_results(plugin, result)
-                        
-                        elif consume_type == "surface" and hasattr(plugin, "on_surface"):
-                            result = await plugin.on_surface(data)
-                            if result is not None:
-                                await self._publish_results(plugin, result)
-                        
-                        elif consume_type == "evidence" and hasattr(plugin, "on_evidence"):
-                            result = await plugin.on_evidence(data)
-                            if result is not None:
-                                await self._publish_results(plugin, result)
-                        
-                        else:
-                            logger.warning("Plugin %s has no handler for %s", plugin.metadata.name, consume_type)
-                    
                     except asyncio.CancelledError:
-                        logger.debug("Consumer cancelled for %s on %s", plugin.metadata.name, channel_name)
+                        logger.debug("Consumer cancelled for %s on %s", _plugin_name(plugin), channel_name)
                         raise
                     except TimeoutError:
                         # Timeout indicates no data; loop again to check for cancellation
                         continue
-                    except Exception as e:
-                        logger.error("Error in consumer %s on %s: %s", plugin.metadata.name, channel_name, e)
-                        break
-            
+                    await self._consume_one(plugin, consume_type, channel_name, data)
+
             except asyncio.CancelledError:
-                pass
+                logger.debug("Consumer cancelled for %s on %s", _plugin_name(plugin), channel_name)
+                raise
             except Exception as e:
-                logger.error("Failed to start consumer %s on %s: %s", plugin.metadata.name, channel_name, e)
+                logger.error(
+                    "Failed to start consumer %s on %s: %s",
+                    _plugin_name(plugin),
+                    channel_name,
+                    type(e).__name__,
+                )
 
     async def _handle_flow(self, plugin: PwnPlugin, flow: Flow) -> AsyncGenerator[Any, None]:
         """Handle flow data - either through new on_flow() or legacy scan() method."""
@@ -376,6 +473,141 @@ class UniversalPluginLoader:
                     await self.autoscan.report_finding()
                 except Exception:
                     logger.debug("autoscan report_finding failed", exc_info=True)
+
+    # -- Explicit scanner trigger -----------------------------------------
+
+    def _resolve_scanner_record(self, raw: str) -> PluginRecord | None:
+        """Resolve a requested name against the catalog.
+
+        Exact match first, then a case-insensitive match, then ``_`` read as
+        ``-`` (and case-insensitive again). This accepts ``SQli``, ``sqli`` and
+        ``command_injection`` for ``command-injection`` without loosening the
+        contract to a fuzzy match.
+        """
+        lowered = raw.lower()
+        dashed = lowered.replace("_", "-")
+        for candidate in (raw, lowered, dashed):
+            for record in self._catalog:
+                if record.name == candidate:
+                    return record
+        return None
+
+    async def trigger_flow(
+        self, flow: Flow, scanners: list[str] | None
+    ) -> TriggerOutcome:
+        """Run ``flow`` through the requested scanners on this live loader.
+
+        Unlike publishing on the ``flow`` channel, this bypasses the shared
+        queue: each requested scanner's ``on_flow`` runs in a tracked
+        background task and the call returns immediately, so the HTTP request
+        is not held open by the scan. A per-plugin lock keeps it from running
+        concurrently with the consumer or another explicit trigger.
+
+        Args:
+            flow: Flow to scan.
+            scanners: Requested names (``None`` or empty means every enabled
+                healthy scanner in the catalog). Duplicates and spelling
+                variants run a plugin once.
+
+        Returns:
+            :class:`TriggerOutcome` with the launched plugin names and the
+            ``{name: reason}`` map for requested plugins that were skipped
+            (off or broken).
+
+        Raises:
+            UnknownScannersError: Some requested name is not in the catalog.
+                Nothing is launched.
+            NoRunnableScannerError: None of the requested scanners can run
+                (all off or broken). Nothing is launched.
+        """
+        available = sorted(record.name for record in self._catalog)
+        if scanners:
+            resolved: list[PluginRecord] = []
+            unknown: list[str] = []
+            seen: set[str] = set()
+            for raw in scanners:
+                record = self._resolve_scanner_record(raw)
+                if record is None:
+                    unknown.append(raw)
+                    continue
+                if record.name in seen:
+                    continue
+                seen.add(record.name)
+                resolved.append(record)
+            if unknown:
+                raise UnknownScannersError(unknown, available)
+        else:
+            resolved = list(self._catalog)
+
+        runnable: list[PluginRecord] = []
+        skipped: dict[str, str] = {}
+        for record in resolved:
+            name = record.name
+            if record.error or record.factory is None:
+                skipped[name] = (
+                    f"Scanner '{name}' failed to load: "
+                    f"{record.error or 'no factory available'}"
+                )
+                continue
+            if not self.plugin_enabled(name) or name not in self._plugins:
+                skipped[name] = off_reason(name)
+                continue
+            runnable.append(record)
+
+        if not runnable:
+            if len(skipped) == 1:
+                message = next(iter(skipped.values()))
+            else:
+                message = "; ".join(f"{n}: {r}" for n, r in sorted(skipped.items()))
+                if not message:
+                    message = "No scanner available"
+            raise NoRunnableScannerError(message, skipped)
+
+        launched: list[str] = []
+        for record in runnable:
+            plugin = self._plugins[record.name]
+            task = asyncio.create_task(self._run_trigger(plugin, flow))
+            self._trigger_tasks.setdefault(record.name, set()).add(task)
+            # A done callback (not ``finally`` inside the coroutine) also runs
+            # when the task is cancelled before it ever starts, so tracking
+            # cannot leak an entry after an immediate deactivate/unload.
+            task.add_done_callback(
+                lambda done, name=record.name: self._forget_trigger_task(name, done)
+            )
+            launched.append(record.name)
+            logger.debug("Triggered scanner %s for flow %s", record.name, flow.id)
+        return TriggerOutcome(scanners=launched, skipped=skipped)
+
+    def _forget_trigger_task(self, name: str, task: asyncio.Task) -> None:
+        """Drop a finished or cancelled trigger task from ``_trigger_tasks``."""
+        pending = self._trigger_tasks.get(name)
+        if pending is None:
+            return
+        pending.discard(task)
+        if not pending:
+            self._trigger_tasks.pop(name, None)
+
+    async def _run_trigger(self, plugin: PwnPlugin, flow: Flow) -> None:
+        """Run one explicitly triggered flow for ``plugin`` and publish results.
+
+        The task is tracked in ``_trigger_tasks`` until it finishes (or is
+        cancelled); the caller registers the done callback that removes it. A
+        handler or publish failure is isolated to this trigger.
+        """
+        name = _plugin_name(plugin)
+        async with self._flow_lock(name):
+            try:
+                async for result in self._handle_flow(plugin, flow):
+                    if result is not None:
+                        await self._publish_results(plugin, result)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(
+                    "Plugin %s failed handling triggered flow: %s",
+                    name,
+                    type(e).__name__,
+                )
 
     # -- Catalog -----------------------------------------------------------
     #
@@ -641,6 +873,8 @@ class UniversalPluginLoader:
             if task_key.startswith(f"{name}_"):
                 task = self._plugin_tasks.pop(task_key)
                 task.cancel()
+        for task in list(self._trigger_tasks.get(name, set())):
+            task.cancel()
         logger.info("Deactivated plugin: %s", name)
         return True
 
@@ -734,7 +968,17 @@ class UniversalPluginLoader:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
-        
+
+        # Cancel explicit trigger tasks before on_unload so the plugin is not
+        # mid-scan when it tears down.
+        triggered = list(self._trigger_tasks.pop(name, set()))
+        for task in triggered:
+            task.cancel()
+        for task in triggered:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self._flow_locks.pop(name, None)
+
         # Call plugin unload hook
         try:
             await plugin.on_unload()
