@@ -51,6 +51,7 @@ from pwnproxy.services.cartographer.merge import (
     merge_endpoints,
     merge_ghost_fields,
     merge_websockets,
+    record_identity,
     with_candidate_hosts,
 )
 from pwnproxy.services.cartographer.merge_sections import (
@@ -79,6 +80,10 @@ from pwnproxy.services.cartographer.schemas import (
     EndpointKind,
     GhostFieldEntry,
     WebSocketRouteEntry,
+)
+from pwnproxy.services.cartographer.tested_view import (
+    ProbeOverlay,
+    resolve_tested_overlay,
 )
 from pwnproxy.services.cartographer.traffic_diff import normalize_stored_path_template
 from pwnproxy.services.cartographer.tree import (
@@ -1088,6 +1093,7 @@ class CartographerStorage:
         offset: int = 0,
         run_id: str | None = None,
         session_id: str | None = None,
+        tested: bool | None = None,
     ) -> dict[str, Any]:
         """Read-side projection: summary of one run plus COALESCED sections.
 
@@ -1139,6 +1145,12 @@ class CartographerStorage:
                 page is cut (plugin readers keep leads behind thousands of
                 normal rows; D20/J3c2). Neither REST nor MCP publishes it and
                 it changes neither counter: ``kind_counts`` ignores it.
+            tested: When ``true``/``false``, keep only the rows that did /
+                did not receive an answered probe (the published ``tested``
+                signal); omitted keeps every row, each carrying its own
+                ``tested`` value. It filters like any other row filter (the
+                counters respect it) and never changes the order;
+                ``tested_count`` always describes the request WITHOUT it.
             limit/offset: Pagination applied to each list section, after
                 filtering.
             run_id: Explicit run anchored view (no coalescing, no grouping);
@@ -1171,6 +1183,11 @@ class CartographerStorage:
             "discarded_count": 0,
             "discarded_new_count": 0,
             "discarded_ghost_fields_count": 0,
+            # No run -> nothing was ever read: the tested trio is ``null``
+            # (no data), never a false zero.
+            "tested_count": None,
+            "tested_since": None,
+            "tested_truncated": None,
         }
         async with self._factory() as session:
             # Captured BEFORE the run set is read: a write landing while this
@@ -1212,6 +1229,12 @@ class CartographerStorage:
                 "discarded_count": None,
                 "discarded_new_count": None,
                 "discarded_ghost_fields_count": None,
+                # Filled only when the endpoints section is part of this read
+                # (an explicit ``run_id`` still carries them: what was tested
+                # belongs to the session, not to a single run).
+                "tested_count": None,
+                "tested_since": None,
+                "tested_truncated": None,
             }
             if len(run_rows) > 1:
                 # Additive provenance of the coalesced view; single-run reads
@@ -1242,6 +1265,8 @@ class CartographerStorage:
                     kind_counts,
                     discarded_count,
                     discarded_new_count,
+                    tested_total,
+                    tested_overlay,
                 ) = await self._read_endpoints(
                     session,
                     run_rows=run_rows,
@@ -1259,12 +1284,16 @@ class CartographerStorage:
                     limit=limit,
                     offset=offset,
                     discards=discards,
+                    tested=tested,
                 )
                 envelope["endpoints"] = endpoints
                 envelope["category_counts"] = category_counts
                 envelope["kind_counts"] = kind_counts
                 envelope["discarded_count"] = discarded_count
                 envelope["discarded_new_count"] = discarded_new_count
+                envelope["tested_count"] = tested_total
+                envelope["tested_since"] = tested_overlay.since
+                envelope["tested_truncated"] = tested_overlay.truncated
 
             if include("ghost_fields"):
                 merged = merge_ghost_fields(await records_for(GhostFieldORM, _ghost_dict))
@@ -1335,6 +1364,7 @@ class CartographerStorage:
         run_id: str | None = None,
         session_id: str | None = None,
         full: bool = False,
+        tested: bool | None = None,
     ) -> dict[str, Any]:
         """One level of the endpoint tree over the SAME view as :meth:`get_map`.
 
@@ -1385,13 +1415,21 @@ class CartographerStorage:
             if selection is None:
                 return empty_tree_envelope()
             discards = await self._load_discards(session)
-            view = await self._load_endpoint_view(
+            view, view_key = await self._load_endpoint_view(
                 session,
                 run_rows=selection.run_rows,
                 ordinals=selection.ordinals,
                 run_ids=selection.run_ids,
                 explicit_run_id=run_id,
                 generation=generation,
+            )
+            # The published ``tested`` signal of this session: the meta keys
+            # first, the annotation rows only on a cache miss, paired off the
+            # event loop under ``(view key, tested_version)``. Reads write
+            # nothing and a session database without the tables answers an
+            # empty state (never an error).
+            tested_overlay = await resolve_tested_overlay(
+                self._engine, view_key, view.rows, session
             )
             opened_host: str | None = None
             if node_ref is not None and node_ref.level in (LEVEL_HOST, LEVEL_PATH):
@@ -1417,6 +1455,8 @@ class CartographerStorage:
                 explicit_read=run_id is not None,
                 opened_host=opened_host,
                 node_ref=node_ref,
+                tested=tested,
+                tested_flags=tested_overlay.published,
             )
             if node_ref is not None:
                 if picked.node_state == _NODE_MISSING:
@@ -1428,6 +1468,8 @@ class CartographerStorage:
                         node_ref,
                         discards=discards,
                         trail=node_trail(view.rows, view.segments, node_ref),
+                        tested_records=picked.tested_records,
+                        segments=picked.segments,
                     )
                 else:
                     level = await asyncio.to_thread(
@@ -1443,6 +1485,7 @@ class CartographerStorage:
                         discards=discards,
                         discarded_ids=picked.discarded_ids,
                         full=full,
+                        tested_records=picked.tested_records,
                     )
             else:
                 level = await asyncio.to_thread(
@@ -1457,8 +1500,17 @@ class CartographerStorage:
                     offset=offset,
                     discards=discards,
                     discarded_ids=picked.discarded_ids,
+                    tested_records=picked.tested_records,
                 )
             page_records = level.pop("_page_records", None)
+            if page_records:
+                # Row-level ``tested``: the published signal of each page row
+                # (identity survives placement copies, so placed records
+                # resolve too). Same 1:1 alignment as the snippets below.
+                for record, row in zip(page_records, level["endpoints"], strict=True):
+                    row["tested"] = tested_overlay.published.get(
+                        record_identity(record)
+                    )
             if full and page_records:
                 # The page's records are known (light read): resolve their
                 # winning snippets by primary key and fill the fresh full rows
@@ -1488,6 +1540,15 @@ class CartographerStorage:
                 "trail": level["trail"],
                 "discarded_count": picked.discarded_count,
                 "discarded_new_count": picked.discarded_new_count,
+                # Tested trio: ``tested_count`` is the request WITHOUT the
+                # ``tested`` filter (before pagination), counted over the WHOLE
+                # request like ``kind_counts`` — even when the read carries a
+                # ``node``; ``since``/``truncated`` describe the session's
+                # record and survive an explicit ``run_id`` (what was tested
+                # belongs to the session, not a run).
+                "tested_count": picked.tested_total,
+                "tested_since": tested_overlay.since,
+                "tested_truncated": tested_overlay.truncated,
             }
 
     async def load_discard_view(
@@ -1513,7 +1574,7 @@ class CartographerStorage:
             selection = await _select_runs(session, run_id=None, session_id=session_id)
             if selection is None:
                 return None
-            view = await self._load_endpoint_view(
+            view, _view_key = await self._load_endpoint_view(
                 session,
                 run_rows=selection.run_rows,
                 ordinals=selection.ordinals,
@@ -1571,8 +1632,13 @@ class CartographerStorage:
         run_ids: list[str],
         explicit_run_id: str | None,
         generation: int,
-    ) -> EndpointView:
+    ) -> tuple[EndpointView, tuple]:
         """Merged endpoint pipeline of *run_ids*, through the per-engine cache.
+
+        Returns the view AND its cache key: the published ``tested`` signal is
+        stored per ``(view key, tested_version)`` (see :mod:`...cartographer.
+        tested_view`), so callers that annotate or filter rows need the key
+        without recomputing it.
 
         The light rows (endpoints, ghost fields, chunks) are read here, in the
         event loop; the merge, grouping, ``can_target`` computation and the
@@ -1592,11 +1658,11 @@ class CartographerStorage:
         )
         cached = get_cached_view(self._engine, key)
         if cached is not None:
-            return cached
+            return cached, key
         async with engine_build_lock(self._engine):
             cached = get_cached_view(self._engine, key)
             if cached is not None:
-                return cached
+                return cached, key
             # The fused path is decided by N (the newest run of THIS read),
             # never by the presence of a new-format run somewhere: an explicit
             # ``run_id`` anchors on its own run, a coalesced read on the last
@@ -1646,7 +1712,7 @@ class CartographerStorage:
                 fusion_newest_ordinal=fusion_newest_ordinal,
             )
             put_cached_view(self._engine, key, view)
-            return view
+            return view, key
 
     async def _read_endpoints(
         self,
@@ -1667,7 +1733,16 @@ class CartographerStorage:
         limit: int,
         offset: int,
         discards: DiscardSet | None = None,
-    ) -> tuple[list[dict[str, Any]], dict[str, int], dict[str, int], int, int | None]:
+        tested: bool | None = None,
+    ) -> tuple[
+        list[dict[str, Any]],
+        dict[str, int],
+        dict[str, int],
+        int,
+        int | None,
+        int,
+        ProbeOverlay,
+    ]:
         """Endpoint section of :meth:`get_map` plus its counters.
 
         Shares the cached merged view and the filter/count helper with
@@ -1682,13 +1757,19 @@ class CartographerStorage:
         endpoint key of its new host.
         """
         discard_set = discards if discards is not None else DiscardSet()
-        view = await self._load_endpoint_view(
+        view, view_key = await self._load_endpoint_view(
             session,
             run_rows=run_rows,
             ordinals=ordinals,
             run_ids=run_ids,
             explicit_run_id=explicit_run_id,
             generation=generation,
+        )
+        # The published ``tested`` signal: meta keys first, rows only on a
+        # cache miss, paired off the loop under ``(view key, tested_version)``;
+        # reads write nothing.
+        tested_overlay = await resolve_tested_overlay(
+            self._engine, view_key, view.rows, session
         )
         selection = await asyncio.to_thread(
             _select_endpoint_rows,
@@ -1703,6 +1784,8 @@ class CartographerStorage:
             exclude_kinds=exclude_kinds,
             ordinals=ordinals,
             explicit_read=explicit_run_id is not None,
+            tested=tested,
+            tested_flags=tested_overlay.published,
         )
         ordered = selection.ordered
         counts = selection.counts
@@ -1710,9 +1793,18 @@ class CartographerStorage:
         discarded_count = selection.discarded_count
         discarded_new_count = selection.discarded_new_count
         discarded_ids = selection.discarded_ids
+        tested_total = selection.tested_total
         page = ordered[offset : offset + limit]
         if not page:
-            return [], counts, kind_counts, discarded_count, discarded_new_count
+            return (
+                [],
+                counts,
+                kind_counts,
+                discarded_count,
+                discarded_new_count,
+                tested_total,
+                tested_overlay,
+            )
         # The light read already knows every row's id, run and endpoint key,
         # so the candidate rows of each page key are known without touching
         # the table again (no per-batch full scan).
@@ -1727,8 +1819,19 @@ class CartographerStorage:
             data["slice_snippet"] = snippets.get(_endpoint_key_of(data), "")
             data.pop("bundle_offset", None)
             data["discarded"] = id(record) in discarded_ids
+            # Row-level ``tested``: the published signal (or ``None``). The
+            # identity survives placement copies, so placed rows resolve too.
+            data["tested"] = tested_overlay.published.get(record_identity(record))
             endpoints.append(data)
-        return endpoints, counts, kind_counts, discarded_count, discarded_new_count
+        return (
+            endpoints,
+            counts,
+            kind_counts,
+            discarded_count,
+            discarded_new_count,
+            tested_total,
+            tested_overlay,
+        )
 
     async def _snippets_for_page(
         self,
@@ -2166,6 +2269,13 @@ class _EndpointSelection:
     sort_keys: Mapping[int, tuple]
     segments: Mapping[int, tuple[str, ...]]
     node_state: str | None = None
+    #: Rows of the request WITHOUT the ``tested`` filter that are tested
+    #: (respects kind/category/hidden/discarded, before pagination).
+    tested_total: int = 0
+    #: The rows behind ``tested_total`` themselves: the tree distributes them
+    #: per node by prefix containment (a node's ``tested_count`` ignores the
+    #: ``tested`` filter; the tree SHAPE still follows the filtered rows).
+    tested_records: tuple[MergeRecord, ...] = ()
 
 
 def _select_endpoint_rows(
@@ -2183,6 +2293,8 @@ def _select_endpoint_rows(
     explicit_read: bool,
     opened_host: str | None = None,
     node_ref: NodeRef | None = None,
+    tested: bool | None = None,
+    tested_flags: Mapping[tuple, dict[str, Any] | None] | None = None,
 ) -> _EndpointSelection:
     """Shared D19 selection pass of ``get_map`` and ``get_tree``.
 
@@ -2211,7 +2323,7 @@ def _select_endpoint_rows(
         sort_keys = view.sort_keys
         segments = view.segments
         discarded_ids = frozenset()
-    ordered, counts, kind_counts, discarded_rows = _filter_endpoint_rows(
+    ordered, counts, kind_counts, discarded_rows, tested_population = _filter_endpoint_rows(
         rows,
         sort_keys=sort_keys,
         risk=risk,
@@ -2222,6 +2334,8 @@ def _select_endpoint_rows(
         include_discarded=include_discarded,
         exclude_kinds=exclude_kinds,
         discarded_ids=discarded_ids,
+        tested=tested,
+        tested_flags=tested_flags,
     )
     if node_ref is not None:
         discarded_in_node = filter_rows_for_node(discarded_rows, node_ref, segments)
@@ -2244,7 +2358,7 @@ def _select_endpoint_rows(
             # placement has them, hidden or moved by the request) exists -> 200.
             node_state = _NODE_EMPTY
         else:
-            no_discard_ordered, _, _, _ = _filter_endpoint_rows(
+            no_discard_ordered, _, _, _, _ = _filter_endpoint_rows(
                 view.rows,
                 sort_keys=view.sort_keys,
                 risk=risk,
@@ -2254,6 +2368,8 @@ def _select_endpoint_rows(
                 include_hidden=include_hidden,
                 include_discarded=True,
                 exclude_kinds=exclude_kinds,
+                tested=tested,
+                tested_flags=tested_flags,
             )
             node_state = (
                 _NODE_EMPTY
@@ -2270,6 +2386,8 @@ def _select_endpoint_rows(
         sort_keys=sort_keys,
         segments=segments,
         node_state=node_state,
+        tested_total=len(tested_population),
+        tested_records=tuple(tested_population),
     )
 
 
@@ -2285,7 +2403,11 @@ def _filter_endpoint_rows(
     include_discarded: bool = False,
     exclude_kinds: AbstractSet[str] | None = None,
     discarded_ids: AbstractSet[int] = frozenset(),
-) -> tuple[list[MergeRecord], dict[str, int], dict[str, int], list[MergeRecord]]:
+    tested: bool | None = None,
+    tested_flags: Mapping[tuple, dict[str, Any] | None] | None = None,
+) -> tuple[
+    list[MergeRecord], dict[str, int], dict[str, int], list[MergeRecord], list[MergeRecord]
+]:
     """Shared filters, counters and D12 order of map and tree (D17/D19/D20).
 
     Order of the pass (D20): ``risk`` and ``host`` -> ``category_counts``
@@ -2301,6 +2423,12 @@ def _filter_endpoint_rows(
     ``exclude_kinds`` is the internal plugin-reader exclusion (D20/J3c2): it
     drops rows BEFORE the page is cut, alongside the ``kind`` filter, and both
     counters ignore it (it must never change ``kind_counts``).
+
+    ``tested``/``tested_flags`` apply the published route-test signal like any
+    other row filter (the ROW counters respect it); the fifth return value is
+    the tested POPULATION: every row of the request WITHOUT the ``tested``
+    filter that is tested (respecting kind/category/hidden/discarded, before
+    pagination). With no flags at all the population is empty.
     """
 
     def passes_category(data: Mapping[str, Any]) -> bool:
@@ -2313,6 +2441,14 @@ def _filter_endpoint_rows(
     def passes_discard(record: MergeRecord) -> bool:
         return include_discarded or id(record) not in discarded_ids
 
+    def tested_flag(record: MergeRecord) -> bool:
+        if tested_flags is None:
+            return False
+        return tested_flags.get(record_identity(record)) is not None
+
+    def passes_tested(record: MergeRecord) -> bool:
+        return tested is None or tested_flag(record) == tested
+
     base = [
         record
         for record in pipeline
@@ -2321,11 +2457,15 @@ def _filter_endpoint_rows(
     ]
     counts = _zero_category_counts()
     for record in base:
-        if kind is None or record.data.get("kind") == kind:
+        if (kind is None or record.data.get("kind") == kind) and passes_tested(record):
             counts[_category_of(record.data)] += 1
     kind_counts = _zero_kind_counts()
     for record in base:
-        if not passes_category(record.data) or not passes_discard(record):
+        if (
+            not passes_category(record.data)
+            or not passes_discard(record)
+            or not passes_tested(record)
+        ):
             continue
         name = record.data.get("kind")
         if isinstance(name, str) and name in kind_counts:
@@ -2337,11 +2477,21 @@ def _filter_endpoint_rows(
         and (exclude_kinds is None or record.data.get("kind") not in exclude_kinds)
         and passes_category(record.data)
     ]
+    # Tested population: the request WITHOUT the ``tested`` filter (rows the
+    # discard hides are not included unless the request asks for them). The
+    # envelope counts them; the tree distributes them per node.
+    tested_population = [
+        record
+        for record in scoped
+        if tested_flag(record) and (include_discarded or id(record) not in discarded_ids)
+    ]
+    if tested is not None:
+        scoped = [record for record in scoped if passes_tested(record)]
     discarded_rows = [r for r in scoped if id(r) in discarded_ids]
     if not include_discarded and discarded_ids:
         scoped = [r for r in scoped if id(r) not in discarded_ids]
     ordered = sorted(scoped, key=lambda record: sort_keys[id(record)])
-    return ordered, counts, kind_counts, discarded_rows
+    return ordered, counts, kind_counts, discarded_rows, tested_population
 
 
 def _copy_row_data(data: Mapping[str, Any]) -> dict[str, Any]:

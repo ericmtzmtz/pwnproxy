@@ -33,6 +33,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -328,6 +329,23 @@ def _host_cell(entry: dict[str, Any]) -> str:
     return host or "-"
 
 
+def _tested_cell(entry: dict[str, Any]) -> str:
+    """One row's ``tested`` signal in words, or ``""`` when never probed.
+
+    Reads the server's published shape only (``{tools, count, last_status,
+    last_at}``); renders ``tools xN (last status)`` — e.g. ``scan+repeater x7
+    (500)``. A response without the field (older server) reads as untested.
+    """
+    signal = entry.get("tested")
+    if not isinstance(signal, dict):
+        return ""
+    tools = signal.get("tools")
+    tool_text = "+".join(str(tool) for tool in tools) if isinstance(tools, list) else "-"
+    count = signal.get("count")
+    status = signal.get("last_status")
+    return f"{tool_text} x{count} ({status})"
+
+
 def _endpoints_table(entries: list[dict[str, Any]]) -> list[str]:
     headers = ["kind", "risk", "category", "method", "host", "path"]
     # ``access`` appears only when some row carries it (like ``discarded``):
@@ -338,6 +356,9 @@ def _endpoints_table(entries: list[dict[str, Any]]) -> list[str]:
     marked = any(bool(entry.get("discarded")) for entry in entries)
     if marked:
         headers.append("discarded")
+    probed = any(isinstance(entry.get("tested"), dict) for entry in entries)
+    if probed:
+        headers.append("tested")
     rows = []
     for entry in entries:
         row = [
@@ -352,6 +373,8 @@ def _endpoints_table(entries: list[dict[str, Any]]) -> list[str]:
             row.append("varies" if entry.get("access_varies") else "")
         if marked:
             row.append(_cell(bool(entry.get("discarded"))))
+        if probed:
+            row.append(_tested_cell(entry))
         rows.append(row)
     return _table(headers, rows)
 
@@ -404,6 +427,47 @@ def _discarded_count_lines(data: dict[str, Any]) -> list[str]:
     ghost_count = _positive_count(data.get("discarded_ghost_fields_count"))
     if ghost_count is not None:
         lines.append(f"Discarded ghost fields: {ghost_count}")
+    return lines
+
+
+def _tested_since_phrase(raw: Any) -> str:
+    """``(recording since <UTC instant>)`` for a valid ``tested_since``, else ``""``.
+
+    Naive timestamps are read as UTC (the recorder writes them); aware ones
+    are converted. Anything that does not parse yields the empty string —
+    the count line then stays the bare number, never a broken or fake date.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    try:
+        moment = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return ""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(UTC)
+    return f"(recording since {moment:%Y-%m-%d %H:%M} UTC)"
+
+
+def _tested_lines(data: dict[str, Any]) -> list[str]:
+    """Lines about the session's probe record (published ``tested`` signal).
+
+    Same no-fake-zero rule as :func:`_discarded_count_lines`: the count line
+    prints only for a positive ``tested_count`` — carrying when the recording
+    started when the server published a valid ``tested_since`` — and an
+    incomplete record (rows dropped at the per-session cap) says so in words.
+    A response without the fields (older server) prints nothing.
+    """
+    lines: list[str] = []
+    tested_count = _positive_count(data.get("tested_count"))
+    if tested_count is not None:
+        phrase = _tested_since_phrase(data.get("tested_since"))
+        separator = " " if phrase else ""
+        lines.append(f"Tested endpoints: {tested_count}{separator}{phrase}")
+    if data.get("tested_truncated") is True:
+        lines.append(
+            "Probe record incomplete: new probes were dropped at the "
+            "per-session cap."
+        )
     return lines
 
 
@@ -513,6 +577,7 @@ def _map_lines(data: dict[str, Any]) -> list[str]:
     if hidden_line:
         lines.append(hidden_line)
     lines.extend(_discarded_count_lines(data))
+    lines.extend(_tested_lines(data))
     for key, title, render in SECTIONS:
         entries = data.get(key)
         if not entries:
@@ -674,10 +739,21 @@ def show_map(
     limit: int = typer.Option(100, "--limit", help="Maximum rows per section"),
     offset: int = typer.Option(0, "--offset", help="Rows to skip before the page"),
     run_id: str | None = typer.Option(None, "--run-id", help="Read one specific run"),
+    tested: str | None = typer.Option(
+        None,
+        "--tested",
+        help=(
+            "Filter rows by the probe record: true (answered probes matched the "
+            "route) or false (the list of what still lacks a probe)"
+        ),
+    ),
     output_format: str = typer.Option("table", "--format", help="Output format: table or json"),
 ) -> None:
     """Print the structured app map recorded for the active session."""
     _check_format(output_format)
+    if tested is not None and tested.lower() not in ("true", "false"):
+        typer.echo("--tested must be true or false", err=True)
+        raise typer.Exit(2)
     params: dict[str, Any] = {"section": section, "limit": limit, "offset": offset}
     if risk:
         params["risk"] = risk
@@ -693,6 +769,8 @@ def show_map(
         params["include_discarded"] = "true"
     if run_id:
         params["run_id"] = run_id
+    if tested is not None:
+        params["tested"] = tested.lower()
     client = _client()
     try:
         data = _call(client, "GET", "/cartographer/map", params=params)

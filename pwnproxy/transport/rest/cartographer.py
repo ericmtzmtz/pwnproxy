@@ -232,6 +232,7 @@ async def get_cartographer_map(
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     run_id: str | None = Query(default=None),
+    tested: bool | None = Query(default=None),
 ):
     """Return the persisted map of the active session's latest cartographer run.
 
@@ -255,6 +256,17 @@ async def get_cartographer_map(
     its ``candidate_hosts``). ``include_discarded`` (boolean, default
     ``false``) shows the rows and ghost fields covered by an active discard
     (D19); placement never changes between the two modes.
+
+    Every endpoint row carries ``tested``: ``null`` when no answered probe
+    matched it, otherwise ``{tools, count, last_status, last_at}`` (the
+    session's route-test record paired with the row — probes never change
+    ``evidence``/``kind``). ``tested=true|false`` filters the rows by that
+    signal like any other filter (an invalid value is ``422``); the envelope
+    carries ``tested_count`` (the request WITHOUT the filter), ``tested_since``
+    and ``tested_truncated`` — ``null`` trio when the read has no endpoints
+    section, and present even with an explicit ``run_id`` (what was tested
+    belongs to the session). A session database without the route-test tables
+    answers ``null`` rows and a zero count — never an error.
     """
     if category is not None and category not in _VALID_CATEGORIES:
         raise HTTPException(
@@ -276,6 +288,7 @@ async def get_cartographer_map(
         offset=offset,
         run_id=run_id,
         session_id=session_name,
+        tested=tested,
     )
 
 
@@ -293,6 +306,7 @@ async def get_cartographer_tree(
     offset: int = Query(default=0, ge=0),
     run_id: str | None = Query(default=None),
     full: bool = Query(default=False),
+    tested: bool | None = Query(default=None),
 ):
     """Return ONE level of the endpoint tree over the same view as ``/map``.
 
@@ -324,6 +338,17 @@ async def get_cartographer_tree(
     not in the view. ``full=true`` (default ``false``) exposes the endpoint
     rows of the page complete (the ``/map`` row shape plus ``discard`` and
     ``node``); the snippet is resolved for the page rows only.
+
+    The published route-test signal works exactly as in ``/map``: every
+    endpoint row carries ``tested`` (or ``null``) and each node carries its
+    OWN ``tested_count`` — the same request WITHOUT the ``tested`` filter, so
+    a wholly probed branch keeps counting in its mother under ``tested=false``.
+    The envelope adds ``tested_since``/``tested_truncated`` and describes the
+    WHOLE request even with a ``node``. ``tested=true|false`` filters the rows
+    — the node and tree shape are decided over the ALREADY filtered rows, so
+    with ``tested=false`` a wholly tested branch disappears and opening its
+    ``node`` is ``404`` like any empty branch. An invalid ``tested`` value is
+    ``422``.
     """
     if category is not None and category not in _VALID_CATEGORIES:
         raise HTTPException(
@@ -347,6 +372,7 @@ async def get_cartographer_tree(
             run_id=run_id,
             session_id=session_name,
             full=full,
+            tested=tested,
         )
     except InvalidNodeId as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

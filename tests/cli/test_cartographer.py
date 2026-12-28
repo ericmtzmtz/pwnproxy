@@ -1629,3 +1629,176 @@ def test_discards_success_branch_is_sanitized(api):
 
     assert result.exit_code == 0
     assert result.output == "Revoked 7: app.acme[2J.example/static\n"
+
+# ---------------------------------------------------------------- tested signal
+
+
+def test_map_sends_tested_only_when_passed(api):
+    """``--tested`` travels as ``tested=true|false``; absent means unfiltered."""
+    api.replies[("GET", MAP_PATH)] = (200, EMPTY_MAP)
+
+    without = run("map")
+    with_true = run("map", "--tested", "true")
+    with_false = run("map", "--tested", "FALSE")
+
+    assert without.exit_code == 0
+    assert with_true.exit_code == 0
+    assert with_false.exit_code == 0
+    assert api.seen[0]["query"] == {
+        "section": "all",
+        "limit": "100",
+        "offset": "0",
+    }
+    assert api.seen[1]["query"] == {
+        "section": "all",
+        "limit": "100",
+        "offset": "0",
+        "tested": "true",
+    }
+    assert api.seen[2]["query"] == {
+        "section": "all",
+        "limit": "100",
+        "offset": "0",
+        "tested": "false",
+    }
+
+
+def test_map_tested_rejects_other_values_without_calling_the_api(api):
+    """Anything but true/false fails locally: no request is made."""
+    result = run("map", "--tested", "banana")
+
+    assert result.exit_code == 2
+    assert result.output.strip().endswith("--tested must be true or false")
+    assert api.seen == []
+
+
+#: A map response where one row carries the probe record, plus the envelope
+#: trio the published shape adds (tested_count/since/truncated).
+MAP_WITH_TESTED = {
+    **MAP_WITH_RUN,
+    "endpoints": [
+        {
+            **MAP_WITH_RUN["endpoints"][0],
+            "tested": {
+                "tools": ["scan", "repeater"],
+                "count": 7,
+                "last_status": 500,
+                "last_at": "2026-12-28T10:00:00",
+            },
+        },
+        MAP_WITH_RUN["endpoints"][1],
+    ],
+    "tested_count": 1,
+    "tested_since": "2026-12-28T09:00:00",
+    "tested_truncated": True,
+}
+
+
+def test_map_table_shows_the_tested_column_and_words_lines(api):
+    """Rows carry ``tested`` in words; the count line prints for a positive
+    count; an incomplete record says so in words."""
+    api.replies[("GET", MAP_PATH)] = (200, MAP_WITH_TESTED)
+
+    result = run("map")
+
+    assert result.exit_code == 0
+    header = next(
+        line for line in result.output.splitlines() if line.startswith("  kind")
+    )
+    assert "tested" in header.split()
+    probed_row = next(
+        line for line in result.output.splitlines() if "/admin/purge" in line
+    )
+    assert "scan+repeater x7 (500)" in probed_row
+    plain_row = next(
+        line for line in result.output.splitlines() if "/internal/debug" in line
+    )
+    # The untested row's tested cell is empty, so the line ends on the path.
+    assert plain_row.endswith("/internal/debug")
+    assert (
+        "Tested endpoints: 1 (recording since 2026-12-28 09:00 UTC)"
+        in result.output.splitlines()
+    )
+    assert (
+        "Probe record incomplete: new probes were dropped at the "
+        "per-session cap." in result.output
+    )
+
+
+def test_map_table_without_the_published_fields_grows_no_dead_column(api):
+    """An older response (no ``tested`` field anywhere) renders exactly as
+    before: no column, no count line — never a fake zero."""
+    api.replies[("GET", MAP_PATH)] = (200, MAP_WITH_RUN)
+
+    result = run("map")
+
+    assert result.exit_code == 0
+    header = next(
+        line for line in result.output.splitlines() if line.startswith("  kind")
+    )
+    assert "tested" not in header.split()
+    assert "Tested endpoints:" not in result.output
+    assert "Probe record incomplete" not in result.output
+
+
+def test_map_json_keeps_the_tested_payload_verbatim(api):
+    api.replies[("GET", MAP_PATH)] = (200, MAP_WITH_TESTED)
+
+    result = run("map", "--format", "json")
+
+    assert result.exit_code == 0
+    assert json.loads(result.output) == MAP_WITH_TESTED
+
+
+def test_count_line_says_when_recording_started(api):
+    """The count line carries the record's start: ``(recording since ...)``
+    rendered from the ISO ``tested_since`` in UTC."""
+    api.replies[("GET", MAP_PATH)] = (
+        200,
+        {**MAP_WITH_TESTED, "tested_truncated": False},
+    )
+
+    result = run("map")
+
+    assert result.exit_code == 0
+    assert (
+        "Tested endpoints: 1 (recording since 2026-12-28 09:00 UTC)"
+        in result.output.splitlines()
+    )
+
+
+def test_an_aware_timestamp_renders_in_utc(api):
+    api.replies[("GET", MAP_PATH)] = (
+        200,
+        {
+            **MAP_WITH_TESTED,
+            "tested_since": "2026-12-28T09:00:00+02:00",
+            "tested_truncated": False,
+        },
+    )
+
+    result = run("map")
+
+    assert result.exit_code == 0
+    assert (
+        "Tested endpoints: 1 (recording since 2026-12-28 07:00 UTC)"
+        in result.output.splitlines()
+    )
+
+
+def test_without_a_valid_date_the_line_is_only_the_number(api):
+    """No ``tested_since`` at all, or one that does not parse: the bare
+    count — never a broken date, never a fake one."""
+    for since in (None, "not-a-date", ""):
+        payload = {**MAP_WITH_TESTED, "tested_truncated": False}
+        if since is None:
+            payload.pop("tested_since")
+        else:
+            payload["tested_since"] = since
+        api.replies[("GET", MAP_PATH)] = (200, payload)
+
+        result = run("map")
+
+        assert result.exit_code == 0
+        assert "Tested endpoints: 1" in result.output.splitlines(), since
+        assert "recording since" not in result.output, since

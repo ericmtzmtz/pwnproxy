@@ -361,7 +361,10 @@ class RouteTestRecorder:
         brief bounded retry they are DROPPED with a warning rather than
         kept — keeping them would attribute them to whatever session opens
         next. Losing a few annotations is acceptable; misattributing them
-        is not. Never raises.
+        is not. The same goes for the incomplete-record mark born while
+        those annotations were pending: it dies with them (the closing
+        database refused every write, and the next session must not be
+        stamped for data it never lost). Never raises.
         """
         try:
             for attempt in range(SESSION_CLOSE_FLUSH_ATTEMPTS):
@@ -372,6 +375,12 @@ class RouteTestRecorder:
             with self._dict_lock:
                 lost = len(self._pending)
                 self._pending.clear()
+                # The incomplete-record mark belongs to the CLOSING session:
+                # its data was just dropped and the database that would carry
+                # the mark refused every write, so the mark dies with them.
+                # Keeping it would stamp ``tested_truncated`` on whatever
+                # session opens next — a complete record told it is not.
+                self._truncated = False
             if lost:
                 logger.warning(
                     "dropped %d route-test annotation(s) that could not be "

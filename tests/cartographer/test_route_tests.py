@@ -1061,6 +1061,51 @@ class TestTruncationMarkSurvivesFailure:
                 blocker.close()
             await engine.dispose()
 
+    @pytest.mark.asyncio
+    async def test_dropped_annotations_do_not_mark_the_next_session(
+        self, tmp_path, monkeypatch, unwire, caplog
+    ):
+        """The incomplete-record mark belongs to the session whose data was
+        lost. When the closing session's database refuses every write and the
+        pending annotations are dropped, the mark dies with them: the NEXT
+        session opens with a complete record and must NOT be told otherwise."""
+        monkeypatch.setattr(route_tests, "MAX_PENDING_KEYS", 1)
+        monkeypatch.setattr(route_tests, "SESSION_CLOSE_FLUSH_RETRY_DELAY_S", 0.01)
+
+        class UnwritableEngine:
+            """Stands in for a locked/corrupt database: every write fails."""
+
+            def begin(self):
+                raise sqlite3.OperationalError("database is locked")
+
+        holder: dict[str, object] = {"engine": UnwritableEngine()}
+        rec = RouteTestRecorder(lambda: holder["engine"])  # type: ignore[arg-type]
+        try:
+            rec.record("scan", "GET", "https://api.test/a", 200)  # pending full
+            rec.record("scan", "GET", "https://api.test/b", 200)  # refused -> mark
+            with caplog.at_level(
+                logging.WARNING, logger="pwnproxy.services.cartographer.route_tests"
+            ):
+                await rec.flush_for_session_close()
+            assert rec.pending_count == 0
+            assert "dropped" in caplog.text.lower()
+
+            # Session switch: a healthy database for the NEW session.
+            engine_b, db_b = await _engine_for(tmp_path, "cartographer-b.db")
+            holder["engine"] = engine_b
+            try:
+                rec.record("scan", "GET", "https://other.test/ok", 200)
+                await rec.flush()
+                assert _rows(db_b) == [
+                    ("other.test", "GET", "/ok", "", "scan", 1, 200)
+                ]
+                # RED before the fix: the mark of the lost session lands here.
+                assert _meta(db_b)["tested_truncated"] == "0"
+            finally:
+                await engine_b.dispose()
+        finally:
+            set_sink(None)
+
 
 class TestFlushCancellation:
     """Point 4: a cancelled flush restores what it took out and re-raises;

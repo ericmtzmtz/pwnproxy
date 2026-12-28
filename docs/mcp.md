@@ -319,8 +319,8 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 | `get_scan_results` | Get scan results |
 | `export_results` | Export scan results (json/sarif/html/pdf) |
 | `run_cartographer` | Start a cartographer run (no `extension_dir`: needs `full`) |
-| `get_app_map` | Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries); `kind` filters endpoints, `kind_counts` counts them, `include_discarded=true` adds the rows covered by an active branch discard |
-| `get_app_tree` | Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view; same `kind` filter and `kind_counts`; `include_discarded=true` adds the discarded rows |
+| `get_app_map` | Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries); `kind` filters endpoints, `kind_counts` counts them, `include_discarded=true` adds the rows covered by an active branch discard; every row carries `tested` (the session's probe record) and `tested=true\|false` filters by it |
+| `get_app_tree` | Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view; same `kind` filter and `kind_counts`; `include_discarded=true` adds the discarded rows; same `tested` field and filter (with `tested=false` a wholly tested branch disappears and opening its `node` is `404`) |
 | `propose_discard` | Propose a branch discard (hides nothing until a person confirms it with `full`) |
 | `list_discards` | List the session's branch discards: reasons, counts and items (50 per page) |
 | `withdraw_discard` | Withdraw (revoke) a discard: an `agent` only its own proposal |
@@ -411,6 +411,7 @@ prefixes under a host.
 | `limit` | `100` | Paginates `children` and `endpoints` separately |
 | `offset` | `0` | Offset of both lists (`total_children`/`total_endpoints` are pre-pagination) |
 | `run_id` | `""` | Explicit run (raw history, no grouping), same semantics as `get_app_map` |
+| `tested` | — | `true`/`false`: filter the rows by the session's probe record (sent only when given). Every row carries `tested` (`null` or `{tools, count, last_status, last_at}`), each node carries its own `tested_count` and the envelope adds `tested_since`/`tested_truncated`; the envelope describes the WHOLE request even with `node`. `tested_count` is the request WITHOUT the filter (a wholly probed branch vanishes under `tested=false` yet keeps counting in its mother). The node and tree shape are decided over the ALREADY filtered rows: with `tested=false` a wholly tested branch disappears and opening its `node` answers `404`. Boolean arguments (`tested`, `include_hidden`, `include_discarded`) also accept the texts `"true"`/`"false"`; a text that is not a boolean is an error: the MCP library rejects it before the call or, in the JSON-RPC fallback, the server answers `422` (there a blank text counts as not sent). A session database without the probe tables publishes `null` rows and a zero count — never an error |
 
 Each level carries `node` (`null` at the root), `children`, the compact `endpoints` exposed at
 that node, `total_children`, `total_endpoints`, `category_counts`, `kind_counts` and

@@ -132,6 +132,18 @@ class MergeRecord:
             self.first_run_ordinal = self.run_ordinal
 
 
+def record_identity(record: MergeRecord) -> tuple[int, int]:
+    """Stable identity of a view record: ``(row_id, run_ordinal)``.
+
+    A placement copy (:func:`pwnproxy.services.cartographer.discards.place_rows`)
+    is a NEW object over the SAME stored row, so ``id(record)`` dies with the
+    copy while this pair survives every pass over the cached view. Anything
+    that annotates view rows once and looks them up after placement or
+    filtering (the published ``tested`` signal) keys on it.
+    """
+    return (record.row_id, record.run_ordinal)
+
+
 def merge_section(
     records: Iterable[MergeRecord],
     *,

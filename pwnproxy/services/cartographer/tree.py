@@ -311,6 +311,102 @@ def _empty_aggregate() -> dict[str, Any]:
     }
 
 
+def _category_totals(
+    tested_records: Sequence[MergeRecord] | None,
+) -> dict[str, int]:
+    """Tested rows per CATEGORY (what the root level publishes).
+
+    One cheap pass; path segments are NEVER touched — the root only counts
+    categories.
+    """
+    counts: dict[str, int] = {}
+    for record in tested_records or ():
+        category = _category_of(record.data)
+        counts[category] = counts.get(category, 0) + 1
+    return counts
+
+
+def _host_totals(
+    tested_records: Sequence[MergeRecord] | None, category: str
+) -> dict[str, int]:
+    """Tested rows per EXACT host WITHIN one category (the category level).
+
+    Only that category's rows are counted and no segments are touched: the
+    empty host counts ONLY the rows whose host is empty (``host == ""`` at
+    the category level means "any host", so the two keys never share a
+    counter). The opened category node itself publishes the sum.
+    """
+    counts: dict[str, int] = {}
+    for record in tested_records or ():
+        data = record.data
+        if _category_of(data) != category:
+            continue
+        host = _host_of(data)
+        counts[host] = counts.get(host, 0) + 1
+    return counts
+
+
+def _prefix_totals(
+    tested_records: Sequence[MergeRecord] | None,
+    node: NodeRef,
+    segments_of: Mapping[int, tuple[str, ...]] | None = None,
+) -> dict[tuple[str, ...], int]:
+    """Tested rows INSIDE the opened *node*, tallied by path prefix.
+
+    ``filter_rows_for_node`` does the cut (category + exact host + canonical
+    prefix; it distinguishes the empty host correctly), so only the rows the
+    open branch can publish are ever counted — never every host of the
+    session. A cheap category+host pre-filter runs FIRST, so segments are
+    computed only for rows that can possibly be inside; *segments_of* (the
+    request's own cache, when the caller has one) is reused for every record
+    it already covers instead of recomputing. Each kept row posts its count
+    at EVERY prefix depth, so the node's own count (depth = its prefix
+    length) and every descendant are direct lookups. A pathless route posts
+    at depth 0 only: it counts in its host, never inside a path branch.
+    """
+    if not tested_records:
+        return {}
+    if segments_of is not None and all(
+        id(record) in segments_of for record in tested_records
+    ):
+        # The caller's cache already covers EVERY tested record: use it as-is
+        # (one membership sweep, zero extra structures) and let the filter do
+        # its own category + host + prefix cut.
+        source: Mapping[int, tuple[str, ...]] = segments_of
+        inside = filter_rows_for_node(tested_records, node, source)
+    else:
+        # Cheap category+host pre-filter FIRST: canonical segments are then
+        # computed only for rows that can possibly be inside the node.
+        category = node.category
+        candidates = [
+            record
+            for record in tested_records
+            if _category_of(record.data) == category
+            and (node.level == LEVEL_CATEGORY or _host_of(record.data) == node.host)
+        ]
+        if not candidates:
+            return {}
+        computed: dict[int, tuple[str, ...]] = {}
+        cache_get = segments_of.get if segments_of is not None else None
+        canonical = canonical_segments
+        for record in candidates:
+            cached = cache_get(id(record)) if cache_get is not None else None
+            computed[id(record)] = (
+                cached
+                if cached is not None
+                else canonical(str(record.data.get("path_template") or ""))
+            )
+        source = computed
+        inside = filter_rows_for_node(candidates, node, source)
+    counts: dict[tuple[str, ...], int] = {}
+    for record in inside:
+        segments = source[id(record)]
+        for depth in range(len(segments) + 1):
+            key = segments[:depth]
+            counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
 def _aggregate(
     records: Iterable[MergeRecord], keys: Mapping[int, tuple]
 ) -> dict[str, Any]:
@@ -653,6 +749,7 @@ def _node_payload(
     host: str,
     path_prefix: str,
     stats: dict[str, Any],
+    tested_count: int,
     expandable: bool,
     discard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -664,6 +761,7 @@ def _node_payload(
         "host": host,
         "path_prefix": path_prefix,
         "endpoint_count": stats["endpoint_count"],
+        "tested_count": tested_count,
         "not_found_only_count": stats["not_found_only_count"],
         "kind_counts": dict(stats["kind_counts"]),
         "risk_counts": dict(stats["risk_counts"]),
@@ -962,6 +1060,8 @@ def _category_children(
     keys: Mapping[int, tuple],
     segments_by_id: Mapping[int, tuple[str, ...]],
     discards: Any = None,
+    *,
+    host_counts: Mapping[str, int],
 ) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
     by_host: dict[str, list[MergeRecord]] = defaultdict(list)
     for record in records:
@@ -979,6 +1079,7 @@ def _category_children(
             host=host,
             path_prefix="",
             stats=stats,
+            tested_count=host_counts.get(host, 0),
             expandable=_host_has_path_children(host_rows, segments_by_id),
             discard=discards.discard_at(host, (), category) if discards is not None else None,
         )
@@ -992,6 +1093,7 @@ def _root_level(
     *,
     limit: int,
     offset: int,
+    category_counts: Mapping[str, int],
 ) -> dict[str, Any]:
     by_category: dict[str, list[MergeRecord]] = defaultdict(list)
     for record in rows:
@@ -1007,6 +1109,7 @@ def _root_level(
             host="",
             path_prefix="",
             stats=stats,
+            tested_count=category_counts.get(category, 0),
             expandable=bool(category_rows),
         )
         entries.append((payload, stats, category))
@@ -1031,9 +1134,10 @@ def _category_level(
     limit: int,
     offset: int,
     discards: Any = None,
+    host_counts: Mapping[str, int],
 ) -> dict[str, Any]:
     stats = _aggregate(rows, keys)
-    entries = _category_children(rows, keys, segments_of, discards)
+    entries = _category_children(rows, keys, segments_of, discards, host_counts=host_counts)
     entries.sort(key=_child_sort_key)
     children = _paginate(entries, limit, offset)
     payload = _node_payload(
@@ -1044,6 +1148,7 @@ def _category_level(
         host="",
         path_prefix="",
         stats=stats,
+        tested_count=sum(host_counts.values()),
         expandable=bool(entries),
     )
     return {
@@ -1061,6 +1166,7 @@ def _trie_level(
     node_payload: dict[str, Any],
     own_rows: Sequence[MergeRecord],
     trie_root: _TrieNode,
+    prefix_counts: Mapping[tuple[str, ...], int],
     discards: Any = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], str]], list[MergeRecord]]:
     """Materialize the children of a host/path node from its path trie.
@@ -1088,6 +1194,7 @@ def _trie_level(
             host=host,
             path_prefix=prefix,
             stats=target.stats,
+            tested_count=prefix_counts.get(target.prefix, 0),
             expandable=_has_materialized_children(target),
             discard=(
                 discards.discard_at(host, target.prefix, category)
@@ -1115,6 +1222,7 @@ def _host_or_path_level(
     discarded_ids: AbstractSet[int] = frozenset(),
     trail_index: _TrailIndex | None = None,
     full: bool = False,
+    prefix_counts: Mapping[tuple[str, ...], int],
 ) -> dict[str, Any]:
     if node.level == LEVEL_HOST:
         prefix_segments: tuple[str, ...] = ()
@@ -1146,6 +1254,9 @@ def _host_or_path_level(
     else:
         node_id = encode_node_id(node.category, node.host, canonical_prefix)
         label = canonical_prefix
+    # The tested rows INSIDE this node were pre-tallied by prefix depth; the
+    # node's own count is its prefix key (the host level uses the empty one).
+    node_count = prefix_counts.get(prefix_segments, 0)
     payload = _node_payload(
         node_id=node_id,
         level=node.level,
@@ -1154,6 +1265,7 @@ def _host_or_path_level(
         host=node.host,
         path_prefix=canonical_prefix,
         stats=stats,
+        tested_count=node_count,
         expandable=_has_materialized_children(trie_root),
         discard=(
             discards.discard_at(node.host, prefix_segments, node.category)
@@ -1165,6 +1277,7 @@ def _host_or_path_level(
         node_payload=payload,
         own_rows=own_rows,
         trie_root=trie_root,
+        prefix_counts=prefix_counts,
         discards=discards,
     )
     children = _paginate(entries, limit, offset)
@@ -1240,6 +1353,7 @@ def build_tree_level(
     discards: Any = None,
     discarded_ids: AbstractSet[int] = frozenset(),
     full: bool = False,
+    tested_records: Sequence[MergeRecord] | None = None,
 ) -> dict[str, Any]:
     """Build ONE tree level from the already request-filtered endpoint rows.
 
@@ -1266,6 +1380,16 @@ def build_tree_level(
             shape plus ``discard``/``node``) instead of the compact shape;
             ``slice_snippet`` stays ``""`` until the caller resolves it for
             the page.
+        tested_records: the TESTED rows of the request WITHOUT the ``tested``
+            filter (placement and kind/category/risk/host/hidden/discarded
+            already applied by the caller): each level tallies ONLY what it
+            publishes — categories at the root, exact hosts within a category,
+            prefixes INSIDE the opened node below it — so the counter ignores
+            the ``tested`` filter itself and a wholly tested branch that
+            vanished counts in its mother node, never in a sibling. ``None``
+            (unit tests, session databases without route testing) leaves every
+            counter at zero. The row-level ``tested`` field is filled by the
+            caller over the page rows (it knows the placements).
 
     Returns:
         The level payload (``node``, ``children``, ``total_children``,
@@ -1285,7 +1409,13 @@ def build_tree_level(
         }
     )
     if node is None:
-        level = _root_level(all_rows, keys, limit=limit, offset=offset)
+        level = _root_level(
+            all_rows,
+            keys,
+            limit=limit,
+            offset=offset,
+            category_counts=_category_totals(tested_records),
+        )
         level["trail"] = []
         return level
     segments_of: Mapping[int, tuple[str, ...]] = (
@@ -1308,6 +1438,7 @@ def build_tree_level(
             limit=limit,
             offset=offset,
             discards=discards,
+            host_counts=_host_totals(tested_records, node.category),
         )
         level["trail"] = [encode_node_id(node.category)]
         return level
@@ -1326,6 +1457,7 @@ def build_tree_level(
         discarded_ids=discarded_ids,
         trail_index=trail_index,
         full=full,
+        prefix_counts=_prefix_totals(tested_records, node, segments_of),
     )
     level["trail"] = trail_index.trail_for_node(node)
     return level
@@ -1336,20 +1468,37 @@ def empty_node_level(
     *,
     discards: Any = None,
     trail: Sequence[str] = (),
+    tested_records: Sequence[MergeRecord] | None = None,
+    segments: Mapping[int, tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
     """Level payload for a node that exists but has no rows in this placement (D19).
 
     It answered ``200`` because the discard-free view still had rows inside the
     node: lists empty, counters at zero, ``expandable: false`` and the node's
-    own ``discard`` annotation.
+    own ``discard`` annotation. ``tested_count`` still counts the request's
+    tested rows inside the node (the counter ignores the ``tested`` filter
+    and the placement's missing rows alike), by its OWN unambiguous key:
+    category / exact host / prefix.
 
     Args:
         node: the parsed node id.
         discards: discard index for the node's own ``discard`` annotation.
         trail: the node's trail (the caller computes it over the discard-free
             view, since the filtered placement has no rows here).
+        tested_records: the tested rows of the request WITHOUT the ``tested``
+            filter (same contract as :func:`build_tree_level`).
+        segments: ``id(record)`` -> canonical path segments already computed
+            by the caller (the cached view's); when omitted they are computed
+            from each tested row once.
     """
     stats = _empty_aggregate()
+    # The count of ONE node is exactly the tested rows that fall INSIDE it:
+    # ``filter_rows_for_node`` already cuts by category + exact host + prefix
+    # (and distinguishes the empty host correctly), over the caller's segment
+    # cache when it has one.
+    tested_count = len(
+        filter_rows_for_node(tested_records or (), node, segments)
+    )
     if node.level == LEVEL_CATEGORY:
         node_id = encode_node_id(node.category)
         label = node.category
@@ -1378,18 +1527,20 @@ def empty_node_level(
             if discards is not None
             else None
         )
+    payload = _node_payload(
+        node_id=node_id,
+        level=node.level,
+        label=label,
+        category=node.category,
+        host=host,
+        path_prefix=path_prefix,
+        stats=stats,
+        tested_count=tested_count,
+        expandable=False,
+        discard=discard,
+    )
     return {
-        "node": _node_payload(
-            node_id=node_id,
-            level=node.level,
-            label=label,
-            category=node.category,
-            host=host,
-            path_prefix=path_prefix,
-            stats=stats,
-            expandable=False,
-            discard=discard,
-        ),
+        "node": payload,
         "children": [],
         "total_children": 0,
         "endpoints": [],
@@ -1415,4 +1566,9 @@ def empty_tree_envelope() -> dict[str, Any]:
         "trail": [],
         "discarded_count": 0,
         "discarded_new_count": 0,
+        # No run -> nothing was ever read: the tested trio is ``null``
+        # (no data), never a false zero.
+        "tested_count": None,
+        "tested_since": None,
+        "tested_truncated": None,
     }

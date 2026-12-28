@@ -360,6 +360,7 @@ Print the structured app map recorded for the active session.
 | `--limit` | `100` | Maximum rows per section |
 | `--offset` | `0` | Rows to skip before the page |
 | `--run-id` | — | Read one specific run instead of the merged view |
+| `--tested` | — | Filter rows by the session's probe record: `true` (an answered probe matched the route) or `false` (the list of what still lacks a probe). Any other value exits `2` with `--tested must be true or false` without calling the API |
 | `--format` | `table` | Output format: `table` or `json` |
 
 `--format table` is a readable projection that hides internal ids and skips empty sections;
@@ -381,6 +382,12 @@ Discarded ghost fields: 2
 The endpoint and ghost-field tables gain a `discarded` column only when a row comes back marked,
 and the endpoint table gains an `access` column (`varies`, empty otherwise) only when some row
 comes back with `access_varies` — an older answer without the field never grows a dead column.
+The endpoint table gains a `tested` column (the probe record in words, e.g.
+`scan+repeater x7 (500)`) only when some row carries it; after the discard counters the table adds
+`Tested endpoints: N` for a positive `tested_count`, followed by `(recording since YYYY-MM-DD HH:MM UTC)`
+when the session has a recording date — and NO parenthesis at all when it does not — and, when the
+session's probe record is incomplete, `Probe record incomplete: new probes were dropped at the
+per-session cap.`
 Every server text the table format prints, **table cells included** (hosts, paths, field keys,
 `detail`, `llm_note`, error messages), is cleaned first: control characters, ESC sequences, bidi
 overrides and zero-width characters never reach the terminal. `--format json` is untouched.

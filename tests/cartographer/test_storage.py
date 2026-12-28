@@ -75,6 +75,10 @@ EMPTY_ENVELOPE = {
     "discarded_count": 0,
     "discarded_new_count": 0,
     "discarded_ghost_fields_count": 0,
+    # No run -> nothing was ever read: the tested trio is null.
+    "tested_count": None,
+    "tested_since": None,
+    "tested_truncated": None,
 }
 
 
@@ -316,6 +320,7 @@ class TestSaveAndGetMap:
         expected_first["can_target"] = True
         expected_first["access_varies"] = False
         expected_first["discarded"] = False
+        expected_first["tested"] = None
         assert result["endpoints"][0] == expected_first
         assert result["category_counts"] == _counts(unknown=1, unconfirmed=1)
         # kind_counts is the same request without kind: the hidden row is not
@@ -370,6 +375,10 @@ class TestSaveAndGetMap:
             "discarded_count": 0,
             "discarded_new_count": 0,
             "discarded_ghost_fields_count": None,
+            # Old session database without the route-test tables: honest zeros/nulls.
+            "tested_count": 0,
+            "tested_since": None,
+            "tested_truncated": False,
         }
         assert len(result["endpoints"]) == 1
         with pytest.raises(ValueError, match="Unknown cartographer section"):
@@ -1276,6 +1285,7 @@ class TestInferredHostGroupingInView:
                 "can_target": True,
                 "access_varies": False,
                 "discarded": False,
+                "tested": None,
             }
         ]
         assert merged["category_counts"] == _counts(in_scope=1, third_party=2)
@@ -1373,6 +1383,9 @@ class TestCategoryCountsEnvelope:
             "discarded_count": None,
             "discarded_new_count": None,
             "discarded_ghost_fields_count": None,
+            "tested_count": None,
+            "tested_since": None,
+            "tested_truncated": None,
         }
         assert summary_only["summary"] is not None
         assert (await storage.get_map(section="chunks"))["category_counts"] is None
@@ -1863,6 +1876,9 @@ class TestGetTree:
             "trail": [],
             "discarded_count": 0,
             "discarded_new_count": 0,
+            "tested_count": None,
+            "tested_since": None,
+            "tested_truncated": None,
         }
         await engine.dispose()
 
@@ -1927,6 +1943,7 @@ class TestGetTree:
             "host": "",
             "path_prefix": "",
             "endpoint_count": 6,
+            "tested_count": 0,
             "not_found_only_count": 1,
             "kind_counts": {"shadow": 6, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 2, "medium": 2, "low": 2},
@@ -2950,6 +2967,7 @@ def _items_row(**overrides) -> dict:
         "can_target": True,
         "access_varies": False,
         "discarded": False,
+        "tested": None,
     }
     row.update(overrides)
     return row
@@ -2980,6 +2998,7 @@ def _users_row(**overrides) -> dict:
         "can_target": True,
         "access_varies": False,
         "discarded": False,
+        "tested": None,
     }
     row.update(overrides)
     return row
@@ -3422,6 +3441,7 @@ class TestDiscardTreeEffect:
             "host": "app.acme.example",
             "path_prefix": "/api/v1/users",
             "endpoint_count": 2,
+            "tested_count": 0,
             "not_found_only_count": 0,
             "kind_counts": {"shadow": 2, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 1, "medium": 1, "low": 0},
@@ -3450,6 +3470,7 @@ class TestDiscardTreeEffect:
                 "discarded": True,
                 "discard": annotation,
                 "node": None,
+                "tested": None,
             },
             {
                 "kind": "shadow",
@@ -3470,6 +3491,7 @@ class TestDiscardTreeEffect:
                 "discarded": True,
                 "discard": annotation,
                 "node": "in_scope|app.acme.example|/api/v1/users/%7Bid%7D",
+                "tested": None,
             },
         ]
 
@@ -3506,6 +3528,7 @@ class TestDiscardTreeEffect:
             "host": "app.acme.example",
             "path_prefix": "/api/v1/orders",
             "endpoint_count": 0,
+            "tested_count": 0,
             "not_found_only_count": 0,
             "kind_counts": {"shadow": 0, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 0, "medium": 0, "low": 0},
@@ -3639,6 +3662,7 @@ class TestDiscardTreeEffect:
                 "discarded": True,
                 "discard": annotation,
                 "node": "related|acme.saashost.test|/api/items",
+                "tested": None,
             }
         ]
         assert (related["discarded_count"], related["discarded_new_count"]) == (1, 0)
@@ -3701,6 +3725,7 @@ class TestDiscardEmptiedNodeStillExists:
             "host": "h.acme.test",
             "path_prefix": "",
             "endpoint_count": 0,
+            "tested_count": 0,
             "not_found_only_count": 0,
             "kind_counts": {"shadow": 0, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 0, "medium": 0, "low": 0},
@@ -3775,6 +3800,7 @@ class TestDiscardEmptiedNodeStillExists:
                 "discarded": True,
                 "discard": annotation,
                 "node": "related|h.acme.test|/api/v1/x",
+                "tested": None,
             }
         ]
         await engine.dispose()
@@ -4257,6 +4283,7 @@ class TestUnconfirmedViewRule:
                     "node": "unconfirmed|app.acme.example|/api",
                 },
                 "node": "unconfirmed|app.acme.example|/api/gone",
+                "tested": None,
             }
         ]
         assert opened["discarded_count"] == 1

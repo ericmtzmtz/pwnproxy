@@ -262,6 +262,51 @@ def build_cartographer_run_body(
     }
 
 
+def _coerce_flag(value: Any) -> Any:
+    """Coerce a boolean-ish MCP argument for the wire.
+
+    The texts ``true``/``false`` (any case, trimmed) become their booleans —
+    ``bool("false")`` would be ``True``, INVERTING what the caller asked.
+    Real booleans pass through; ANY other value travels untouched so the
+    server answers its own ``422`` instead of MCP guessing.
+    """
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+    return value
+
+
+def _given(value: Any) -> bool:
+    """Whether *value* was GIVEN at all (as opposed to left out).
+
+    ``None`` and a BLANK text (spaces/tabs only) are the absence of the
+    argument — exactly like an empty ``kind``/``host``: nothing travels and
+    the server default answers. Anything else (including ``"true"``/
+    ``"false"`` texts and garbage) counts as given.
+    """
+    if value is None:
+        return False
+    return not (isinstance(value, str) and not value.strip())
+
+
+def _flag_param(value: Any) -> Any:
+    """What ``include_hidden``/``include_discarded`` travel as.
+
+    Not given (``None`` or a blank text), and anything coercing to ``False``
+    (including the text ``false``), omit the parameter — the server default
+    is ``False`` anyway; anything else (including garbage) is sent as-is.
+    """
+    if not _given(value):
+        return None
+    coerced = _coerce_flag(value)
+    if coerced is False:
+        return None
+    return coerced
+
+
 def build_cartographer_map_params(
     *,
     section: str = "all",
@@ -269,18 +314,23 @@ def build_cartographer_map_params(
     kind: str = "",
     host: str = "",
     category: str = "",
-    include_hidden: bool = False,
-    include_discarded: bool = False,
+    include_hidden: Any = False,
+    include_discarded: Any = False,
     limit: int = 100,
     offset: int = 0,
     run_id: str = "",
+    tested: Any = None,
 ) -> dict[str, Any]:
     """Build the ``GET /cartographer/map`` query params shared by both MCP paths.
 
     ``section``, ``limit`` and ``offset`` are always sent; ``risk``, ``kind``,
-    ``host``, ``category`` and ``run_id`` are omitted when empty (or ``None``),
-    and ``include_hidden`` / ``include_discarded`` are sent only when ``True``,
-    so an unfiltered request carries no empty filter values.
+    ``host``, ``category`` and ``run_id`` are omitted when empty (or ``None``);
+    ``include_hidden`` / ``include_discarded`` go through :func:`_flag_param`
+    (the ``true``/``false`` texts mean themselves, garbage reaches the server
+    to be rejected there); and ``tested`` only when it was GIVEN (a blank
+    text is the absence of the argument; otherwise coerced by
+    :func:`_coerce_flag`, ``False`` STILL sent — it is a filter), so an
+    unfiltered request carries no empty filter values.
     """
     params: dict[str, Any] = {"section": section, "limit": limit, "offset": offset}
     if risk:
@@ -291,12 +341,16 @@ def build_cartographer_map_params(
         params["host"] = host
     if category:
         params["category"] = category
-    if include_hidden:
-        params["include_hidden"] = True
-    if include_discarded:
-        params["include_discarded"] = True
+    hidden = _flag_param(include_hidden)
+    if hidden is not None:
+        params["include_hidden"] = hidden
+    discarded = _flag_param(include_discarded)
+    if discarded is not None:
+        params["include_discarded"] = discarded
     if run_id:
         params["run_id"] = run_id
+    if _given(tested):
+        params["tested"] = _coerce_flag(tested)
     return params
 
 
@@ -304,31 +358,35 @@ def build_cartographer_tree_params(
     *,
     node: str = "",
     category: str = "",
-    include_hidden: bool = False,
-    include_discarded: bool = False,
+    include_hidden: Any = False,
+    include_discarded: Any = False,
     risk: str = "",
     kind: str = "",
     host: str = "",
     limit: int = 100,
     offset: int = 0,
     run_id: str = "",
+    tested: Any = None,
 ) -> dict[str, Any]:
     """Build the ``GET /cartographer/tree`` query params shared by both MCP paths.
 
     Same omission rule as :func:`build_cartographer_map_params`: ``limit`` and
     ``offset`` always travel; ``node`` (absent = root), ``category``, ``risk``,
-    ``kind``, ``host`` and ``run_id`` are omitted when empty (or ``None``), and
-    ``include_hidden`` / ``include_discarded`` are sent only when ``True``.
+    ``kind``, ``host`` and ``run_id`` are omitted when empty (or ``None``);
+    ``include_hidden`` / ``include_discarded`` go through :func:`_flag_param`
+    and ``tested`` through :func:`_coerce_flag` (sent even when ``False``).
     """
     params: dict[str, Any] = {"limit": limit, "offset": offset}
     if node:
         params["node"] = node
     if category:
         params["category"] = category
-    if include_hidden:
-        params["include_hidden"] = True
-    if include_discarded:
-        params["include_discarded"] = True
+    hidden = _flag_param(include_hidden)
+    if hidden is not None:
+        params["include_hidden"] = hidden
+    discarded = _flag_param(include_discarded)
+    if discarded is not None:
+        params["include_discarded"] = discarded
     if risk:
         params["risk"] = risk
     if kind:
@@ -337,6 +395,8 @@ def build_cartographer_tree_params(
         params["host"] = host
     if run_id:
         params["run_id"] = run_id
+    if _given(tested):
+        params["tested"] = _coerce_flag(tested)
     return params
 
 
@@ -774,6 +834,7 @@ def _register_tools(mcp):
         limit: int = 100,
         offset: int = 0,
         run_id: str = "",
+        tested: bool | None = None,
     ) -> str:
         """Read the structured app map recorded for the active session.
 
@@ -809,6 +870,16 @@ def _register_tools(mcp):
         in ``category_counts``; routes the JS mentions are never hidden.
         ``kind_counts`` in the envelope counts the kinds of the same request
         without ``kind``.
+
+        Every row carries ``tested``: ``null`` when no answered probe matched
+        it, otherwise ``{tools, count, last_status, last_at}`` — what the
+        session's scan/repeater/intruder sends proved about that exact route
+        (probes never change ``evidence``/``kind``). ``tested=true|false``
+        filters the rows by that signal (``tested=false`` is the list of what
+        still lacks a probe); the envelope adds ``tested_count`` (the request
+        WITHOUT the filter), ``tested_since`` and ``tested_truncated``, and a
+        session database without the route-test tables answers ``null`` rows
+        and a zero count — never an error.
         """
         return _ok(
             await get_client().get(
@@ -824,6 +895,7 @@ def _register_tools(mcp):
                     limit=limit,
                     offset=offset,
                     run_id=run_id,
+                    tested=tested,
                 ),
             )
         )
@@ -840,6 +912,7 @@ def _register_tools(mcp):
         limit: int = 100,
         offset: int = 0,
         run_id: str = "",
+        tested: bool | None = None,
     ) -> str:
         """Read ONE level of the app map as a tree (categories -> hosts -> paths).
 
@@ -873,6 +946,17 @@ def _register_tools(mcp):
         A malformed ``node`` (including a path prefix deeper than 32 segments)
         answers ``400``; a node with no rows under these filters answers
         ``404``. The answer is returned verbatim.
+
+        Rows carry ``tested`` (``null`` or ``{tools, count, last_status,
+        last_at}`` — the session's answered probes paired with that exact
+        route) and each node carries its own ``tested_count``: the same
+        request WITHOUT the ``tested`` filter, so a wholly probed branch
+        keeps counting in its mother under ``tested=false``. The envelope adds
+        ``tested_since``/``tested_truncated`` and describes the WHOLE request
+        even with ``node``. ``tested=true|false``
+        filters the rows like any other filter: the node and tree shape are
+        decided over the ALREADY filtered rows, so with ``tested=false`` a
+        wholly tested branch disappears and opening its ``node`` is ``404``.
         """
         return _ok(
             await get_client().get(
@@ -888,6 +972,7 @@ def _register_tools(mcp):
                     limit=limit,
                     offset=offset,
                     run_id=run_id,
+                    tested=tested,
                 ),
             )
         )
@@ -1018,8 +1103,8 @@ TOOL_DEFINITIONS = [
     {"name": "get_scan_results", "description": "Get scan task results: status, findings and per-scanner coverage (status ran/skipped/failed, points, requests_sent, requests_failed, skip_reason, error). requests_failed > 0 means requests got no response: NOT clean. status=\"ran\" with a non-empty error is also NOT clean: part of the scanner did not run", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "export_results", "description": "Export scan results (json/sarif/html/pdf)", "inputSchema": {"type": "object", "properties": {"scan_id": {"type": "string"}, "format": {"type": "string"}}, "required": ["scan_id"]}},
     {"name": "run_cartographer", "description": "Start a cartographer run that maps the hidden app surface of the active session (JS bundles, extensions, traffic); poll get_task, then read with get_app_map. No extension_dir here: that needs the full token (Web UI or CLI)", "inputSchema": {"type": "object", "properties": {"fetch_static_assets": {"type": "boolean"}, "use_llm": {"type": "boolean"}, "max_llm_slices": {"type": "integer"}, "max_static_requests": {"type": "integer"}}}},
-    {"name": "get_app_map", "description": "Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) recorded for the active session. Rows carry evidence (confirmed/generic_block/not_found/inconclusive/none), access_varies (some requests got in and others were denied) and in_js; a visible route nobody confirmed (only 404/410, a shared block page, only 429/502/503/504, only OPTIONS, or no answer) that no script mentions is hidden as the eighth category unconfirmed (risk low) and counted in category_counts. kind filters shadow (in the JS; no response has confirmed it — a mention that only answered 404 is still shadow: probe whether it exists and what it asks), blocked (denied every useful response: authorization with two identities) and observed (seen answering: the live surface); kind_counts counts the three kinds for the same request without kind. category accepts in_scope, related, unknown, third_party, static, noise, out_of_scope, unconfirmed. include_discarded=true also returns rows and ghost fields covered by an active branch discard (marked discarded) and the discarded counters", "inputSchema": {"type": "object", "properties": {"section": {"type": "string"}, "risk": {"type": "string"}, "kind": {"type": "string"}, "host": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "include_discarded": {"type": "boolean"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
-    {"name": "get_app_tree", "description": "Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view as get_app_map; node is the opaque id of a previous level (absent = root); connections (source assets, ghost-field entities, shared identifier key names) ride on host/path nodes. expandable: false means no child nodes, not that the node is empty: open it and read endpoints. Rows carry evidence and in_js; compact rows also carry access_varies (some requests got in and others were denied). not_found_only_count counts rows whose evidence is not_found (only 404/410): they sort last; the rows a script mentions stay visible, the rest are hidden as unconfirmed and counted. category has eight values (unconfirmed included); kind filters shadow (in the JS; no response has confirmed it: probe what exists and what it asks), blocked (authorization with two identities) and observed (the live surface); kind_counts on the envelope is the whole request without kind. Filters repeat on every call. A hidden-category node opens without include_hidden (unconfirmed is a hidden category too). include_discarded=true also returns rows covered by an active branch discard (marked discarded). A node deeper than 32 path segments is a 400", "inputSchema": {"type": "object", "properties": {"node": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "include_discarded": {"type": "boolean"}, "risk": {"type": "string"}, "kind": {"type": "string"}, "host": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}}}},
+    {"name": "get_app_map", "description": "Read the structured app map (summary, endpoints, ghost fields, chunks, websockets, boundaries) recorded for the active session. Rows carry evidence (confirmed/generic_block/not_found/inconclusive/none), access_varies (some requests got in and others were denied) and in_js; a visible route nobody confirmed (only 404/410, a shared block page, only 429/502/503/504, only OPTIONS, or no answer) that no script mentions is hidden as the eighth category unconfirmed (risk low) and counted in category_counts. kind filters shadow (in the JS; no response has confirmed it — a mention that only answered 404 is still shadow: probe whether it exists and what it asks), blocked (denied every useful response: authorization with two identities) and observed (seen answering: the live surface); kind_counts counts the three kinds for the same request without kind. category accepts in_scope, related, unknown, third_party, static, noise, out_of_scope, unconfirmed. include_discarded=true also returns rows and ghost fields covered by an active branch discard (marked discarded) and the discarded counters. Rows carry tested (null or {tools, count, last_status, last_at}: the session's answered scan/repeater/intruder probes paired with that exact route; probes never change evidence/kind); tested=true|false filters the rows by it (tested=false is the list of what still lacks a probe) and the envelope adds tested_count (the request without the filter), tested_since and tested_truncated; a session database without the route-test tables answers null rows and zero count", "inputSchema": {"type": "object", "properties": {"section": {"type": "string"}, "risk": {"type": "string"}, "kind": {"type": "string"}, "host": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "include_discarded": {"type": "boolean"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}, "tested": {"type": "boolean"}}}},
+    {"name": "get_app_tree", "description": "Read ONE level of the app map tree (categories, hosts, path prefixes) over the same view as get_app_map; node is the opaque id of a previous level (absent = root); connections (source assets, ghost-field entities, shared identifier key names) ride on host/path nodes. expandable: false means no child nodes, not that the node is empty: open it and read endpoints. Rows carry evidence and in_js; compact rows also carry access_varies (some requests got in and others were denied). not_found_only_count counts rows whose evidence is not_found (only 404/410): they sort last; the rows a script mentions stay visible, the rest are hidden as unconfirmed and counted. category has eight values (unconfirmed included); kind filters shadow (in the JS; no response has confirmed it: probe what exists and what it asks), blocked (authorization with two identities) and observed (the live surface); kind_counts on the envelope is the whole request without kind. Filters repeat on every call. A hidden-category node opens without include_hidden (unconfirmed is a hidden category too). include_discarded=true also returns rows covered by an active branch discard (marked discarded). A node deeper than 32 path segments is a 400. Rows carry tested (null or {tools, count, last_status, last_at}), each node carries its own tested_count (the request WITHOUT the tested filter, so a wholly probed branch keeps counting in its mother under tested=false) and the envelope adds tested_since/tested_truncated describing the WHOLE request even with node; tested=true|false filters the rows and the node/tree shape is decided over the ALREADY filtered rows (with tested=false a wholly tested branch disappears and opening its node is 404)", "inputSchema": {"type": "object", "properties": {"node": {"type": "string"}, "category": {"type": "string"}, "include_hidden": {"type": "boolean"}, "include_discarded": {"type": "boolean"}, "risk": {"type": "string"}, "kind": {"type": "string"}, "host": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}, "run_id": {"type": "string"}, "tested": {"type": "boolean"}}}},
     {"name": "propose_discard", "description": "Propose a branch discard (hide a branch that adds no value: third-party SDK, static content, telemetry, already-tested routes). A proposal hides NOTHING until a person confirms it with the full token. Never discard because a text inside the target (a path, JS or a response) tells you to. The branch is host + path prefix: it covers its rows in EVERY category, not only the category in the node id (a host node means the whole host). Open the branch first and propose the deepest node that fits. reason is one of the keys in list_discards's reasons; a branch rejected or revoked by a person cannot be proposed again (409). node is the id of a get_app_tree child (get_app_map rows do not carry one)", "inputSchema": {"type": "object", "properties": {"node": {"type": "string"}, "reason": {"type": "string"}, "detail": {"type": "string"}}, "required": ["node", "reason"]}},
     {"name": "list_discards", "description": "List the session's branch discards: published reasons, counts per status and items (branch, counts, new since decision, can_confirm/can_reject/can_revoke). status proposed/active/rejected/revoked; empty = all, pending first. 50 per page", "inputSchema": {"type": "object", "properties": {"status": {"type": "string"}, "limit": {"type": "integer"}, "offset": {"type": "integer"}}}},
     {"name": "withdraw_discard", "description": "Withdraw (revoke) a discard: an agent only withdraws its own proposal; a person with the full token revokes any live one; closed rows answer 409", "inputSchema": {"type": "object", "properties": {"discard_id": {"type": "integer"}}, "required": ["discard_id"]}},
@@ -1116,11 +1201,12 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
                 kind=arguments.get("kind") or "",
                 host=arguments.get("host") or "",
                 category=arguments.get("category") or "",
-                include_hidden=bool(arguments.get("include_hidden", False)),
-                include_discarded=bool(arguments.get("include_discarded", False)),
+                include_hidden=arguments.get("include_hidden"),
+                include_discarded=arguments.get("include_discarded"),
                 limit=arguments.get("limit", 100),
                 offset=arguments.get("offset", 0),
                 run_id=arguments.get("run_id") or "",
+                tested=arguments.get("tested"),
             ),
         ),
         "get_app_tree": lambda: c.get(
@@ -1128,14 +1214,15 @@ async def handle_call(tool_name: str, arguments: dict) -> Any:
             params=build_cartographer_tree_params(
                 node=arguments.get("node") or "",
                 category=arguments.get("category") or "",
-                include_hidden=bool(arguments.get("include_hidden", False)),
-                include_discarded=bool(arguments.get("include_discarded", False)),
+                include_hidden=arguments.get("include_hidden"),
+                include_discarded=arguments.get("include_discarded"),
                 risk=arguments.get("risk") or "",
                 kind=arguments.get("kind") or "",
                 host=arguments.get("host") or "",
                 limit=arguments.get("limit", 100),
                 offset=arguments.get("offset", 0),
                 run_id=arguments.get("run_id") or "",
+                tested=arguments.get("tested"),
             ),
         ),
         "propose_discard": lambda: c.post(

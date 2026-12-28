@@ -167,6 +167,7 @@ class TestRootAndCategoryLevels:
                     "host": "",
                     "path_prefix": "",
                     "endpoint_count": 3,
+                    "tested_count": 0,
                     "not_found_only_count": 1,
                     "kind_counts": {"shadow": 2, "blocked": 1, "observed": 0},
                     "risk_counts": {"high": 0, "medium": 3, "low": 0},
@@ -216,6 +217,7 @@ class TestRootAndCategoryLevels:
             "host": "",
             "path_prefix": "",
             "endpoint_count": 3,
+            "tested_count": 0,
             "not_found_only_count": 0,
             "kind_counts": {"shadow": 3, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 0, "medium": 3, "low": 0},
@@ -261,6 +263,7 @@ class TestPathTrie:
             "host": "app.acme.example",
             "path_prefix": "/api/v1",
             "endpoint_count": 3,
+            "tested_count": 0,
             "not_found_only_count": 0,
             "kind_counts": {"shadow": 3, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 0, "medium": 3, "low": 0},
@@ -585,6 +588,10 @@ class TestNodeIds:
             "trail": [],
             "discarded_count": 0,
             "discarded_new_count": 0,
+            # No run -> the tested trio is null (no data), never a false zero.
+            "tested_count": None,
+            "tested_since": None,
+            "tested_truncated": None,
         }
 
 
@@ -1200,6 +1207,7 @@ class TestDiscardAnnotations:
                 "host": "app.acme.example",
                 "path_prefix": "/api",
                 "endpoint_count": 0,
+                "tested_count": 0,
                 "not_found_only_count": 0,
                 "kind_counts": {"shadow": 0, "blocked": 0, "observed": 0},
                 "risk_counts": {"high": 0, "medium": 0, "low": 0},
@@ -1454,3 +1462,73 @@ class TestTrailConnections:
             "in_scope|app.acme.example",
         ]
         assert entity["read"]["trail"] is None
+
+
+# ── Tested counts per node (unambiguous keys) ────────────────────────────────
+
+
+class TestTestedCountKeys:
+    """Every node asks ITS OWN unambiguous total of the request's tested
+    rows: category nodes count their whole category; a host node counts its
+    EXACT host — the ``(no host)`` node counts ONLY the rows whose host is
+    empty, never every host of the category; path nodes count by prefix
+    containment over the segments the tree already computed."""
+
+    @staticmethod
+    def _scenario() -> tuple[list[MergeRecord], list[MergeRecord]]:
+        """One JS-only row WITHOUT host (untested) + five probed rows on
+        two hosts under different first segments."""
+        lonely = _row(row_id=1, host="", path="/bundle/app.js", kind="shadow")
+        probed = [
+            _row(row_id=2, host="api.test", path="/admin/users", statuses=[200]),
+            _row(row_id=3, host="api.test", path="/admin/orders", statuses=[200]),
+            _row(row_id=4, host="api.test", path="/public/health", statuses=[200]),
+            _row(row_id=5, host="api.test", path="/public/version", statuses=[200]),
+            _row(row_id=6, host="other.test", path="/anything", statuses=[200]),
+        ]
+        return [lonely, *probed], probed
+
+    def test_empty_host_node_counts_only_its_own_rows(self):
+        rows, probed = self._scenario()
+        root = _level(rows, tested_records=probed)
+        category = next(
+            child for child in root["children"] if child["label"] == "in_scope"
+        )
+        # The category node counts its WHOLE category (every host included).
+        assert category["tested_count"] == 5
+        opened = _level(rows, node=category["id"], tested_records=probed)
+        hosts = {child["label"]: child for child in opened["children"]}
+        # Measured defect: the "(no host)" node used to publish the whole
+        # category (endpoint_count 1, tested_count 5); it holds ONE row that
+        # nothing probed and no other host's row may count in it.
+        assert hosts["(no host)"]["endpoint_count"] == 1
+        assert hosts["(no host)"]["tested_count"] == 0
+        assert hosts["api.test"]["tested_count"] == 4
+        assert hosts["other.test"]["tested_count"] == 1
+
+    def test_path_nodes_count_by_prefix_containment(self):
+        rows, probed = self._scenario()
+        opened = _level(rows, node="in_scope|api.test", tested_records=probed)
+        children = {child["label"]: child for child in opened["children"]}
+        assert children["/admin"]["tested_count"] == 2
+        assert children["/public"]["tested_count"] == 2
+        admin_opened = _level(
+            rows, node="in_scope|api.test|/admin", tested_records=probed
+        )
+        assert admin_opened["node"]["tested_count"] == 2
+        # A deeper branch counts its own rows only; siblings never leak in.
+        users = _level(
+            rows, node="in_scope|api.test|/admin/users", tested_records=probed
+        )
+        assert users["node"]["tested_count"] == 1
+        health = _level(
+            rows, node="in_scope|api.test|/public/health", tested_records=probed
+        )
+        assert health["node"]["tested_count"] == 1
+
+    def test_no_tested_records_leaves_every_counter_at_zero(self):
+        rows, _ = self._scenario()
+        opened = _level(rows, node="in_scope|api.test")
+        assert opened["node"]["tested_count"] == 0
+        for child in opened["children"]:
+            assert child["tested_count"] == 0

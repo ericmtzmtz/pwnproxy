@@ -362,6 +362,7 @@ class TestCategoryContract:
                 "offset": 0,
                 "run_id": None,
                 "session_id": "demo",
+                "tested": None,
             }
         ]
 
@@ -814,6 +815,9 @@ class TestTreeEndpoint:
             "trail": [],
             "discarded_count": 0,
             "discarded_new_count": 0,
+            "tested_count": None,
+            "tested_since": None,
+            "tested_truncated": None,
         }
 
     def test_unknown_run_id_is_the_empty_tree(self, cartographer_app):
@@ -869,6 +873,7 @@ class TestTreeEndpoint:
             "host": "",
             "path_prefix": "",
             "endpoint_count": 3,
+            "tested_count": 0,
             "not_found_only_count": 1,
             "kind_counts": {"shadow": 3, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 2, "medium": 1, "low": 0},
@@ -977,6 +982,7 @@ class TestTreeEndpoint:
             "discarded": False,
             "discard": None,
             "node": None,
+            "tested": None,
         }
 
     def test_param_host_and_empty_host_nodes_round_trip(self, cartographer_app):
@@ -1754,6 +1760,7 @@ class TestDiscardEndpointContract:
             "host": "h.acme.test",
             "path_prefix": "",
             "endpoint_count": 0,
+            "tested_count": 0,
             "not_found_only_count": 0,
             "kind_counts": {"shadow": 0, "blocked": 0, "observed": 0},
             "risk_counts": {"high": 0, "medium": 0, "low": 0},

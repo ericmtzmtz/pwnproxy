@@ -1114,6 +1114,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 | `limit` | `100` | Rows per list section (`1`–`1000`) |
 | `offset` | `0` | Rows to skip before the page |
 | `run_id` | — | Read one specific run instead of the merged view |
+| `tested` | — | `true`/`false`: filter the endpoint rows by the session's probe record (see [The tested signal](#the-tested-signal) below); any other value answers `422` |
 
 Before any run (or for an unknown `run_id`) the answer is `200` with `has_run: false`,
 `run_id: null`, `summary: null`, empty lists and `category_counts`/`kind_counts` all zeros — an
@@ -1153,7 +1154,7 @@ response over synthetic traffic). `summary` is only filled with `section=all` or
       "semantic_notes": "", "category": "in_scope", "host_source": "literal",
       "evidence": "none", "in_js": true,
       "candidate_hosts": ["app.example.com"], "can_target": true,
-      "access_varies": false, "discarded": false
+      "access_varies": false, "discarded": false, "tested": null
     },
     {
       "kind": "observed", "method": "GET", "host": "app.example.com",
@@ -1165,7 +1166,8 @@ response over synthetic traffic). `summary` is only filled with `section=all` or
       "host_source": "",
       "evidence": "confirmed", "in_js": false,
       "candidate_hosts": ["app.example.com"], "can_target": true,
-      "access_varies": true, "discarded": false
+      "access_varies": true, "discarded": false,
+      "tested": {"tools": ["scan", "repeater"], "count": 4, "last_status": 200, "last_at": "2026-12-28T10:00:00+00:00"}
     }
   ],
   "ghost_fields": [],
@@ -1180,7 +1182,10 @@ response over synthetic traffic). `summary` is only filled with `section=all` or
   "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
   "discarded_count": 0,
   "discarded_new_count": 0,
-  "discarded_ghost_fields_count": null
+  "discarded_ghost_fields_count": null,
+  "tested_count": 1,
+  "tested_since": "2026-12-27T09:00:00+00:00",
+  "tested_truncated": false
 }
 ```
 
@@ -1242,6 +1247,27 @@ response over synthetic traffic). `summary` is only filled with `section=all` or
   included. Endpoint and ghost-field rows carry `discarded` (`true` when the default view hides
   them) and nothing else: `/map` rows do not carry `node` or `discard`. No client recomputes any
   of this: the server places the rows once and publishes the flags and the counts.
+- **The tested signal.** Every endpoint row carries `tested`: `null` when no answered probe of the
+  session matched it, otherwise `{tools, count, last_status, last_at}` — what the session's
+  scan/repeater/intruder sends proved about that exact route (`tools` in that order, `count` sums
+  their answered sends, `last_status`/`last_at` belong to the most recent one). Probes never change
+  `evidence` or `kind`: those come from captured traffic. A row seen in the traffic joins an
+  annotation by its exact key (host, path, operation, method); a JS-only row is matched through the
+  same matcher as everything else, so ALL view rows compete (hiding or discarding a branch never
+  changes what another row counts as tested). A probe that answered `404` still marks its OWN
+  host's row (`last_status: 404` says the send was answered); what proves nothing is a `404` on a
+  FOREIGN host. The filter `tested=true|false` works like any other filter (`tested=false`
+  is the list of what still lacks a probe; an invalid value answers `422`) while the
+  envelope's `tested_count` stays the request WITHOUT the filter (before pagination,
+  hidden/discarded categories respected). The envelope adds `tested_since` (when the
+  session started recording probes) and `tested_truncated` (`true` when the per-session
+  cap dropped new probes): all three are `null` when there is NO run at all or the read
+  includes no endpoints section (a `section` projecting something else), and they travel
+  even with an explicit `run_id` — what was tested belongs to the session, not to a
+  single run. A session database without the probe tables (it never recorded a probe)
+  publishes `null` rows and a zero count — never an error. The pairing runs once per
+  cached view and its version, so a new probe shows up on the very next read; reads
+  write nothing.
 
 #### Read the tree
 
@@ -1268,12 +1294,13 @@ grouping, `can_target`), so with the same filters the sum of the root's `endpoin
 | `limit` | `100` | Rows per list (`1`–`1000`) |
 | `offset` | `0` | Rows to skip before the page |
 | `run_id` | — | Read one specific run instead of the merged view |
+| `tested` | — | `true`/`false`: filter the rows by the session's probe record (same contract as `/map`, see [The tested signal](#the-tested-signal)); any other value answers `422` |
 
 `limit` and `offset` paginate `children` and `endpoints` separately, with the same pair of values;
 `total_children` and `total_endpoints` are the totals before pagination. A node carries `id`,
 `level` (`category`, `host` or `path`), `label`, `category`, `host`, `path_prefix`,
 `endpoint_count`, `not_found_only_count`, `kind_counts` (`shadow`, `blocked`, `observed`),
-`risk_counts`
+`tested_count`, `risk_counts`
 (`high`, `medium`, `low`) and `expandable`. `expandable: false` means the node has no child nodes,
 not that it is empty: every node has at least one row, read by opening it (`endpoints`).
 `not_found_only_count` counts the rows whose `evidence` is `not_found` (only `404`/`410` answered):
@@ -1306,6 +1333,19 @@ where the node itself is the discard target, and on rows without a path, whose b
 whole host). A node whose rows are all hidden by discards answers `200` with empty lists and its
 `discarded_count`, never `404`.
 
+The published `tested` signal works exactly as in `/map` ([The tested
+signal](#the-tested-signal)): every row carries `tested` (`null` or the probe record) and each
+node carries its own `tested_count`; the `tested_since`/`tested_truncated` pair lives on the
+envelope only, and the envelope describes the WHOLE request — a read with `node` still counts
+the entire session, like `kind_counts`. A node's `tested_count` is the same request WITHOUT the
+`tested` filter (respecting kind/category/host/hidden/discarded/placement): under `tested=false`
+a wholly probed branch vanishes from `children` yet keeps counting in its mother — never in a
+surviving sibling. The `tested` filter is applied BEFORE the shape is decided — the node and tree
+are built over the ALREADY filtered rows, so with `tested=false` a wholly tested branch disappears
+from `children` and opening its `node` answers `404` like any empty branch. The trio is `null`
+only when there is NO run at all (or the explicit `run_id` does not exist) — `/tree` always reads
+endpoints — and it is present even with an explicit `run_id`.
+
 `connections` is filled only on `host` and `path` nodes, only from persisted evidence. Each list
 is capped at 20 items and its pre-cap total travels in `connections.totals`:
 
@@ -1324,6 +1364,7 @@ is capped at 20 items and its pre-cap total travels in `connections.totals`:
 | `400` | `kind` is not one of `shadow`/`blocked`/`observed` (the empty string included) | `kind must be one of: shadow, blocked, observed` |
 | `400` | `node` is malformed | `node must be a tree node id`, `node category is unknown` or `node path prefix is invalid` |
 | `404` | well-formed `node` with no rows under these filters, hidden or discarded included (a node whose rows exist but are all hidden by discards is `200` with empty lists and its `discarded_count`) | `node not found` |
+| `422` | `tested` is neither `true` nor `false` | FastAPI's query-validation detail |
 | `409` | no active session | `No active session — select or create a session first` |
 | `503` | the session has no cartographer storage engine | `Cartographer storage engine not available` |
 
@@ -1348,6 +1389,7 @@ Root call, captured from a real response over synthetic traffic (one child shown
       "id": "in_scope", "level": "category", "label": "in_scope",
       "category": "in_scope", "host": "", "path_prefix": "",
       "endpoint_count": 5, "not_found_only_count": 0,
+      "tested_count": 0,
       "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
       "risk_counts": {"high": 1, "medium": 2, "low": 2},
       "expandable": true,
@@ -1363,7 +1405,10 @@ Root call, captured from a real response over synthetic traffic (one child shown
   },
   "trail": [],
   "discarded_count": 0,
-  "discarded_new_count": 0
+  "discarded_new_count": 0,
+  "tested_count": 0,
+  "tested_since": null,
+  "tested_truncated": false
 }
 ```
 
@@ -1385,6 +1430,7 @@ one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `
     "id": "in_scope|app.example.com|/api", "level": "path", "label": "/api",
     "category": "in_scope", "host": "app.example.com", "path_prefix": "/api",
     "endpoint_count": 5, "not_found_only_count": 0,
+    "tested_count": 0,
     "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
     "risk_counts": {"high": 1, "medium": 2, "low": 2},
     "expandable": true,
@@ -1395,6 +1441,7 @@ one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `
       "id": "in_scope|app.example.com|/api/user", "level": "path", "label": "/api/user",
       "category": "in_scope", "host": "app.example.com", "path_prefix": "/api/user",
       "endpoint_count": 2, "not_found_only_count": 0,
+      "tested_count": 0,
       "kind_counts": {"shadow": 0, "blocked": 0, "observed": 2},
       "risk_counts": {"high": 0, "medium": 0, "low": 2},
       "expandable": false,
@@ -1412,7 +1459,8 @@ one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `
       "source_asset": "",
       "candidate_hosts": ["app.example.com"],
       "discarded": false, "discard": null,
-      "node": "in_scope|app.example.com|/api/secret"
+      "node": "in_scope|app.example.com|/api/secret",
+      "tested": null
     },
     {
       "kind": "shadow", "risk": "medium", "category": "in_scope",
@@ -1423,7 +1471,8 @@ one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `
       "source_asset": "https://app.example.com/static/app.js",
       "candidate_hosts": ["app.example.com"],
       "discarded": false, "discard": null,
-      "node": "in_scope|app.example.com|/api/admin/panel"
+      "node": "in_scope|app.example.com|/api/admin/panel",
+      "tested": null
     },
     {
       "kind": "observed", "risk": "medium", "category": "in_scope",
@@ -1434,7 +1483,8 @@ one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `
       "source_asset": "",
       "candidate_hosts": ["app.example.com"],
       "discarded": false, "discard": null,
-      "node": "in_scope|app.example.com|/api/me"
+      "node": "in_scope|app.example.com|/api/me",
+      "tested": null
     }
   ],
   "total_endpoints": 3,
@@ -1454,7 +1504,10 @@ one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `
   },
   "trail": ["in_scope", "in_scope|app.example.com", "in_scope|app.example.com|/api"],
   "discarded_count": 0,
-  "discarded_new_count": 0
+  "discarded_new_count": 0,
+  "tested_count": 0,
+  "tested_since": null,
+  "tested_truncated": false
 }
 ```
 
