@@ -192,6 +192,53 @@ FAILED_REQUESTS_COVERAGE = {
 }
 
 
+INCOMPLETE_COVERAGE = {
+    "ssrf": {
+        "scanner": "ssrf",
+        "status": "ran",
+        "points_total": 2,
+        "points_truncated": 0,
+        "requests_sent": 0,
+        "requests_failed": 0,
+        "points": [],
+        "capped": False,
+        "skip_reason": None,
+        "error": "OOB callback server not running — SSRF confirmation skipped",
+    },
+}
+
+
+class TestIncompleteLine:
+    """A ``ran`` scanner with a non-empty ``error`` is incomplete, not clean."""
+
+    def test_ran_with_error_prints_the_incomplete_line_once(self, capsys):
+        cli_scan._print_coverage_note(INCOMPLETE_COVERAGE)
+        out = capsys.readouterr().out
+        line = "Incomplete: ssrf (OOB callback server not running — SSRF confirmation skipped)"
+        assert out.count(line) == 1
+
+    def test_clean_coverage_prints_no_incomplete_line(self, capsys):
+        cli_scan._print_coverage_note(CLEAN_COVERAGE)
+        assert "Incomplete:" not in capsys.readouterr().out
+
+    def test_empty_error_prints_no_incomplete_line(self, capsys):
+        entry = dict(INCOMPLETE_COVERAGE["ssrf"], error="")
+        cli_scan._print_coverage_note({"ssrf": entry})
+        assert "Incomplete:" not in capsys.readouterr().out
+
+    def test_whitespace_only_error_prints_no_incomplete_line(self, capsys):
+        entry = dict(INCOMPLETE_COVERAGE["ssrf"], error="   ")
+        cli_scan._print_coverage_note({"ssrf": entry})
+        assert "Incomplete:" not in capsys.readouterr().out
+
+    def test_skipped_and_failed_scanners_do_not_print_incomplete(self, capsys):
+        cli_scan._print_coverage_note({**SKIPPED_COVERAGE, **FAILED_COVERAGE})
+        out = capsys.readouterr().out
+        assert "Incomplete:" not in out
+        assert "Skipped:" in out
+        assert "Failed:" in out
+
+
 class TestFailedRequestSummaryLine:
     def test_summary_line_appears_only_when_requests_failed(self, capsys):
         cli_scan._print_coverage_note(FAILED_REQUESTS_COVERAGE)

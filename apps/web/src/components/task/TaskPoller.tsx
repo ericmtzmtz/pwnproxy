@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { pollTask } from "@/api/task/calls";
 import { intruderResults, repeaterResult, resultText, scanFindings } from "@/api/task/result";
-import { scanCoverage } from "@/api/task/types";
+import { coverageNeedsAttention, isCoverageIncomplete, scanCoverage } from "@/api/task/types";
 import type { RepeaterTaskResult, ScanFinding, ScannerCoverageEntry, TaskStatus } from "@/api/task/types";
 import type { IntruderResult } from "@/api/intruder/types";
 
@@ -146,11 +146,10 @@ export function TaskPoller({ taskId, onComplete }: TaskPollerProps) {
 }
 
 function ScanResults({ findings, coverage }: { findings: ScanFinding[]; coverage: ScannerCoverageEntry[] }) {
-  const metrics = coverageMetrics(coverage);
   // Open the glass box when the verdict is unclear (nothing found) or when
   // something needs attention; fold it away when findings exist and the scan
   // ran clean, to keep the result page quiet.
-  const defaultOpen = findings.length === 0 || metrics.failed > 0 || metrics.truncated > 0 || metrics.capped > 0;
+  const defaultOpen = findings.length === 0 || coverage.some(coverageNeedsAttention);
   if (!findings || findings.length === 0) {
     return (
       <div>
@@ -197,16 +196,18 @@ interface CoverageMetrics {
   requestsFailed: number;
   skipped: number;
   failed: number;
+  incomplete: number;
   truncated: number;
   capped: number;
 }
 
 function coverageMetrics(coverage: ScannerCoverageEntry[]): CoverageMetrics {
-  const metrics: CoverageMetrics = { ran: 0, requests: 0, requestsFailed: 0, skipped: 0, failed: 0, truncated: 0, capped: 0 };
+  const metrics: CoverageMetrics = { ran: 0, requests: 0, requestsFailed: 0, skipped: 0, failed: 0, incomplete: 0, truncated: 0, capped: 0 };
   for (const entry of coverage) {
     if (entry.status === "ran") metrics.ran += 1;
     else if (entry.status === "skipped") metrics.skipped += 1;
     else metrics.failed += 1;
+    if (isCoverageIncomplete(entry)) metrics.incomplete += 1;
     metrics.requests += entry.requests_sent;
     // Absent on reports persisted before requests_failed existed: not a zero.
     if (typeof entry.requests_failed === "number") metrics.requestsFailed += entry.requests_failed;
@@ -219,6 +220,7 @@ function coverageMetrics(coverage: ScannerCoverageEntry[]): CoverageMetrics {
 function coverageStatusBadge(entry: ScannerCoverageEntry): { label: string; className: string } {
   if (entry.status === "failed") return { label: "Failed", className: "bg-red-900/40 text-red-400" };
   if (entry.status === "skipped") return { label: "Skipped", className: "bg-neutral-800 text-neutral-500" };
+  if (isCoverageIncomplete(entry)) return { label: "Incomplete", className: "bg-yellow-900/40 text-yellow-400" };
   if (entry.capped || entry.points_truncated > 0) return { label: "Capped", className: "bg-yellow-900/40 text-yellow-400" };
   return { label: "Ran", className: "bg-green-900/40 text-green-400" };
 }
@@ -266,8 +268,14 @@ function coveragePoints(entry: ScannerCoverageEntry) {
 function coverageNote(entry: ScannerCoverageEntry): string {
   if (entry.status === "failed") return entry.error || "Scanner failed";
   if (entry.status === "skipped") return entry.skip_reason || "Skipped for this request";
-  if (entry.capped || entry.points_truncated > 0) return "Stopped at time/request budget — re-run with Hunt depth for full coverage";
-  return "Completed all applicable stages";
+  const parts: string[] = [];
+  // A "ran" scanner with an error text is incomplete: show the server's error
+  // verbatim; a budget cut is a second, separate fact about the same run.
+  if (isCoverageIncomplete(entry)) parts.push(entry.error as string);
+  if (entry.capped || entry.points_truncated > 0) {
+    parts.push("Stopped at time/request budget — re-run with Hunt depth for full coverage");
+  }
+  return parts.length > 0 ? parts.join(" · ") : "Completed all applicable stages";
 }
 
 /**
@@ -306,6 +314,11 @@ export function ScanCoveragePanel({ coverage, defaultOpen }: { coverage: Scanner
           {metrics.failed > 0 && (
             <span class="inline-flex items-center rounded-full bg-red-900/40 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-red-400">
               {metrics.failed} failed
+            </span>
+          )}
+          {metrics.incomplete > 0 && (
+            <span class="inline-flex items-center rounded-full bg-yellow-900/40 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-yellow-400">
+              {metrics.incomplete} incomplete
             </span>
           )}
           {cappedBadge && (

@@ -247,13 +247,16 @@ Coverage: <truncated> of <total> point(s) truncated by the scan budget
 Requests: <sent> sent, <failed> failed
 Skipped: <scanner> (<skip_reason>)
 Failed: <scanner> (<error>)
+Incomplete: <scanner> (<error>)
 ```
 
 The `Coverage:` line appears only when the budget truncated at least one injection point;
 `Requests:` appears only when at least one request of the scan got no response (network error,
 timeout, or a request that could not be built; an HTTP 4xx/5xx answer is a response, not a
 failure). `Skipped:` and `Failed:` appear for the scanners in those states, and a scanner that ran
-and tested everything prints nothing extra. A scanner whose requests *all* got no response reports
+and tested everything prints nothing extra. `Incomplete:` appears for a scanner that ran but could
+not make one of its checks — for example because the OOB callback server was not running — so it
+stays `ran` with an `error`: a missing finding from it proves nothing. A scanner whose requests *all* got no response reports
 `failed` with an `error` such as `None of the 5 requests got a response (last error: ReadTimeout)`;
 one where only some failed stays `ran` with an error like
 `2 of 4 requests got no response (last error: ConnectError)`. Only the error type is shown, never

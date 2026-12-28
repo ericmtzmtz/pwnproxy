@@ -675,3 +675,96 @@ async def test_budget_chain_consumer_exception_at_yield_is_not_a_stage_failure(f
 
     assert chain.stage_failures == []
 
+
+# ---------------------------------------------------------------------------
+# Self-reported stage errors: a stage that RETURNS ``StageResult(errors=[...])``
+# without raising must surface its note in ``stage_failures`` exactly like a
+# raised failure would (glass-box coverage contract — the note is the only
+# trace of a fail-closed stage, e.g. "OOB callback server not running").
+# ---------------------------------------------------------------------------
+
+
+class _ErrorStage(DetectionStage):
+    """Test stage that self-reports ``errors`` notes without raising."""
+
+    min_depth = DetectionDepth.FAST
+
+    def __init__(self, errors: list[str], order: int = 0):
+        self._errors = list(errors)
+        self.order = order
+
+    async def execute(self, flow, injection_points):
+        return StageResult(findings=[], confirmed_points=set(), errors=list(self._errors))
+
+
+@pytest.mark.asyncio
+async def test_detection_chain_collects_self_reported_stage_errors(flow, points):
+    """Un stage que devuelve ``errors`` sin lanzar deja su nota en ``stage_failures``."""
+    chain = DetectionChain([_ErrorStage(["algo"])])
+    results = []
+    async for finding in chain.run(flow, points):
+        results.append(finding)
+
+    assert results == []
+    assert chain.stage_failures == ["algo"]
+    # The execution completed normally: it counts AND leaves its note.
+    assert chain.stages_executed == 1
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_collects_self_reported_stage_errors(flow, points):
+    """Ídem con la escalada por olas de ``BudgetChain``."""
+    chain = BudgetChain(
+        [_ErrorStage(["algo"])],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.FAST,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, points):
+        pass
+
+    assert chain.stage_failures == ["algo"]
+    assert chain.stages_executed == 1
+
+
+@pytest.mark.asyncio
+async def test_detection_chain_keeps_raised_and_self_reported_failures_independent(flow, points):
+    """Los dos caminos a ``stage_failures`` coexisten: excepción + auto-reporte.
+
+    Regresión del camino existente: agregar la lectura de ``result.errors`` no
+    puede romper el registro de etapas que LANZAN.
+    """
+    chain = DetectionChain([_BoomStage(), _ErrorStage(["x: nota"], order=1)])
+    async for _ in chain.run(flow, points):
+        pass
+
+    assert chain.stage_failures == ["_BoomStage: RuntimeError: boom", "x: nota"]
+    assert chain.stages_executed == 1
+
+
+@pytest.mark.asyncio
+async def test_detection_chain_ignores_empty_self_reported_errors(flow, points):
+    """Caso normal de hoy: ``errors=[]`` no agrega nada a ``stage_failures``."""
+    chain = DetectionChain([_ErrorStage([])])
+    async for _ in chain.run(flow, points):
+        pass
+
+    assert chain.stage_failures == []
+    assert chain.stages_executed == 1
+
+
+@pytest.mark.asyncio
+async def test_budget_chain_ignores_empty_self_reported_errors(flow, points):
+    """Ídem en ``BudgetChain``: una ejecución sana sin notas no deja rastro."""
+    chain = BudgetChain(
+        [_ErrorStage([])],
+        depth=DetectionDepth.FAST,
+        max_depth=DetectionDepth.FAST,
+        budget_ms=30000,
+    )
+    async for _ in chain.run(flow, points):
+        pass
+
+    assert chain.stage_failures == []
+    assert chain.stages_executed == 1
+

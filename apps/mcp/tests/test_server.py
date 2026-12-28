@@ -1135,3 +1135,25 @@ def test_requests_failed_is_documented_and_marked_not_clean_in_the_mcp_surface()
     assert "requests_failed" in MCP_INSTRUCTIONS
     assert "NOT clean" in MCP_INSTRUCTIONS
 
+
+def test_ran_with_non_empty_error_is_marked_not_clean_in_the_mcp_surface():
+    """``status="ran"`` with a non-empty ``error`` is NOT clean, and the MCP says so.
+
+    A scanner that ran but could not make one of its checks (e.g. the OOB
+    callback server was not up) reports ``ran`` with an ``error``; the
+    instructions, the FastMCP docstring and the JSON-RPC description must all
+    say that a missing finding proves nothing in that case.
+    """
+    from pwnproxy_mcp import server
+    from pwnproxy_mcp.instructions import MCP_INSTRUCTIONS
+
+    recorder = _ToolRecorder()
+    server._register_tools(recorder)
+
+    results_def = next(t for t in server.TOOL_DEFINITIONS if t["name"] == "get_scan_results")
+    assert 'non-empty error is also NOT clean' in results_def["description"]
+    results_doc = recorder.tools["get_scan_results"].__doc__ or ""
+    assert "non-empty ``error`` is NOT clean" in results_doc
+    assert 'status="ran" with a non-empty error -> NOT clean' in MCP_INSTRUCTIONS
+    assert "part of the scanner did not run; read error" in MCP_INSTRUCTIONS
+

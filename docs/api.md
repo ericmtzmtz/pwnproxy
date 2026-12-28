@@ -628,7 +628,9 @@ The response carries the findings and a `coverage` object keyed by scanner. Each
 `requests_failed`, `points` (the truncated points as `{name, location, truncated}`), `capped`,
 `skip_reason` (when the scanner had nothing injectable, or when it was requested but is off) and
 `error` (when it raised, a detection stage failed, or requests got no response; paths are replaced
-by `[path]` and the text is capped at 160 characters).
+by `[path]` and the text is capped at 160 characters). A `ran` entry with a non-empty `error` means
+the scanner ran but could not make one of its checks (e.g. the OOB callback server was not
+running): the scan is incomplete and a missing finding from that scanner proves nothing.
 
 `requests_failed` counts requests that got **no response** (network error, timeout, or a request
 that could not be built). An HTTP answer of any status — including 4xx/5xx — is a response, not a

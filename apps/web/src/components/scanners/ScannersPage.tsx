@@ -6,8 +6,8 @@ import { listPlugins } from "@/api/plugins/calls";
 import type { PluginInfo } from "@/api/plugins/types";
 import { PluginToggle } from "@/components/plugins/PluginToggle";
 import { listTasks, pollTask, cancelTask, deleteTask } from "@/api/task/calls";
-import { scanCoverage } from "@/api/task/types";
-import type { TaskStatus, TaskSummary } from "@/api/task/types";
+import { coverageNeedsAttention, scanCoverage, scanVerdict } from "@/api/task/types";
+import type { ScanVerdictKind, TaskStatus, TaskSummary } from "@/api/task/types";
 import { ScanCoveragePanel } from "@/components/task/TaskPoller";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { wsUrl } from "@/api/client";
@@ -29,6 +29,18 @@ function badgeClass(scanner: string): string {
   const key = scanner.toLowerCase();
   return SCANNER_BADGES[key] ?? SCANNER_BADGES.All;
 }
+
+// History-row verdict colors: only failed/findings/clean keep the old hues;
+// everything else that is not a clean result reads as neutral or yellow.
+const VERDICT_COLORS: Record<ScanVerdictKind, string> = {
+  failed: "text-red-400",
+  findings: "text-orange-400",
+  clean: "text-success-500",
+  incomplete: "text-yellow-400",
+  cancelled: "text-neutral-500",
+  unknown: "text-neutral-500",
+  untested: "text-neutral-500",
+};
 
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "OPTIONS", "DELETE", "HEAD"];
 
@@ -114,7 +126,8 @@ export function ScannersPage() {
           detail: {
             title: "Scan completed",
             message: `${(msg as any).findings_count ?? 0} findings`,
-            severity: (msg as any).findings_count > 0 ? "warning" : "success",
+            // The event carries no coverage: 0 findings is not provably clean.
+            severity: (msg as any).findings_count > 0 ? "warning" : "info",
           },
         }));
       }
@@ -143,12 +156,40 @@ export function ScannersPage() {
           clearInterval(timer);
           pollTimers.current.delete(taskId);
           if (task.type === "scan") {
-            const findings = (task.result?.findings as any[]) ?? [];
+            const verdict = scanVerdict(task);
+            let message: string;
+            let severity: string;
+            switch (verdict.kind) {
+              case "failed":
+                message = task.error || "The scan did not finish";
+                severity = "error";
+                break;
+              case "cancelled":
+                message = "";
+                severity = "info";
+                break;
+              case "findings":
+                message = verdict.label;
+                severity = "warning";
+                break;
+              case "incomplete":
+                message = "No vulnerabilities found, but some checks did not run";
+                severity = "warning";
+                break;
+              case "untested":
+                message = "Nothing was tested";
+                severity = "info";
+                break;
+              default:
+                message = "No vulnerabilities found";
+                severity = verdict.kind === "clean" ? "success" : "info";
+                break;
+            }
             window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
               detail: {
                 title: `Scan ${task.status}`,
-                message: findings.length > 0 ? `${findings.length} finding${findings.length > 1 ? "s" : ""}` : "No vulnerabilities found",
-                severity: findings.length > 0 ? "warning" : "success",
+                message,
+                severity,
               },
             }));
           }
@@ -474,9 +515,9 @@ export function ScannersPage() {
                 const cfgScanners = (task.config?.scanners as string) || "All";
                 const cfgDepth = (task.config?.detection_depth as string) || "";
                 const coverage = scanCoverage(task.result);
+                const verdict = scanVerdict(task);
                 const defaultCoverageOpen =
-                  findings.length === 0 ||
-                  coverage.some((c) => c.status === "failed" || c.points_truncated > 0 || c.capped);
+                  findings.length === 0 || coverage.some(coverageNeedsAttention);
                 return (
                   <div class="group rounded-lg border border-neutral-800 bg-neutral-950">
                     <button
@@ -534,8 +575,8 @@ export function ScannersPage() {
                             </button>
                           </>
                         ) : (
-                          <span class={`text-xs ${failed ? "text-red-400" : cancelled ? "text-neutral-500" : findings.length > 0 ? "text-orange-400" : "text-success-500"}`}>
-                            {failed ? "Failed" : cancelled ? "Cancelled" : findings.length > 0 ? `${findings.length} finding${findings.length > 1 ? "s" : ""}` : "Clean"}
+                          <span class={`text-xs ${VERDICT_COLORS[verdict.kind]}`}>
+                            {verdict.label}
                           </span>
                         )}
                         <span class="text-xs text-neutral-500">{task.completed_at ? `${Math.round((new Date(task.completed_at).getTime() - new Date(task.created_at).getTime()) / 1000)}s` : "-"}</span>

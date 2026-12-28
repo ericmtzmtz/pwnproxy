@@ -69,7 +69,9 @@ class DetectionChain:
     ):
         self.stages = sorted(stages, key=lambda s: (getattr(s, "order", 0), id(s)))
         self.depth = depth
-        #: One entry per stage execution that raised: ``"StageClass: ExcType: message"``.
+        #: One entry per stage execution that raised (``"StageClass: ExcType:
+        #: message"``), plus every ``StageResult.errors`` note a completed
+        #: execution self-reported without raising.
         self.stage_failures: list[str] = []
         #: How many stage executions completed normally in this run.
         self.stages_executed = 0
@@ -122,6 +124,11 @@ class DetectionChain:
                 )
                 
                 result = await stage.execute(flow, remaining_points)
+                # Self-reported notes: a stage that returns ``errors`` instead of
+                # raising still wants them surfaced in the coverage — this path
+                # and the exception path below are independent ways into
+                # ``stage_failures``.
+                self.stage_failures.extend(result.errors)
             except Exception as e:
                 # Resilience contract: keep going, but leave a trace so the
                 # glass-box coverage can report the failure instead of a mute
@@ -171,8 +178,10 @@ class BudgetChain(DetectionChain):
     per-run state) at the start of each ``run``.
 
     Stages that raise are recorded in ``stage_failures`` (one entry per failed
-    execution) and completed executions counted in ``stages_executed``, so the
-    scanner coverage channel can report the failure instead of a mute ``ran``.
+    execution), as are the ``StageResult.errors`` notes a completed execution
+    self-reports without raising; ``stages_executed`` counts completed
+    executions, so the scanner coverage channel can report the failure instead
+    of a mute ``ran``.
     """
 
     BUDGET_MS = {
@@ -267,6 +276,10 @@ class BudgetChain(DetectionChain):
                 try:
                     stage.set_deadline(deadline, tier=wave_depth)
                     result = await stage.execute(flow, remaining)
+                    # Same self-reported-errors path as DetectionChain.run: an
+                    # independent way into ``stage_failures`` next to the
+                    # exception path below.
+                    self.stage_failures.extend(result.errors)
                     self.truncated = self.truncated or getattr(result, "truncated", False)
                     self.truncated_points.update(getattr(result, "truncated_points", set()))
                 except Exception as e:

@@ -164,6 +164,10 @@ def _print_coverage_note(coverage: dict[str, dict]) -> None:
 
     * Budget truncation: ``Coverage: 3 of 12 point(s) truncated by the scan
       budget`` when at least one point was cut (nothing when none was).
+    * Incomplete scanners: ``Incomplete: <name> (<error>)`` — one line per
+      scanner that ran but could not make one of its checks (``status="ran"``
+      with a non-empty ``error``); a missing finding from it proves nothing.
+      An empty or whitespace-only ``error`` prints nothing.
     * Skipped scanners: ``Skipped: <name> (<skip_reason>)`` — one line per
       scanner that had nothing injectable to test.
     * Failed scanners: ``Failed: <name> (<error>)`` - one line per scanner
@@ -172,8 +176,8 @@ def _print_coverage_note(coverage: dict[str, dict]) -> None:
       at least one request of the scan got no response; a legacy coverage
       dict without ``requests_failed`` never prints it.
 
-    A clean run where every scanner ran (or a legacy dict without ``status``)
-    and nothing was truncated prints nothing extra.
+    A clean run where every scanner ran without error (or a legacy dict
+    without ``status``) and nothing was truncated prints nothing extra.
     """
     total, truncated, _capped = summarize(coverage)
     if truncated > 0:
@@ -195,6 +199,10 @@ def _print_coverage_note(coverage: dict[str, dict]) -> None:
         elif status == "failed":
             error = entry.get("error") or "unknown error"
             console.print(f"Failed: {escape(str(name))} ({escape(str(error))})")
+        elif status == "ran":
+            error = entry.get("error")
+            if error and str(error).strip():
+                console.print(f"Incomplete: {escape(str(name))} ({escape(str(error))})")
 
 
 def _print_xss_scope_note(findings: list[Finding]) -> None:
