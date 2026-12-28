@@ -602,7 +602,7 @@ class TestMapCategoryValidation:
         assert resp.json() == {
             "detail": (
                 "category must be one of: in_scope, related, unknown, "
-                "third_party, static, noise, out_of_scope"
+                "third_party, static, noise, out_of_scope, unconfirmed"
             )
         }
         assert "Traceback" not in resp.text
@@ -689,7 +689,7 @@ class TestTreeSecurity:
         assert resp.json() == {
             "detail": (
                 "category must be one of: in_scope, related, unknown, "
-                "third_party, static, noise, out_of_scope"
+                "third_party, static, noise, out_of_scope, unconfirmed"
             )
         }
         assert "Traceback" not in resp.text
