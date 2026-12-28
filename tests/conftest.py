@@ -9,7 +9,7 @@ Without either flag the perf test is skipped (never runs in normal CI).
 """
 
 import os
-import tempfile
+import sys
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -78,13 +78,17 @@ def isolated_pwnproxy_config_dir():
 
     ``[plugin.activation]`` decides what the plugin loader loads, so a test that
     discovered plugins would otherwise depend on (and be able to modify) the
-    developer's own ``config.toml``. The whole session points
-    ``PWNPROXY_CONFIG_DIR`` at an empty temporary directory; a test that needs a
-    specific file patches the variable itself.
+    developer's own ``config.toml``. The redirection already happened when the
+    root ``conftest.py`` loaded (``tests/home_guard.py``): ``HOME``,
+    ``USERPROFILE`` and ``PWNPROXY_CONFIG_DIR`` point at a throwaway directory of
+    this run before any product module is imported, for ``tests/`` and
+    ``apps/mcp/tests/`` alike. This fixture only exposes that directory under its
+    old name; a test that needs a specific file patches the variable itself.
     """
-    with tempfile.TemporaryDirectory(prefix="pwnproxy-config-") as config_dir:
-        with mock.patch.dict(os.environ, {"PWNPROXY_CONFIG_DIR": config_dir}):
-            yield config_dir
+    guard = sys.modules.get("_pwnproxy_home_guard")
+    if guard is None:
+        raise RuntimeError("root conftest.py did not install the home guard (tests/home_guard.py)")
+    yield str(guard.state().config_dir)
 
 
 @pytest.fixture(scope="session", autouse=True)
