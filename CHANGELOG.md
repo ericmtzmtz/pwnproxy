@@ -22,6 +22,13 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 - **Storage**: per-session `cartographer.db` (eight tables, additive schema) and `cartographer_cache/`; bundle parse cache keyed by `(sha256, SLICER_VERSION)`.
 - LLM annotation (`use_llm`) is opt-in and degrades gracefully (`llm_status`: `skipped`, `ok`, `degraded`).
 
+### Intruder, Proxy and Scope Fixes
+
+#### Fixed
+- Intruder attacks on captured requests with JSON/GraphQL bodies now work: marker braces no longer break payload generation, and `Content-Length` is recomputed per request (chunked requests stay without it).
+- The proxy no longer loses captured requests while the session database is busy: a single writer saves them in arrival order with retries, and gives one up (counted in a single error) only after 60 s of a locked database.
+- Checking a URL against a scope with hundreds of patterns is about 150 times faster (8 ms down to 0.04 ms with 750 patterns), with the same verdicts. It runs for every captured request and every route of the map.
+
 ### Raw HTTP/1.1 Wire Transport (PR #78)
 
 #### Added
