@@ -3,6 +3,7 @@ import contextlib
 import json
 import logging
 import shutil
+import uuid
 from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +18,7 @@ from pwnproxy.services.session.backup import (
 )
 from pwnproxy.services.session.backup_auto import AutoBackupRunner
 from pwnproxy.services.session.names import (
+    DELETING_PREFIX,
     RESTORE_TEMP_PREFIX,
     existing_session_path,
     new_session_path,
@@ -52,6 +54,93 @@ ACTIVE_SCAN_BLOCKED_SCOPE_OFF = (
 ACTIVE_SCAN_BLOCKED_NO_RULES = (
     "Scope has no include rules: add at least one target to scan."
 )
+
+
+class SessionBusyError(RuntimeError):
+    """The active session cannot be renamed or deleted right now.
+
+    Carries one sentence for the user — the API answers ``409`` with it
+    verbatim. Two refusals land here, and in both cases NOTHING was lost:
+
+    * a task (or an active crawl) is still running and the operation would
+      close the engines that cancel it — the task is never cancelled;
+    * another process holds the session folder open and the move was refused
+      — nothing was deleted, the session stays whole.
+    """
+
+
+def _deletion_refused_sentence(name: str, *, copied: bool) -> str:
+    """The clear sentence a refused deletion carries (API 409 / CLI exit 1).
+
+    The move to the staging folder was refused — another process (the running
+    proxy, its crawler, an open handle) has the session open — so NOTHING was
+    deleted and the session stays whole. ``copied`` says whether the final
+    backup copy already exists, and the sentence says so too.
+    """
+    sentence = (
+        f"Cannot delete '{name}': another process has the folder open. "
+        "Nothing was deleted."
+    )
+    if copied:
+        sentence += " The final backup copy already exists."
+    return sentence
+
+
+def _cleanup_deleting_leftovers() -> None:
+    """Best-effort removal of the ``.deleting-*`` staging folders left behind.
+
+    A staged folder whose removal failed belongs to a session that is already
+    deleted (it moved away from its name); it is never a session, never
+    listed, never opened and never copied. The next deletion cleans them up;
+    a failure here never blocks the deletion (the folder stays for the one
+    after).
+    """
+    try:
+        entries = list(SESSIONS_ROOT.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith(DELETING_PREFIX):
+            continue
+        try:
+            target = removable_session_path(entry)
+        except ValueError:
+            continue  # Not a plain direct-child folder: leave it alone.
+        with contextlib.suppress(OSError):
+            shutil.rmtree(target)
+
+
+def _remove_session_folder(path: Path, *, copied: bool) -> None:
+    """The ONE physical removal of a session folder, shared by every path.
+
+    The folder MOVES IN ONE STEP (``Path.rename``) to a sibling
+    ``sessions/.deleting-<name>-<random>`` and only the sibling is removed:
+
+    * the move refused (Windows: another process holds the folder open)
+      raises :class:`SessionBusyError` — NOTHING was deleted, the session
+      stays whole and its caller can report the sentence;
+    * the ``rmtree`` runs on the staged sibling (no handle of the server
+      points at it any more) and is checked with
+      :func:`removable_session_path` first; a failure there leaves the
+      session deleted — it is gone from its name — with a warning, and the
+      staging folder stays for :func:`_cleanup_deleting_leftovers`.
+    """
+    staging = path.with_name(f"{DELETING_PREFIX}{path.name}-{uuid.uuid4().hex[:12]}")
+    try:
+        path.rename(staging)
+    except OSError as exc:
+        raise SessionBusyError(
+            _deletion_refused_sentence(path.name, copied=copied)
+        ) from exc
+    try:
+        shutil.rmtree(removable_session_path(staging))
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Session '%s' was deleted, but its staging folder could not be "
+            "fully removed (%s); the next deletion cleans it up.",
+            path.name,
+            exc,
+        )
 
 
 class ScopeConfig:
@@ -329,10 +418,27 @@ class SessionManager:
         """
         return self.scope
 
-    async def _apply_proxy_config(self) -> None:
+    async def _apply_proxy_config(self, *, start_stopped: bool = False) -> None:
+        """Restart the proxy subprocess on the state in force right now.
+
+        The worker is a SEPARATE PROCESS with its own connection to
+        ``<active session>/traffic.db``: closing this process's engines does
+        not release it, so every operation that moves the folder
+        (:meth:`rename_session`, :meth:`delete`) stops the worker first and
+        brings it back here with the path and scope of the session that ended
+        up active — no db path and no scope when there is none, exactly as
+        the startup without a session hands ``proxy.start``.
+
+        A proxy that was not running is never started (``start_stopped``
+        says whether a stopped worker may be brought up — only the rename/
+        delete paths set it, and only after they stopped it themselves). A
+        restart failure is recorded, never raised: the session operation it
+        follows already happened and must not be undone nor answered as a
+        500; the proxy status shows it is down.
+        """
         if not self._proxy_engine:
             return
-        if not getattr(self._proxy_engine, "running", False):
+        if not getattr(self._proxy_engine, "running", False) and not start_stopped:
             return
         db_path = None
         scope_json = None
@@ -344,6 +450,24 @@ class SessionManager:
                 await self._proxy_engine.restart(self.proxy_config, db_path=db_path, scope_json=scope_json)
         except Exception as e:
             logger.error(f"Error restarting proxy: {e}")
+
+    async def _stop_proxy_for_folder_move(self) -> bool:
+        """Stop the proxy subprocess before the session folder moves.
+
+        Returns whether the proxy was running, so the caller knows whether
+        :meth:`_apply_proxy_config` must bring it back afterwards (a proxy
+        that was off stays off). The stop failure is recorded and reported as
+        stopped: the move will then refuse on its own and the restore path
+        brings the proxy back with the intact folder.
+        """
+        engine = self._proxy_engine
+        if engine is None or not getattr(engine, "running", False):
+            return False
+        try:
+            await engine.stop()
+        except Exception as exc:
+            logger.error("Could not stop the proxy before the folder move: %s", exc)
+        return True
 
     @property
     def active_name(self) -> str | None:
@@ -536,11 +660,16 @@ class SessionManager:
             if not folder_existed:
                 # The folder vanished and is being made again: a creation.
                 self._protect_on_session_created(self._active_path)
-            meta = {
-                "name": self._active_name,
-                "last_modified": datetime.now().isoformat(),
-                "version": 1,
-            }
+            # ``created_at`` is written once, at creation, and survives every
+            # save: the meta file is rewritten on every change and the
+            # creation date must not disappear with it (a session renamed
+            # before its engines moved keeps its history).
+            meta: dict = {"name": self._active_name}
+            created_at = self._read_created_at(self._active_path / "session.json")
+            if created_at:
+                meta["created_at"] = created_at
+            meta["last_modified"] = datetime.now().isoformat()
+            meta["version"] = 1
             (self._active_path / "session.json").write_text(
                 json.dumps(meta, indent=2)
             )
@@ -556,6 +685,21 @@ class SessionManager:
             if self._engines_path != self._active_path:
                 await self._point_engines(self._active_path)
             self._unsaved = False
+
+    @staticmethod
+    def _read_created_at(meta_file: Path) -> str | None:
+        """The ``created_at`` of a session's ``session.json``, or ``None``.
+
+        Missing, unreadable or malformed meta files simply have no creation
+        date: a save must never fail over it, and the date is only carried
+        forward when it is there.
+        """
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        created = meta.get("created_at") if isinstance(meta, dict) else None
+        return created if isinstance(created, str) and created else None
 
     async def load(self, name: str) -> None:
         # Only a folder that already exists as a direct child of the sessions
@@ -600,12 +744,17 @@ class SessionManager:
 
     @staticmethod
     async def delete_session(name: str, *, backup: bool = True) -> Path:
-        """Delete a session folder: the one deletion path, used by the API and the CLI.
+        """Delete a session folder: the ONE deletion path, used by the API and the CLI.
 
-        Order: validate the name (:func:`existing_session_path`), make the final
-        verified copy (reason ``delete``), check the folder once more
-        (:func:`removable_session_path`) and remove it. When the copy fails the
-        session stays whole and the raised exception carries the reason.
+        Order: the final verified copy (reason ``delete``) is made FIRST — it
+        is read-only and consistent even while the session's databases are
+        open —, the folder is checked once more (:func:`removable_session_path`),
+        and only then the folder MOVES IN ONE STEP to a ``.deleting-<name>-<random>``
+        sibling that is the only thing removed (:func:`_remove_session_folder`).
+        A refused move deletes NOTHING (``SessionBusyError`` with a sentence); a
+        failed staged removal leaves the session deleted with a warning and the
+        staging folder for the next cleanup (:func:`_cleanup_deleting_leftovers`,
+        run at the start).
 
         Args:
             name: Session name.
@@ -615,8 +764,16 @@ class SessionManager:
 
         Returns:
             The removed session folder.
+
+        Raises:
+            SessionBusyError: Another process has the folder open; nothing was
+                deleted.
+            ValueError: The name is not a session folder.
+            BackupFailedError: The final copy failed; nothing was removed and
+                the session stays whole.
         """
         path = removable_session_path(existing_session_path(name))
+        await asyncio.to_thread(_cleanup_deleting_leftovers)
         if backup:
             await asyncio.to_thread(
                 backup_session, path, REASON_DELETE, session_name=path.name
@@ -624,23 +781,139 @@ class SessionManager:
         # Checked once more: copying takes time and the folder may have
         # changed while it ran.
         path = removable_session_path(path)
-        shutil.rmtree(path)
+        await asyncio.to_thread(_remove_session_folder, path, copied=backup)
         return path
 
     async def delete(self, name: str, *, backup: bool = True) -> None:
-        # ``existing_session_path`` refuses anything that is not a session
-        # folder: an empty name used to point at the sessions root itself and
-        # ``..`` at the whole config folder. ``removable_session_path`` checks
-        # the folder once more right before the removal. ``delete_session``
-        # makes the final backup copy between the two checks.
-        path = await SessionManager.delete_session(name, backup=backup)
-        if path.name == self._active_name:
+        """Delete a session; the ACTIVE one is copied, closed, moved and staged.
+
+        One deletion rule for both paths (this one and :meth:`delete_session`,
+        the folder-level one the CLI uses): the final ``delete`` copy is made
+        FIRST with every handle still open (the copy is read-only and
+        consistent), and only then — for the ACTIVE session — the proxy worker
+        subprocess is stopped (it holds its own connection to ``traffic.db``),
+        the change hook stops the crawler subprocess, the engines close, the
+        folder moves in one step to a ``.deleting-<name>-<random>`` sibling and
+        the sibling is what gets removed (:func:`_remove_session_folder`). A
+        move that is refused OR anything else failing before the removal
+        completes deletes NOTHING: the session is restored exactly as it was —
+        active, engines open on the intact folder, proxy back up — and the
+        ``SessionBusyError`` sentence says another process has it open. After
+        a successful removal the proxy is brought back as the startup WITHOUT
+        a session leaves it (no db path, no scope), and only when it was
+        running before.
+
+        Everything — deciding which session this is, the busy check (a task OR
+        an active crawl) and the removal — runs under the save lock, so no
+        task can start between the decision and the move. After a successful
+        removal the manager is left where the startup WITHOUT a session leaves
+        it (:meth:`_leave_no_session`): no active name, engines back at the
+        process defaults, no task store.
+
+        Args:
+            name: Session name.
+            backup: Whether to make the final copy. Only the CLI's
+                ``--no-backup`` (confirmed by the user) passes ``False``; the
+                API always copies.
+
+        Raises:
+            SessionBusyError: A task or an active crawl of the session is
+                still running, or another process holds the folder open —
+                nothing was cancelled and nothing was deleted.
+            ValueError: The name is not a session folder.
+            BackupFailedError: The final copy failed; the session stays whole
+                and usable (nothing had been touched yet).
+        """
+        path = existing_session_path(name)
+        async with self._save_lock:
+            if path.name != self._active_name:
+                # Not the active session: no engines of ours to close; the ONE
+                # deletion path does the work (a refused move deletes nothing).
+                await SessionManager.delete_session(name, backup=backup)
+                return
+            await self._raise_if_busy(path.name, "delete")
+            # The path guard runs BEFORE the active state is touched: what is
+            # about to be moved and removed must be a real session folder.
+            path = removable_session_path(path)
+            await asyncio.to_thread(_cleanup_deleting_leftovers)
+            if backup:
+                await asyncio.to_thread(
+                    backup_session, path, REASON_DELETE, session_name=path.name
+                )
+            # The final copy ran with every handle open — the copy is
+            # read-only and consistent even while the session's databases
+            # are being written. NOW the handles let go: the proxy worker
+            # subprocess (its own connection to traffic.db), the crawler
+            # subprocess (via the change hook) and the engines.
+            proxy_was_running = await self._stop_proxy_for_folder_move()
             self._active_name = None
-            self._active_path = SESSIONS_ROOT / "default"
-            self._unsaved = False
+            await self._notify_change()
+            try:
+                from pwnproxy.services.session.backup_fs import wait_for_session_copies
+
+                await asyncio.to_thread(wait_for_session_copies, path, 15.0)
+                await self._close_engines()
+                await asyncio.to_thread(_remove_session_folder, path, copied=backup)
+            except BaseException:
+                # The move never happened: the session is intact. Restore it
+                # exactly as it was — active, engines open on the folder,
+                # proxy back up — and let the error travel (a refused move
+                # is a SessionBusyError whose sentence says nothing was
+                # deleted; anything else keeps the session usable too).
+                self._active_name = path.name
+                await self._point_engines(path)
+                if proxy_was_running:
+                    await self._apply_proxy_config(start_stopped=True)
+                await self._notify_change()
+                raise
+            await self._leave_no_session()
+            if proxy_was_running:
+                # The proxy comes back as the startup WITHOUT a session
+                # leaves it: no db path, no scope — the worker runs without
+                # storage until a session is opened again.
+                await self._apply_proxy_config(start_stopped=True)
             backups = getattr(self, "_backups", None)
             if backups is not None:
                 backups.forget_active()
+
+    async def _raise_if_busy(self, session_name: str, action: str) -> None:
+        """Refuse while the session has work in flight — a task or a crawl.
+
+        An active crawl counts as a task in progress: its job row lives in the
+        session's ``crawler.db`` (the crawler subprocess owns it), so the gate
+        asks there too — the same read the crawler endpoints make. A crawl in
+        flight is never cut off: the refusal happens before the change hook
+        stops anything.
+        """
+        busy = self.task_store is not None and await self.task_store.has_running_tasks()
+        if not busy:
+            busy = await self._crawler_has_active_jobs()
+        if busy:
+            raise SessionBusyError(
+                f"Cannot {action} '{session_name}': a task is still running. "
+                "Wait for it to finish or cancel it first."
+            )
+
+    async def _crawler_has_active_jobs(self) -> bool:
+        """Whether the session's crawler database holds a queued/running job.
+
+        ``crawler.db`` only exists once the crawler worker has run here, and
+        the jobs table only once it initialised: a session that never crawled
+        has neither, and the gate opens without creating an empty file.
+        """
+        if self._crawler_engine is None or not (self._active_path / "crawler.db").exists():
+            return False
+        from sqlalchemy.exc import OperationalError
+
+        from pwnproxy.services.crawler.storage import JobStorage
+
+        try:
+            jobs = await JobStorage(self._crawler_engine).list_active()
+        except OperationalError:
+            # The file exists but the worker never created the schema (hand
+            # written or corrupted): nothing is crawling through it.
+            return False
+        return bool(jobs)
 
     @staticmethod
     def list() -> list[dict]:
@@ -649,8 +922,12 @@ class SessionManager:
         sessions = []
         for entry in sorted(SESSIONS_ROOT.iterdir()):
             # ``.restore-*`` folders are a restore in progress (or a leftover
-            # of one that died): never a session.
-            if entry.is_dir() and not entry.name.startswith(RESTORE_TEMP_PREFIX):
+            # of one that died) and ``.deleting-*`` the staging folder of a
+            # deletion in progress (or of one whose removal failed): neither
+            # is ever a session.
+            if entry.is_dir() and not entry.name.startswith(
+                (RESTORE_TEMP_PREFIX, DELETING_PREFIX)
+            ):
                 meta_file = entry / "session.json"
                 meta = {}
                 if meta_file.exists():
@@ -664,25 +941,195 @@ class SessionManager:
         return sessions
 
     @staticmethod
-    async def rename(old: str, new: str) -> None:
-        # The source is an existing session (a direct child of the root); the
-        # destination is a brand-new name and is validated as such.
-        old_path = existing_session_path(old)
-        new_path = new_session_path(new)
+    async def _rename_folder(old_path: Path, new_path: Path, new_name: str) -> None:
+        """Move a session folder to its new name (the filesystem part of a rename).
+
+        The backup copies of the destination name are protected BEFORE the
+        move, exactly like creating the name again: the evidence of a lost
+        session that the name reuses must not be pushed out by the copies of
+        the renamed one. A background backup reads the folder's files, so
+        in-flight copies are waited for before the move (Windows: an open
+        handle makes the rename fail).
+
+        THE MOVE IS THE BOUNDARY: everything that fails before it (the
+        destination race answering ``ValueError``, Windows refusing the
+        ``OSError``, a read failure) propagates and the caller restores the
+        old session; once the folder carries the new name the rename IS done —
+        the metadata is rewritten valid inside (:meth:`_rewrite_session_meta`)
+        and never fails the rename.
+
+        Args:
+            old_path: Resolved folder of the existing session.
+            new_path: ``SESSIONS_ROOT / <new name>``, validated by the caller
+                through :func:`new_session_path`.
+            new_name: The new session name, written into ``session.json``.
+
+        Raises:
+            ValueError: The destination folder already exists (before the
+                move — the caller restores the old session).
+            OSError: The folder could not be moved (before the move — same).
+        """
         if new_path.exists():
-            raise ValueError(f"Session '{new}' already exists")
-        # A background backup of the folder reads its files: on Windows an open
-        # database handle makes the rename fail, so wait for those copies.
+            raise ValueError(f"Session '{new_name}' already exists")
+        SessionManager._protect_on_session_created(new_path)
         from pwnproxy.services.session.backup_fs import wait_for_session_copies
 
         await asyncio.to_thread(wait_for_session_copies, old_path, 15.0)
         old_path.rename(new_path)
-        meta_file = new_path / "session.json"
-        if meta_file.exists():
-            meta = json.loads(meta_file.read_text())
-            meta["name"] = new
-            meta["last_modified"] = datetime.now().isoformat()
-            meta_file.write_text(json.dumps(meta, indent=2))
+        SessionManager._rewrite_session_meta(new_path, new_name)
+
+    @staticmethod
+    def _rewrite_session_meta(folder: Path, new_name: str) -> None:
+        """Write a valid ``session.json`` for the folder that just took *new_name*.
+
+        A readable meta file keeps its content (``created_at`` included) and
+        takes the new name and today's date; a corrupt, unreadable or missing
+        one is rewritten valid. The folder already carries the new name — this
+        never fails the rename: a failure is recorded and the rename stands.
+        """
+        meta_file = folder / "session.json"
+        meta: dict = {}
+        try:
+            if meta_file.exists():
+                loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+        except (OSError, ValueError):
+            logger.warning(
+                "The session.json of the renamed folder '%s' was unreadable; "
+                "rewriting it valid.",
+                new_name,
+            )
+        meta["name"] = new_name
+        meta.setdefault("created_at", datetime.now().isoformat())
+        meta["last_modified"] = datetime.now().isoformat()
+        meta["version"] = 1
+        try:
+            meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        except OSError as exc:
+            logger.warning(
+                "Could not rewrite session.json after renaming to '%s': %s "
+                "(the folder already carries the new name).",
+                new_name,
+                exc,
+            )
+
+    @staticmethod
+    async def rename(old: str, new: str) -> None:
+        """Rename a session folder (the folder-level operation).
+
+        Validates both names, protects the backup copies of the destination
+        name and moves the folder. This is the entry point for a session that
+        is NOT the active one; renaming the ACTIVE session goes through
+        :meth:`rename_session`, which also closes and repoints the engines
+        (Windows cannot move a folder whose databases are open).
+        """
+        old_path = existing_session_path(old)
+        new_path = new_session_path(new)
+        await SessionManager._rename_folder(old_path, new_path, new)
+
+    async def rename_session(self, old: str, new: str) -> None:
+        """Rename a session; the ACTIVE one is moved together with its engines.
+
+        The folder cannot move while anything holds a handle inside it: on
+        Windows the move fails (``PermissionError``) and on Linux the holders
+        would keep writing to the old path. So the one entry point for the
+        ACTIVE session releases every handle first:
+
+        * a running task (or an active crawl) refuses the rename
+          (:class:`SessionBusyError`); nothing is cancelled and nothing is cut
+          off;
+        * under the save lock: the proxy worker subprocess is stopped (it holds
+          its own connection to ``traffic.db``), the change hook stops the
+          components that hold handles outside this process (the crawler
+          subprocess), in-flight backup copies are waited for, the engines are
+          closed, the folder is moved, every engine is repointed at the new
+          folder, the recorded last session and the backup runner follow the
+          new name, and the proxy is brought back up on the new path with the
+          scope in force — only when it was running before;
+        * anything that fails BEFORE the move (the destination race answering
+          ``ValueError``, Windows refusing the ``OSError``) restores the old
+          session exactly as it was — active, engines open on the intact
+          folder, proxy back up — and the error travels (the API answers 409,
+          never 500); once the folder carries the new name the rename IS done:
+          a metadata failure is recorded inside :meth:`_rename_folder` and the
+          new name stands. A cancellation mid-operation lands in the same
+          ``finally`` that restarts the proxy and notifies the change hook, so
+          nothing is left stopped or half-notified.
+
+        A non-active session only needs the folder moved; this method
+        dispatches to :meth:`rename` for it.
+
+        Args:
+            old: Current session name (the folder's real name wins on a
+                case-insensitive filesystem).
+            new: New session name, validated as a new name.
+
+        Raises:
+            SessionBusyError: A task of the active session is still running.
+            ValueError: A name is invalid, the source does not exist or the
+                destination already exists.
+            OSError: The folder could not be moved; the session was left
+                usable.
+        """
+        old_path = existing_session_path(old)
+        new_path = new_session_path(new)
+        async with self._save_lock:
+            if old_path.name != self._active_name:
+                # Not the active session: its databases are not open here,
+                # the folder-level operation is enough.
+                await SessionManager._rename_folder(old_path, new_path, new)
+                return
+            if new_path.exists():
+                raise ValueError(f"Session '{new}' already exists")
+            await self._raise_if_busy(old_path.name, "rename")
+            # The proxy worker is a separate process with its own connection
+            # to the folder's traffic.db: stopping it (and the crawler via
+            # the change hook) is what lets the folder move on Windows.
+            proxy_was_running = await self._stop_proxy_for_folder_move()
+            # The change hook keys on the active state: cleared, it stops the
+            # components holding handles outside this process (the crawler
+            # subprocess writes crawler.db); restored after the move, it
+            # starts them again on the new folder.
+            self._active_name = None
+            await self._notify_change()
+            try:
+                try:
+                    from pwnproxy.services.session.backup_fs import wait_for_session_copies
+
+                    await asyncio.to_thread(wait_for_session_copies, old_path, 15.0)
+                    await self._close_engines()
+                    await SessionManager._rename_folder(old_path, new_path, new)
+                except BaseException:
+                    # Anything that fails BEFORE the move: the folder never
+                    # took the new name (``_rename_folder`` raises only
+                    # before the boundary — everything after it is recorded
+                    # inside). Restore the session exactly as it was so it
+                    # stays usable; the error travels (the API answers 409,
+                    # never 500).
+                    self._active_name = old_path.name
+                    await self._point_engines(old_path)
+                    raise
+                # The folder carries the new name: the rename IS done from
+                # here. The backup runner follows the new name — the only
+                # public way to repoint it: from now on it copies the new
+                # folder under the new name and never recreates the old one.
+                # No ``session_left``: the session was not left, it moved;
+                # its history continues.
+                self._active_name = new
+                self._active_path = new_path
+                await self._write_last_session(new)
+                await self._point_engines(new_path)
+                self._backups.session_opened(new_path, new)
+            finally:
+                # The proxy comes back wherever the session ended up — the
+                # new folder after a successful move, the old one after a
+                # failure or a cancellation — and only when it was running
+                # before. A failed restart is recorded inside
+                # ``_apply_proxy_config``, never raised.
+                if proxy_was_running:
+                    await self._apply_proxy_config(start_stopped=True)
+                await self._notify_change()
 
     async def _ensure_lazy(self) -> None:
         self._active_name = None
@@ -691,6 +1138,48 @@ class SessionManager:
         self.scope = ScopeConfig()
         self.proxy_config = ProxyConfig()
         await self._notify_change()
+
+    async def _leave_no_session(self) -> None:
+        """Leave the manager where the startup WITHOUT a session leaves it.
+
+        Deleting the ACTIVE session must not leave the engines pointing at the
+        deleted folder: every read would answer 500 (or worse, recreate files
+        inside a folder that no longer exists). The state matches
+        :meth:`_ensure_lazy` — no active name, ``default`` path, no unsaved
+        changes, fresh scope — plus the engines back at the process defaults
+        through the SAME factories the no-session startup uses (no path is
+        written here by hand): the default traffic DB, the default scanner DB
+        and the token store's default DB. The proxy host/port survive exactly
+        like ``load`` and ``_ensure_default`` keep them: opening another
+        session after this must not move the proxy back to the default port.
+        """
+        await self._close_engines()
+        self.task_store = None
+        self._crawler_engine = None
+        self._cartographer_engine = None
+        self._active_name = None
+        self._active_path = SESSIONS_ROOT / "default"
+        self._unsaved = False
+        self.scope = ScopeConfig()
+        current_host = self.proxy_config.host
+        current_port = self.proxy_config.port
+        self.proxy_config = ProxyConfig()
+        self.proxy_config.host = current_host
+        self.proxy_config.port = current_port
+        # The engines go back to the process defaults — the place the
+        # no-session start keeps them (the default traffic DB, the default
+        # scanner DB and TokenStorage's default token DB).
+        from pwnproxy.shared.db import create_engine, init_db
+        from pwnproxy.shared.findings.storage import (
+            FindingStorage,
+            default_scanner_db_path,
+        )
+
+        self._traffic_engine = create_engine()
+        await init_db(self._traffic_engine)
+        self._scanner_engine = create_engine(db_path=str(default_scanner_db_path()))
+        await FindingStorage(self._scanner_engine).create_table()
+        await self._token_storage.repoint(None)
 
     async def _ensure_default(self) -> None:
         default = SESSIONS_ROOT / DEFAULT_SESSION_NAME
@@ -727,6 +1216,28 @@ class SessionManager:
         await self._apply_proxy_config()
         await self._notify_change()
         self._note_backup_open(default)
+
+    async def _close_engines(self) -> None:
+        """Close every database handle the active session holds.
+
+        Windows refuses to rename or delete a folder while a file inside it
+        is open, so the active rename/delete closes the pools first; the
+        repointing step (:meth:`_point_engines`) recreates them at the new
+        folder (or the deletion proceeds with the folder gone). The task store
+        is shut down BEFORE its engine goes away, exactly like
+        :meth:`_point_engines` does. ``_engines_path`` is cleared so a save
+        after a failure repoints instead of trusting a half-closed state.
+        """
+        self._engines_path = None
+        await self._traffic_engine.dispose()
+        await self._scanner_engine.dispose()
+        await self._token_storage.engine.dispose()
+        if self.task_store is not None:
+            await self.task_store.dispose()
+        if self._crawler_engine is not None:
+            await self._crawler_engine.dispose()
+        if self._cartographer_engine is not None:
+            await self._cartographer_engine.dispose()
 
     async def _point_engines(self, session_path: Path) -> None:
         """Point every session engine (and the task store) at *session_path*.

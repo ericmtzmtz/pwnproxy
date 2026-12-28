@@ -320,15 +320,23 @@ class TestReadViewContract:
         assert "merged_run_ids" not in historical  # single-run shape unchanged
 
         # A session with a single run also keeps the classic envelope shape.
-        await storage.save_run(
+        # One database per session: the single-run case is its own database
+        # (the reads never filter by the stored session name any more).
+        solo_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'solo.db').as_posix()}"
+        )
+        solo_storage = CartographerStorage(solo_engine)
+        await solo_storage.create_table()
+        await solo_storage.save_run(
             CartographerRunSummary(
                 run_id="run-3", session_id="sess-b", status="completed", started_at=RUN_2_AT
             ),
             endpoints=[_endpoint()],
         )
-        solo = await storage.get_map(session_id="sess-b")
+        solo = await solo_storage.get_map(session_id="sess-b")
         assert "merged_run_ids" not in solo
         await engine.dispose()
+        await solo_engine.dispose()
 
     @pytest.mark.asyncio
     async def test_merged_view_keeps_risk_order_and_pagination(self, tmp_path):

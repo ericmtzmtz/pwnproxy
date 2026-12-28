@@ -3,6 +3,7 @@ import json
 import tempfile
 from pathlib import Path
 
+import httpx
 import typer
 from rich.console import Console
 from rich.panel import Panel
@@ -18,8 +19,14 @@ from pwnproxy.services.session.backup import (
     list_session_copies,
     restore_session,
 )
-from pwnproxy.services.session.manager import SessionManager
+from pwnproxy.services.session.manager import SessionBusyError, SessionManager
 from pwnproxy.services.session.names import existing_session_path, removable_session_path
+from pwnproxy.shared.api_client import (
+    InvalidApiBaseError,
+    auth_error_message,
+    create_sync_api_client,
+)
+from pwnproxy.shared.api_token import SCOPE_FULL, read_token
 
 console = Console()
 app = typer.Typer(help="Manage proxy sessions (save/load proxy state)", no_args_is_help=True)
@@ -188,7 +195,10 @@ def delete(
     """Delete a session and all its state files, after a final verified backup copy.
 
     The copy is made first; when it fails nothing is deleted and the command
-    exits 1. ``--no-backup`` is the only way to skip it and asks first.
+    exits 1. The folder then MOVES IN ONE STEP to a staging sibling that is
+    what gets removed — when another process has the session open (the running
+    proxy) the move is refused, NOTHING is deleted and the sentence says so
+    (exit 1). ``--no-backup`` is the only way to skip the copy and asks first.
     """
     import asyncio
 
@@ -206,6 +216,11 @@ def delete(
 
     try:
         asyncio.run(SessionManager.delete_session(session_path.name, backup=not no_backup))
+    except SessionBusyError as exc:
+        # Another process (the running proxy, its crawler, an open handle)
+        # has the folder open: the move was refused, nothing was deleted.
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(1) from exc
     except (BackupFailedError, ValueError) as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(1) from exc
@@ -304,16 +319,90 @@ def restore(
     console.print(f"[green]Restored session[/] {destination.name} -> {destination}")
 
 
+def _consult_api_for_rename(old: str, new: str) -> tuple[str, str | None]:
+    """Ask the local API to perform the rename; decide whether to do it locally.
+
+    The API is the only component that can rename the session the running
+    proxy has open (it closes the engines and repoints them); renaming the
+    folder locally underneath a running proxy leaves every read answering
+    empty. The consultation happens only when a full token FILE exists — the
+    CLI never reads ``PWNPROXY_API_TOKEN`` (server-side only) — so a machine
+    without a configured API renames locally, exactly as before.
+
+    Returns:
+        ``(verdict, detail)`` where verdict is:
+
+        * ``"done"`` — the API performed the rename;
+        * ``"local"`` — the API is not there (no token file, unreachable) or
+          does not know the session: rename the folder locally;
+        * ``"error"`` — the API refused for a reason the user must see (a
+          task is running, an invalid name, an unusable base URL): *detail*
+          carries the sentence. Never fall back to a local rename, which
+          would desynchronise the running proxy.
+    """
+    if not read_token(SCOPE_FULL):
+        return ("local", None)
+    try:
+        client = create_sync_api_client()
+    except InvalidApiBaseError as exc:
+        # A configured but broken base: reported, never silently renamed
+        # against another address.
+        return ("error", str(exc))
+    try:
+        with client:
+            response = client.post(
+                "/sessions/manage",
+                json={"action": "rename", "name": old, "new_name": new},
+            )
+    except httpx.HTTPError:
+        # The API is not answering: nothing to stay in sync with.
+        return ("local", None)
+    if response.status_code == 200:
+        return ("done", None)
+    rejection = auth_error_message(response)
+    if rejection is not None:
+        return ("error", rejection)
+    detail = ""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if isinstance(body, dict):
+        detail = str(body.get("detail", ""))
+    if response.status_code == 400 and detail == f"Session '{old}' not found":
+        # The API reads the same folders and does not know this session: the
+        # local rename fails with the same sentence, said the same way.
+        return ("local", None)
+    return ("error", f"The API refused the rename ({response.status_code}): {detail}")
+
+
 @app.command()
 def rename(
     old: str = typer.Argument(..., help="Current session name"),
     new: str = typer.Argument(..., help="New session name"),
 ):
-    """Rename a session."""
+    """Rename a session.
+
+    When the local API answers, the rename goes through it: the running proxy
+    follows the session to its new folder (engines, backups and the crawler),
+    which is the only way to rename the session the proxy has open. Without a
+    reachable API (no token file, connection refused) the folder is renamed
+    locally, as before. A refusal — a task still running, an invalid name, a
+    broken base URL — is reported and nothing is renamed.
+    """
     import asyncio
-    try:
-        asyncio.run(SessionManager.rename(old, new))
-        console.print(f"[green]Renamed session[/] {old} -> {new}")
-    except ValueError as e:
-        console.print(f"[red]{e}[/]")
-        raise typer.Exit(1) from e
+
+    verdict, detail = _consult_api_for_rename(old, new)
+    if verdict == "error":
+        console.print(f"[red]{detail}[/]")
+        raise typer.Exit(1)
+    if verdict == "local":
+        try:
+            asyncio.run(SessionManager.rename(old, new))
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/]")
+            raise typer.Exit(1) from exc
+        except OSError as exc:
+            console.print(f"[red]Could not rename '{old}': {exc}[/]")
+            raise typer.Exit(1) from exc
+    console.print(f"[green]Renamed session[/] {old} -> {new}")

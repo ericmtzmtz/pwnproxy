@@ -673,6 +673,47 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/sessions/1
 curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/sessions/1
 ```
 
+#### Create, load, save, rename and delete a session
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/sessions/manage \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action": "rename", "name": "old-name", "new_name": "new-name"}'
+curl -X POST http://127.0.0.1:17171/api/v1/sessions/manage \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action": "delete", "name": "old-name"}'
+```
+
+Actions: `create`, `load`, `save`, `rename` (with `new_name`) and `delete`. Renaming or
+deleting the session the proxy has **open** is handled entirely by the server: it stops the
+proxy worker subprocess (it holds its own connection to the session's `traffic.db`), closes
+the databases, moves or removes the folder, repoints every engine and brings the proxy back
+up **on the same port** — on the new folder after a rename, without a database after a
+delete (like the startup without a session), and only when it was running before; a restart
+that fails is logged, never turned into an error. The crawler follows the session. The
+map, the traffic history, the discards and the tasks of the session survive the rename —
+the rows keep their stored name and the reads never filter by it.
+
+Status codes for `rename` and `delete` of the open session:
+
+* `200` — done;
+* `400` — an invalid name (the validation sentence) or `Session '<name>' not found`;
+* `409` — refused, **nothing was cancelled and nothing was lost**:
+  * a task of the session is still running — **or an active crawl is in flight** (its job row
+    lives in the session's `crawler.db`) — the sentence says so and names the fix
+    ("Wait for it to finish or cancel it first"); the crawl is never cut off;
+  * the move was refused because **another process has the session folder open** (the running
+    proxy, its crawler, an open handle): the sentence says so, **nothing was deleted** and —
+    for `delete` — the final backup copy already exists; the session stays whole and active;
+  * for `delete`, the final backup copy failed — the session stays whole and usable.
+
+Deleting the open session leaves the server where the startup **without** a session leaves it:
+the databases go back to the process defaults, there is no task store, and every read answers
+like that state (`GET /flows` → `200 []`, `GET /tasks` → `503`, the cartographer reads → `409`)
+— never `500`, and the deleted folder is not recreated.
+
 #### Get scope
 
 ```bash

@@ -1,11 +1,15 @@
 """One deletion path for sessions, guarded with an AST walk.
 
 ``shutil.rmtree`` on a session folder is only allowed inside
-``SessionManager.delete_session`` (which copies first and checks the path once
-more right before removing it). The other two allowed calls live inside the
-backup folder: removing one stamped copy after the second path check, and
-removing the temporary folder of a restore that failed. A new ``rmtree``
-anywhere else — in a CLI, an endpoint or a helper — fails this guard.
+``_remove_session_folder`` — the ONE physical removal shared by every path:
+the folder MOVES IN ONE STEP to a ``.deleting-*`` sibling (a refused move
+deletes nothing) and the rmtree runs on the staged sibling, after
+``removable_session_path`` — plus ``_cleanup_deleting_leftovers``, the
+best-effort removal of staging folders left by a failed staged removal (the
+next deletion cleans them up). The other allowed calls live inside the backup
+folder: removing one stamped copy after the second path check, and removing
+the temporary folder of a restore that failed. A new ``rmtree`` anywhere
+else — in a CLI, an endpoint or a helper — fails this guard.
 """
 
 from __future__ import annotations
@@ -20,8 +24,12 @@ PRODUCT_ROOTS = (REPO_ROOT / "pwnproxy", REPO_ROOT / "apps")
 ALLOWED: dict[tuple[str, str], str] = {
     (
         "pwnproxy/services/session/manager.py",
-        "delete_session",
-    ): "the single deletion path of a session (final copy, second path check, remove)",
+        "_remove_session_folder",
+    ): "the single physical removal of a session: the folder moves to .deleting-* staging first (a refused move deletes nothing), the rmtree runs on the staged sibling after removable_session_path",
+    (
+        "pwnproxy/services/session/manager.py",
+        "_cleanup_deleting_leftovers",
+    ): "best-effort removal of .deleting-* staging left by a failed staged removal, after removable_session_path",
     (
         "pwnproxy/services/session/backup_fs.py",
         "remove_copy_tree",
@@ -82,9 +90,14 @@ def test_rmtree_appears_only_in_the_allowed_session_and_backup_functions():
     assert (unexpected, missing) == ([], [])
 
 
-def test_the_single_delete_path_is_the_one_that_removes_a_session():
+def test_the_single_removal_is_the_one_that_moves_then_rmtree():
     found = _rmtree_calls(REPO_ROOT / "pwnproxy/services/session/manager.py")
-    assert [function for function, _line in found] == ["delete_session"]
+    # Sorted: ``ast.walk`` is breadth-first, not source order — the point is
+    # WHICH functions hold the rmtree, not where they sit in the file.
+    assert sorted(function for function, _line in found) == [
+        "_cleanup_deleting_leftovers",
+        "_remove_session_folder",
+    ]
 
 
 def test_the_cli_has_no_rmtree_of_its_own():

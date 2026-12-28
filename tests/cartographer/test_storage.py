@@ -528,24 +528,29 @@ class TestSaveAndGetMap:
         await engine.dispose()
 
     @pytest.mark.asyncio
-    async def test_explicit_run_id_and_session_filter(self, tmp_path):
+    async def test_runs_are_read_whatever_name_they_carry(self, tmp_path):
+        # Each session has its OWN cartographer.db: every run inside it belongs
+        # to that session whatever name the row carries (a rename leaves the
+        # old name in the rows, and the reads must not filter by it — that
+        # would empty the map of a renamed session). The ``session_id`` params
+        # stay informational; an explicit ``run_id`` still anchors one run.
         engine = _make_engine(tmp_path)
         storage = CartographerStorage(engine)
         await storage.create_table()
-        older = _sample_summary(run_id="run-old", session_id="sess-a", started_at="2026-12-22T09:00:00+00:00")
-        newer = _sample_summary(run_id="run-new", session_id="sess-b", started_at="2026-12-22T11:00:00+00:00")
+        older = _sample_summary(run_id="run-old", session_id="old-name", started_at="2026-12-22T09:00:00+00:00")
+        newer = _sample_summary(run_id="run-new", session_id="old-name", started_at="2026-12-22T11:00:00+00:00")
         await storage.save_run(older)
         await storage.save_run(newer)
 
         assert (await storage.get_latest_run()).run_id == "run-new"
-        assert (await storage.get_latest_run(session_id="sess-a")).run_id == "run-old"
-        assert (await storage.get_latest_run(session_id="sess-none")) is None
+        # A name that matches nothing does NOT empty the read any more.
+        assert (await storage.get_latest_run(session_id="new-name")).run_id == "run-new"
 
         result = await storage.get_map(run_id="run-old")
         assert result["run_id"] == "run-old"
-        assert result["summary"]["session_id"] == "sess-a"
+        assert result["summary"]["session_id"] == "old-name"
 
-        scoped = await storage.get_map(session_id="sess-b")
+        scoped = await storage.get_map(session_id="new-name")
         assert scoped["run_id"] == "run-new"
         await engine.dispose()
 

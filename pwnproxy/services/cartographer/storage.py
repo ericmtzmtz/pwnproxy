@@ -600,6 +600,12 @@ async def _select_runs(
     ONE function decides this for ``get_map`` and ``get_tree`` (D17.6). Returns
     ``None`` when there is nothing to read (unknown ``run_id`` or no run at
     all); every section coalesces over the returned runs, oldest first.
+
+    ``session_id`` is **informational only** and never filters: each session
+    has its own ``cartographer.db``, so every run inside it belongs to that
+    session whatever name the row carries. Renaming a session leaves the old
+    name in its rows, and a read that filtered by it would answer an empty
+    map — the history would look deleted.
     """
     if run_id is not None:
         anchor = await session.get(RunORM, run_id)
@@ -608,8 +614,6 @@ async def _select_runs(
         run_rows = [anchor]
     else:
         query = select(RunORM).order_by(RunORM.started_at, RunORM.run_id)
-        if session_id is not None:
-            query = query.where(RunORM.session_id == session_id)
         run_rows = list((await session.execute(query)).scalars().all())
     if not run_rows:
         return None
@@ -852,13 +856,14 @@ class CartographerStorage:
         qualified = [(params, key) for params, key, qualifies in prepared if qualifies]
         if not qualified:
             return
+        # Every earlier run of THIS database: one database per session, so the
+        # stored session name is history (a rename leaves the old name in the
+        # rows) and never a filter — filtering by it would make the run after
+        # a rename inherit nothing from the runs before it.
         earlier = (
             await session.execute(
                 select(RunORM.run_id, RunORM.observed_endpoints_count)
-                .where(
-                    RunORM.session_id == summary.session_id,
-                    RunORM.run_id != own_run_id,
-                )
+                .where(RunORM.run_id != own_run_id)
                 .order_by(RunORM.started_at, RunORM.run_id)
             )
         ).all()
@@ -1020,11 +1025,14 @@ class CartographerStorage:
     # -- reads ------------------------------------------------------------------
 
     async def get_latest_run(self, session_id: str | None = None) -> CartographerRunSummary | None:
-        """Most recently started run (optionally filtered by session)."""
+        """Most recently started run (``session_id``: informational, never filters).
+
+        One database per session: every run inside it belongs to that session
+        whatever name the row carries, and filtering by the stored name would
+        empty the map of a session renamed before this process started.
+        """
         async with self._factory() as session:
             query = select(RunORM).order_by(RunORM.started_at.desc())
-            if session_id is not None:
-                query = query.where(RunORM.session_id == session_id)
             rows = (await session.execute(query)).scalars().all()
             if not rows:
                 return None
@@ -1048,13 +1056,15 @@ class CartographerStorage:
         stay distinct — ``IS NULL`` (old format / unknown), ``= 1`` and
         ``= 0``; NULL is not False. The row objects are built in a worker
         thread (a real session carries up to 39,000 of them).
+
+        ``session_id`` is **informational only** and never filters: one
+        database per session, every row inside it belongs to that session
+        whatever name the row carries (a rename leaves the old name in).
         """
         async with self._factory() as session:
             query = select(*_LIGHT_ENDPOINT_COLUMNS).join(
                 RunORM, RunORM.run_id == EndpointORM.run_id
             )
-            if session_id is not None:
-                query = query.where(RunORM.session_id == session_id)
             query = query.where(
                 or_(EndpointORM.in_js.is_(None), EndpointORM.in_js == 1)
             )

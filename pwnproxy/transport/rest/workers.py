@@ -156,9 +156,7 @@ def _active_task_store(request: Request, session_manager) -> Any:
     booted with and is only a fallback when there is no session manager.
     """
     if session_manager is not None:
-        store = getattr(session_manager, "task_store", None)
-        if store is not None:
-            return store
+        return getattr(session_manager, "task_store", None)
     return getattr(request.app.state, "task_store", None)
 
 

@@ -211,9 +211,16 @@ class TaskStore:
         limit: int = 50,
         session_name: str = "",
     ) -> list[dict[str, Any]]:
-        stmt = select(TaskRecord).where(
-            TaskRecord.session == session_name
-        ).order_by(TaskRecord.created_at.desc()).limit(limit)
+        """Tasks of this store, newest first.
+
+        ``session_name`` is **informational only** and never filters: each
+        session has its own ``tasks.db`` (the manager repoints the store on
+        every switch), so every row here belongs to the session the store was
+        created for — whatever name the row carries. Renaming a session leaves
+        the old name in its rows, and a read that filtered by it would answer
+        an empty list (the "renaming empties the history" bug).
+        """
+        stmt = select(TaskRecord).order_by(TaskRecord.created_at.desc()).limit(limit)
         if task_type:
             stmt = stmt.where(TaskRecord.type == task_type)
         async with self._session_factory() as s:
@@ -234,14 +241,38 @@ class TaskStore:
             return [self._record_to_dict(r) for r in rows]
 
     async def count(self, task_type: str | None = None, session_name: str = "") -> int:
-        stmt = select(func.count()).select_from(TaskRecord).where(
-            TaskRecord.session == session_name
-        )
+        """Number of tasks of this store (``session_name``: informational, never filters).
+
+        Same rule as :meth:`list`: one database per session, so the stored
+        session name of a row is history, not a filter.
+        """
+        stmt = select(func.count()).select_from(TaskRecord)
         if task_type:
             stmt = stmt.where(TaskRecord.type == task_type)
         async with self._session_factory() as s:
             result = await s.execute(stmt)
             return result.scalar() or 0
+
+    async def has_running_tasks(self) -> bool:
+        """Whether any task is unfinished (queued, pending or running).
+
+        The busy gate of renaming/deleting the ACTIVE session: those close the
+        engines, which cancels in-flight work, so they refuse while a task has
+        not reached a terminal state. A row counts while its status is
+        ``queued``/``pending``/``running`` even without a runner in this
+        process (the work may live in another worker), and a tracked runner
+        that has not finished counts even if its row was left mid-flight.
+        """
+        if self._session_factory is None:
+            # Never initialised (the manager always inits before use): with no
+            # database there is no task, and the busy gate opens.
+            return False
+        unfinished = {"queued", "pending", "running"}
+        async with self._session_factory() as s:
+            rows = (await s.execute(select(TaskRecord.status))).scalars().all()
+        return any(status in unfinished for status in rows) or any(
+            not runner.done() for runner in self._running_tasks.values()
+        )
 
     async def cancel(self, task_id: str) -> bool:
         async with self._session_factory() as s:

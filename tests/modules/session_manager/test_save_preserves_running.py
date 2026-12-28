@@ -203,9 +203,9 @@ class TestLoadStillCancels:
             await _dispose_manager(mgr)
 
 
-class TestRenameThenSaveRepointsEngines:
+class TestRenameOverApiMovesEverything:
     @pytest.mark.asyncio
-    async def test_save_after_api_rename_points_engines_at_new_folder(self, sessions_root, tmp_path):
+    async def test_api_rename_moves_engines_and_save_keeps_working(self, sessions_root, tmp_path):
         from pwnproxy.transport.rest.session import SessionManageRequest, manage_session
 
         mgr = await _make_manager(tmp_path)
@@ -213,35 +213,30 @@ class TestRenameThenSaveRepointsEngines:
             await mgr.create("old-name")
             old_dir = sessions_root / "old-name"
             new_dir = sessions_root / "new-name"
-            # Windows cannot rename a folder whose SQLite files are open: close
-            # the pools first (the rename endpoint itself does not touch them).
-            for engine in (
-                mgr.get_traffic_engine(),
-                mgr.get_scanner_engine(),
-                mgr.get_crawler_engine(),
-                mgr.get_cartographer_engine(),
-                mgr.task_store._engine,
-                mgr.get_token_storage().engine,
-            ):
-                await engine.dispose()
             request = SimpleNamespace(
                 app=SimpleNamespace(state=SimpleNamespace(session_manager=mgr))
             )
+            # The rename of the active session happens entirely inside the
+            # manager: it closes the pools itself (Windows cannot move a
+            # folder whose SQLite files are open), moves the folder and
+            # repoints every engine — no manual dispose, no save() fix-up.
             await manage_session(
                 request,
                 SessionManageRequest(action="rename", name="old-name", new_name="new-name"),
             )
+
             assert mgr.active_name == "new-name"
             assert mgr.active_path == new_dir
-
-            await mgr.save()
-
             assert Path(mgr.get_traffic_engine().url.database) == new_dir / "traffic.db"
             assert Path(mgr.get_scanner_engine().url.database) == new_dir / "scanner_results.db"
             assert Path(mgr.get_crawler_engine().url.database) == new_dir / "crawler.db"
             assert Path(mgr.get_cartographer_engine().url.database) == new_dir / "cartographer.db"
             assert (new_dir / "tasks.db").exists()
             assert not (old_dir / "session.json").exists()
+
+            # A later save writes into the new folder without repointing again.
+            await mgr.save()
+            assert json.loads((new_dir / "session.json").read_text())["name"] == "new-name"
         finally:
             await _dispose_manager(mgr)
 
@@ -256,6 +251,7 @@ class TestSaveWritesJsonFiles:
             await mgr.create("s1")
             await mgr.update_scope({"enabled": True, "in_scope": ["https://example.com/*"]})
             session_dir = sessions_root / "s1"
+            created_at = json.loads((session_dir / "session.json").read_text())["created_at"]
             mgr.mark_unsaved()
 
             await mgr.save()
@@ -264,9 +260,12 @@ class TestSaveWritesJsonFiles:
             written = sorted(p.name for p in session_dir.iterdir() if p.suffix == ".json")
             assert written == ["modules.json", "proxy.json", "scope.json", "session.json"]
 
+            # ``save`` keeps the ``created_at`` written at creation: the meta
+            # file is rewritten but the creation date never disappears.
             session_meta = json.loads((session_dir / "session.json").read_text())
             assert {k: v for k, v in session_meta.items() if k != "last_modified"} == {
                 "name": "s1",
+                "created_at": created_at,
                 "version": 1,
             }
             assert isinstance(session_meta["last_modified"], str)

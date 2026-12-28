@@ -16,12 +16,14 @@ import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 
 from sqlalchemy import JSON, Column, DateTime, Float, Index, Integer, String, Text, case, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
+from pwnproxy.shared.config_dir import DEFAULT_CONFIG_DIR_NAME
 from pwnproxy.shared.db import Base
 from pwnproxy.shared.findings.fingerprint import (
     CONFIDENCE_RANK,
@@ -32,6 +34,17 @@ from pwnproxy.shared.findings.fingerprint import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def default_scanner_db_path() -> Path:
+    """The scanner DB the no-session startup captures findings into.
+
+    The ONE definition of ``~/.pwnproxy/scanner_results.db``: the startup
+    (``apps/api/server``) and the session manager — when a session is closed
+    and the engines go back to the process defaults — both ask here instead
+    of writing the path by hand.
+    """
+    return Path.home() / DEFAULT_CONFIG_DIR_NAME / "scanner_results.db"
 
 #: Name of the unique index enforcing one row per fingerprint (also declared on
 #: ``FindingORM`` so fresh tables get it from ``create_all``).

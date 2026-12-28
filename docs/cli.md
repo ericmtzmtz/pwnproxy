@@ -155,8 +155,8 @@ pwnproxy session delete acme                  # final copy first, then remove
 | `list` | List the sessions |
 | `info <name>` | Show one session |
 | `pick` | Choose the session the dev scripts resume |
-| `rename <old> <new>` | Rename a session |
-| `delete <name>` | Copy the session and remove it. If the copy fails nothing is deleted (exit 1). `--no-backup` skips the copy and asks first |
+| `rename <old> <new>` | Rename a session. With the local API answering (a token file exists and the API is reachable) the rename goes **through the API**: the running proxy follows the session to its new folder — map, history, discards and tasks survive it. Without an API the folder is renamed locally. A refusal (a task still running → 409, invalid name, unusable `PUBLIC_API_BASE`) is reported and nothing is renamed (exit 1) |
+| `delete <name>` | Copy the session first, then move the folder to a staging sibling and remove it. If the copy fails nothing is deleted (exit 1). If another process has the folder open the move is refused: the sentence says so, nothing was deleted and the final copy already exists (exit 1). `--no-backup` skips the copy and asks first |
 | `backup [name]` | Copy a session now (default: the last one) |
 | `backups [name]` | List the copies of one session, or of all of them |
 | `restore <name>` | Restore the newest copy; `--from <stamp>` picks another, `--as <new>` another name |

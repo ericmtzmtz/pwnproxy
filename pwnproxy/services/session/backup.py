@@ -93,7 +93,11 @@ from pwnproxy.services.session.backup_fs import (
     write_manifest,
 )
 from pwnproxy.services.session.backup_settings import load_backup_settings
-from pwnproxy.services.session.names import RESTORE_TEMP_PREFIX, validate_session_name
+from pwnproxy.services.session.names import (
+    DELETING_PREFIX,
+    RESTORE_TEMP_PREFIX,
+    validate_session_name,
+)
 from pwnproxy.shared.config_dir import CONFIG_FILE_NAME, backup_dir, config_dir, config_path
 
 logger = logging.getLogger(__name__)
@@ -1265,7 +1269,8 @@ def no_sessions_notice() -> str | None:
     sessions = _sessions_root()
     try:
         if sessions.is_dir() and any(
-            entry.is_dir() and not entry.name.startswith(RESTORE_TEMP_PREFIX)
+            entry.is_dir()
+            and not entry.name.startswith((RESTORE_TEMP_PREFIX, DELETING_PREFIX))
             for entry in sessions.iterdir()
         ):
             return None

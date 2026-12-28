@@ -30,10 +30,13 @@ logging.getLogger("uvicorn.error").addFilter(_SuppressCancelledError())
 
 
 def _create_scanner_engine(session_path: str | None = None) -> AsyncEngine:
-    if session_path:
-        db_path = Path(session_path) / "scanner_results.db"
-    else:
-        db_path = Path.home() / ".pwnproxy" / "scanner_results.db"
+    from pwnproxy.shared.findings.storage import default_scanner_db_path
+
+    db_path = (
+        Path(session_path) / "scanner_results.db"
+        if session_path
+        else default_scanner_db_path()
+    )
     db_url = f"sqlite+aiosqlite:///{db_path.absolute()}"
     return create_async_engine(db_url, echo=False)
 

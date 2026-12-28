@@ -60,6 +60,15 @@ def test_app(api_client):
         task_store = TaskStore(task_engine)
         asyncio.run(task_store.init())
 
+        # Another session's store: every session has its OWN tasks.db (the
+        # manager repoints it on every switch), so a task of another session
+        # lives in a different database and can never leak into this listing.
+        other_session_dir = Path(tmp) / "other-session"
+        other_task_engine = create_task_engine(str(other_session_dir))
+        asyncio.run(init_task_db(other_task_engine))
+        other_task_store = TaskStore(other_task_engine)
+        asyncio.run(other_task_store.init())
+
         repeater_result = {
             "status_code": 200,
             "headers": {"content-type": "text/plain"},
@@ -68,9 +77,12 @@ def test_app(api_client):
         }
         first = _seed(task_store, "repeater", {"raw_request": RAW_ONE}, repeater_result, "default")
         second = _seed(task_store, "repeater", {"raw_request": RAW_TWO}, repeater_result, "default")
-        # Another session: must never leak into the active session's listing.
         foreign = _seed(
-            task_store, "repeater", {"raw_request": "GET /other HTTP/1.1\r\n\r\n"}, repeater_result, "other"
+            other_task_store,
+            "repeater",
+            {"raw_request": "GET /other HTTP/1.1\r\n\r\n"},
+            repeater_result,
+            "other",
         )
 
         session_mgr = MagicMock()
@@ -94,6 +106,7 @@ def test_app(api_client):
         asyncio.run(traffic_engine.dispose())
         asyncio.run(scanner_engine.dispose())
         asyncio.run(task_engine.dispose())
+        asyncio.run(other_task_engine.dispose())
 
 
 class TestTaskListDetail:
@@ -165,7 +178,12 @@ class TestTaskListDetail:
             },
         ]
 
-    def test_detail_true_keeps_active_session_filter(self, test_app):
+    def test_detail_true_never_lists_another_sessions_task(self, test_app):
+        """Isolation is per database: each session has its own tasks.db, so a
+        task created under another session name lives in a different store and
+        never shows up here. (The listing no longer filters by the stored
+        session name: after a rename the rows keep the old name and must stay
+        visible — see tests/api/test_session_rename_delete.py.)"""
         client, ids = test_app
 
         r = client.get("/api/v1/tasks", params={"type": "repeater", "detail": "true"})

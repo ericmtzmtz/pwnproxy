@@ -26,11 +26,23 @@ def _get_store(request: Request) -> TaskStore:
 
 
 def get_task_store(request: Request) -> TaskStore:
-    """Get the session-scoped task store, falling back to app.state."""
+    """Get the session-scoped task store.
+
+    The session manager is the ONLY authority when it is mounted: it replaces
+    ``task_store`` on every session switch, and the one captured on
+    ``app.state`` at startup belongs to the session the process booted with —
+    after a rename/delete of the active session it would point at a closed
+    engine and its folder. So with a manager the answer is its store (or
+    ``503`` when there is none); the ``app.state`` fallback only serves a
+    process without a session manager.
+    """
     mgr = getattr(request.app.state, "session_manager", None)
-    if mgr and mgr.task_store:
-        return mgr.task_store
-    store: TaskStore | None = getattr(request.app.state, "task_store", None)
+    if mgr is not None:
+        store: TaskStore | None = mgr.task_store
+        if store is None:
+            raise HTTPException(status_code=503, detail="Task store not available")
+        return store
+    store = getattr(request.app.state, "task_store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="Task store not available")
     return store
