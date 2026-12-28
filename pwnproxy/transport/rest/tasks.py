@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
@@ -123,9 +124,16 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
         with contextlib.suppress(Exception):
             loader._current_scan_session = scan_session
     # The scan_log rows land in the same database the TUI reads: the live
-    # scanner engine when the API has one (session-scoped or the default),
+    # scanner engine of the session that is active NOW (the session manager
+    # repoints it on a switch), else the engine the API captured at startup,
     # else the ScanLogStore default (PWNPROXY_CONFIG_DIR / ~/.pwnproxy).
-    scanner_engine = getattr(request.app.state, "scanner_engine", None)
+    scanner_engine: Any = None
+    sm_engine = getattr(request.app.state, "session_manager", None)
+    get_scanner_engine = getattr(sm_engine, "get_scanner_engine", None)
+    if callable(get_scanner_engine):
+        scanner_engine = get_scanner_engine()
+    if scanner_engine is None:
+        scanner_engine = getattr(request.app.state, "scanner_engine", None)
     log_db_path = None
     if scanner_engine is not None:
         try:

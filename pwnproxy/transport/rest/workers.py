@@ -148,14 +148,28 @@ def _crawl_policy_status(session_manager) -> tuple[bool, str | None]:
     return False, build_target_blocked_message(code)
 
 
+def _active_task_store(request: Request, session_manager) -> Any:
+    """Task store of the session that is active now.
+
+    ``SessionManager`` replaces ``task_store`` on every session switch; the one
+    captured on ``app.state`` at startup belongs to the session the process
+    booted with and is only a fallback when there is no session manager.
+    """
+    if session_manager is not None:
+        store = getattr(session_manager, "task_store", None)
+        if store is not None:
+            return store
+    return getattr(request.app.state, "task_store", None)
+
+
 @router.get("/workers", response_model=WorkersResponse)
 async def workers_status(request: Request):
     tasks: list[ActiveTask] = []
-    store = getattr(request.app.state, "task_store", None)
     sm = getattr(request.app.state, "session_manager", None)
+    store = _active_task_store(request, sm)
     if store is not None:
         try:
-            session_name = sm.active_name if sm else ""
+            session_name = getattr(sm, "active_name", None) or ""
             rows = await store.list(task_type=None, limit=50, session_name=session_name)
             for t in rows:
                 if t.get("status") in ("running", "queued"):

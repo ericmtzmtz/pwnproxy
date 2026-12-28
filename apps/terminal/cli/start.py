@@ -14,6 +14,7 @@ from rich.panel import Panel
 from apps.api.server import start_api_server
 from apps.terminal.cli.session_prompt import _interactive_session_prompt
 from pwnproxy.services.crawler.process import CrawlerProcess
+from pwnproxy.services.crawler.republish import relay_crawler_event
 from pwnproxy.services.proxy.proxy_process import ProxyProcess
 from pwnproxy.services.proxy.relay import relay_worker_event
 from pwnproxy.shared.api_token import SCOPE_FULL, TOKEN_ENV, read_token, token_path
@@ -146,6 +147,18 @@ def start(
         console.print(f"[bold red]ERROR:[/] --resume-last cannot be combined with {', '.join(conflicts)}.")
         raise typer.Exit(2)
 
+    # Validate the explicit session flags before any engine, port or folder is
+    # touched: a bad name used to surface as a traceback from inside the run.
+    from pwnproxy.services.session.names import existing_session_path, validate_session_name
+    try:
+        if session_name is not None:
+            validate_session_name(session_name)
+        elif session is not None:
+            existing_session_path(session)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(1) from exc
+
     async def _run():
         # Reconfigure logging based on mode
         for h in logging.root.handlers[:]:
@@ -176,26 +189,23 @@ def start(
 
         def _on_crawler_event(topic: str, data: dict) -> None:
             """Forward crawler events: persist crawler.flow to traffic.db,
-            forward everything else to hook_bus for WS delivery."""
-            try:
-                # Tag session for room filtering (additive, writer owns session)
-                if isinstance(data, dict) and "session_id" not in data:
-                    sid = session_manager.active_name
-                    if sid:
-                        data["session_id"] = sid
-                if topic == "crawler.flow" and isinstance(data, dict):
-                    # Persist the crawled flow to traffic.db (2nd writer pattern).
-                    from pwnproxy.services.crawler.republish import persist_crawl_flow
-                    # ``scan_gate`` is the auto-scan rule (scope on + in scope):
-                    # the crawl keeps storing, only the scan delivery is gated.
-                    asyncio.create_task(
-                        persist_crawl_flow(traffic_engine, hook_bus, data, scan_gate=flow_filter)
-                    )
-                else:
-                    # bruteforce.started|progress|completed|failed are also forwarded here
-                    hook_bus.publish(topic, data)
-            except Exception:
-                logger.debug("could not publish crawler event", exc_info=True)
+            forward everything else to hook_bus for WS delivery.
+
+            ``relay_crawler_event`` asks the session manager for the live
+            traffic engine and the active session, so a crawl that keeps running
+            across a session switch writes to the session active now, not to the
+            one the process started with. ``scan_gate`` is the auto-scan rule
+            (scope on + in scope): the crawl keeps storing, only the scan
+            delivery is gated.
+            """
+            relay_crawler_event(
+                topic,
+                data,
+                hook_bus=hook_bus,
+                session_manager=session_manager,
+                traffic_engine=traffic_engine,
+                scan_gate=flow_filter,
+            )
 
         crawler.set_event_callback(_on_crawler_event)
 
@@ -288,11 +298,18 @@ def start(
 
         # ── Session operations ──
         async def _use_default_session() -> None:
-            session_manager._active_name = "default"
-            session_manager._active_path = Path.home() / ".pwnproxy" / "sessions" / "default"
+            # Read the sessions root from the manager module at call time: a
+            # local copy of the path would drift from SESSIONS_ROOT.
+            from pwnproxy.services.session import manager as session_manager_module
+
+            session_manager._active_name = session_manager_module.DEFAULT_SESSION_NAME
+            session_manager._active_path = (
+                session_manager_module.SESSIONS_ROOT / session_manager_module.DEFAULT_SESSION_NAME
+            )
             await session_manager._point_engines(session_manager._active_path)
 
         prompted = False
+        chosen: str | None = None
         if not session and not session_name and not no_restore_session and not resume_last and not tui:
             chosen = await _interactive_session_prompt(session_manager)
             if chosen == "__quit__":
@@ -312,13 +329,20 @@ def start(
                     await _use_default_session()
             else:
                 await session_manager.start()
-        if session_name:
-            await session_manager.create(session_name)
-        elif session:
-            await session_manager.load(session)
+        try:
+            if session_name:
+                await session_manager.create(session_name)
+            elif session:
+                await session_manager.load(session)
 
-        if prompted and chosen and chosen != "__quit__":
-            await session_manager.load(chosen)
+            if prompted and chosen and chosen != "__quit__":
+                await session_manager.load(chosen)
+        except ValueError as exc:
+            # Session names are validated before the run starts; this is the
+            # race (the folder changed meanwhile) and answer: a sentence, not a
+            # traceback.
+            console.print(f"[red]{exc}[/]")
+            raise typer.Exit(1) from exc
 
         # Auto-save starts on every path, even with no session yet: the
         # interactive picker never calls session_manager.start(), and a session
