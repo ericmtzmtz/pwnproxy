@@ -8,6 +8,8 @@
  */
 import type { CartographerMapResponse } from "@/api/cartographer/types";
 import { HiddenEndpointsNotice } from "./cartographerBits";
+import { testedNotes } from "./testedText";
+import { formatTimestamp } from "../../utils/formatTimestamp";
 
 export interface DiscardedNoticeProps {
   /** Rows of this tab the server marks as discarded; `null`/absent means no data. */
@@ -74,6 +76,9 @@ export interface MapNoticesProps {
   /** Only the Endpoints and Ghost Fields tabs hide anything; others get nothing. */
   tab: string;
   map: CartographerMapResponse;
+  /** The applied tested filter (`undefined` = off): the recording-window
+   *  note only speaks under a filter. */
+  tested?: boolean;
   includeHidden: boolean;
   includeDiscarded: boolean;
   onToggleHidden: (next: boolean) => void;
@@ -81,10 +86,23 @@ export interface MapNoticesProps {
   busy?: boolean;
 }
 
+/** The same look as the neighbouring notice lines: one line per caveat. */
+function TestedNotesNotice({ notes }: { notes: string[] }) {
+  if (notes.length === 0) return null;
+  return (
+    <div class="border-b border-neutral-800 px-3 py-2 text-xs text-neutral-400">
+      {notes.map((note) => (
+        <p key={note}>{note}</p>
+      ))}
+    </div>
+  );
+}
+
 /** The notices under the filter bar, per tab, wired to the two switches. */
 export function MapNotices({
   tab,
   map,
+  tested,
   includeHidden,
   includeDiscarded,
   onToggleHidden,
@@ -108,6 +126,12 @@ export function MapNotices({
           includeDiscarded={includeDiscarded}
           onToggle={onToggleDiscarded}
           busy={busy}
+        />
+        <TestedNotesNotice
+          notes={testedNotes(
+            { tested, testedSince: map.tested_since, truncated: map.tested_truncated },
+            formatTimestamp,
+          )}
         />
       </>
     );

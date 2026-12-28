@@ -12,6 +12,8 @@ export interface AppliedFiltersShape {
   risk?: string;
   host?: string;
   kind?: string;
+  /** Probe-record filter: undefined = off, false = "not tested yet", true = "tested". */
+  tested?: boolean;
   includeHidden: boolean;
   includeDiscarded: boolean;
 }
@@ -23,6 +25,9 @@ export function filtersSignature(filters: AppliedFiltersShape): string {
     filters.risk ?? "",
     filters.host ?? "",
     filters.kind ?? "",
+    // Three states, three signatures: "" (off) vs "false" vs "true". A
+    // falsy-check here would collapse off and "not tested yet" into one.
+    filters.tested === undefined ? "" : String(filters.tested),
     String(filters.includeHidden),
     String(filters.includeDiscarded),
   ].join("|");

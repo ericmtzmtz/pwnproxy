@@ -19,7 +19,9 @@ import {
   shortAsset,
 } from "./cartographerLabels";
 import { DiscardedBadge, discardedRowClass } from "./cartographerDiscards";
-import { CategoryBadge, DataTable, EmptySection, Notes, RiskBadge, Snippet } from "./cartographerBits";
+import { CategoryBadge, DataTable, EmptySection, Notes, RiskBadge, Snippet, TestedMark } from "./cartographerBits";
+import { testedBadgeText, testedDetailText, emptyTestedText } from "./testedText";
+import { formatTimestamp } from "../../utils/formatTimestamp";
 
 type EndpointAction = "repeater" | "scanner";
 
@@ -48,6 +50,15 @@ export interface EndpointsSectionProps {
   total?: number | null;
   loadingMore?: boolean;
   onLoadMore?: () => void;
+  /** The applied tested filter (`undefined` = off), by prop: the section
+   *  never reads page state itself. */
+  testedFilter?: boolean;
+  /** The server's count of tested routes for THIS request without the tested
+   *  filter applied (`null`/absent = no data); never a session-wide guess. */
+  testedCount?: number | null;
+  /** True when NO risk, host nor kind filter is applied: the tested filter
+   *  alone explains an empty view. */
+  testedOnlyFilter?: boolean;
 }
 
 /**
@@ -56,11 +67,27 @@ export interface EndpointsSectionProps {
  * `title`, the raw slice stays behind a details toggle, and the footer says
  * how many of the total rows are loaded with a «Load more» for the rest.
  */
-export function EndpointsSection({ entries, shown, total, loadingMore, onLoadMore }: EndpointsSectionProps) {
+export function EndpointsSection({
+  entries,
+  shown,
+  total,
+  loadingMore,
+  onLoadMore,
+  testedFilter,
+  testedCount,
+  testedOnlyFilter = false,
+}: EndpointsSectionProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   if (entries.length === 0) {
-    return <EmptySection text="No endpoints recorded for these filters." />;
+    return (
+      <EmptySection
+        text={
+          emptyTestedText({ tested: testedFilter, onlyFilter: Boolean(testedOnlyFilter), testedCount }) ??
+          "No endpoints recorded for these filters."
+        }
+      />
+    );
   }
 
   async function send(entry: EndpointEntry, action: EndpointAction, key: string) {
@@ -76,7 +103,7 @@ export function EndpointsSection({ entries, shown, total, loadingMore, onLoadMor
   return (
     <>
       <DataTable
-        headers={["Risk", "Category", "Kind", "Route", "Keys / gates / sinks", "Traffic", "Notes", "Actions"]}
+        headers={["Risk", "Category", "Kind", "Route", "Keys / gates / sinks", "Traffic and tests", "Notes", "Actions"]}
       >
         {entries.map((entry, index) => {
           const rowKey = `${entry.host}${entry.path_template}:${index}`;
@@ -190,9 +217,25 @@ export function EndpointsSection({ entries, shown, total, loadingMore, onLoadMor
                     )}
                   </>
                 ) : (
-                  <span class="text-neutral-600">
-                    {evidence || "Never observed"}
+                  <span class="text-neutral-400">
+                    {evidence || evidenceLabel("none")}
                   </span>
+                )}
+                {/* The tested record, when the server has one for this row:
+                    the published badge under the traffic, then its readable
+                    detail (tools, last answer, date). Never a fake zero. */}
+                {entry.tested && (
+                  <>
+                    <span class="mt-1 flex items-center gap-1 whitespace-nowrap text-[11px] font-medium text-success-300">
+                      <TestedMark size={10} />
+                      {testedBadgeText(entry.tested, formatCount)}
+                    </span>
+                    {testedDetailText(entry.tested, formatTimestamp) && (
+                      <span class="mt-0.5 block text-[11px] text-neutral-400">
+                        {testedDetailText(entry.tested, formatTimestamp)}
+                      </span>
+                    )}
+                  </>
                 )}
               </td>
               <td class="max-w-[240px] px-3 py-2">

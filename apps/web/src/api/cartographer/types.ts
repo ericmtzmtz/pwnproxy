@@ -444,6 +444,9 @@ export interface CartographerTreeParams {
   category?: string;
   includeHidden?: boolean;
   includeDiscarded?: boolean;
+  /** Probe-record filter: `true` = tested routes, `false` = not tested yet.
+   *  A falsy-check here would swallow `false`, the main filter value. */
+  tested?: boolean;
   /** Ask for complete endpoint rows instead of compact ones. */
   full?: boolean;
   risk?: string;

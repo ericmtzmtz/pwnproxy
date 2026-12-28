@@ -25,6 +25,7 @@ import { toast } from "./cartographerActions";
 import { endpointKindLabel, endpointKindTitle } from "./cartographerLabels";
 import { consumeEcho, echoKey, nextProposal } from "./map/discardState";
 import { filtersSignature, publishedEndpointTotal, tabCounts } from "./pageTabs";
+import type { AppliedFiltersShape } from "./pageTabs";
 
 type TabKey = "map" | "boundaries" | "ghost_fields" | "endpoints" | "websockets" | "chunks";
 
@@ -62,11 +63,13 @@ export function CartographerPage() {
   // the map is visible; the map groups bursts inside 500 ms.
   const [mapRefreshSignal, setMapRefreshSignal] = useState(0);
   // Applied filters as state (mirror of `appliedRef`) so the map re-renders
-  // with the same values the tables reload with.
-  const [appliedFilters, setAppliedFilters] = useState({
-    risk: undefined as string | undefined,
-    host: undefined as string | undefined,
-    kind: undefined as string | undefined,
+  // with the same values the tables reload with. One shared shape with the
+  // requests, so no copy can drift from what gets sent.
+  const [appliedFilters, setAppliedFilters] = useState<AppliedFiltersShape>({
+    risk: undefined,
+    host: undefined,
+    kind: undefined,
+    tested: undefined,
     includeHidden: false,
     includeDiscarded: false,
   });
@@ -82,6 +85,9 @@ export function CartographerPage() {
   // shown) so switching tabs never loses the open state, selection or pan.
   const [riskDraft, setRiskDraft] = useState("");
   const [hostDraft, setHostDraft] = useState("");
+  // The tested-filter DRAFT (`""` off, `"false"` not tested yet, `"true"`
+  // tested): like the other two it applies with Apply and clears with Reset.
+  const [testedDraft, setTestedDraft] = useState("");
   const [filtersOn, setFiltersOn] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
   const [showDiscarded, setShowDiscarded] = useState(false);
@@ -130,11 +136,12 @@ export function CartographerPage() {
   // leaves the button continuing the rows still visible instead of mixing a
   // different kind under the old ones. Saved on every successful map load;
   // the row count grows as pages are appended.
-  const screenRef = useRef({
+  const screenRef = useRef<{ applied: AppliedFiltersShape; rows: number }>({
     applied: {
-      risk: undefined as string | undefined,
-      host: undefined as string | undefined,
-      kind: undefined as string | undefined,
+      risk: undefined,
+      host: undefined,
+      kind: undefined,
+      tested: undefined,
       includeHidden: false,
       includeDiscarded: false,
     },
@@ -144,10 +151,11 @@ export function CartographerPage() {
   // plus the two switches and the kind. Every reload — run completion,
   // WebSocket event, filter or switch change — reads them from here, so a
   // background reload keeps them while the bar keeps showing them.
-  const appliedRef = useRef({
-    risk: undefined as string | undefined,
-    host: undefined as string | undefined,
-    kind: undefined as string | undefined,
+  const appliedRef = useRef<AppliedFiltersShape>({
+    risk: undefined,
+    host: undefined,
+    kind: undefined,
+    tested: undefined,
     includeHidden: false,
     includeDiscarded: false,
   });
@@ -176,6 +184,10 @@ export function CartographerPage() {
   // the states arrive a render late: the guard must be synchronous.
   const busyRef = useRef<number | null>(null);
   const pollRef = useRef<number | null>(null);
+  // Autoscan batches can land every few seconds while browsing: at most ONE
+  // deferred reload is ever scheduled (the first event starts the clock, the
+  // rest ride along), cleared on unmount.
+  const autoscanTimerRef = useRef<number | null>(null);
   const policy = useCrawlPolicy();
 
   const proposedSeqRef = useRef(0);
@@ -235,13 +247,7 @@ export function CartographerPage() {
   const fetchMapPages = useCallback(
     async (
       requestId: number,
-      applied: {
-        risk?: string;
-        host?: string;
-        kind?: string;
-        includeHidden: boolean;
-        includeDiscarded: boolean;
-      },
+      applied: AppliedFiltersShape,
       targetRows: number,
     ): Promise<CartographerMapResponse | null> => {
       const wanted = Math.min(MAX_PAGE_LIMIT, Math.max(targetRows, 1));
@@ -250,6 +256,7 @@ export function CartographerPage() {
         risk: applied.risk,
         host: applied.host,
         kind: applied.kind,
+        tested: applied.tested,
         includeHidden: applied.includeHidden,
         includeDiscarded: applied.includeDiscarded,
         limit: wanted,
@@ -270,6 +277,7 @@ export function CartographerPage() {
             risk: applied.risk,
             host: applied.host,
             kind: applied.kind,
+            tested: applied.tested,
             includeHidden: applied.includeHidden,
             includeDiscarded: applied.includeDiscarded,
             limit: pageWant,
@@ -368,6 +376,7 @@ export function CartographerPage() {
         risk: applied.risk,
         host: applied.host,
         kind: applied.kind,
+        tested: applied.tested,
         includeHidden: applied.includeHidden,
         includeDiscarded: applied.includeDiscarded,
         limit: PAGE_SIZE,
@@ -454,7 +463,13 @@ export function CartographerPage() {
         }
       })
       .catch(() => {});
-    return stopPolling;
+    return () => {
+      if (autoscanTimerRef.current !== null) {
+        window.clearTimeout(autoscanTimerRef.current);
+        autoscanTimerRef.current = null;
+      }
+      stopPolling();
+    };
   }, [refreshMap, refreshProposedCount, startPolling, stopPolling]);
 
   /** Decide one discards-changed event: skip it ONLY when it is an echo of a
@@ -491,6 +506,30 @@ export function CartographerPage() {
         setTask(null);
         // Event reloads keep however many endpoint rows were already loaded.
         refreshMap(true);
+        return;
+      }
+      // A scanner batch finished: its probes may have tested routes. An event
+      // naming ANOTHER session than this page's is not ours to act on; one
+      // without a session (or naming ours) reloads with the applied filters,
+      // silently — no toast per batch.
+      if (msg.type === "scan.completed") {
+        const sessionId = typeof msg.session_id === "string" ? msg.session_id : null;
+        if (sessionId !== null && sessionId !== "" && pageSessionNameRef.current !== null && sessionId !== pageSessionNameRef.current) {
+          return;
+        }
+        refreshMap(true);
+        return;
+      }
+      // The same for the periodic autoscan events: they can arrive every few
+      // seconds, so at most ONE reload is scheduled and the following ones
+      // do nothing until it fires.
+      if (msg.type === "autoscan.completed") {
+        if (autoscanTimerRef.current === null) {
+          autoscanTimerRef.current = window.setTimeout(() => {
+            autoscanTimerRef.current = null;
+            refreshMap(true);
+          }, 10_000);
+        }
         return;
       }
       // A discard was proposed, confirmed, rejected or revoked (Web, CLI
@@ -564,15 +603,19 @@ export function CartographerPage() {
   function applyFilters() {
     const risk = riskDraft.trim() || undefined;
     const host = hostDraft.trim() || undefined;
-    setFiltersOn(Boolean(risk || host));
-    updateApplied({ risk, host });
+    // `""` off; anything else is a filter value — `false` included, so the
+    // check must be against undefined, never against truthiness.
+    const tested = testedDraft === "" ? undefined : testedDraft === "true";
+    setFiltersOn(Boolean(risk || host) || tested !== undefined);
+    updateApplied({ risk, host, tested });
   }
 
   function resetFilters() {
     setRiskDraft("");
     setHostDraft("");
+    setTestedDraft("");
     setFiltersOn(false);
-    updateApplied({ risk: undefined, host: undefined });
+    updateApplied({ risk: undefined, host: undefined, tested: undefined });
   }
 
   function toggleHidden(next: boolean) {
@@ -663,16 +706,19 @@ export function CartographerPage() {
             onSelect={selectTab}
             risk={riskDraft}
             host={hostDraft}
+            tested={testedDraft}
             onRiskChange={setRiskDraft}
             onHostChange={setHostDraft}
+            onTestedChange={setTestedDraft}
             onApply={applyFilters}
             onReset={resetFilters}
-            resetDisabled={!filtersOn && !riskDraft && !hostDraft}
+            resetDisabled={!filtersOn && !riskDraft && !hostDraft && !testedDraft}
           />
           {map && (
             <MapNotices
               tab={tab}
               map={map}
+              tested={appliedFilters.tested}
               includeHidden={showHidden}
               includeDiscarded={showDiscarded}
               onToggleHidden={toggleHidden}
@@ -704,13 +750,7 @@ export function CartographerPage() {
                 extra while another tab is shown. */}
             <div hidden={tab !== "map"}>
               <CartographerMap
-                filters={{
-                  risk: appliedFilters.risk,
-                  host: appliedFilters.host,
-                  kind: appliedFilters.kind,
-                  includeHidden: appliedFilters.includeHidden,
-                  includeDiscarded: appliedFilters.includeDiscarded,
-                }}
+                filters={appliedFilters}
                 refreshSignal={mapRefreshSignal}
                 active={tab === "map"}
                 onToggleHidden={toggleHidden}
@@ -743,6 +783,11 @@ export function CartographerPage() {
                     total={endpointTotal}
                     loadingMore={loadingMore || mapLoading}
                     onLoadMore={loadMoreEndpoints}
+                    testedFilter={appliedFilters.tested}
+                    testedCount={map.tested_count ?? null}
+                    testedOnlyFilter={
+                      !appliedFilters.risk && !appliedFilters.host && !appliedFilters.kind
+                    }
                   />
                 )}
                 {tab === "websockets" && <WebSocketsSection entries={map.websockets} />}

@@ -76,7 +76,7 @@ const EVIDENCE_LABELS: Record<string, string> = {
   generic_block: "Shared block page",
   not_found: "Only not found",
   inconclusive: "No useful answer",
-  none: "Never requested",
+  none: "Not seen in traffic",
 };
 
 const EVIDENCE_TITLES: Record<string, string> = {

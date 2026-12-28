@@ -31,6 +31,8 @@ import {
   shortAsset,
 } from "../cartographerLabels";
 import { Notes, RiskBadge, Snippet, categoryLabel } from "../cartographerBits";
+import { formatTimestamp } from "../../../utils/formatTimestamp";
+import { testedBadgeText, testedDetailText, testedLine } from "../testedText";
 import { DiscardCardTrigger, DiscardControls } from "./discardControls";
 import type { DiscardApi } from "./discardControls";
 import { rowsForRouteCard } from "./treeState";
@@ -127,6 +129,8 @@ export interface BranchPanelProps {
   node: CartographerTreeNode;
   /** The node's opened level (its connections), or null when not loaded. */
   level: CartographerTreeLevel | null;
+  /** The applied tested filter (`undefined` = off): shapes the count line. */
+  tested?: boolean;
   onOpenTrail: (request: OpenTrailRequest) => void;
   /** The discard control for this node, or null when it may not be
    *  discarded (a category group). */
@@ -136,7 +140,7 @@ export interface BranchPanelProps {
   coverageNote?: string | null;
 }
 
-export function BranchPanel({ node, level, onOpenTrail, discardApi, coverageNote = null }: BranchPanelProps) {
+export function BranchPanel({ node, level, tested, onOpenTrail, discardApi, coverageNote = null }: BranchPanelProps) {
   const kindWord =
     node.level === "category" ? categoryLabel(node.category) : node.level === "host" ? "Host" : "Branch";
   const title = node.level === "category" ? categoryLabel(node.category) : node.label;
@@ -144,6 +148,13 @@ export function BranchPanel({ node, level, onOpenTrail, discardApi, coverageNote
   const kindCounts = Object.entries(node.kind_counts ?? {}).filter(([, value]) => typeof value === "number");
   const riskCounts = Object.entries(node.risk_counts ?? {}).filter(([, value]) => typeof value === "number");
   const connections = level?.connections;
+  // The count line the server's numbers allow under this filter (a missing
+  // `tested_count` drops the tested part, never fakes a zero).
+  const routesLine = testedLine(
+    { endpoint_count: node.endpoint_count, tested_count: node.tested_count },
+    tested,
+    formatCount,
+  );
   const entities = connections?.entities ?? [];
   const shared = connections?.shared_id_keys ?? [];
   const assets = connections?.source_assets ?? [];
@@ -162,8 +173,14 @@ export function BranchPanel({ node, level, onOpenTrail, discardApi, coverageNote
 
       <Section title="Routes">
         <p class="text-xs text-neutral-300">
-          {formatCount(node.endpoint_count)} {node.endpoint_count === 1 ? "route" : "routes"}
-          {typeof node.tested_count === "number" && <> · {formatCount(node.tested_count)} tested</>}
+          {routesLine.lead}
+          {routesLine.tail !== null && (
+            <>
+              {" · "}
+              {/* The tail stays whole: a number never parts from its word. */}
+              <span class="whitespace-nowrap">{routesLine.tail}</span>
+            </>
+          )}
         </p>
         {kindCounts.length > 0 && (
           <p class="mt-1.5 flex flex-wrap gap-1">
@@ -303,15 +320,6 @@ function rowIsFull(row: PanelRow): row is CartographerTreeEndpointFull {
   return Array.isArray((row as CartographerTreeEndpointFull).body_keys);
 }
 
-function rowTestedText(row: PanelRow): string | null {
-  // The field may be absent entirely (an older server): then no tested UI.
-  if (!("tested" in row)) return null;
-  const tested = row.tested;
-  if (tested === null || tested === undefined) return null;
-  const tools = Array.isArray(tested.tools) && tested.tools.length > 0 ? ` with ${tested.tools.join(", ")}` : "";
-  return `Tested × ${tested.count}${tools}`;
-}
-
 function RouteRow({
   row,
   selected,
@@ -327,7 +335,10 @@ function RouteRow({
   const actionCls =
     "rounded-md border border-primary-700 px-2 py-1 text-[11px] font-medium text-primary-300 transition-colors hover:bg-primary-900/30 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-primary-200 disabled:cursor-not-allowed disabled:opacity-50";
   const evidence = evidenceLabel(row.evidence);
-  const testedText = rowTestedText(row);
+  // The field may be absent entirely (an older server): then no tested UI.
+  const tested = "tested" in row ? row.tested : undefined;
+  const testedBadge = testedBadgeText(tested, formatCount);
+  const testedDetail = testedDetailText(tested, formatTimestamp);
 
   return (
     <div class={`rounded-md border p-2 ${selected ? "border-primary-500 bg-neutral-950/60" : "border-neutral-800"}`}>
@@ -370,7 +381,10 @@ function RouteRow({
             )}
           </>
         ) : (
-          <>No status recorded{evidence ? ` · ${evidence}` : ""}</>
+          // What the traffic proves about the row; with no evidence at all the
+          // same label the table uses stands in (the field speaks of captured
+          // traffic, never of the probes).
+          evidence || evidenceLabel("none")
         )}
         {row.access_varies === true && (
           <span
@@ -386,7 +400,12 @@ function RouteRow({
           </span>
         )}
       </p>
-      {testedText && <p class="mt-1 text-[11px] font-medium text-success-300">{testedText}</p>}
+      {testedBadge !== null && (
+        <>
+          <p class="mt-1 text-[11px] font-medium text-success-300">{testedBadge}</p>
+          {testedDetail !== null && <p class="text-[11px] text-neutral-400">{testedDetail}</p>}
+        </>
+      )}
 
       {full && (
         <>
@@ -539,10 +558,14 @@ export function RoutePanel({
 
       {wholeBranch !== null && (
         <section class="mt-4">
+          {/* The count is the FILTERED view's own number; whatever the view
+              hides (another filter, a discard) rides along without being
+              counted here — the sentence says so instead of guessing. */}
           <p class="text-xs leading-snug text-neutral-300">
             This route has no branch of its own. Discarding it takes{" "}
             <span class="font-mono text-[11px] text-neutral-100">{wholeBranch.label}</span> and everything under
-            it: {formatCount(wholeBranch.routeCount)} {wholeBranch.routeCount === 1 ? "route" : "routes"}.
+            it: {formatCount(wholeBranch.routeCount)} {wholeBranch.routeCount === 1 ? "route" : "routes"} in this
+            view, plus any the view hides.
           </p>
           <div class="mt-1.5">
             <DiscardCardTrigger api={wholeBranch.api} label={wholeBranch.label} panel />

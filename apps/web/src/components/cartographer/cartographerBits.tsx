@@ -214,6 +214,20 @@ export function EmptySection({ text }: { text: string }) {
   return <p class="px-4 py-8 text-center text-xs text-neutral-500">{text}</p>;
 }
 
+/**
+ * The single "tested" check mark: one SVG component shared by every surface
+ * that marks a tested route (map cards, endpoint table), so no copy drifts.
+ * It paints the mark only; callers place an `<span class="sr-only">tested</span>`
+ * beside it when screen readers must hear the word (a bare SVG is silent).
+ */
+export function TestedMark({ size = 11 }: { size?: number }) {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 14 14" width={size} height={size} class="flex-none text-success-300">
+      <path d="M2.5 7.5 L5.5 10.5 L11.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
 /** Shared table shell: semantic table, horizontal scroll only when needed. */
 export function DataTable({ headers, children }: { headers: string[]; children: preact.ComponentChildren }) {
   return (
@@ -245,19 +259,23 @@ interface MapFilterBarProps<T extends string> {
   onSelect: (key: T) => void;
   risk: string;
   host: string;
+  /** Tested-filter DRAFT value: `""` off, `"false"` not tested yet, `"true"` tested. */
+  tested: string;
   onRiskChange: (value: string) => void;
   onHostChange: (value: string) => void;
+  onTestedChange: (value: string) => void;
   onApply: () => void;
   onReset: () => void;
   resetDisabled: boolean;
 }
 
 /**
- * Section tabs with live counts plus the risk/host filter row (Apply/Reset).
- * Generic over the tab key so the page keeps its `TabKey` union typed.
+ * Section tabs with live counts plus the risk/host/tested filter row
+ * (Apply/Reset). Generic over the tab key so the page keeps its `TabKey`
+ * union typed.
  */
 export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
-  const { tabs, active, onSelect, risk, host, onRiskChange, onHostChange, onApply, onReset, resetDisabled } = props;
+  const { tabs, active, onSelect, risk, host, tested, onRiskChange, onHostChange, onTestedChange, onApply, onReset, resetDisabled } = props;
   return (
     <div class="flex flex-wrap items-center gap-2 border-b border-neutral-800 px-3 py-2">
       <div class="flex flex-wrap gap-1" role="tablist" aria-label="Map sections">
@@ -277,7 +295,7 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
             {tab.label}
             {typeof tab.count === "number" && (
               <span class="ml-1.5 rounded-full bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-400">
-                {tab.count}
+                {formatCount(tab.count)}
               </span>
             )}
           </button>
@@ -297,6 +315,20 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
           <option value="high">High</option>
           <option value="medium">Medium</option>
           <option value="low">Low</option>
+        </select>
+        <label class="sr-only" for="cartographer-tested-filter">
+          Tested filter
+        </label>
+        <select
+          id="cartographer-tested-filter"
+          value={tested}
+          title="Applies to routes: the Map and Endpoints tabs"
+          onChange={(e) => onTestedChange((e.target as HTMLSelectElement).value)}
+          class={selectCls}
+        >
+          <option value="">Tested or not</option>
+          <option value="false">Not tested yet</option>
+          <option value="true">Tested</option>
         </select>
         <label class="sr-only" for="cartographer-host-filter">
           Host filter

@@ -20,6 +20,7 @@ import {
 import type {
   CartographerDiscardItem,
   CartographerDiscardReason,
+  CartographerTestedInfo,
   CartographerTreeDiscard,
   CartographerTreeEndpoint,
   CartographerTreeEndpointFull,
@@ -29,8 +30,12 @@ import type {
   CartographerTreeParams,
 } from "@/api/cartographer/types";
 import { listSessions } from "@/api/session/calls";
-import { categoryLabel, summarizeHiddenCategories } from "../cartographerBits";
+import { categoryLabel, summarizeHiddenCategories, TestedMark } from "../cartographerBits";
 import { formatCount } from "../cartographerLabels";
+import { emptyTestedText, goneText, sessionLine, testedBadgeText, testedLine, testedNotes } from "../testedText";
+import { filtersSignature } from "../pageTabs";
+import type { AppliedFiltersShape } from "../pageTabs";
+import { formatTimestamp } from "../../../utils/formatTimestamp";
 import { BranchPanel, RoutePanel } from "./MapPanel";
 import type { OpenTrailRequest } from "./MapPanel";
 import { DiscardCardTrigger, DiscardControls } from "./discardControls";
@@ -80,13 +85,9 @@ import type { CartographerTreeState, RouteCard, RouteSelection, VisibleTreeItem 
 import { ensureVisibleOffset, layoutTree } from "./treeLayout";
 import type { LayoutConnection, LayoutNode, MapNodeKind, TreeLayout } from "./treeLayout";
 
-export interface CartographerMapFilters {
-  risk?: string;
-  host?: string;
-  kind?: string;
-  includeHidden: boolean;
-  includeDiscarded: boolean;
-}
+/** The page's applied-filter shape: the map requests every level with these
+ *  (including `tested`, which travels as its three states). */
+export type CartographerMapFilters = AppliedFiltersShape;
 
 export interface CartographerMapProps {
   filters: CartographerMapFilters;
@@ -206,6 +207,8 @@ function treeParams(filters: CartographerMapFilters, extra: Partial<Cartographer
     risk: filters.risk || undefined,
     host: filters.host || undefined,
     kind: filters.kind || undefined,
+    // Three states: undefined never travels, false IS the main filter value.
+    tested: filters.tested,
     includeHidden: filters.includeHidden,
     includeDiscarded: filters.includeDiscarded,
     ...extra,
@@ -226,7 +229,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   // previous. `undoId` set = an undoable discard landing (the button revokes
   // it); null = a plain message («Proposal rejected.», the undone sentence,
   // a whole-branch warning, the server's text of a stale-view 404/409).
-  // Map notices (filters, jumps, «That branch is no longer in the view.»)
+  // Map notices (filters, jumps, the goneText «no longer in the view» notice)
   // live in `notice` and stay separate.
   const [actionNotice, setActionNotice] = useState<{ text: string; undoId: number | null } | null>(null);
   // The session name this page loaded; `null` = never loaded (the guard's
@@ -302,7 +305,10 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   const loadedFiltersKeyRef = useRef<string | null>(null);
   const initialPromiseRef = useRef<{ gen: number; promise: Promise<void> } | null>(null);
 
-  const filtersKey = `${filters.risk ?? ""}|${filters.host ?? ""}|${filters.kind ?? ""}|${filters.includeHidden}|${filters.includeDiscarded}`;
+  // One signature for one filter set (shared with the page): the map reloads
+  // whenever ANY applied field changes — including `tested`, whose three
+  // states must never collapse into two.
+  const filtersKey = filtersSignature(filters);
 
   const updateTree = useCallback((fn: (state: CartographerTreeState) => CartographerTreeState) => {
     const next = fn(treeRef.current);
@@ -345,7 +351,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
           return next;
         });
         setErrorFor(nodeId, "");
-        setNotice("That branch is no longer in the view.");
+        setNotice(goneText("branch", filtersRef.current.tested));
         return;
       }
       const message = err instanceof Error && err.message ? err.message : "Failed to load this branch";
@@ -717,7 +723,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
         }
         const message =
           err instanceof CartographerTreeError && err.status === 404
-            ? "That branch is no longer in the view."
+            ? goneText("branch", filtersRef.current.tested)
             : err instanceof Error && err.message
               ? err.message
               : "Failed to load the route details";
@@ -1050,7 +1056,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
               const carrierLevel = await ensureLevel(carrierId, gen);
               if (gen !== seqRef.current) return;
               if (!carrierLevel) {
-                setNotice("That branch is no longer in the view.");
+                setNotice(goneText("branch", filtersRef.current.tested));
                 return;
               }
               updateTree((state) => openNode(state, carrierId));
@@ -1114,14 +1120,14 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             setNotice("That route is not inside an opened branch in this view.");
             return;
           }
-          setNotice("That branch is no longer in the view.");
+          setNotice(goneText("branch", filtersRef.current.tested));
           return;
         }
         const deepest = trail[trail.length - 1];
         const deepestLevel = await ensureLevel(deepest, gen);
         if (gen !== seqRef.current) return;
         if (!deepestLevel) {
-          setNotice("That branch is no longer in the view.");
+          setNotice(goneText("branch", filtersRef.current.tested));
           return;
         }
         updateTree((state) => openNode(state, deepest));
@@ -1140,7 +1146,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
         }
       } catch (err) {
         // An abort is not "gone": a newer request took this trail over.
-        if (gen === seqRef.current && !isAbortError(err)) setNotice("That branch is no longer in the view.");
+        if (gen === seqRef.current && !isAbortError(err)) setNotice(goneText("branch", filtersRef.current.tested));
       }
     },
     [ensureLevel, fetchNextPage, fetchPage, levelOf, updateTree],
@@ -1259,9 +1265,9 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
    *  and on success the returned item rides to the page (its echo is
    *  registered there by id + status — never a time window) plus a local
    *  refresh (levels + discard list). While it runs the page buffers bus
-   *  events. The map's plain notice («That branch is no longer in the view.»
-   *  and friends) is cleared at the start: it belongs to whatever ran before,
-   *  never to this result.
+   *  events. The map's plain gone-view notice (goneText and friends) is
+   *  cleared at the start: it belongs to whatever ran before, never to this
+   *  result.
    *
    *  A stale-view answer (404/409) is different: the map was stale, so the
    *  server's literal text goes to THE discard notice (it survives the live
@@ -1873,12 +1879,33 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     }
   }
   const rootDiscardedCount = tree.root?.discarded_count ?? null;
-  const visibleEmpty =
-    !!tree.root &&
-    tree.root.has_run &&
-    tree.root.total_children === 0 &&
-    !rootLoading &&
+  /* A run with no children and nothing loading is an empty view. What it says
+   * depends on WHY: when the tested filter alone explains it (no
+   * risk/host/kind on top) its sentence is painted EVEN WITH hidden routes —
+   * that is the answer to «where did everything go». The plain sentence keeps
+   * the old rule: only when nothing is hidden either. */
+  const noChildrenNoRun =
+    !!tree.root && tree.root.has_run && tree.root.total_children === 0 && !rootLoading;
+  const onlyTestedFilter = !filters.risk && !filters.host && !filters.kind;
+  const testedEmptyNotice = noChildrenNoRun
+    ? emptyTestedText({
+        tested: filters.tested,
+        onlyFilter: onlyTestedFilter,
+        testedCount: tree.root?.tested_count ?? null,
+      })
+    : null;
+  const plainEmptyNotice =
+    noChildrenNoRun &&
+    testedEmptyNotice === null &&
     (!hiddenSummary || hiddenSummary.total === 0);
+  // Caveats about the recording window / truncated tally, from the root
+  // envelope only when there is something to caveat.
+  const rootTestedNotes = tree.root
+    ? testedNotes(
+        { tested: filters.tested, testedSince: tree.root.tested_since, truncated: tree.root.tested_truncated },
+        formatTimestamp,
+      )
+    : [];
 
   const highlighted = new Set(layout.highlighted);
   const focusedIndex = tree.focusedId
@@ -1908,6 +1935,13 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
       selected,
     });
     const errorText = errors.get(payload.id) ?? "";
+    // The count line the server's numbers allow under THIS filter: a missing
+    // `tested_count` (older server) drops the tested part, never fakes a zero.
+    const line = testedLine(
+      { endpoint_count: payload.endpoint_count, tested_count: payload.tested_count },
+      filters.tested,
+      formatCount,
+    );
     const discard = payload.discard;
     const isDiscarded = discard?.status === "active";
     const isProposal = discard?.status === "proposed";
@@ -1984,23 +2018,27 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
           )}
         </span>
         <span id={`${cardId}-c`} class="mt-0.5 block text-[11px] leading-snug text-neutral-300">
-          {formatCount(payload.endpoint_count)} {payload.endpoint_count === 1 ? "route" : "routes"}
+          {/* The lead may wrap; each piece («N high», «N tested») stays whole
+              on one line so a number never parts from its word. */}
+          {line.lead}
           {(payload.risk_counts?.high ?? 0) > 0 && (
             <>
               {" · "}
-              <span class="text-red-300">{formatCount(payload.risk_counts.high)} high</span>
+              <span class="whitespace-nowrap text-red-300">{formatCount(payload.risk_counts.high)} high</span>
             </>
           )}
-          {typeof payload.tested_count === "number" && (
-            <> · {formatCount(payload.tested_count)} tested</>
+          {line.tail !== null && (
+            <>
+              {" · "}
+              <span class="whitespace-nowrap">{line.tail}</span>
+            </>
           )}
         </span>
-        {typeof payload.tested_count === "number" && payload.endpoint_count > 0 && (
+        {/* Null percent (no data, divisor zero, or the filter shows only the
+            tested): no bar at all — never a fake full/empty one. */}
+        {line.percent !== null && (
           <span class="mt-1.5 block h-0.5 rounded bg-neutral-800" aria-hidden="true">
-            <span
-              class="block h-full rounded bg-primary-400"
-              style={{ width: `${Math.min(100, Math.round((payload.tested_count / payload.endpoint_count) * 100))}%` }}
-            />
+            <span class="block h-full rounded bg-primary-400" style={{ width: `${line.percent}%` }} />
           </span>
         )}
         {errorText && (
@@ -2054,6 +2092,18 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
       selected,
     });
     const single = card.entries.length === 1 ? card.entries[0] : null;
+    /* Tested wording for the card titles (the field may be absent on an older
+     * server): the published badge text plus the tool names, never "sends". */
+    function testedTitleSuffix(tested: CartographerTestedInfo | null | undefined): string {
+      const badge = testedBadgeText(tested, formatCount);
+      if (badge === null) return "";
+      const tools = tested !== null && tested !== undefined && tested.tools.length > 0 ? ` (${tested.tools.join(", ")})` : "";
+      return `${badge}${tools}`;
+    }
+    const cardTitleText = (() => {
+      const suffix = single !== null ? testedTitleSuffix(single.tested) : "";
+      return suffix ? `${card.pathTemplate} · ${suffix}` : card.pathTemplate;
+    })();
     const routeTarget = routeDiscardTarget(card.entries, ownerId);
     const routeAnnotation = card.entries.find((entry) => entry.discard !== null)?.discard ?? null;
     // A card whose rows are ALL owned by the opened node would silently
@@ -2124,7 +2174,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             card; it rests display:none — out of layout and out of the
             accessibility tree. */}
         <span class="flex h-[18px] items-center gap-1.5">
-          <span id={`${cardId}-t`} class="min-w-0 flex-1 truncate font-mono text-[11px] text-neutral-100" title={card.pathTemplate}>
+          <span id={`${cardId}-t`} class="min-w-0 flex-1 truncate font-mono text-[11px] text-neutral-100" title={cardTitleText}>
             {pathText}
           </span>
           {cornerTrigger && (
@@ -2148,11 +2198,13 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                   ? "JS only"
                   : "—"}
             </span>
-            {"tested" in single && single.tested ? (
-              <svg aria-hidden="true" viewBox="0 0 14 14" width="11" height="11" class="flex-none text-success-300">
-                <path d="M2.5 7.5 L5.5 10.5 L11.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-              </svg>
-            ) : null}
+            {/* The field may be absent (older server): then no tested UI. */}
+            {"tested" in single && single.tested && (
+              <>
+                <TestedMark />
+                <span class="sr-only">tested</span>
+              </>
+            )}
           </span>
         ) : (
           <span id={`${cardId}-c`} class="mt-1 flex flex-wrap gap-x-1 gap-y-0.5">
@@ -2160,12 +2212,13 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
               const rowSelected =
                 tree.selectedRoute !== null &&
                 routeRowMatches(tree.selectedRoute, entry);
+              const testedSuffix = testedTitleSuffix(entry.tested);
               return (
                 <span
                   key={`${entry.method}:${entry.operation_key}:${index}`}
                   data-row-method={entry.method}
                   data-row-operation={entry.operation_key}
-                  title={`${entry.method} ${entry.observed_statuses.join(" ") || (entry.kind === "shadow" ? "JS only" : "")}`}
+                  title={testedSuffix ? `${entry.method} ${entry.observed_statuses.join(" ") || (entry.kind === "shadow" ? "JS only" : "")} · ${testedSuffix}` : `${entry.method} ${entry.observed_statuses.join(" ") || (entry.kind === "shadow" ? "JS only" : "")}`}
                   class={`inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-mono text-[10px] ${
                     rowSelected ? "border border-primary-400 text-neutral-100" : "border border-transparent text-neutral-300 hover:border-neutral-600"
                   }`}
@@ -2175,11 +2228,13 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                     {entry.operation_key ? `${entry.operation_key} ` : ""}
                     {entry.observed_statuses.length > 0 ? entry.observed_statuses.join(" ") : entry.kind === "shadow" ? "JS only" : "—"}
                   </span>
-                  {"tested" in entry && entry.tested ? (
-                    <svg aria-hidden="true" viewBox="0 0 14 14" width="10" height="10" class="text-success-300">
-                      <path d="M2.5 7.5 L5.5 10.5 L11.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-                    </svg>
-                  ) : null}
+                  {/* The field may be absent (older server): then no tested UI. */}
+                  {"tested" in entry && entry.tested && (
+                    <>
+                      <TestedMark size={10} />
+                      <span class="sr-only">tested</span>
+                    </>
+                  )}
                 </span>
               );
             })}
@@ -2213,6 +2268,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     // never `category_counts`, whose tally includes discarded routes the
     // view hides.
     const visibleRoutes = sumRootChildRoutes(tree.root?.children ?? []);
+    const testedSummary = sessionLine(visibleRoutes, tree.root?.tested_count ?? null, filters.tested, formatCount);
     return (
       <div
         key={placed.id}
@@ -2234,8 +2290,15 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
         </span>
         {tree.root?.has_run && (
           <span class="mt-0.5 block text-[11px] leading-snug text-neutral-300">
-            {formatCount(visibleRoutes)} visible {visibleRoutes === 1 ? "route" : "routes"}
-            {typeof tree.root.tested_count === "number" && <> · {formatCount(tree.root.tested_count)} tested</>}
+            {testedSummary.lead}
+            {testedSummary.tail !== null && (
+              <>
+                {" · "}
+                {/* Kept whole on one line: a tail split from its number reads
+                    as a lone digit («9» / «tested»). */}
+                <span class="whitespace-nowrap">{testedSummary.tail}</span>
+              </>
+            )}
           </span>
         )}
       </div>
@@ -2440,6 +2503,16 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
         ))}
       </nav>
 
+      {/* Recording-window caveats of the root envelope, one line each; nothing
+          renders without a caveat (no fake zero, no empty strip). */}
+      {rootTestedNotes.length > 0 && (
+        <div class="border-b border-neutral-800 bg-neutral-900 px-3 py-1.5 text-[11px] leading-snug text-neutral-400">
+          {rootTestedNotes.map((note) => (
+            <p key={note}>{note}</p>
+          ))}
+        </div>
+      )}
+
       <div class="flex min-h-0">
         <div
           ref={viewportRef}
@@ -2540,8 +2613,10 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
               only one, so a vertically centered notice would overlap it.
               Horizontally centered, wrappable and max-w-full keep every box
               inside a narrow canvas with its padding. Roles and texts
-              unchanged. */}
-          <div class="pointer-events-none absolute inset-0 flex flex-wrap items-start justify-center gap-2 px-4 pt-24 pb-4">
+              unchanged. Anchored below BOTH the session card and the
+              hidden-routes card: with `pt-24` a notice could sit on top of
+              them. */}
+          <div class="pointer-events-none absolute inset-0 flex flex-wrap items-start justify-center gap-2 px-4 pt-32 pb-4">
             {rootLoading && !tree.root && (
               <p class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-400`} role="status">
                 Loading map…
@@ -2572,7 +2647,12 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                 No cartographer runs yet. Run the cartographer to see the route map.
               </p>
             )}
-            {visibleEmpty && (
+            {testedEmptyNotice !== null && (
+              <p class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-300`} role="status">
+                {testedEmptyNotice}
+              </p>
+            )}
+            {plainEmptyNotice && (
               <p class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-300`} role="status">
                 No routes match the current filters.
               </p>
@@ -2609,11 +2689,12 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                 coverageNote={routeCoverageNote}
               />
             ) : tree.selectedRoute ? (
-              <p class="text-xs text-neutral-500">This route is no longer in the view.</p>
+              <p class="text-xs text-neutral-500">{goneText("route", filters.tested)}</p>
             ) : selectedPayload ? (
               <BranchPanel
                 node={selectedPayload}
                 level={selectedLevel}
+                tested={filters.tested}
                 onOpenTrail={(request) => void openTrail(request)}
                 discardApi={branchPanelApi}
                 coverageNote={branchCoverageNote}

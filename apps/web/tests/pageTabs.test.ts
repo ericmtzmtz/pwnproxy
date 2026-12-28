@@ -50,6 +50,16 @@ test("filtersSignature changes with every applied field", () => {
   assert.equal(filtersSignature({ ...base, risk: "" }), filtersSignature({ ...base, risk: undefined }));
 });
 
+test("filtersSignature separates the tested filter's three states", () => {
+  const base = { includeHidden: false, includeDiscarded: false };
+  const off = filtersSignature(base);
+  // Off vs "not tested yet" must never collapse: false IS a filter, and a
+  // falsy-check would erase exactly that state.
+  assert.notEqual(filtersSignature({ ...base, tested: false }), off);
+  assert.notEqual(filtersSignature({ ...base, tested: true }), off);
+  assert.notEqual(filtersSignature({ ...base, tested: true }), filtersSignature({ ...base, tested: false }));
+});
+
 /* ---------- publishedEndpointTotal ---------- */
 
 test("publishedEndpointTotal sums kind_counts without a kind filter", () => {

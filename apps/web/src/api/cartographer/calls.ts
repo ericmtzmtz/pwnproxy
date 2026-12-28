@@ -63,6 +63,9 @@ export interface CartographerMapParams {
   includeHidden?: boolean;
   /** Rows covered by an active discard are shown only when this is on. */
   includeDiscarded?: boolean;
+  /** Probe-record filter: `true` = tested routes, `false` = not tested yet.
+   *  A falsy-check here would swallow `false`, the main filter value. */
+  tested?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -87,6 +90,8 @@ export async function getCartographerMap(params?: CartographerMapParams): Promis
   if (params?.includeHidden) search.set("include_hidden", "true");
   // Discarded rows are excluded by default too; the flag is only sent when on.
   if (params?.includeDiscarded) search.set("include_discarded", "true");
+  // `tested` has three states: undefined never travels, false IS a filter.
+  if (params?.tested !== undefined) search.set("tested", String(params.tested));
   if (params?.limit !== undefined) search.set("limit", String(params.limit));
   if (params?.offset !== undefined) search.set("offset", String(params.offset));
   const res = await apiFetch(`${API_BASE}/cartographer/map?${search}`);
@@ -143,6 +148,8 @@ function treeSearch(params?: CartographerTreeParams): string {
   // are only sent when on.
   if (params?.includeHidden) search.set("include_hidden", "true");
   if (params?.includeDiscarded) search.set("include_discarded", "true");
+  // `tested` has three states: undefined never travels, false IS a filter.
+  if (params?.tested !== undefined) search.set("tested", String(params.tested));
   if (params?.full) search.set("full", "true");
   if (params?.limit !== undefined) search.set("limit", String(params.limit));
   if (params?.offset !== undefined) search.set("offset", String(params.offset));
