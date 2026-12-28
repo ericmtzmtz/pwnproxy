@@ -12,6 +12,29 @@ from rich.prompt import Prompt
 console = Console()
 
 
+async def _ask_new_session_name(session_manager) -> bool:
+    """Ask for a new session name until one is created or the name is left blank.
+
+    An invalid name (``SessionManager.create`` raises ``ValueError`` for a name
+    that would leave the sessions folder, or for one that already exists) is
+    printed in red and the name is asked again: closing the prompt on a typo
+    used to end ``pwnproxy start``.
+
+    Returns:
+        ``True`` when a session was created and activated, ``False`` when the
+        user left the name empty (the caller goes back to the menu).
+    """
+    while True:
+        name = Prompt.ask("Session name").strip()
+        if not name:
+            return False
+        try:
+            await session_manager.create(name)
+            return True
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/]")
+
+
 async def _interactive_session_prompt(session_manager) -> str | None:
     """Ask which session to work in.
 
@@ -41,14 +64,8 @@ async def _interactive_session_prompt(session_manager) -> str | None:
         if answer == "q":
             return "__quit__"
         if answer == "3" or (answer == "2" and len(sessions) < 2):
-            name = Prompt.ask("Session name")
-            if name.strip():
-                try:
-                    await session_manager.create(name.strip())
-                    return None
-                except ValueError:
-                    console.print(f"[red]Session '{name}' already exists[/]")
-                    return await _interactive_session_prompt(session_manager)
+            if await _ask_new_session_name(session_manager):
+                return None
             return await _interactive_session_prompt(session_manager)
         if answer == "2" and len(sessions) >= 2:
             console.print("\n[bold]Available sessions:[/]")
@@ -62,14 +79,8 @@ async def _interactive_session_prompt(session_manager) -> str | None:
             if num == "q":
                 return "__quit__"
             if num == "n":
-                name = Prompt.ask("Session name")
-                if name.strip():
-                    try:
-                        await session_manager.create(name.strip())
-                        return None
-                    except ValueError:
-                        console.print(f"[red]Session '{name}' already exists[/]")
-                        return await _interactive_session_prompt(session_manager)
+                if await _ask_new_session_name(session_manager):
+                    return None
                 return await _interactive_session_prompt(session_manager)
             idx = int(num) - 1
             return sessions[idx]["name"]
@@ -81,8 +92,6 @@ async def _interactive_session_prompt(session_manager) -> str | None:
         answer = Prompt.ask("[1] Create a new session  [q] Quit", choices=["1", "q"], default="1")
         if answer == "q":
             return "__quit__"
-        name = Prompt.ask("Session name")
-        if name.strip():
-            await session_manager.create(name.strip())
+        if await _ask_new_session_name(session_manager):
             return None
         return await _interactive_session_prompt(session_manager)

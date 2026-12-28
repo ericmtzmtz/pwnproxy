@@ -9,7 +9,8 @@ from rich.panel import Panel
 from rich.table import Table
 
 from apps.terminal.cli.session_prompt import _interactive_session_prompt
-from pwnproxy.services.session.manager import SESSIONS_ROOT, SessionManager
+from pwnproxy.services.session.manager import SessionManager
+from pwnproxy.services.session.names import existing_session_path, removable_session_path
 
 console = Console()
 app = typer.Typer(help="Manage proxy sessions (save/load proxy state)", no_args_is_help=True)
@@ -105,10 +106,12 @@ def list():
 @app.command()
 def info(name: str = typer.Argument(..., help="Session name")):
     """Show detailed info about a session."""
-    session_path = SESSIONS_ROOT / name
-    if not session_path.exists():
-        console.print(f"[red]Session '{name}' not found.[/]")
-        raise typer.Exit(1)
+    try:
+        session_path = existing_session_path(name)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(1) from exc
+    name = session_path.name
 
     meta_file = session_path / "session.json"
     meta = {}
@@ -138,14 +141,15 @@ def info(name: str = typer.Argument(..., help="Session name")):
 @app.command()
 def delete(name: str = typer.Argument(..., help="Session name to delete")):
     """Delete a session and all its state files."""
-    session_path = SESSIONS_ROOT / name
-    if not session_path.exists():
-        console.print(f"[red]Session '{name}' not found.[/]")
-        raise typer.Exit(1)
+    try:
+        session_path = removable_session_path(existing_session_path(name))
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(1) from exc
 
     import shutil
     shutil.rmtree(session_path)
-    console.print(f"[green]Deleted session[/] {name}")
+    console.print(f"[green]Deleted session[/] {session_path.name}")
 
 
 @app.command()

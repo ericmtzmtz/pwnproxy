@@ -177,8 +177,13 @@ async def manage_session(request: Request, body: SessionManageRequest):
         elif action == "rename":
             new_name = body.new_name or ""
             from pwnproxy.services.session.manager import SessionManager
+            from pwnproxy.services.session.names import existing_session_path
+
+            # The folder's real name is what identifies the session (on a
+            # case-insensitive filesystem the request may use other casing).
+            old_folder_name = existing_session_path(name).name
             await SessionManager.rename(name, new_name)
-            if manager._active_name == name:
+            if manager._active_name == old_folder_name:
                 manager._active_name = new_name
                 manager._active_path = manager._active_path.parent / new_name
             return {"status": "ok", "message": f"Renamed session '{name}' -> '{new_name}'"}

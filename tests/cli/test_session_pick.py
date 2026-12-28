@@ -33,7 +33,6 @@ class _PatchedSessions:
         self.last_file = tmp_path / ".last_session"
         self.root.mkdir(parents=True, exist_ok=True)
         self._patches = [
-            patch("apps.terminal.cli.session.SESSIONS_ROOT", self.root),
             patch("pwnproxy.services.session.manager.SESSIONS_ROOT", self.root),
             patch("pwnproxy.services.session.manager.LAST_SESSION_FILE", self.last_file),
         ]
@@ -75,6 +74,25 @@ class TestSessionPick:
             result = runner.invoke(cli_app, ["session", "pick"], input="2\n2\n")
             assert result.exit_code == 0, result.output
             assert sessions.last_file.read_text().strip() == "beta"
+
+    def test_a_bad_new_name_asks_for_the_name_again(self, tmp_path):
+        with _PatchedSessions(tmp_path) as sessions:
+            # Empty sessions: "[1] Create a new session  [q] Quit" -> 1, then a
+            # name that leaves the folder, then a good one.
+            result = runner.invoke(cli_app, ["session", "pick"], input="1\n../evil\nokname\n")
+            assert result.exit_code == 0, result.output
+            assert sorted(p.name for p in sessions.root.iterdir()) == ["okname"]
+            assert "Session name cannot contain '/'" in result.output
+
+    def test_an_existing_name_asks_for_the_name_again(self, tmp_path):
+        with _PatchedSessions(tmp_path) as sessions:
+            _create_workspace(sessions.root, "alpha")
+            # One session: "[1] Browse all sessions  [2] New session  [q] Quit"
+            # -> 2 (new), "alpha" (already exists), then "alpha2".
+            result = runner.invoke(cli_app, ["session", "pick"], input="2\nalpha\nalpha2\n")
+            assert result.exit_code == 0, result.output
+            assert sorted(p.name for p in sessions.root.iterdir()) == ["alpha", "alpha2"]
+            assert "Session 'alpha' already exists" in result.output
 
     def test_resume_last_choice_keeps_it_as_last_session(self, tmp_path):
         with _PatchedSessions(tmp_path) as sessions:

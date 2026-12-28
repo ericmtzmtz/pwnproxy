@@ -9,6 +9,11 @@ from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from pwnproxy.services.session.names import (
+    existing_session_path,
+    new_session_path,
+    removable_session_path,
+)
 from pwnproxy.services.session.scope_match import (
     matches_in_scope,
     matches_out_of_scope,
@@ -360,8 +365,11 @@ class SessionManager:
     async def start(self) -> None:
         SESSIONS_ROOT.mkdir(parents=True, exist_ok=True)
         last = await self._read_last_session()
-        if last and (SESSIONS_ROOT / last).exists():
-            await self.load(last)
+        if last:
+            # The recorded last session may be gone (or never have been a valid
+            # folder name): start without it, never fail on a stale pointer.
+            with contextlib.suppress(ValueError):
+                await self.load(last)
         self.start_auto_save()
 
     async def stop(self) -> None:
@@ -374,7 +382,9 @@ class SessionManager:
             await self.save()
 
     async def create(self, name: str) -> None:
-        path = SESSIONS_ROOT / name
+        # ``new_session_path`` validates the name: a folder is only ever made
+        # as a direct child of the sessions root.
+        path = new_session_path(name)
         if path.exists():
             raise ValueError(f"Session '{name}' already exists")
         path.mkdir(parents=True)
@@ -470,12 +480,13 @@ class SessionManager:
             self._unsaved = False
 
     async def load(self, name: str) -> None:
-        path = SESSIONS_ROOT / name
-        if not path.exists():
-            raise ValueError(f"Session '{name}' not found")
+        # Only a folder that already exists as a direct child of the sessions
+        # root can be opened; ``path.name`` is its real name (on a
+        # case-insensitive filesystem it may differ from the one asked for).
+        path = existing_session_path(name)
         if self._unsaved:
             await self.save()
-        self._active_name = name
+        self._active_name = path.name
         self._active_path = path
         await self._point_engines(path)
         scope_file = path / "scope.json"
@@ -507,11 +518,14 @@ class SessionManager:
         await self._notify_change()
 
     async def delete(self, name: str) -> None:
-        path = SESSIONS_ROOT / name
-        if not path.exists():
-            raise ValueError(f"Session '{name}' not found")
+        # ``existing_session_path`` refuses anything that is not a session
+        # folder: an empty name used to point at the sessions root itself and
+        # ``..`` at the whole config folder. ``removable_session_path`` checks
+        # the folder once more right before the removal.
+        path = existing_session_path(name)
+        path = removable_session_path(path)
         shutil.rmtree(path)
-        if name == self._active_name:
+        if path.name == self._active_name:
             self._active_name = None
             self._active_path = SESSIONS_ROOT / "default"
             self._unsaved = False
@@ -537,10 +551,10 @@ class SessionManager:
 
     @staticmethod
     async def rename(old: str, new: str) -> None:
-        old_path = SESSIONS_ROOT / old
-        new_path = SESSIONS_ROOT / new
-        if not old_path.exists():
-            raise ValueError(f"Session '{old}' not found")
+        # The source is an existing session (a direct child of the root); the
+        # destination is a brand-new name and is validated as such.
+        old_path = existing_session_path(old)
+        new_path = new_session_path(new)
         if new_path.exists():
             raise ValueError(f"Session '{new}' already exists")
         old_path.rename(new_path)
