@@ -244,6 +244,10 @@ class SessionManager:
 
         self._active_name: str | None = None
         self._active_path: Path = SESSIONS_ROOT / "default"
+        #: Folder the session engines currently point at (``None`` until
+        #: ``_point_engines`` finishes). ``save()`` compares it with
+        #: ``_active_path`` to decide whether the engines must be repointed.
+        self._engines_path: Path | None = None
         self._unsaved: bool = False
         self._save_lock = asyncio.Lock()
         self._auto_save_task: asyncio.Task | None = None
@@ -340,13 +344,25 @@ class SessionManager:
     def has_active_session(self) -> bool:
         return self._active_name is not None
 
-    async def start(self) -> None:
+    def start_auto_save(self) -> None:
+        """Start the periodic auto-save loop if it is not already running.
+
+        Idempotent: a second call leaves the single loop untouched. Every
+        startup path that ends with an active session must call this — the
+        interactive picker in ``pwnproxy start`` never goes through
+        :meth:`start`, and without the loop that process never auto-saves.
+        """
         self._running = True
+        if self._auto_save_task is not None and not self._auto_save_task.done():
+            return
+        self._auto_save_task = asyncio.create_task(self._auto_save_loop())
+
+    async def start(self) -> None:
         SESSIONS_ROOT.mkdir(parents=True, exist_ok=True)
         last = await self._read_last_session()
         if last and (SESSIONS_ROOT / last).exists():
             await self.load(last)
-        self._auto_save_task = asyncio.create_task(self._auto_save_loop())
+        self.start_auto_save()
 
     async def stop(self) -> None:
         self._running = False
@@ -419,6 +435,15 @@ class SessionManager:
             self._warned_legacy_plugins = True
 
     async def save(self) -> None:
+        """Write the session JSON files and persist pending changes.
+
+        The engines are only repointed when they do not already live in
+        ``_active_path``. Repointing disposes the ``TaskStore`` (cancelling
+        in-flight scans/Intruder/Cartographer runs) and recreates every
+        session engine, so calling it on a plain save killed running work.
+        A session rename changes ``_active_path`` and relies on this check to
+        move the engines on the next save.
+        """
         if not self._active_name:
             return
         async with self._save_lock:
@@ -440,7 +465,8 @@ class SessionManager:
             (self._active_path / "modules.json").write_text(
                 json.dumps(self._gather_module_state(), indent=2)
             )
-            await self._point_engines(self._active_path)
+            if self._engines_path != self._active_path:
+                await self._point_engines(self._active_path)
             self._unsaved = False
 
     async def load(self, name: str) -> None:
@@ -569,8 +595,15 @@ class SessionManager:
         await self._notify_change()
 
     async def _point_engines(self, session_path: Path) -> None:
+        """Point every session engine (and the task store) at *session_path*.
+
+        Clears ``_engines_path`` first and sets it only when everything above
+        succeeded, so a failure halfway leaves the folder unmarked and the
+        next ``save()`` retries instead of trusting a half-pointed state.
+        """
         from sqlalchemy.ext.asyncio import create_async_engine
 
+        self._engines_path = None
         session_path.mkdir(parents=True, exist_ok=True)
 
         traffic_db = session_path / "traffic.db"
@@ -626,6 +659,8 @@ class SessionManager:
         self._cartographer_engine = create_async_engine(cartographer_url, echo=False)
         from pwnproxy.services.cartographer.storage import CartographerStorage
         await CartographerStorage(self._cartographer_engine).create_table()
+
+        self._engines_path = session_path
 
     async def _write_last_session(self, name: str) -> None:
         SESSIONS_ROOT.mkdir(parents=True, exist_ok=True)

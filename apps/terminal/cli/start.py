@@ -320,6 +320,12 @@ def start(
         if prompted and chosen and chosen != "__quit__":
             await session_manager.load(chosen)
 
+        # Auto-save starts on every path, even with no session yet: the
+        # interactive picker never calls session_manager.start(), and a session
+        # created or loaded later from the Web UI must auto-save too. The loop
+        # does nothing while there is no active session.
+        session_manager.start_auto_save()
+
         traffic_engine = session_manager.get_traffic_engine()
         scanner_engine = session_manager.get_scanner_engine()
         token_storage = session_manager.get_token_storage()
