@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
 
 from pwnproxy.shared.models import Flow
+from pwnproxy.shared.scan.content_types import mime_type
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,10 @@ class InjectionPoint:
     path: str
     original_headers: dict[str, str]
     original_body: str | None
+    #: Exact keys and indices for JSON body points (e.g. ``("items", 0, "sku")``
+    #: or ``("user.name",)``). ``name`` is only the display label; points built
+    #: by external plugins without it fall back to splitting ``name`` on dots.
+    json_path: tuple[str | int, ...] | None = None
 
     @property
     def key(self) -> tuple:
@@ -67,7 +72,7 @@ def extract(flow: Flow) -> list[InjectionPoint]:
 def _get_body_text(flow: Flow) -> str | None:
     if flow.request_body is None:
         return None
-    ct = _header(flow.request_headers, "content-type")
+    ct = mime_type(_header(flow.request_headers, "content-type"))
     for skip in SKIP_CONTENT_TYPES:
         if ct.startswith(skip.rstrip("*")):
             return None
@@ -80,6 +85,43 @@ def _header(headers: dict[str, str], name: str) -> str:
         if key.lower() == name.lower():
             return val or ""
     return ""
+
+
+def _delete_header(headers: dict[str, str], name: str) -> None:
+    """Delete every header matching *name* case-insensitively."""
+    for key in [key for key in headers if key.lower() == name.lower()]:
+        del headers[key]
+
+
+def _set_header(headers: dict[str, str], name: str, value: str) -> None:
+    """Replace *name* case-insensitively, keeping the existing spelling.
+
+    The captured header spelling is preserved when the header exists; any
+    duplicate case variants are removed so only one header goes out. When the
+    header is absent it is added as *name*.
+    """
+    wanted = name.lower()
+    matches = [key for key in headers if key.lower() == wanted]
+    if not matches:
+        headers[name] = value
+        return
+    keep = matches[0]
+    headers[keep] = value
+    for duplicate in matches[1:]:
+        del headers[duplicate]
+
+
+def _is_form_content_type(content_type: str) -> bool:
+    """True when the Content-Type value (case-insensitive) is urlencoded form."""
+    return mime_type(content_type) == "application/x-www-form-urlencoded"
+
+
+def _is_json_content_type(content_type: str) -> bool:
+    """True for ``application/json`` and ``application/*+json`` (any casing)."""
+    mime = mime_type(content_type)
+    return mime == "application/json" or (
+        mime.startswith("application/") and mime.endswith("+json")
+    )
 
 
 def _extract_query(
@@ -108,7 +150,7 @@ def _extract_body(
         return points
     ct = _header(flow.request_headers, "content-type")
 
-    if "application/x-www-form-urlencoded" in ct:
+    if _is_form_content_type(ct):
         params = parse_qs(body_text, keep_blank_values=True)
         for name, values in params.items():
             for val in values:
@@ -119,13 +161,13 @@ def _extract_body(
                     original_headers=flow.request_headers,
                     original_body=body_text,
                 ))
-    elif "application/json" in ct:
+    elif _is_json_content_type(ct):
         try:
             data = json.loads(body_text)
             _extract_json_keys("", data, points, flow, host, path, body_text)
         except json.JSONDecodeError:
             pass
-    elif "xml" in ct or _looks_like_xml(body_text):
+    elif "xml" in ct.lower() or _looks_like_xml(body_text):
         # XML body: single placeholder point; XXE replayer mutates the
         # whole document body rather than individual parameters.
         points.append(InjectionPoint(
@@ -146,12 +188,14 @@ def _looks_like_xml(body_text: str) -> bool:
 def _extract_json_keys(
     prefix: str, data, points: list[InjectionPoint],
     flow: Flow, host: str, path: str, body_text: str | None,
+    json_path: tuple[str | int, ...] = (),
 ) -> None:
     if isinstance(data, dict):
         for k, v in data.items():
             key = f"{prefix}.{k}" if prefix else k
+            child_path = (*json_path, k)
             if isinstance(v, (dict, list)):
-                _extract_json_keys(key, v, points, flow, host, path, body_text)
+                _extract_json_keys(key, v, points, flow, host, path, body_text, child_path)
             else:
                 points.append(InjectionPoint(
                     name=key, value=str(v), location="body",
@@ -159,18 +203,21 @@ def _extract_json_keys(
                     host=host, path=path,
                     original_headers=flow.request_headers,
                     original_body=body_text,
+                    json_path=child_path,
                 ))
     elif isinstance(data, list):
         for i, item in enumerate(data):
             key = f"{prefix}[{i}]"
-            _extract_json_keys(key, item, points, flow, host, path, body_text)
+            _extract_json_keys(
+                key, item, points, flow, host, path, body_text, (*json_path, i)
+            )
 
 
 def _extract_cookies(
     flow: Flow, host: str, path: str, body_text: str | None
 ) -> list[InjectionPoint]:
     points = []
-    raw = flow.request_headers.get("cookie", "")
+    raw = _header(flow.request_headers, "cookie")
     if not raw:
         return points
     for pair in raw.split(";"):

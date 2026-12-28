@@ -6,9 +6,43 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 import httpx
 
 from pwnproxy.shared.scan.evasion import EvasionLevel, apply_evasion
-from pwnproxy.shared.scan.params import InjectionPoint, _header
+from pwnproxy.shared.scan.params import (
+    InjectionPoint,
+    _delete_header,
+    _header,
+    _is_form_content_type,
+    _is_json_content_type,
+    _set_header,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _build_httpx_request(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    body: bytes | None,
+) -> httpx.Request:
+    """Build an ``httpx.Request`` with Content-Length matching *body*.
+
+    The captured Content-Length is stale whenever the body changes size (or
+    was re-encoded after a lossy decode), and httpx keeps an explicit header as
+    given. Content-Length is therefore recomputed from ``len(body)``; when the
+    captured request is ``Transfer-Encoding: chunked`` no Content-Length may go
+    out (httpx would otherwise add one automatically for bytes content).
+    """
+    chunked = "chunked" in _header(headers, "transfer-encoding").lower()
+    if chunked or body is None:
+        _delete_header(headers, "content-length")
+    else:
+        _set_header(headers, "Content-Length", str(len(body)))
+    request = httpx.Request(method, url, headers=headers, content=body)
+    if chunked:
+        # httpx still adds Content-Length for a bytes content; drop it after
+        # construction so the wire carries only Transfer-Encoding: chunked.
+        request.headers.pop("content-length", None)
+    return request
 
 
 class RequestReplayer:
@@ -57,30 +91,30 @@ class RequestReplayer:
         if point.location == "query":
             url = _inject_query(point.url, point.name, evaded)
             body = point.original_body.encode() if point.original_body else None
-            if body and _header(headers, "content-type"):
-                pass
-            elif body:
-                headers.pop("content-length", None)
-            return httpx.Request(method, url, headers=headers, content=body)
+            return _build_httpx_request(method, url, headers, body)
         elif point.location == "body":
             ct = _header(headers, "content-type")
-            if "application/x-www-form-urlencoded" in ct:
+            if _is_form_content_type(ct):
                 body = _inject_form_body(point.original_body or "", point.name, evaded)
-            elif "application/json" in ct:
-                body = _inject_json_body(point.original_body or "", point.name, evaded)
+            elif _is_json_content_type(ct):
+                body = _inject_json_body(
+                    point.original_body or "",
+                    point.name,
+                    evaded,
+                    json_path=point.json_path,
+                )
             else:
                 body = point.original_body.encode() if point.original_body else None
-            headers.pop("content-length", None)
-            return httpx.Request(method, point.url, headers=headers, content=body)
+            return _build_httpx_request(method, point.url, headers, body)
         elif point.location == "cookie":
-            cookies = _inject_cookie(headers.get("cookie", ""), point.name, evaded)
-            headers["cookie"] = cookies
+            cookies = _inject_cookie(_header(headers, "cookie"), point.name, evaded)
+            _set_header(headers, "Cookie", cookies)
             body = point.original_body.encode() if point.original_body else None
-            return httpx.Request(method, point.url, headers=headers, content=body)
+            return _build_httpx_request(method, point.url, headers, body)
         elif point.location == "header":
-            headers[point.name] = evaded
+            _set_header(headers, point.name, evaded)
             body = point.original_body.encode() if point.original_body else None
-            return httpx.Request(method, point.url, headers=headers, content=body)
+            return _build_httpx_request(method, point.url, headers, body)
         else:
             raise ValueError(f"Unsupported injection location: {point.location}")
 
@@ -121,10 +155,9 @@ class RequestReplayer:
         body = point.original_body.encode() if point.original_body else None
         self._requests_sent += 1
         try:
-            return await self._client.request(
-                point.method.upper(), point.url,
-                headers=headers, content=body, timeout=timeout,
-            )
+            request = _build_httpx_request(point.method.upper(), point.url, headers, body)
+            request.extensions["timeout"] = httpx.Timeout(timeout).as_dict()
+            return await self._client.send(request)
         except Exception as e:
             logger.debug(f"Clean request failed: {e}")
             return None
@@ -177,17 +210,44 @@ def _inject_form_body(body: str, param: str, payload: str) -> bytes:
     return new_body.encode()
 
 
-def _inject_json_body(body: str, param: str, payload: str) -> bytes:
+def _json_step_exists(container, step: str | int) -> bool:
+    """True when *step* addresses an existing key or index in *container*."""
+    if isinstance(container, dict):
+        return isinstance(step, str) and step in container
+    return (
+        isinstance(container, list)
+        and isinstance(step, int)
+        and not isinstance(step, bool)
+        and 0 <= step < len(container)
+    )
+
+
+def _inject_json_body(
+    body: str,
+    param: str,
+    payload: str,
+    json_path: tuple[str | int, ...] | None = None,
+) -> bytes:
+    """Inject *payload* at the exact JSON path, raising when it does not exist.
+
+    ``json_path`` carries the exact keys/indices from extraction; points built
+    without it (external plugins) fall back to splitting the legacy ``name`` on
+    dots. Sending the unchanged body as if the payload had been tested is a
+    false negative, so a missing path raises ``ValueError``.
+    """
     data = json.loads(body)
-    keys = param.split(".")
-    d = data
-    for k in keys[:-1]:
-        if isinstance(d, dict):
-            d = d.get(k, {})
-        else:
-            return body.encode()
-    if isinstance(d, dict):
-        d[keys[-1]] = _coerce_type(payload, d.get(keys[-1]))
+    path = json_path if json_path is not None else tuple(param.split("."))
+    if not path:
+        raise ValueError("JSON path is empty")
+    current = data
+    for step in path[:-1]:
+        if not _json_step_exists(current, step):
+            raise ValueError(f"JSON path {path!r} not found in body")
+        current = current[step]
+    last = path[-1]
+    if not _json_step_exists(current, last):
+        raise ValueError(f"JSON path {path!r} not found in body")
+    current[last] = _coerce_type(payload, current[last])
     return json.dumps(data).encode()
 
 

@@ -8,6 +8,7 @@ SsrfOOBStage: Out-of-Band SSRF detection via callback canary.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 
 from pwnproxy.shared.canary import get_registry
 from pwnproxy.shared.http_server import get_server
@@ -75,19 +76,9 @@ class SsrfSimpleStage(DetectionStage):
             canary = registry.create(f"ssrf-simple-{flow.id}-{point.name}")
             callback_url = server.get_callback_url(canary.token)
 
-            from pwnproxy.shared.scan.params import InjectionPoint as IP
-            probe_point = IP(
-                flow_id=point.flow_id,
-                method=point.method,
-                url=point.url,
-                host=point.host,
-                path=point.path,
-                name=point.name,
-                location=point.location,
-                value=callback_url,
-                original_headers=point.original_headers,
-                original_body=point.original_body,
-            )
+            # replace() keeps json_path so a JSON point copied for the probe
+            # still targets the same field.
+            probe_point = replace(point, value=callback_url)
             resp = await self._replayer.replay(probe_point, callback_url, timeout=10.0, evasion_level=self._evasion)
             if resp is None:
                 registry.cleanup_expired()
@@ -141,19 +132,7 @@ class RedirectStage(DetectionStage):
                 break
             # Use a probe that would cause a redirect if the server is fetching URLs
             probe_url = f"http://{point.host}:{point.path}/redirect?target=http://127.0.0.1:9999/"
-            from pwnproxy.shared.scan.params import InjectionPoint as IP
-            probe_point = IP(
-                flow_id=point.flow_id,
-                method=point.method,
-                url=point.url,
-                host=point.host,
-                path=point.path,
-                name=point.name,
-                location=point.location,
-                value=probe_url,
-                original_headers=point.original_headers,
-                original_body=point.original_body,
-            )
+            probe_point = replace(point, value=probe_url)
             resp = await self._replayer.replay(probe_point, probe_url, timeout=10.0, evasion_level=self._evasion)
             if resp is None:
                 continue
@@ -210,19 +189,7 @@ class SsrfOOBStage(DetectionStage):
             canary = registry.create(scan_id)
             callback_url = server.get_callback_url(canary.token)
             # Inject callback URL as parameter value
-            from pwnproxy.shared.scan.params import InjectionPoint as IP
-            oob_point = IP(
-                flow_id=point.flow_id,
-                method=point.method,
-                url=point.url,
-                host=point.host,
-                path=point.path,
-                name=point.name,
-                location=point.location,
-                value=callback_url,
-                original_headers=point.original_headers,
-                original_body=point.original_body,
-            )
+            oob_point = replace(point, value=callback_url)
             resp = await self._replayer.replay(oob_point, callback_url, timeout=15.0, evasion_level=self._evasion)
             if resp is None:
                 continue

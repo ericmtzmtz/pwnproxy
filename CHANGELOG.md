@@ -35,6 +35,12 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 - The proxy no longer loses captured requests while the session database is busy: a single writer saves them in arrival order with retries, and gives one up (counted in a single error) only after 60 s of a locked database.
 - Checking a URL against a scope with hundreds of patterns is about 150 times faster (8 ms down to 0.04 ms with 750 patterns), with the same verdicts. It runs for every captured request and every route of the map.
 
+### Scanner Delivery
+
+#### Fixed
+- Scanners now test the body and the cookies of requests captured over HTTP/1.1. Header names were matched in lower case only, so those probes were cut off or never built while the report said the scanner had run. **Earlier clean results on HTTP/1.1 traffic are worth repeating.**
+- JSON fields inside lists, or with a dot in their name, receive the payload; the body used to go out unchanged. `application/*+json` bodies are tested like JSON.
+
 ### Plugin Activation
 
 #### Added

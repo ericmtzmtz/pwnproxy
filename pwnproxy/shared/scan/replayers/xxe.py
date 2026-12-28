@@ -13,7 +13,7 @@ import httpx
 
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.protocols import XMLMutableReplayer
-from pwnproxy.shared.scan.replayer import RequestReplayer
+from pwnproxy.shared.scan.replayer import RequestReplayer, _build_httpx_request
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +46,9 @@ class XxeReplayer(RequestReplayer):
         if self._looks_like_xml(body):
             mutated = self.mutate_xml_body(body, payload)
             headers = dict(point.original_headers)
-            headers.pop("content-length", None)
-            return httpx.Request(point.method.upper(), point.url, headers=headers, content=mutated.encode())
+            return _build_httpx_request(
+                point.method.upper(), point.url, headers, mutated.encode()
+            )
         # Fallback: normal param injection via base logic
         return super()._build_request(point, payload, evasion_level)
 
