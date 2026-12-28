@@ -737,10 +737,10 @@ Discovery lives in **one** place: `pwnproxy/plugins/core/catalog.py`
 
 The catalog has two sources:
 
-1. **Drop-in** — a package under `pwnproxy/plugins/scanners/<name>/plugin.py` (the eight
-   built-ins: `command-injection`, `header-pollution`, `hpp`, `lfi`, `sqli`, `ssrf`,
+1. **Drop-in** — a package under `pwnproxy/plugins/scanners/<name>/plugin.py` (the nine
+   built-ins: `command-injection`, `header-pollution`, `hpp`, `jwt`, `lfi`, `sqli`, `ssrf`,
    `xss`, `xxe`). `source` is
-   `"builtin"` and `package` is `pwnproxy`. `header-pollution` and `hpp` ship with
+   `"builtin"` and `package` is `pwnproxy`. `header-pollution`, `hpp` and `jwt` ship with
    `enabled_by_default=False`: they are discovered and listed (`enabled: false` in
    `GET /api/v1/plugins`) but never loaded until the operator turns them on.
 2. **Installed package** — any distribution that declares an entry point in the

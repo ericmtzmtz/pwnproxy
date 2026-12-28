@@ -35,6 +35,7 @@ SCANNER_NAMES = frozenset(
         "command_injection",
         "hpp",
         "header-pollution",
+        "jwt",
     }
 )
 

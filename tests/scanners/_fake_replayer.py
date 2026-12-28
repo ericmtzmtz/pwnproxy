@@ -38,10 +38,14 @@ class Sent:
     Attributes:
         point: The injection point the detector built.
         payload: The transform, already parsed from its JSON form.
+        plan: The plan the scanner left on the replayer before this replay (the JWT
+            detector carries its forge plan here; ``None`` for the pollution
+            scanners, which describe everything in the payload).
     """
 
     point: InjectionPoint
     payload: dict[str, Any]
+    plan: Any = None
 
     @property
     def kind(self) -> str:
@@ -88,9 +92,14 @@ class FakeReplayer:
     def __init__(self, responder: Responder) -> None:
         self.responder = responder
         self.calls: list[Sent] = []
+        self.last_plan: Any = None
         self._sent = 0
         self._answered = 0
         self._failed = 0
+
+    def forge(self, plan: Any) -> None:
+        """Record the plan a JWT scanner leaves before its next replay."""
+        self.last_plan = plan
 
     async def replay(
         self,
@@ -101,7 +110,7 @@ class FakeReplayer:
     ) -> httpx.Response | None:
         """Record the transform and return the scripted answer."""
         del timeout, evasion_level  # the fake has no clock and no evasion
-        sent = Sent(point=point, payload=json.loads(payload))
+        sent = Sent(point=point, payload=json.loads(payload), plan=self.last_plan)
         self.calls.append(sent)
         self._sent += 1
         answer = self.responder(sent)

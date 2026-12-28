@@ -23,13 +23,14 @@ from pwnproxy.plugins.core.loader import PluginLoader
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.transport.rest.app import app
 
-#: Built-ins shipped in the tree, in the order the catalog sorts them. ``hpp`` and
-#: ``header-pollution`` ship disabled by default: listed with ``enabled=False``,
-#: never loaded until the operator turns them on.
+#: Built-ins shipped in the tree, in the order the catalog sorts them. ``hpp``,
+#: ``header-pollution`` and ``jwt`` ship disabled by default: listed with
+#: ``enabled=False``, never loaded until the operator turns them on.
 BUILTIN_NAMES = [
     "command-injection",
     "header-pollution",
     "hpp",
+    "jwt",
     "lfi",
     "sqli",
     "ssrf",
@@ -110,6 +111,7 @@ def test_catalog_is_served_with_the_obligatory_fields(make_client):
             ("0.1.0", True, True),  # command-injection
             ("0.2.0", False, False),  # header-pollution: disabled by default
             ("0.2.0", False, False),  # hpp: disabled by default
+            ("0.2.0", False, False),  # jwt: disabled by default
             ("0.3.0", True, True),  # lfi
             ("0.3.0", True, True),  # sqli
             ("0.4.0", True, True),  # ssrf
@@ -119,7 +121,7 @@ def test_catalog_is_served_with_the_obligatory_fields(make_client):
     ]
     assert all(set(plugin) >= OBLIGATORY_FIELDS for plugin in body["plugins"])
     # Optional fields come from the metadata captured at discovery.
-    sqli = body["plugins"][4]
+    sqli = body["plugins"][5]
     assert (sqli["author"], sqli["consumes"], sqli["produces"]) == (
         "pwnproxy",
         ["flow"],
@@ -138,6 +140,7 @@ def test_two_calls_return_the_same_order(make_client):
         ("command-injection", "builtin", True),
         ("header-pollution", "builtin", False),
         ("hpp", "builtin", False),
+        ("jwt", "builtin", False),
         ("lfi", "builtin", True),
         ("sqli", "builtin", True),
         ("ssrf", "builtin", True),

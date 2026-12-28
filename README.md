@@ -197,6 +197,25 @@ stage with no time ceiling. See [`docs/cli.md`](docs/cli.md) and [`docs/api.md`]
 | `depth` | yes | yes | `fast` (no confirmation), `standard` (confirms each difference), `deep` (runs as `standard`) |
 | `max_requests_per_flow` | yes | yes | requests per flow, 1 to 20 (default 10) |
 | `pollute_headers` | no | yes | headers to duplicate |
+
+#### JWT scanner (off by default)
+
+`jwt` ships disabled. Turn it on in Settings; its settings live in
+`<config dir>/plugin-settings/jwt.json`:
+
+| Setting | Meaning |
+|---|---|
+| `depth` | `fast` (skips the algorithm-confusion search), `standard` (every technique), `deep` (runs as `standard`) |
+| `max_requests_per_flow` | replays per flow, controls and JWKS discovery GETs included, 1 to 40 (default 16) |
+| `weak_secret_check` | check the captured HMAC signature against the embedded weak-secret list before any replay (no request is spent) |
+| `discover_public_key` | search the flow's own origin for an RSA public key (JWKS) to try the algorithm-confusion technique with |
+
+It reports a forged-token acceptance as one of `jwt-unsigned`, `jwt-signature-not-verified`,
+`jwt-weak-hmac-secret` (the server's signature reproduced byte for byte from the embedded
+list, named by entry position only) or `jwt-algorithm-confusion`. It never replays an
+unsafe method (POST/PUT/PATCH/DELETE), and an endpoint that answers even without the
+token is reported as a coverage skip, not a finding — that is a different defect class.
+
 ### Repeater
 
 Replay and modify raw HTTP requests independently from the proxy.

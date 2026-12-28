@@ -52,6 +52,7 @@ PLUGIN_NAMES = (
     "command_injection",
     "hpp",
     "header-pollution",
+    "jwt",
     "example-checker",
 )
 

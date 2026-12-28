@@ -49,7 +49,7 @@ enrich_fp_threshold = 0.85
 #
 #   name absent + built-in   -> enabled  (an install that never touched this
 #                                         file keeps scanning as before),
-#                                         except hpp and header-pollution,
+#                                         except hpp, header-pollution and jwt,
 #                                         which ship disabled
 #   name absent + installed  -> disabled (a `pip install` must not start
 #                                         scanning a client's traffic on its own)
@@ -61,6 +61,7 @@ enrich_fp_threshold = 0.85
 # authorization-matrix = true
 # hpp = true
 # header-pollution = true
+# jwt = true
 
 # Automatic copies of sessions and of this file (config.toml).
 #

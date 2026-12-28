@@ -27,13 +27,13 @@ def test_every_builtin_default_passes_its_own_schema():
         if record.source == SOURCE_BUILTIN and record.factory is not None
     ]
     # Never vacuous: the guard must see the tree's built-ins, not an empty catalog.
-    assert {"hpp", "header-pollution"} <= {record.name for record in records}
+    assert {"hpp", "header-pollution", "jwt"} <= {record.name for record in records}
     publishing = {
         record.name
         for record in records
         if callable(getattr(record.factory(), "config_schema", None))
     }
-    assert {"hpp", "header-pollution"} <= publishing
+    assert {"hpp", "header-pollution", "jwt"} <= publishing
 
     for record in records:
         plugin = record.factory()

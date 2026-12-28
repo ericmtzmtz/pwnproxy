@@ -52,6 +52,7 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 
 #### Added
 - **Scanners `hpp` and `header-pollution`** (duplicated parameters, duplicated headers and unstable cache keys) are now built in. They ship disabled; turn them on in Settings.
+- **Scanner `jwt`** is now built in, and also ships disabled. It reports servers that accept unsigned tokens, altered signatures, weak HMAC secrets or RS256-to-HS256 confusion. A flow whose token had already expired is reported as skipped, with the reason.
 - A built-in plugin can ship turned off (`PluginMetadata.enabled_by_default = False`) until the user enables it.
 
 #### Changed
