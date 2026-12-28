@@ -120,6 +120,7 @@ async def _launch_task_runner(
 
 async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Request) -> None:
     from pwnproxy.plugins.core.catalog import build_scan_loader, scan_config
+    from pwnproxy.services.cartographer.route_tests import flush_pending_route_tests
     from pwnproxy.services.findings.engine import ExportEngine
     from pwnproxy.services.scan.runner import scan_target
 
@@ -229,6 +230,10 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
         logger.warning("Could not persist findings to session: %s", e)
 
     result_data = ExportEngine(findings).to_dicts() if findings else []
+    # A scan must not read completed before its own probes are stored:
+    # clients reload the map on the terminal event. The flush never raises —
+    # a database that refuses a write keeps its annotations for the next one.
+    await flush_pending_route_tests()
     await store.update(
         task_id,
         status="completed" if not any(f.get("severity") == "error" for f in result_data) else "failed",

@@ -1267,7 +1267,9 @@ response over synthetic traffic). `summary` is only filled with `section=all` or
   single run. A session database without the probe tables (it never recorded a probe)
   publishes `null` rows and a zero count — never an error. The pairing runs once per
   cached view and its version, so a new probe shows up on the very next read; reads
-  write nothing.
+  write nothing. Probes are written about two seconds after they are answered; a scan
+  task writes its own before it reads `completed`, so a client that reloads the map
+  when the scan ends already sees them.
 
 #### Read the tree
 

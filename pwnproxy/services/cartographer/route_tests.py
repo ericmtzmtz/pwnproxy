@@ -595,6 +595,20 @@ async def flush_route_tests() -> None:
         await recorder.flush_for_session_close()
 
 
+async def flush_pending_route_tests() -> None:
+    """Flush the registered recorder for a session that STAYS OPEN.
+
+    Unlike :func:`flush_route_tests`, which serves a CLOSING session and
+    drops whatever it cannot write (attributing it to the next session
+    would be worse), this one KEEPS the pending annotations when the
+    database refuses them: the session is still open and the next attempt
+    writes them. No-op without a sink; never raises.
+    """
+    recorder = _recorder
+    if recorder is not None:
+        await recorder.flush()
+
+
 __all__ = [
     "FLUSH_DELAY_SECONDS",
     "MAX_PENDING_KEYS",
@@ -609,6 +623,7 @@ __all__ = [
     "RouteTestRecorder",
     "RouteTestsBase",
     "create_route_test_tables",
+    "flush_pending_route_tests",
     "flush_route_tests",
     "install_route_tests_sink",
     "shutdown_route_tests",
