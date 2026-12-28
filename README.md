@@ -358,8 +358,8 @@ An Astro + Preact app in `apps/web/`. `dev.ps1`/`dev.sh` start it on `http://127
 the token in the URL fragment (`#token=<token>`). Pages: Dashboard, Proxy, Interceptor, Scanners,
 Repeater, Intruder, Crawler, Directory Bruteforce, Cartographer, Reports, Scope and Settings. The
 scan form has depth and per-scanner coverage, the Repeater the collapsed **Advanced raw** panel,
-the Cartographer page the map tabs (hidden categories off, rows sent to Repeater or a scan) and
-Settings the plugin configuration editor.
+the Cartographer page a route map you open branch by branch and prune (plus one table per section,
+rows sent to Repeater or a scan) and Settings the plugin configuration editor.
 
 ### REST API
 

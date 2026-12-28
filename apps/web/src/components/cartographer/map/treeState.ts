@@ -226,6 +226,77 @@ export function closeNode(state: CartographerTreeState, nodeId: string): Cartogr
   return { ...state, opened, pending, selectedId, selectedRoute, focusedId };
 }
 
+/** A branch left the tree (discarded or revoked elsewhere) and whatever sat
+ *  inside it must not stay selected. The selection and the keyboard focus
+ *  fall to the nearest surviving ancestor of the removed branch (its mother);
+ *  when the chain ends at the root's level, to `topLevelId` (the session
+ *  card key the caller renders above the groups). Every id inside the
+ *  removed branch — the branch itself and all its descendants reachable
+ *  through the parent links — is closed and dropped from the pending set, so
+ *  nothing of it stays painted or in flight. An unrelated selection does not
+ *  move; an unknown focus owner (no parent link, or a cycle) proves nothing
+ *  and keeps its place. Never mutates the state it receives. */
+export function selectionAfterBranchRemoval(
+  state: CartographerTreeState,
+  removedId: string,
+  topLevelId: string | null,
+): CartographerTreeState {
+  // Everything inside the removed branch: the branch plus every descendant.
+  const inside = new Set<string>([removedId]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const [childId, parentId] of state.parents) {
+      if (inside.has(parentId) && !inside.has(childId)) {
+        inside.add(childId);
+        grew = true;
+      }
+    }
+  }
+
+  const opened = new Set<string>();
+  for (const id of state.opened) if (!inside.has(id)) opened.add(id);
+  const pending = new Set<string>();
+  for (const id of state.pending) if (!inside.has(id)) pending.add(id);
+
+  // Nearest surviving ancestor: the removed branch's own parent takes over.
+  // The chain ending at the root's level hands the selection to the
+  // top-level card; no link or a cycle proves nothing and leaves the
+  // selection where it was.
+  const mother: string | undefined = state.parents.get(removedId);
+  let target: string | null;
+  if (mother === ROOT_KEY) {
+    target = topLevelId;
+  } else if (mother !== undefined && !inside.has(mother)) {
+    target = mother;
+  } else {
+    target = state.selectedId;
+  }
+
+  // Route-card selection: a card whose owner went with the branch drops;
+  // otherwise it stays.
+  let selectedRoute = state.selectedRoute;
+  let selectedId = state.selectedId;
+  if (selectedRoute !== null && inside.has(selectedRoute.ownerId)) {
+    selectedRoute = null;
+    selectedId = target;
+  } else if (selectedId !== null && inside.has(selectedId)) {
+    selectedId = target;
+  }
+
+  // Focus: a plain focus inside the branch follows; a route-card focus
+  // follows only through its owner.
+  let focusedId = state.focusedId;
+  if (focusedId !== null) {
+    const owner = focusedId.includes("\u0000")
+      ? focusedId.slice(0, focusedId.indexOf("\u0000"))
+      : focusedId;
+    if (inside.has(owner)) focusedId = target;
+  }
+
+  return { ...state, opened, pending, selectedId, selectedRoute, focusedId };
+}
+
 /** Select a node: the selection and the keyboard focus land on it. Clears
  *  any route-card selection (the two are mutually exclusive). */
 export function selectNode(
@@ -766,6 +837,14 @@ export function ownRouteFirst(
   const own = cards.filter((card) => card.pathTemplate === branchPathPrefix);
   const rest = cards.filter((card) => card.pathTemplate !== branchPathPrefix);
   return [...own, ...rest];
+}
+
+/** The session card's "visible routes": the sum of the root children's own
+ *  `endpoint_count` — exactly what the tree draws under them. Never
+ *  `category_counts`: that tally includes discarded routes the view hides
+ *  (it counts 8 where the cards show 5). */
+export function sumRootChildRoutes(children: ReadonlyArray<{ endpoint_count: number }>): number {
+  return children.reduce((sum, child) => sum + child.endpoint_count, 0);
 }
 
 /** The deepest node of `trail` that is visible, or null when the trail is

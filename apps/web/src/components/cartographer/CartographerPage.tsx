@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { getCartographerDiscards, getCartographerMap, startCartographerRun } from "@/api/cartographer/calls";
-import type { CartographerMapResponse, EndpointEntry } from "@/api/cartographer/types";
+import type { CartographerDiscardItem, CartographerMapResponse, EndpointEntry } from "@/api/cartographer/types";
 import { cancelTask, listTasks, pollTask } from "@/api/task/calls";
 import type { TaskStatus } from "@/api/task/types";
 import { wsUrl } from "@/api/client";
 import { useWebSocket } from "@/hooks/useWebSocket";
+import type { WsMessage } from "@/hooks/useWebSocket";
+import { listSessions } from "@/api/session/calls";
 import { useCrawlPolicy } from "@/hooks/useCrawlPolicy";
 import { CartographerRunForm } from "./CartographerRunForm";
 import type { CartographerRunPayload } from "./CartographerRunForm";
@@ -21,6 +23,7 @@ import type { KindFilterItem } from "./cartographerBits";
 import { MapNotices, PendingDiscardsNotice } from "./cartographerDiscards";
 import { toast } from "./cartographerActions";
 import { endpointKindLabel, endpointKindTitle } from "./cartographerLabels";
+import { consumeEcho, echoKey, nextProposal } from "./map/discardState";
 import { filtersSignature, publishedEndpointTotal, tabCounts } from "./pageTabs";
 
 type TabKey = "map" | "boundaries" | "ghost_fields" | "endpoints" | "websockets" | "chunks";
@@ -67,8 +70,9 @@ export function CartographerPage() {
     includeHidden: false,
     includeDiscarded: false,
   });
-  // Tables no longer answer the applied filters (marked in `updateApplied`):
-  // reload once when a table tab opens again (`selectTab`).
+  // Tables no longer answer what is on screen (marked in `updateApplied`, and
+  // by a discard mutation this page made — its rows may have left): reload
+  // once when a table tab opens again (`selectTab`).
   const tablesStaleRef = useRef(false);
   // Filter signature of the table map ON SCREEN (saved beside every successful
   // load): the badges and the summary cards show their numbers only while it
@@ -88,8 +92,35 @@ export function CartographerPage() {
   // counts while the new one is in flight (or after a failed request).
   const [mapKind, setMapKind] = useState("");
   const [loadingMore, setLoadingMore] = useState(false);
-  // `counts.proposed` of `GET /cartographer/discards`; null = no line.
+  // `counts.proposed` of `GET /cartographer/discards`; null = no line. The
+  // proposal ITEMS ride along so «Show next proposal» can cycle them.
   const [proposedCount, setProposedCount] = useState<number | null>(null);
+  const [proposalItems, setProposalItems] = useState<CartographerDiscardItem[]>([]);
+  // Cursor of the last shown proposal: its ID (never an index — the list
+  // arrives by descending id and the shown proposal may be gone by the next
+  // click). The banner button cycles forward and wraps to the top.
+  const proposalCursorRef = useRef<number | null>(null);
+  // «Show next proposal»: the map opens the trail of this node when `seq`
+  // moves; a null `nodeId` means the proposal names no branch today.
+  // `discardId` (the chosen item's id) rides along so a node compression
+  // folded away as a card is still found — by the covered card or row
+  // carrying that discard.
+  const [jumpRequest, setJumpRequest] = useState<{ seq: number; nodeId: string | null; discardId: number } | null>(null);
+  // Bumped when a bus event names ANOTHER session: the map clears its
+  // pending Undo (those routes are not this view's to undo).
+  const [foreignSessionSeq, setForeignSessionSeq] = useState(0);
+  // Echoes expected from mutations THIS page made: one `id|status` key per
+  // successful answer, consumed once by the matching bus event. No time
+  // window anywhere: every other event is handled like any other.
+  const expectedEchoKeysRef = useRef<string[]>([]);
+  // Events arriving while a discard action is in flight are buffered and
+  // decided when the HTTP answer lands (its key joins the expected list,
+  // then the buffer drains through the same rule).
+  const discardInFlightRef = useRef(false);
+  const bufferedDiscardsEventsRef = useRef<WsMessage[]>([]);
+  // This page's session (the active session's NAME — the bus events carry
+  // it as `session_id`): an event naming another session is not ours.
+  const pageSessionNameRef = useRef<string | null>(null);
   // How many endpoint rows the view holds: an event reload keeps them, a
   // filter change goes back to the first page.
   const loadedRef = useRef(PAGE_SIZE);
@@ -149,34 +180,46 @@ export function CartographerPage() {
 
   const proposedSeqRef = useRef(0);
 
-  /** The pending-proposals count on its own read (never the table map): it
-   *  feeds the notice on entering the page (map tab included) and after
-   *  every discards-changed event. Last call wins. */
+  /** The pending-proposals count AND items on their own read (never the
+   *  table map): they feed the notice on entering the page (map tab
+   *  included), after every discards-changed event, and the «Show next
+   *  proposal» cycle. Last call wins. */
   const refreshProposedCount = useCallback(async () => {
     const mine = ++proposedSeqRef.current;
     try {
-      const res = await getCartographerDiscards({ status: "proposed", limit: 1 });
+      const res = await getCartographerDiscards({ status: "proposed", limit: 1000 });
       if (mine !== proposedSeqRef.current) return;
       const proposed = res.counts?.proposed;
       setProposedCount(typeof proposed === "number" ? proposed : null);
+      setProposalItems(res.items ?? []);
+      // The cursor is an id, not an index: a shrinking list needs no reset —
+      // a gone id simply finds the next one below it.
     } catch {
-      if (mine === proposedSeqRef.current) setProposedCount(null);
+      if (mine === proposedSeqRef.current) {
+        setProposedCount(null);
+        setProposalItems([]);
+      }
     }
   }, []);
 
   const loadProposedDiscards = useCallback(async (hasRun: boolean, mapRequestId: number) => {
     if (!hasRun) {
       setProposedCount(null);
+      setProposalItems([]);
       return;
     }
     try {
-      const res = await getCartographerDiscards({ status: "proposed", limit: 1 });
+      const res = await getCartographerDiscards({ status: "proposed", limit: 1000 });
       if (mapRequestId !== mapSeqRef.current) return;
       const proposed = res.counts?.proposed;
       setProposedCount(typeof proposed === "number" ? proposed : null);
+      setProposalItems(res.items ?? []);
     } catch {
       // A failed read hides the line only; the map renders unchanged.
-      if (mapRequestId === mapSeqRef.current) setProposedCount(null);
+      if (mapRequestId === mapSeqRef.current) {
+        setProposedCount(null);
+        setProposalItems([]);
+      }
     }
   }, []);
 
@@ -390,10 +433,18 @@ export function CartographerPage() {
 
   // Mount: table map (only when a table tab opens the page; the default
   // map tab fetches the tree itself), the pending-proposals count (shown
-  // with the map tab too) + any active run of this session.
+  // with the map tab too) + any active run of this session. The session
+  // NAME rides along: bus events carry it as `session_id`, and an event
+  // naming another session is not this page's to act on.
   useEffect(() => {
     void refreshProposedCount();
     if (tabRef.current !== "map") refreshMap();
+    listSessions()
+      .then((sessions) => {
+        const active = sessions.find((session) => session.active);
+        pageSessionNameRef.current = active?.name ?? null;
+      })
+      .catch(() => {});
     listTasks({ type: "cartographer", detail: true })
       .then((res) => {
         const active = res.tasks.find((t) => t.status === "queued" || t.status === "running");
@@ -405,6 +456,29 @@ export function CartographerPage() {
       .catch(() => {});
     return stopPolling;
   }, [refreshMap, refreshProposedCount, startPolling, stopPolling]);
+
+  /** Decide one discards-changed event: skip it ONLY when it is an echo of a
+   *  mutation THIS page made (its id + status match an expected key, consumed
+   *  once); every other event reloads the map and re-reads the proposals. */
+  function decideDiscardsEvent(msg: WsMessage): void {
+    const id = typeof msg.id === "number" ? msg.id : null;
+    const status = typeof msg.status === "string" ? msg.status : "";
+    if (id !== null) {
+      const verdict = consumeEcho(expectedEchoKeysRef.current, { id, status });
+      expectedEchoKeysRef.current = verdict.remaining;
+      if (verdict.skip) return;
+    }
+    refreshMap(true);
+    void refreshProposedCount();
+  }
+
+  /** Events buffered while a discard action was in flight: decided now that
+   *  the answer landed (its echo key is already registered). */
+  function drainBufferedDiscardsEvents(): void {
+    const buffered = bufferedDiscardsEventsRef.current;
+    bufferedDiscardsEventsRef.current = [];
+    for (const msg of buffered) decideDiscardsEvent(msg);
+  }
 
   // Bus event: refresh without waiting for the next poll tick.
   useWebSocket({
@@ -423,11 +497,39 @@ export function CartographerPage() {
       // or MCP): re-read the map with the applied filters still in place and
       // the loaded row count kept, and re-read the proposals count itself.
       if (msg.type === "cartographer.discards_changed") {
-        refreshMap(true);
-        void refreshProposedCount();
+        // An event naming ANOTHER session: not ours — clear this page's
+        // pending Undo and ignore it.
+        const sessionId = typeof msg.session_id === "string" ? msg.session_id : null;
+        if (sessionId !== null && pageSessionNameRef.current !== null && sessionId !== pageSessionNameRef.current) {
+          setForeignSessionSeq((prev) => prev + 1);
+          return;
+        }
+        // While one of this page's actions is in flight the event waits: it
+        // is decided when the HTTP answer lands (the answer's id + status
+        // then tell whether it was our own echo). No time window anywhere.
+        if (discardInFlightRef.current) {
+          bufferedDiscardsEventsRef.current.push(msg);
+          return;
+        }
+        decideDiscardsEvent(msg);
       }
     },
   });
+
+  /** «Show next proposal»: cycle the pending proposals BY ID (the list
+   *  arrives descending; a shown-and-gone id still finds the next below it,
+   *  wrapping to the top), hand the node AND the discard's id to the map —
+   *  which opens its trail, selects it and says so when the filters hide it
+   *  — and show the map. */
+  function jumpToNextProposal() {
+    const items = proposalItems;
+    if (items.length === 0) return;
+    const chosen = nextProposal(proposalCursorRef.current, items);
+    if (chosen === null) return;
+    proposalCursorRef.current = chosen.id;
+    setJumpRequest((prev) => ({ seq: (prev?.seq ?? 0) + 1, nodeId: chosen.node, discardId: chosen.id }));
+    selectTab("map");
+  }
 
   async function handleRun(payload: CartographerRunPayload): Promise<string | null> {
     setStarting(true);
@@ -529,7 +631,7 @@ export function CartographerPage() {
         </p>
       </div>
 
-      <PendingDiscardsNotice count={proposedCount} />
+      <PendingDiscardsNotice count={proposedCount} onJump={jumpToNextProposal} />
 
       <CartographerRunForm
         policy={policy}
@@ -613,6 +715,21 @@ export function CartographerPage() {
                 active={tab === "map"}
                 onToggleHidden={toggleHidden}
                 onToggleDiscarded={toggleDiscarded}
+                onDiscardMutated={(answer) => {
+                  // This page's own mutation succeeded: register its echo
+                  // (consumed once by the matching bus event — never a time
+                  // window), mark the tables stale so they reload once when
+                  // opened again, and re-read the proposals count.
+                  expectedEchoKeysRef.current = [...expectedEchoKeysRef.current, echoKey(answer.id, answer.status)];
+                  tablesStaleRef.current = true;
+                  void refreshProposedCount();
+                }}
+                onDiscardBusy={(busy) => {
+                  discardInFlightRef.current = busy;
+                  if (!busy) drainBufferedDiscardsEvents();
+                }}
+                foreignSessionSeq={foreignSessionSeq}
+                jumpRequest={jumpRequest}
               />
             </div>
             {map && tab !== "map" && (

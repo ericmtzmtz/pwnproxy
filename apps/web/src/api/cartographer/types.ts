@@ -107,7 +107,7 @@ export interface EndpointEntry {
   candidate_hosts?: string[];
   /** Server rule: true only for a concrete host (no placeholder) a URL can be built for. */
   can_target?: boolean;
-  /** D19: true when the default view (without `include_discarded`) hides this row. */
+  /** True when the default view (without `include_discarded`) hides this row. */
   discarded?: boolean;
   /** Whether the row was tested: null when never tested. Optional until
    *  the field arrives; never a fake false. */
@@ -136,7 +136,7 @@ export interface GhostFieldEntry {
   classification: CartographerRisk | string;
   sample_write_flow_id: number | null;
   sample_read_flow_id: number | null;
-  /** D19: true when the write side falls in an active discarded branch. */
+  /** True when the write side falls in an active discarded branch. */
   discarded?: boolean;
 }
 
@@ -196,17 +196,17 @@ export interface CartographerMapResponse {
    */
   kind_counts?: CartographerKindCounts | null;
   /**
-   * D19: endpoint rows the request filters mark as discarded (the same with or
+   * Endpoint rows the request filters mark as discarded (the same with or
    * without `include_discarded`). `null` when the read has no endpoint data;
    * absent on older servers.
    */
   discarded_count?: number | null;
   /**
-   * D19: of `discarded_count`, the rows first seen after the decision.
+   * Of `discarded_count`, the rows first seen after the decision.
    * `null` means unknown (never a false 0); absent on older servers.
    */
   discarded_new_count?: number | null;
-  /** D19: ghost fields hidden by an active discard; `null` with no ghost-field data. */
+  /** Ghost fields hidden by an active discard; `null` with no ghost-field data. */
   discarded_ghost_fields_count?: number | null;
   /** Tested-row count of the same request without the `tested` filter,
    *  before pagination. `null` when the read carries no endpoint rows;
@@ -223,7 +223,7 @@ export interface CartographerMapResponse {
 /** Tally of the session's discards by status (`proposed|active|rejected|revoked`). */
 export type CartographerDiscardCounts = Record<string, number>;
 
-/** One item of `GET /cartographer/discards` (D19). */
+/** One item of `GET /cartographer/discards`. */
 export interface CartographerDiscardItem {
   id: number;
   host: string;
@@ -255,7 +255,16 @@ export interface CartographerDiscardReason {
   requires_detail: boolean;
 }
 
-/** Envelope of `GET /cartographer/discards` (D19). */
+/** Body of `POST /cartographer/discards`: the branch to discard (its opaque
+ *  tree node id), the published reason key and — required by the `other`
+ *  reason and forbidden elsewhere with content — the optional detail. */
+export interface CartographerDiscardCreateRequest {
+  node: string;
+  reason: string;
+  detail?: string;
+}
+
+/** Envelope of `GET /cartographer/discards`. */
 export interface CartographerDiscardListResponse {
   reasons: CartographerDiscardReason[];
   /** Four-status tally of the whole session (`status` filter not applied). */

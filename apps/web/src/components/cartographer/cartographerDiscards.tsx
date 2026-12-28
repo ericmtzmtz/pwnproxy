@@ -1,5 +1,5 @@
 /**
- * D19 pieces of the cartographer page: the "N discarded endpoints" line with
+ * The discard pieces of the cartographer page: the "N discarded endpoints" line with
  * the single `Show discarded` switch (it drives the whole map read, so the
  * Endpoints and Ghost Fields tabs share the same state), the per-row
  * `Discarded` badge and the banner for agent proposals waiting for a person's
@@ -147,9 +147,11 @@ export function DiscardedBadge() {
 /**
  * Proposals an agent left waiting for a person's decision. `count` is
  * `counts.proposed` from `GET /cartographer/discards`; nothing renders at 0 or
- * without data, and the caller drops it when the request fails.
+ * without data, and the caller drops it when the request fails. `onJump`
+ * (when given) adds the button that opens the next pending proposal on the
+ * map; the CLI command line stays beside it.
  */
-export function PendingDiscardsNotice({ count }: { count: number | null }) {
+export function PendingDiscardsNotice({ count, onJump }: { count: number | null; onJump?: () => void }) {
   if (count === null || count <= 0) return null;
   const one = count === 1;
   return (
@@ -160,6 +162,17 @@ export function PendingDiscardsNotice({ count }: { count: number | null }) {
       <p>
         {count} discard{one ? "" : "s"} proposed by an agent {one ? "is" : "are"} waiting for your decision
       </p>
+      {onJump && (
+        <p class="mt-1">
+          <button
+            type="button"
+            class="rounded border border-warning-700 bg-neutral-950 px-2 py-1 text-[11px] font-semibold text-warning-200 hover:bg-warning-900/40 focus-visible:outline-2 focus-visible:outline-primary-200"
+            onClick={onJump}
+          >
+            Show next proposal
+          </button>
+        </p>
+      )}
       <p class="mt-1">
         <code class="rounded bg-neutral-950 px-1.5 py-0.5 font-mono text-[11px] text-neutral-200">
           pwnproxy cartographer discards list --status proposed

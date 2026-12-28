@@ -8,11 +8,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { JSX } from "preact";
 import {
+  CartographerDiscardError,
   CartographerTreeError,
+  createCartographerDiscard,
+  decideCartographerDiscard,
+  getCartographerDiscards,
   getCartographerTree,
   getCartographerTreeFull,
+  revokeCartographerDiscard,
 } from "@/api/cartographer/calls";
 import type {
+  CartographerDiscardItem,
+  CartographerDiscardReason,
+  CartographerTreeDiscard,
   CartographerTreeEndpoint,
   CartographerTreeEndpointFull,
   CartographerTreeFullLevel,
@@ -22,9 +30,21 @@ import type {
 } from "@/api/cartographer/types";
 import { listSessions } from "@/api/session/calls";
 import { categoryLabel, summarizeHiddenCategories } from "../cartographerBits";
-import { formatCount, humanize } from "../cartographerLabels";
+import { formatCount } from "../cartographerLabels";
 import { BranchPanel, RoutePanel } from "./MapPanel";
 import type { OpenTrailRequest } from "./MapPanel";
+import { DiscardCardTrigger, DiscardControls } from "./discardControls";
+import type { DiscardApi } from "./discardControls";
+import {
+  cardCarryingDiscard,
+  discardAnswersHere,
+  discardNoticeText,
+  focusAfterAction,
+  nodeDiscardTarget,
+  routeDiscardTarget,
+  sessionGuardVerdict,
+} from "./discardState";
+import type { DiscardActionPlace } from "./discardState";
 import {
   ROOT_KEY,
   activateReloadNeeded,
@@ -52,6 +72,8 @@ import {
   routeSelectionKey,
   selectNode,
   selectRoute,
+  selectionAfterBranchRemoval,
+  sumRootChildRoutes,
   treeItemAria,
 } from "./treeState";
 import type { CartographerTreeState, RouteCard, RouteSelection, VisibleTreeItem } from "./treeState";
@@ -75,6 +97,23 @@ export interface CartographerMapProps {
   active: boolean;
   onToggleHidden: (next: boolean) => void;
   onToggleDiscarded: (next: boolean) => void;
+  /** A discard mutation this page started succeeded, with the item the
+   *  server returned: the page registers its echo (id + status, consumed
+   *  once), marks the tables stale (they reload once when opened again) and
+   *  re-reads the proposals count. */
+  onDiscardMutated?: (answer: { id: number; status: string }) => void;
+  /** True while a discard mutation is in flight: the page buffers bus events
+   *  and decides them when the answer lands. */
+  onDiscardBusy?: (busy: boolean) => void;
+  /** Bumped by the page when a bus event names ANOTHER session: any pending
+   *  Undo of this page is cleared (its routes are not this view's to undo). */
+  foreignSessionSeq?: number;
+  /** "Show next proposal" from the pending-proposals banner: open the trail
+   *  of this node, select it and reveal it. Bumped `seq` per jump; a null
+   *  `nodeId` means the proposal names no branch today. `discardId` rides
+   *  along so a jump can still find the covered card or row when compression
+   *  folded the requested node away as a card. */
+  jumpRequest?: { seq: number; nodeId: string | null; discardId: number } | null;
 }
 
 const SESSION_ID = "__session";
@@ -82,6 +121,12 @@ const HIDDEN_ID = "__hidden";
 const PAGE_SIZE = 50;
 const MIN_ZOOM = 0.4;
 const MAX_ZOOM = 1.25;
+
+/** Chrome shared by the empty-canvas notice boxes: each box takes the pointer
+ *  itself (the wrapper around them is `pointer-events-none`, so canvas drags
+ *  pass through everywhere else), and `max-w-full` keeps a box inside a narrow
+ *  (~400 px) canvas — the wrapper's padding is its margin. */
+const canvasNoticeBox = "pointer-events-auto max-w-full rounded-md border px-3 py-2 text-xs";
 
 interface FullEntry {
   rows: CartographerTreeEndpointFull[] | null;
@@ -167,7 +212,7 @@ function treeParams(filters: CartographerMapFilters, extra: Partial<Cartographer
   };
 }
 
-export function CartographerMap({ filters, refreshSignal, active, onToggleHidden, onToggleDiscarded }: CartographerMapProps) {
+export function CartographerMap({ filters, refreshSignal, active, onToggleHidden, onToggleDiscarded, onDiscardMutated, onDiscardBusy, foreignSessionSeq = 0, jumpRequest }: CartographerMapProps) {
   const [tree, setTree] = useState<CartographerTreeState>(() => emptyTreeState());
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [heights, setHeights] = useState<ReadonlyMap<string, number>>(new Map());
@@ -177,8 +222,51 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
   const [rootLoading, setRootLoading] = useState(true);
   const [notice, setNotice] = useState("");
-  const [sessionName, setSessionName] = useState("Session");
+  // The ONE discard notice at a time: each action result REPLACES the
+  // previous. `undoId` set = an undoable discard landing (the button revokes
+  // it); null = a plain message («Proposal rejected.», the undone sentence,
+  // a whole-branch warning, the server's text of a stale-view 404/409).
+  // Map notices (filters, jumps, «That branch is no longer in the view.»)
+  // live in `notice` and stay separate.
+  const [actionNotice, setActionNotice] = useState<{ text: string; undoId: number | null } | null>(null);
+  // The session name this page loaded; `null` = never loaded (the guard's
+  // not-loaded signal — the word «Session» is display-only, never state).
+  const [sessionName, setSessionName] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  // Discard surface: the server-published reasons and every item by id (the
+  // tree annotations carry no permission flags — those come from here).
+  const [discardsData, setDiscardsData] = useState<{
+    reasons: CartographerDiscardReason[];
+    byId: Map<number, CartographerDiscardItem>;
+  }>({ reasons: [], byId: new Map() });
+  // One discard mutation at a time: its key while in flight, the verbatim
+  // server error of the last failed one (keyed so only that action shows it).
+  const [discardBusyKey, setDiscardBusyKey] = useState<string | null>(null);
+  const discardBusyRef = useRef(false);
+  // The last failed action's verbatim error, keyed to the action that failed
+  // AND tagged with where it was launched from (`place`): the text shows on
+  // every surface holding the key, but only that place announces it
+  // (role="alert") — one error, one announcement. `fromReasonsRead` marks the
+  // errors that came from READING the discard reasons: those stop being true
+  // the moment ANY read succeeds — whoever caused it — and are cleared there.
+  // Action errors (400/500, the session guard) carry no mark and stay until
+  // their next action replaces them.
+  const [discardError, setDiscardError] = useState<{
+    key: string;
+    message: string;
+    place: DiscardActionPlace;
+    fromReasonsRead: boolean;
+  } | null>(null);
+  // Delete on a focused card opens its reason menu: the tree bumps the
+  // counter of the matching card.
+  const [menuRequest, setMenuRequest] = useState<{ id: string; seq: number } | null>(null);
+  const treeBoxRef = useRef<HTMLDivElement | null>(null);
+  // The whole map container: a jump scrolls it into view (block: "nearest"),
+  // so «Show next proposal» never leaves the reader above the canvas.
+  const mapRootRef = useRef<HTMLDivElement | null>(null);
+  // The session name this page loaded: mutations re-check it at action time.
+  const sessionNameRef = useRef(sessionName);
+  sessionNameRef.current = sessionName;
 
   const treeRef = useRef(tree);
   const filtersRef = useRef(filters);
@@ -550,7 +638,9 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     };
   }, [refreshSignal, refreshNow]);
 
-  /* Session name for the session card (falls back to "Session"). */
+  /* Session name for the session card (display falls back to "Session"). A
+   * failed read leaves `null`: the mutation guard then refuses, never acts
+   * on an unverified session. */
   useEffect(() => {
     let alive = true;
     listSessions()
@@ -898,7 +988,11 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
 
   /** Open a whole trail, paging mothers until the child shows up. A trail
    *  whose last id is a single-row branch (visible only as a row's `node` on
-   *  the previous level) ends by selecting that route, not by erroring. */
+   *  the previous level) ends by selecting that route, not by erroring. A JUMP
+   *  may also carry `discardId`: compression can fold the requested node away
+   *  as a card, but the server annotates every covered card and row with the
+   *  discard's id — when the id is not among the children, the search finds
+   *  the CHILD or ROW carrying that discard instead of giving up. */
   const openTrail = useCallback(
     async (request: OpenTrailRequest) => {
       const gen = seqRef.current;
@@ -934,13 +1028,48 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
         }
         if (gen !== seqRef.current) return;
         if (!deepestFoundAsChild) {
-          // The target lives as a row on the last successfully opened mother
-          // (`parentKey`, the root when none opened). Search that mother's
-          // rows — by node first, then by host + path, paging further when
-          // the loaded rows do not carry it — from the live levels, never
-          // from a rendered snapshot.
+          // The target lives on the last successfully opened mother
+          // (`parentKey`, the root when none opened), or — a jump carrying a
+          // `discardId` — in whatever the server annotated with that discard:
+          // a CHILD card first (compression folded the requested node into a
+          // covering card), then the mother's rows. Search those from the live
+          // levels, never from a rendered snapshot: rows by their `node` id
+          // first, then by the carried discard, then (panel connections ONLY —
+          // a jump brings empty host/pathTemplate) by host + path, paging
+          // further when the loaded pages do not carry it.
           const motherId = parentKey;
           const wantedId = trail[trail.length - 1];
+          const discardId = request.discardId ?? null;
+          if (discardId !== null) {
+            const motherLevel = levelOf(motherId);
+            const carrier = motherLevel !== null ? cardCarryingDiscard(motherLevel, discardId) : null;
+            if (carrier !== null && carrier.kind === "branch") {
+              // The covered card stands in for the trail's end: open it and
+              // select it exactly like the deepest child of a full trail.
+              const carrierId = carrier.id;
+              const carrierLevel = await ensureLevel(carrierId, gen);
+              if (gen !== seqRef.current) return;
+              if (!carrierLevel) {
+                setNotice("That branch is no longer in the view.");
+                return;
+              }
+              updateTree((state) => openNode(state, carrierId));
+              const cards = groupRouteCards(carrierLevel.endpoints);
+              const card = cards.find((entry) => entry.host === request.host && entry.pathTemplate === request.pathTemplate);
+              if (card && card.entries.length > 0) {
+                const entry = card.entries[0];
+                updateTree((state) => selectRoute(state, {
+                  ownerId: carrierId,
+                  cardKey: card.key,
+                  method: entry.method || null,
+                  operationKey: entry.operation_key ?? "",
+                }));
+              } else {
+                updateTree((state) => selectNode(state, carrierId));
+              }
+              return;
+            }
+          }
           const findRow = async (
             matches: (row: CartographerTreeEndpoint) => boolean,
           ): Promise<CartographerTreeEndpoint | null> => {
@@ -963,7 +1092,10 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             return found;
           };
           let row = await findRow((entry) => entry.node === wantedId);
-          if (!row && gen === seqRef.current) {
+          if (!row && gen === seqRef.current && discardId !== null) {
+            row = await findRow((entry) => entry.discard !== null && entry.discard.id === discardId);
+          }
+          if (!row && gen === seqRef.current && (request.host !== "" || request.pathTemplate !== "")) {
             row = await findRow(
               (entry) => entry.host === request.host && entry.path_template === request.pathTemplate,
             );
@@ -1014,6 +1146,426 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     [ensureLevel, fetchNextPage, fetchPage, levelOf, updateTree],
   );
 
+  /* ---------- discard actions ---------- */
+
+  /** All discards of the session in one read: the published reasons and
+   *  every item by id (the tree annotations carry no permission flags —
+   *  those come from here). Paged at the server cap; a failed read keeps
+   *  what is already painted and the buttons stay hidden rather than guess
+   *  permissions. Last write wins: an answer that lands after a newer read
+   *  started is dropped instead of overwriting it. Never requested while the
+   *  map is hidden — becoming visible again reads once.
+   *
+   *  Resolves `null` when the list is fine OR this read was superseded by a
+   *  newer one (never an error to report); otherwise the failure message —
+   *  verbatim — so a caller whose button depends on the reasons (or on a
+   *  Retry) can say WHY nothing happened. A SUCCESS also drops a previously
+   *  reported reasons-read failure, no matter who triggered this read. */
+  const discardsLoadSeqRef = useRef(0);
+  const loadDiscards = useCallback(async (): Promise<string | null> => {
+    if (!activeRef.current) return null;
+    const seq = ++discardsLoadSeqRef.current;
+    try {
+      const items: CartographerDiscardItem[] = [];
+      let offset = 0;
+      let total = Number.POSITIVE_INFINITY;
+      let reasons: CartographerDiscardReason[] = [];
+      let guard = 0;
+      while (items.length < total && guard < 20) {
+        guard += 1;
+        const res = await getCartographerDiscards({ limit: 1000, offset });
+        if (res.reasons) reasons = res.reasons;
+        items.push(...res.items);
+        total = res.total;
+        if (res.items.length === 0) break;
+        offset += res.items.length;
+      }
+      if (seq !== discardsLoadSeqRef.current) return null; // a newer read won
+      setDiscardsData({ reasons, byId: new Map(items.map((item) => [item.id, item])) });
+      // A reasons-read failure stops being true HERE: any successful read —
+      // a second press, Delete, the root Retry, an event refresh — clears it
+      // (functional update: no dependency on the current value). Only the
+      // MARKED error goes; action errors (400/500, the session guard) stay
+      // where they are until their next action replaces them.
+      setDiscardError((current) => (current !== null && current.fromReasonsRead ? null : current));
+      return null;
+    } catch (err) {
+      // Keep what is painted; never invent permissions. A read a newer one
+      // superseded is not a failure either.
+      if (seq !== discardsLoadSeqRef.current) return null;
+      return err instanceof Error && err.message ? err.message : "The discard list could not be read";
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadDiscards();
+  }, [loadDiscards]);
+
+  /* Becoming visible again reads once (the mount or a hidden-period skip
+   * left the list unread). */
+  const prevActiveForDiscardsRef = useRef(active);
+  useEffect(() => {
+    const wasHidden = !prevActiveForDiscardsRef.current;
+    prevActiveForDiscardsRef.current = active;
+    if (active && wasHidden) void loadDiscards();
+  }, [active, loadDiscards]);
+
+  /* A bus event naming ANOTHER session: a pending Undo of this page is
+   * cleared — those routes are not this view's to undo, and the guard would
+   * refuse the action anyway. Plain notices stay. */
+  const seenForeignSessionRef = useRef(foreignSessionSeq);
+  useEffect(() => {
+    if (foreignSessionSeq === seenForeignSessionRef.current) return;
+    seenForeignSessionRef.current = foreignSessionSeq;
+    setActionNotice((prev) => (prev !== null && prev.undoId !== null ? null : prev));
+  }, [foreignSessionSeq]);
+
+  /* An event refresh re-reads the discard list too (a proposal confirmed or
+   *  revoked elsewhere changes the buttons). */
+  const lastDiscardSignalRef = useRef(refreshSignal);
+  useEffect(() => {
+    if (refreshSignal === lastDiscardSignalRef.current) return;
+    lastDiscardSignalRef.current = refreshSignal;
+    void loadDiscards();
+  }, [refreshSignal, loadDiscards]);
+
+  /** The session guard of every mutation, and it FAILS CLOSED: a failed
+   *  session list, a page whose session name never loaded or a server
+   *  reporting no active session all refuse with a plain sentence instead of
+   *  acting blind (the pure verdict lives in `discardState`). */
+  const assertSameSession = useCallback(async (): Promise<string | null> => {
+    let listFailed = false;
+    let activeSessionName: string | null = null;
+    try {
+      const sessions = await listSessions();
+      const current = sessions.find((session) => session.active);
+      activeSessionName = current?.name ?? null;
+    } catch {
+      listFailed = true;
+    }
+    const verdict = sessionGuardVerdict({
+      loadedSessionName: sessionNameRef.current,
+      activeSessionName,
+      listFailed,
+    });
+    return verdict.allow ? null : verdict.message;
+  }, []);
+
+  /** Run one discard mutation: a single request in flight (buttons refuse
+   *  presses but stay enabled — a `disabled` button would drop the focus onto
+   *  BODY mid-action), the session guard first, the card untouched until the
+   *  server answers, the verbatim error keyed to the action AND tagged with
+   *  the place it came from (`place`: card / panel / the bar notice's Undo),
+   *  and on success the returned item rides to the page (its echo is
+   *  registered there by id + status — never a time window) plus a local
+   *  refresh (levels + discard list). While it runs the page buffers bus
+   *  events. The map's plain notice («That branch is no longer in the view.»
+   *  and friends) is cleared at the start: it belongs to whatever ran before,
+   *  never to this result.
+   *
+   *  A stale-view answer (404/409) is different: the map was stale, so the
+   *  server's literal text goes to THE discard notice (it survives the live
+   *  refresh because it is page state, not a card that may repaint) and the
+   *  list + open levels are re-read right away — AWAITED, so the card is not
+   *  repainted over a stale list while the action still counts as running.
+   *  Every other failure (403, 400, 422, 500, network, the session guard)
+   *  stays on the card/panel in its own line below the counts, never
+   *  floating.
+   *
+   *  Focus: where it lands once the action ends is the pure `focusAfterAction`
+   *  verdict (lost focus or a card press still holding it → the tree, never
+   *  BODY, never a canvas scroll); it is evaluated when the finally runs AND
+   *  once the repaint lands, because the pressed button may leave the
+   *  document later than either. */
+  const runDiscardAction = useCallback(
+    async (
+      key: string,
+      mutate: () => Promise<{ id: number; status: string } | void>,
+      goneCheckId: string | null,
+      place: DiscardActionPlace,
+    ): Promise<boolean> => {
+      if (discardBusyRef.current) return false;
+      const origin = document.activeElement;
+      discardBusyRef.current = true;
+      setDiscardBusyKey(key);
+      setDiscardError(null);
+      setNotice("");
+      onDiscardBusy?.(true);
+      try {
+        const guard = await assertSameSession();
+        if (guard !== null) {
+          setDiscardError({ key, message: guard, place, fromReasonsRead: false });
+          return false;
+        }
+        const answer = await mutate();
+        if (answer !== undefined && answer !== null) onDiscardMutated?.(answer);
+        await loadDiscards();
+        await refetchOpened(seqRef.current);
+        // Safety net: when the acted-on branch left the tree, the selection
+        // and the focus fall to its mother. `pruneMissing` (inside the
+        // refresh) usually got there first; this covers a node whose level
+        // was never opened.
+        if (goneCheckId !== null) {
+          const state = treeRef.current;
+          const stillThere =
+            state.root?.children.some((child) => child.id === goneCheckId) ||
+            state.levels.has(goneCheckId) ||
+            state.parents.has(goneCheckId);
+          if (!stillThere) {
+            updateTree((current) => selectionAfterBranchRemoval(current, goneCheckId, SESSION_ID));
+          }
+        }
+        return true;
+      } catch (err) {
+        const message = err instanceof Error && err.message ? err.message : "The discard request failed";
+        if (err instanceof CartographerDiscardError && (err.status === 404 || err.status === 409)) {
+          setActionNotice({ text: message, undoId: null });
+          // The view was stale: re-read so the notice lands over fresh data,
+          // and WAIT for both reads — the action stays in flight until the
+          // repaint they cause has fresh numbers behind it.
+          await loadDiscards();
+          await refetchOpened(seqRef.current);
+          return false;
+        }
+        setDiscardError({ key, message, place, fromReasonsRead: false });
+        return false;
+      } finally {
+        discardBusyRef.current = false;
+        setDiscardBusyKey(null);
+        onDiscardBusy?.(false);
+        // The pressed button may leave the document LATER than this frame:
+        // the repaint that replaces the notice (or the recorded block) commits
+        // after the finally runs. Check now AND once the paint lands, so the
+        // focus never ends on BODY.
+        const restore = (): void => {
+          const active = document.activeElement;
+          const verdict = focusAfterAction({
+            place,
+            focusLost: active === null || active === document.body,
+            focusOnOrigin: origin !== null && active === origin,
+          });
+          if (verdict === "tree") {
+            treeBoxRef.current?.focus({ preventScroll: true });
+          }
+        };
+        restore();
+        requestAnimationFrame(() => requestAnimationFrame(restore));
+      }
+    },
+    [assertSameSession, loadDiscards, refetchOpened, updateTree, onDiscardMutated, onDiscardBusy],
+  );
+
+  /** The control API of one card or panel: its target, the tree annotation,
+   *  the cross-referenced server item (permissions come only from its
+   *  flags), the published reasons, the busy flags (ANY mutation in flight —
+   *  every button refuses presses but stays enabled; OWN running reveals this
+   *  trigger), the errors of THIS control's actions (create on the target,
+   *  decide/revoke on the item) and WHERE they were launched from (`place`):
+   *  the text shows everywhere holding the key, only the launching place
+   *  announces it (role="alert"). */
+  const makeDiscardApi = useCallback(
+    (targetNodeId: string | null, annotation: CartographerTreeDiscard | null, place: DiscardActionPlace): DiscardApi => {
+      const item = annotation ? discardsData.byId.get(annotation.id) : undefined;
+      const keys = [
+        ...(targetNodeId !== null ? [`create:${targetNodeId}`] : []),
+        ...(annotation !== null ? [`decide:${annotation.id}`, `revoke:${annotation.id}`] : []),
+      ];
+      let error = "";
+      for (const key of keys) {
+        if (discardError !== null && discardError.key === key) {
+          error = discardError.message;
+          break;
+        }
+      }
+      return {
+        targetNodeId,
+        annotation,
+        item,
+        reasons: discardsData.reasons,
+        busy: discardBusyKey !== null,
+        busyOwn: discardBusyKey !== null && keys.includes(discardBusyKey),
+        error,
+        errorAlert: discardError !== null && discardError.place === place,
+        onMenuClosed: () => {
+          // The menu closed: hand the keyboard focus back to the tree,
+          // without scrolling the canvas.
+          treeBoxRef.current?.focus({ preventScroll: true });
+        },
+        onReasonsNeeded: async (): Promise<boolean> => {
+          // The published reasons never arrived (the first read may have
+          // failed): re-read before opening the menu. A failure rides in
+          // THIS control's error line, verbatim behind the plain sentence —
+          // marked as a reasons-read failure so the NEXT successful read
+          // (whoever triggers it) clears the line instead of leaving it
+          // painted over a menu that opened fine.
+          const failure = await loadDiscards();
+          if (failure === null) return true;
+          if (targetNodeId !== null) {
+            setDiscardError({
+              key: `create:${targetNodeId}`,
+              message: `Could not read the discard reasons: ${failure}`,
+              place,
+              fromReasonsRead: true,
+            });
+          }
+          return false;
+        },
+        onDiscard: (reasonKey, detail) => {
+          if (targetNodeId === null) return;
+          const body = detail
+            ? { node: targetNodeId, reason: reasonKey, detail }
+            : { node: targetNodeId, reason: reasonKey };
+          void runDiscardAction(
+            `create:${targetNodeId}`,
+            async () => {
+              const created = await createCartographerDiscard(body);
+              // The notice reads what the server CREATED: a full token gets
+              // an active row («Discarded N routes»…), an agent token a
+              // proposal («Discard proposed…» — nothing hid yet). It is THE
+              // notice: a previous one is replaced by it.
+              setActionNotice({
+                text: discardNoticeText({
+                  status: created.status,
+                  endpointCount: created.endpoint_count,
+                  sharedCount: created.shared_count,
+                  reasonLabel: created.reason_label,
+                }),
+                undoId: created.id,
+              });
+              return { id: created.id, status: created.status };
+            },
+            targetNodeId,
+            place,
+          );
+        },
+        onDecide: (decision) => {
+          if (!item) return;
+          void runDiscardAction(`decide:${item.id}`, async () => {
+            const decided = await decideCartographerDiscard(item.id, decision);
+            if (decision === "confirm") {
+              // Confirming IS the discard landing: the same notice as a
+              // direct discard, built from what the decision returned.
+              setActionNotice({
+                text: discardNoticeText({
+                  status: decided.status,
+                  endpointCount: decided.endpoint_count,
+                  sharedCount: decided.shared_count,
+                  reasonLabel: decided.reason_label,
+                }),
+                undoId: decided.id,
+              });
+            } else {
+              setActionNotice({ text: "Proposal rejected.", undoId: null });
+            }
+            return { id: decided.id, status: decided.status };
+          }, null, place);
+        },
+        onRevoke: () => {
+          if (!item) return;
+          void runDiscardAction(`revoke:${item.id}`, async () => {
+            const revoked = await revokeCartographerDiscard(item.id);
+            setActionNotice({ text: "Discard undone — the routes are visible again.", undoId: null });
+            return { id: revoked.id, status: revoked.status };
+          }, null, place);
+        },
+      };
+    },
+    [discardsData, discardError, discardBusyKey, runDiscardAction, loadDiscards],
+  );
+
+  /* ---------- who answers for a discard: chain helpers ---------- */
+
+  /** The annotations carried by the cards ABOVE `nodeId` (nearest first):
+   *  a discard is answered by the HIGHEST card in its chain carrying that
+   *  id, so a card inherits whenever one of these carries the same id. A
+   *  route's chain starts at its mother — the opened node listing it. */
+  function motherAnnotations(nodeId: string): Array<CartographerTreeDiscard | null> {
+    const chain: Array<CartographerTreeDiscard | null> = [];
+    let key: string | undefined = tree.parents.get(nodeId);
+    while (key !== undefined && key !== ROOT_KEY && chain.length < 64) {
+      chain.push(built.meta.payloadById.get(key)?.discard ?? null);
+      key = tree.parents.get(key);
+    }
+    return chain;
+  }
+
+  /** The HIGHEST (closest to the root) payload from `startId` upward whose
+   *  annotation carries `id` — the card that answers for it — or null. */
+  function topCarrier(startId: string, id: number): CartographerTreeNode | null {
+    let found: CartographerTreeNode | null = null;
+    let key: string | undefined = startId;
+    while (key !== undefined && key !== ROOT_KEY) {
+      const payload = built.meta.payloadById.get(key);
+      if (payload !== undefined && payload.discard !== null && payload.discard.id === id) found = payload;
+      key = tree.parents.get(key);
+    }
+    return found;
+  }
+
+  /** A payload's displayed name (relative to its mother), as its own card
+   *  writes it. */
+  function displayNameFor(payload: CartographerTreeNode): string {
+    const parentKey = tree.parents.get(payload.id);
+    const parentPayload =
+      parentKey !== undefined && parentKey !== ROOT_KEY ? built.meta.payloadById.get(parentKey) : undefined;
+    return displayNodeName(payload, parentPayload?.path_prefix ?? "");
+  }
+
+  /** The coverage sentence of a panel whose card inherits: the covering
+   *  ITEM's own numbers (`endpoint_count`), never a client count. Null when
+   *  the list has not caught up (then no buttons paint anyway). */
+  function coverageNoteFor(annotation: CartographerTreeDiscard): string | null {
+    const item = discardsData.byId.get(annotation.id);
+    if (!item) return null;
+    const name = item.path_prefix !== "" ? item.path_prefix : item.host;
+    const kindWord = annotation.status === "proposed" ? "proposal" : "discard";
+    const count = formatCount(item.endpoint_count);
+    return `This ${kindWord} covers ${name} and everything under it: ${count} ${
+      item.endpoint_count === 1 ? "route" : "routes"
+    }.`;
+  }
+
+  /* "Show next proposal": open the trail the server publishes for the
+   * proposal's node, select it and reveal it — by the discard's id when
+   * compression folded the requested node away as a card. A 404 means the
+   * filters hide it (or it is gone): say so instead of opening nothing.
+   * HOWEVER the jump ends (opened, selected, or a notice), the page scrolls
+   * the map itself into view — the reader never stays above the canvas. The
+   * focus stays on the banner button: nothing here moves it. */
+  const lastJumpSeqRef = useRef(0);
+  useEffect(() => {
+    const req = jumpRequest;
+    if (!req || req.seq === lastJumpSeqRef.current) return;
+    lastJumpSeqRef.current = req.seq;
+    const revealMap = (): void => {
+      mapRootRef.current?.scrollIntoView({ block: "nearest" });
+    };
+    if (req.nodeId === null) {
+      setNotice("That proposal names no branch in the current view.");
+      revealMap();
+      return;
+    }
+    const nodeId = req.nodeId;
+    void (async () => {
+      try {
+        // The map filters ride along: a proposal hidden by one answers 404
+        // here exactly like it does in the tables below.
+        const level = await getCartographerTree(treeParams(filtersRef.current, { node: nodeId }));
+        const trail = level.trail && level.trail.length > 0 ? level.trail : [nodeId];
+        await openTrail({ trail, host: "", pathTemplate: "", discardId: req.discardId });
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (err instanceof CartographerTreeError && err.status === 404) {
+          setNotice("That proposal is hidden by the current filters or is no longer in the view.");
+        } else {
+          setNotice("Could not open that proposal.");
+        }
+      } finally {
+        revealMap();
+      }
+    })();
+  }, [jumpRequest, openTrail]);
+
   /* ---------- keyboard ---------- */
 
   const visibleItems = useMemo<VisibleTreeItem[]>(() => {
@@ -1049,6 +1601,48 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   function onTreeKeyDown(event: KeyboardEvent) {
     const target = event.target as HTMLElement;
     if (target.closest("button")) return;
+    // Delete on a focused card opens its reason menu (the control's own
+    // keyboard then takes over: arrows move, Enter chooses, Esc restores).
+    // Without published reasons the list is re-read first (the first read
+    // may have failed): a failed re-read leaves its message on that card's
+    // control line instead of opening nothing.
+    if (event.key === "Delete") {
+      const focusId = treeRef.current.focusedId;
+      if (!focusId || focusId === SESSION_ID) return;
+      const payload = built.meta.payloadById.get(focusId);
+      let discardNodeId: string | null = null;
+      if (payload !== undefined) {
+        const cardTarget = nodeDiscardTarget(payload);
+        if (cardTarget === null) return;
+        discardNodeId = cardTarget.nodeId;
+      } else {
+        const routeMeta = built.meta.routeByLayoutId.get(focusId);
+        if (!routeMeta) return;
+        // Every row of the card owned by the opened node: discarding it
+        // would take the WHOLE branch. The card stays silent and says why.
+        const cardTarget = routeDiscardTarget(routeMeta.card.entries, routeMeta.ownerId);
+        if (cardTarget === null || cardTarget.scope === "wholeBranch") {
+          event.preventDefault();
+          setActionNotice({
+            text: "This route hides with its whole branch; discard the branch from its card or the details panel.",
+            undoId: null,
+          });
+          return;
+        }
+        discardNodeId = cardTarget.nodeId;
+      }
+      event.preventDefault();
+      const bump = (): void => setMenuRequest((prev) => ({ id: focusId, seq: (prev?.seq ?? 0) + 1 }));
+      if (discardsData.reasons.length > 0) {
+        bump();
+        return;
+      }
+      void (async () => {
+        const ok = await makeDiscardApi(discardNodeId, null, "card").onReasonsNeeded();
+        if (ok) bump();
+      })();
+      return;
+    }
     const keys = ["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight", "Home", "End", "Enter", " "];
     if (!keys.includes(event.key)) return;
     const result = navigateTree(visibleItems, treeRef.current.focusedId, event.key);
@@ -1207,7 +1801,77 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     ? built.meta.routeByLayoutId.get(routeSelectionKey(tree.selectedRoute.ownerId, tree.selectedRoute.cardKey))
     : undefined;
   const routeFull = tree.selectedRoute ? fullByOwner.get(tree.selectedRoute.ownerId) : undefined;
+  // The discard the details panel offers for the selected route: the branch
+  // its rows name (`row`) or — when every row belongs to the opened node —
+  // the WHOLE opened branch, offered by name and count instead of a silent
+  // card button.
+  const selectedRouteTarget =
+    tree.selectedRoute && selectedRouteMeta
+      ? routeDiscardTarget(selectedRouteMeta.card.entries, tree.selectedRoute.ownerId)
+      : null;
+  const selectedRouteAnnotation =
+    tree.selectedRoute && selectedRouteMeta
+      ? selectedRouteMeta.card.entries.find((entry) => entry.discard !== null)?.discard ?? null
+      : null;
+  const selectedRouteOwner = tree.selectedRoute
+    ? built.meta.payloadById.get(tree.selectedRoute.ownerId) ?? undefined
+    : undefined;
+  // The branch's own name as its card shows it (relative to its mother).
+  const selectedRouteWholeBranchLabel = (() => {
+    if (!tree.selectedRoute) return "";
+    if (!selectedRouteOwner) return selectedRouteMeta?.card.pathTemplate ?? "";
+    const parentKey = tree.parents.get(tree.selectedRoute.ownerId);
+    const parentPayload =
+      parentKey !== undefined && parentKey !== ROOT_KEY ? built.meta.payloadById.get(parentKey) : undefined;
+    return displayNodeName(selectedRouteOwner, parentPayload?.path_prefix ?? "");
+  })();
   const rootError = errors.get(ROOT_KEY) ?? "";
+  /* What the details panel offers for the selection, resolved through the
+   * same rule as the cards: when a HIGHER card answers for the discard (its
+   * opened branch carries the same id), the panel says whose proposal
+   * covers it — the covering ITEM's own numbers — and the block acts on
+   * that item instead of offering another discard. */
+  let routeCoverageNote: string | null = null;
+  let routePanelApi: DiscardApi | null = null;
+  let routeWholeBranchOffer: { label: string; routeCount: number; api: DiscardApi } | null = null;
+  if (tree.selectedRoute && selectedRouteMeta) {
+    if (selectedRouteAnnotation !== null) {
+      const ownerAnn = selectedRouteOwner?.discard ?? null;
+      const ownership = discardAnswersHere(selectedRouteAnnotation, [ownerAnn, ...motherAnnotations(tree.selectedRoute.ownerId)]);
+      if (ownership.answers && selectedRouteTarget !== null && selectedRouteTarget.scope === "row") {
+        routePanelApi = makeDiscardApi(selectedRouteTarget.nodeId, selectedRouteAnnotation, "panel");
+      } else {
+        routeCoverageNote = coverageNoteFor(selectedRouteAnnotation);
+        routePanelApi = makeDiscardApi(null, selectedRouteAnnotation, "panel");
+      }
+    } else if (selectedRouteTarget !== null && selectedRouteTarget.scope === "wholeBranch") {
+      routeWholeBranchOffer = {
+        label: selectedRouteWholeBranchLabel,
+        routeCount: selectedRouteOwner?.endpoint_count ?? selectedRouteMeta.card.entries.length,
+        api: makeDiscardApi(selectedRouteTarget.nodeId, null, "panel"),
+      };
+    } else if (selectedRouteTarget !== null && selectedRouteTarget.scope === "row") {
+      routePanelApi = makeDiscardApi(selectedRouteTarget.nodeId, null, "panel");
+    }
+  }
+  let branchCoverageNote: string | null = null;
+  let branchPanelApi: DiscardApi | null = null;
+  if (selectedPayload !== undefined) {
+    const target = nodeDiscardTarget(selectedPayload);
+    const ann = selectedPayload.discard;
+    const nodeId = target?.nodeId ?? null;
+    if (ann !== null) {
+      const ownership = discardAnswersHere(ann, motherAnnotations(selectedPayload.id));
+      if (ownership.answers) {
+        branchPanelApi = makeDiscardApi(nodeId, ann, "panel");
+      } else {
+        branchCoverageNote = coverageNoteFor(ann);
+        branchPanelApi = makeDiscardApi(null, ann, "panel");
+      }
+    } else {
+      branchPanelApi = makeDiscardApi(nodeId, null, "panel");
+    }
+  }
   const rootDiscardedCount = tree.root?.discarded_count ?? null;
   const visibleEmpty =
     !!tree.root &&
@@ -1247,28 +1911,66 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     const discard = payload.discard;
     const isDiscarded = discard?.status === "active";
     const isProposal = discard?.status === "proposed";
+    const discardTarget = nodeDiscardTarget(payload);
+    /* Who answers for this card's discard: the buttons belong to the
+     * HIGHEST card in its chain carrying the id; a lower one inherits and
+     * says whose proposal covers it. The discard's `node` is never compared
+     * (compression can make it nonexistent as a card). */
+    const ownership = discardAnswersHere(discard, motherAnnotations(payload.id));
+    const inheritFrom =
+      !ownership.answers && ownership.coveredById !== null
+        ? (() => {
+            const carrier = topCarrier(payload.id, ownership.coveredById);
+            return carrier !== null ? displayNameFor(carrier) : null;
+          })()
+        : null;
+    /* The treeitem is named by its own texts (name, counts, status line),
+     * NEVER by the buttons: each span carries an id and the three are
+     * listed in aria-labelledby. Closed rows paint no status line. */
+    const showsStatusLine = discard !== null && (discard.status === "proposed" || discard.status === "active");
+    const labelledBy = [`${cardId}-t`, `${cardId}-c`, ...(showsStatusLine ? [`${cardId}-s`] : [])].join(" ");
     return (
       <div
         key={placed.id}
         id={cardId}
         data-map-card={placed.id}
         {...aria}
+        aria-labelledby={labelledBy}
         onClick={() => {
           if (dragRef.current && dragRef.current.moved > 4) return;
           toggleNode(payload.id, payload);
         }}
-        class={`absolute cursor-pointer select-none rounded-md border bg-neutral-900 px-2.5 py-2 pl-3.5 ${
+        class={`group absolute cursor-pointer select-none rounded-md border bg-neutral-900 px-2.5 py-2 pl-3.5 ${
           selected ? "border-primary-400" : "border-neutral-800 hover:border-neutral-600"
         } ${focused ? "outline-2 outline-primary-200 outline-offset-2" : ""} ${
-          isDiscarded ? "border-dashed opacity-60" : ""
+          // Discarded branches dim by surface (dashed border, darker fill),
+          // never by text opacity: their Undo button keeps its contrast.
+          isDiscarded ? "border-dashed bg-neutral-950/70" : ""
         } ${isProposal ? "border-dashed border-warning-300" : ""}`}
         style={{ left: `${placed.x}px`, top: `${placed.y}px`, width: `${placed.width}px` }}
       >
         <span class={`absolute bottom-0 left-0 top-0 w-1 rounded-l-md ${stripeClass(payload)}`} aria-hidden="true" />
-        <span class="flex items-center gap-1.5">
-          <span class="min-w-0 flex-1 truncate text-[12px] font-semibold text-neutral-100" title={payload.level === "category" ? name : payload.label}>
+        {/* Fixed-height title row: the idle trigger lives BETWEEN the name
+            and the chevron (like the mockup) and showing it never grows the
+            card. It rests display:none — out of layout and out of the
+            accessibility tree. */}
+        <span class="flex h-[18px] items-center gap-1.5">
+          <span
+            id={`${cardId}-t`}
+            class="min-w-0 flex-1 truncate text-[12px] font-semibold text-neutral-100"
+            title={payload.level === "category" ? name : payload.label}
+          >
             {isDiscarded ? `Discarded: ${name}` : name}
           </span>
+          {discardTarget !== null && discard === null && (
+            <DiscardCardTrigger
+              api={makeDiscardApi(discardTarget.nodeId, null, "card")}
+              label={name}
+              forceVisible={selected}
+              keyboardFocused={focused}
+              openSeq={menuRequest?.id === placed.id ? menuRequest.seq : 0}
+            />
+          )}
           {expandable && (
             <svg
               aria-hidden="true"
@@ -1281,7 +1983,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             </svg>
           )}
         </span>
-        <span class="mt-0.5 block text-[11px] leading-snug text-neutral-300">
+        <span id={`${cardId}-c`} class="mt-0.5 block text-[11px] leading-snug text-neutral-300">
           {formatCount(payload.endpoint_count)} {payload.endpoint_count === 1 ? "route" : "routes"}
           {(payload.risk_counts?.high ?? 0) > 0 && (
             <>
@@ -1301,11 +2003,6 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             />
           </span>
         )}
-        {isProposal && (
-          <span class="mt-1 block truncate text-[11px] text-warning-300" title={`Proposed discard: ${humanize(discard?.reason ?? "")}`}>
-            Proposed discard
-          </span>
-        )}
         {errorText && (
           <span class="mt-1 block text-[11px] leading-snug text-red-300" role="alert">
             {errorText}{" "}
@@ -1322,7 +2019,15 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             </button>
           </span>
         )}
-        <span data-discard-slot aria-hidden="true" />
+        {discardTarget !== null && (
+          <DiscardControls
+            compact
+            label={name}
+            inheritFrom={inheritFrom}
+            statusId={showsStatusLine ? `${cardId}-s` : undefined}
+            api={makeDiscardApi(discardTarget.nodeId, discard, "card")}
+          />
+        )}
       </div>
     );
   }
@@ -1349,12 +2054,43 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
       selected,
     });
     const single = card.entries.length === 1 ? card.entries[0] : null;
+    const routeTarget = routeDiscardTarget(card.entries, ownerId);
+    const routeAnnotation = card.entries.find((entry) => entry.discard !== null)?.discard ?? null;
+    // A card whose rows are ALL owned by the opened node would silently
+    // discard the WHOLE branch (daughters included): it gets no button —
+    // the details panel offers it, named and counted.
+    const cornerTrigger = routeAnnotation === null && routeTarget !== null && routeTarget.scope === "row";
+    /* Who answers for this card's discard: the route's chain starts at its
+     * mother — the opened node listing it. Inheriting cards dim like the
+     * branches do (surface, never text opacity) and say whose proposal
+     * covers them. The discard's `node` is never compared: compression can
+     * make it nonexistent as a card — only the id matters. */
+    const routeOwnership = discardAnswersHere(routeAnnotation, [owner?.discard ?? null, ...motherAnnotations(ownerId)]);
+    const routeInheritFrom =
+      !routeOwnership.answers && routeOwnership.coveredById !== null
+        ? (() => {
+            const carrier = topCarrier(ownerId, routeOwnership.coveredById);
+            return carrier !== null ? displayNameFor(carrier) : null;
+          })()
+        : null;
+    const routeDimmed = routeAnnotation !== null && routeAnnotation.status === "active";
+    // A PROPOSED route dims in amber like proposed branches do (the same
+    // dashed warning border): nothing hid yet, but the proposal is on it.
+    const routeIsProposal = routeAnnotation !== null && routeAnnotation.status === "proposed";
+    const routeShowsStatusLine =
+      routeAnnotation !== null && (routeAnnotation.status === "proposed" || routeAnnotation.status === "active");
+    const routeLabelledBy = [
+      `${cardId}-t`,
+      `${cardId}-c`,
+      ...(routeShowsStatusLine ? [`${cardId}-s`] : []),
+    ].join(" ");
     return (
       <div
         key={placed.id}
         id={cardId}
         data-map-card={placed.id}
         {...aria}
+        aria-labelledby={routeLabelledBy}
         onClick={(event) => {
           if (dragRef.current && dragRef.current.moved > 4) return;
           const chip = (event.target as HTMLElement).closest<HTMLElement>("[data-row-method]");
@@ -1374,18 +2110,35 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             operationKey: single ? single.operation_key ?? "" : null,
           });
         }}
-        class={`absolute cursor-pointer select-none rounded-md border bg-neutral-900 px-2.5 py-1.5 ${
+        class={`group absolute cursor-pointer select-none rounded-md border bg-neutral-900 px-2.5 py-1.5 ${
           selected ? "border-primary-400" : "border-neutral-800 hover:border-neutral-600"
-        } ${focused ? "outline-2 outline-primary-200 outline-offset-2" : ""}`}
+        } ${focused ? "outline-2 outline-primary-200 outline-offset-2" : ""} ${
+          // Discarded ROUTES dim like discarded branches: dashed border and
+          // darker fill on the surface, never text opacity. Proposed routes
+          // get the same amber dashed border proposed BRANCHES wear.
+          routeDimmed ? "border-dashed bg-neutral-950/70" : ""
+        } ${routeIsProposal ? "border-dashed border-warning-300" : ""}`}
         style={{ left: `${placed.x}px`, top: `${placed.y}px`, width: `${placed.width}px` }}
       >
-        <span class="flex items-center gap-1.5">
-          <span class="min-w-0 flex-1 truncate font-mono text-[11px] text-neutral-100" title={card.pathTemplate}>
+        {/* Fixed-height title row: showing the idle trigger never grows the
+            card; it rests display:none — out of layout and out of the
+            accessibility tree. */}
+        <span class="flex h-[18px] items-center gap-1.5">
+          <span id={`${cardId}-t`} class="min-w-0 flex-1 truncate font-mono text-[11px] text-neutral-100" title={card.pathTemplate}>
             {pathText}
           </span>
+          {cornerTrigger && (
+            <DiscardCardTrigger
+              api={makeDiscardApi(routeTarget!.nodeId, null, "card")}
+              label={pathText}
+              forceVisible={selected}
+              keyboardFocused={focused}
+              openSeq={menuRequest?.id === placed.id ? menuRequest.seq : 0}
+            />
+          )}
         </span>
         {single ? (
-          <span class="mt-0.5 flex items-center gap-1.5">
+          <span id={`${cardId}-c`} class="mt-0.5 flex items-center gap-1.5">
             <span class="rounded border border-neutral-700 px-1 font-mono text-[10px] text-neutral-100">{single.method || "—"}</span>
             <span class="truncate font-mono text-[10px] text-neutral-300">
               {single.operation_key ? `${single.operation_key} · ` : ""}
@@ -1402,7 +2155,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             ) : null}
           </span>
         ) : (
-          <span class="mt-1 flex flex-wrap gap-x-1 gap-y-0.5">
+          <span id={`${cardId}-c`} class="mt-1 flex flex-wrap gap-x-1 gap-y-0.5">
             {card.entries.map((entry, index) => {
               const rowSelected =
                 tree.selectedRoute !== null &&
@@ -1432,6 +2185,15 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             })}
           </span>
         )}
+        {(routeAnnotation !== null || (routeTarget !== null && routeTarget.scope === "row")) && (
+          <DiscardControls
+            compact
+            label={pathText}
+            inheritFrom={routeInheritFrom}
+            statusId={routeShowsStatusLine ? `${cardId}-s` : undefined}
+            api={makeDiscardApi(routeTarget ? routeTarget.nodeId : null, routeAnnotation, "card")}
+          />
+        )}
       </div>
     );
   }
@@ -1447,11 +2209,10 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
       isOpen: true,
       selected,
     });
-    const counts = tree.root?.category_counts ?? {};
-    const numberAt = (key: string): number => (typeof counts[key] === "number" ? (counts[key] as number) : 0);
-    const visibleRoutes = filters.includeHidden
-      ? Object.values(counts).reduce<number>((sum, value) => sum + (typeof value === "number" ? value : 0), 0)
-      : numberAt("in_scope") + numberAt("related") + numberAt("unknown");
+    // What the session draws: the sum of the root children's own counts —
+    // never `category_counts`, whose tally includes discarded routes the
+    // view hides.
+    const visibleRoutes = sumRootChildRoutes(tree.root?.children ?? []);
     return (
       <div
         key={placed.id}
@@ -1468,8 +2229,8 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
         style={{ left: `${placed.x}px`, top: `${placed.y}px`, width: `${placed.width}px` }}
       >
         <span class="absolute bottom-0 left-0 top-0 w-1 rounded-l-md bg-primary-400" aria-hidden="true" />
-        <span class="block truncate text-[12px] font-semibold text-neutral-100" title={sessionName}>
-          {sessionName}
+        <span class="block truncate text-[12px] font-semibold text-neutral-100" title={sessionName ?? "Session"}>
+          {sessionName ?? "Session"}
         </span>
         {tree.root?.has_run && (
           <span class="mt-0.5 block text-[11px] leading-snug text-neutral-300">
@@ -1533,7 +2294,16 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   const showPanel = (selectedPayload !== undefined && tree.selectedId !== SESSION_ID) || tree.selectedRoute !== null;
 
   return (
-    <div class="rounded-lg border border-neutral-700 bg-neutral-900">
+    <div class="rounded-lg border border-neutral-700 bg-neutral-900" data-map-root ref={mapRootRef}>
+      {/* Reduced motion: nothing on this map animates for users who ask.
+          NOT the old 0.01ms recipe: `transition-property` defaults to `all`,
+          so shrinking only the duration turns EVERY transform change into a
+          transition — and `getBoundingClientRect()` then reads the PRE-move
+          position on the same frame (measured: a 44 px gap between the open
+          reason menu and its button after one wheel tick). `none` kills the
+          transitions outright, so measurements land on the right frame. Do
+          not bring the 0.01ms recipe back. */}
+      <style>{`@media (prefers-reduced-motion: reduce) { [data-map-root], [data-map-root] * { transition: none !important; animation: none !important; } }`}</style>
       <div class="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-neutral-800 px-3 py-2 text-xs text-neutral-400">
         <label class="flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-neutral-300">
           <input
@@ -1556,14 +2326,57 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
               checked={filters.includeDiscarded}
               onChange={(event) => onToggleDiscarded((event.target as HTMLInputElement).checked)}
             />
-            Show discarded ({formatCount(rootDiscardedCount)} hidden)
+            Show discarded ({formatCount(rootDiscardedCount)} {filters.includeDiscarded ? "shown" : "hidden"})
           </label>
         )}
-        {notice && (
+        {notice !== "" && (
           <span role="status" class="text-neutral-300">
             {notice}
           </span>
         )}
+        {/* THE discard notice: one at a time, each action result replaces
+            the previous. The container ALWAYS exists in the DOM (empty when
+            nothing to show) so screen readers announce the replacement.
+            Map notices (filters, jumps, «That branch is no longer in the
+            view.») stay in their own region above. */}
+        <span role="status" class="flex flex-wrap items-center gap-2 text-neutral-300">
+          {actionNotice !== null && (
+            <>
+              <span>{actionNotice.text}</span>
+              {actionNotice.undoId !== null && (
+                <button
+                  type="button"
+                  class="rounded border border-neutral-700 bg-neutral-800 px-1.5 py-0.5 text-[11px] font-medium text-neutral-100 hover:border-neutral-500 focus-visible:outline-2 focus-visible:outline-primary-200 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+                  aria-disabled={discardBusyKey !== null ? "true" : undefined}
+                  onClick={() => {
+                    // Never `disabled`: the browser would drop the focus off
+                    // this button mid-action. A press during a run does
+                    // nothing.
+                    if (discardBusyKey !== null) return;
+                    const id = actionNotice!.undoId!;
+                    void runDiscardAction(
+                      `revoke:${id}`,
+                      async () => {
+                        const revoked = await revokeCartographerDiscard(id);
+                        setActionNotice({ text: "Discard undone — the routes are visible again.", undoId: null });
+                        return { id: revoked.id, status: revoked.status };
+                      },
+                      null,
+                      "notice",
+                    );
+                  }}
+                >
+                  Undo
+                </button>
+              )}
+              {actionNotice.undoId !== null &&
+                discardError !== null &&
+                discardError.key === `revoke:${actionNotice.undoId}` && (
+                  <span class="text-[11px] leading-snug text-red-300">{discardError.message}</span>
+                )}
+            </>
+          )}
+        </span>
         <div class="ml-auto flex items-center gap-1" role="group" aria-label="Zoom">
           <button
             type="button"
@@ -1605,7 +2418,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
           aria-current={tree.selectedId === SESSION_ID && !tree.selectedRoute ? "page" : undefined}
           onClick={() => updateTree((state) => selectNode(state, SESSION_ID))}
         >
-          {sessionName}
+          {sessionName ?? "Session"}
         </button>
         {crumbs.map((crumb, index) => (
           <span key={crumb.id} class="flex items-center gap-0.5">
@@ -1630,7 +2443,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
       <div class="flex min-h-0">
         <div
           ref={viewportRef}
-          class={`relative h-[560px] min-w-0 flex-1 overflow-hidden bg-neutral-950 ${dragging ? "cursor-grabbing" : "cursor-grab"}`}
+          class={`relative h-[560px] min-w-0 flex-1 overflow-clip bg-neutral-950 ${dragging ? "cursor-grabbing" : "cursor-grab"}`}
           style={{ touchAction: "none" }}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
@@ -1638,38 +2451,6 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
           onPointerCancel={endDrag}
           aria-label="Route map canvas. Drag to pan, Control plus wheel to zoom."
         >
-          {rootLoading && !tree.root && (
-            <p class="absolute left-4 top-4 text-xs text-neutral-400" role="status">
-              Loading map…
-            </p>
-          )}
-          {!rootLoading && rootError && !tree.root && (
-            <div class="absolute left-4 top-4 rounded-md border border-red-800 bg-red-900/20 px-3 py-2 text-xs text-red-300" role="alert">
-              <p>{rootError}</p>
-              <button
-                type="button"
-                class="mt-1.5 rounded border border-red-700 px-2 py-1 text-[11px] font-semibold hover:bg-red-900/40 focus-visible:outline-2 focus-visible:outline-primary-200"
-                onClick={() => {
-                  initializedRef.current = false;
-                  setErrorFor(ROOT_KEY, "");
-                  const gen = ++seqRef.current;
-                  void loadInitial(gen);
-                }}
-              >
-                Retry
-              </button>
-            </div>
-          )}
-          {tree.root && !tree.root.has_run && (
-            <p class="absolute left-4 top-4 max-w-sm rounded-md border border-neutral-700 bg-neutral-900 px-3 py-2 text-xs text-neutral-300" role="status">
-              No cartographer runs yet. Run the cartographer to see the route map.
-            </p>
-          )}
-          {visibleEmpty && (
-            <p class="absolute left-4 top-4 max-w-sm rounded-md border border-neutral-700 bg-neutral-900 px-3 py-2 text-xs text-neutral-300" role="status">
-              No routes match the current filters.
-            </p>
-          )}
           <div
             class="absolute left-0 top-0"
             style={{
@@ -1722,9 +2503,11 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
               ))}
             </svg>
             <div
+              ref={treeBoxRef}
               role="tree"
-              aria-label={`Route tree for session ${sessionName}`}
+              aria-label={`Route tree for session ${sessionName ?? "Session"}`}
               aria-activedescendant={focusedIndex >= 0 ? `map-card-${focusedIndex}` : undefined}
+              aria-keyshortcuts="Delete"
               tabIndex={0}
               onKeyDown={onTreeKeyDown}
               class="absolute inset-0 outline-none focus-visible:outline-2 focus-visible:outline-primary-200"
@@ -1746,6 +2529,54 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                 );
               })}
             </div>
+          </div>
+          {/* Empty-canvas notices live in ONE wrapper, placed AFTER the tree
+              layer on purpose: a later sibling paints over it, so the session
+              card (drawn top-left INSIDE the layer) can neither cover a notice
+              nor swallow the «Retry» click. The wrapper itself is
+              pointer-events-NONE — canvas drags pass straight through it —
+              only each box takes the pointer. Anchored at the top, below where
+              the session card lands: «Fit» centers that card when it is the
+              only one, so a vertically centered notice would overlap it.
+              Horizontally centered, wrappable and max-w-full keep every box
+              inside a narrow canvas with its padding. Roles and texts
+              unchanged. */}
+          <div class="pointer-events-none absolute inset-0 flex flex-wrap items-start justify-center gap-2 px-4 pt-24 pb-4">
+            {rootLoading && !tree.root && (
+              <p class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-400`} role="status">
+                Loading map…
+              </p>
+            )}
+            {!rootLoading && rootError && !tree.root && (
+              <div class={`${canvasNoticeBox} border-red-800 bg-red-900/20 text-red-300`} role="alert">
+                <p>{rootError}</p>
+                <button
+                  type="button"
+                  class="mt-1.5 rounded border border-red-700 px-2 py-1 text-[11px] font-semibold hover:bg-red-900/40 focus-visible:outline-2 focus-visible:outline-primary-200"
+                  onClick={() => {
+                    initializedRef.current = false;
+                    setErrorFor(ROOT_KEY, "");
+                    const gen = ++seqRef.current;
+                    void loadInitial(gen);
+                    // The discard surface rides along: a first read that failed
+                    // left every reason menu dead until this Retry too.
+                    void loadDiscards();
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {tree.root && !tree.root.has_run && (
+              <p class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-300`} role="status">
+                No cartographer runs yet. Run the cartographer to see the route map.
+              </p>
+            )}
+            {visibleEmpty && (
+              <p class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-300`} role="status">
+                No routes match the current filters.
+              </p>
+            )}
           </div>
         </div>
 
@@ -1773,6 +2604,9 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                 fullError={routeFull?.error ?? ""}
                 onRetryFull={() => void loadFull(tree.selectedRoute!.ownerId)}
                 onPickRow={pickRoute}
+                discardApi={routePanelApi}
+                wholeBranch={routeWholeBranchOffer}
+                coverageNote={routeCoverageNote}
               />
             ) : tree.selectedRoute ? (
               <p class="text-xs text-neutral-500">This route is no longer in the view.</p>
@@ -1781,6 +2615,8 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                 node={selectedPayload}
                 level={selectedLevel}
                 onOpenTrail={(request) => void openTrail(request)}
+                discardApi={branchPanelApi}
+                coverageNote={branchCoverageNote}
               />
             ) : null}
           </aside>

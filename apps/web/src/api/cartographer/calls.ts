@@ -1,6 +1,8 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
 import type {
+  CartographerDiscardCreateRequest,
+  CartographerDiscardItem,
   CartographerDiscardListResponse,
   CartographerMapResponse,
   CartographerRunRequest,
@@ -182,4 +184,73 @@ export function getCartographerTreeFull(
   signal?: AbortSignal,
 ): Promise<CartographerTreeFullLevel> {
   return fetchTreeLevel<CartographerTreeFullLevel>({ ...params, full: true }, signal);
+}
+
+/* ---------- Branch-discard mutations ---------- */
+
+/** A failed discard mutation. `status` lets the UI tell permission (403),
+ *  conflict (409) and validation (422) errors apart; on a 409 the server's
+ *  fixed English `message` rides in `message` verbatim (shown as-is, never
+ *  translated by the client), plus the conflict `reason` and the item `id`. */
+export class CartographerDiscardError extends Error {
+  readonly status: number;
+  readonly reason: string | null;
+  readonly discardId: number | null;
+
+  constructor(message: string, status: number, reason: string | null = null, discardId: number | null = null) {
+    super(message);
+    this.name = "CartographerDiscardError";
+    this.status = status;
+    this.reason = reason;
+    this.discardId = discardId;
+  }
+}
+
+async function discardMutation<T>(url: string, init: RequestInit): Promise<T> {
+  const res = await apiFetch(url, init);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    const detail = err.detail;
+    let message = runErrorMessage(detail, `Request failed: ${res.statusText}`);
+    let reason: string | null = null;
+    let discardId: number | null = null;
+    if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+      const obj = detail as { reason?: unknown; message?: unknown; discard_id?: unknown };
+      if (typeof obj.reason === "string") reason = obj.reason;
+      if (typeof obj.message === "string") message = obj.message;
+      if (typeof obj.discard_id === "number") discardId = obj.discard_id;
+    }
+    throw new CartographerDiscardError(message, res.status, reason, discardId);
+  }
+  return res.json() as Promise<T>;
+}
+
+const DISCARD_JSON: HeadersInit = { "Content-Type": "application/json" };
+
+/** Discard one branch: `POST /cartographer/discards`. An agent token gets a
+ *  `proposed` row back; a full token a live one. 201 with the item. */
+export function createCartographerDiscard(body: CartographerDiscardCreateRequest): Promise<CartographerDiscardItem> {
+  return discardMutation<CartographerDiscardItem>(`${API_BASE}/cartographer/discards`, {
+    method: "POST",
+    headers: DISCARD_JSON,
+    body: JSON.stringify(body),
+  });
+}
+
+/** Decide a pending proposal: `POST /cartographer/discards/{id}/decision`.
+ *  Full-scope tokens only (403 otherwise). */
+export function decideCartographerDiscard(id: number, decision: "confirm" | "reject"): Promise<CartographerDiscardItem> {
+  return discardMutation<CartographerDiscardItem>(`${API_BASE}/cartographer/discards/${id}/decision`, {
+    method: "POST",
+    headers: DISCARD_JSON,
+    body: JSON.stringify({ decision }),
+  });
+}
+
+/** Close a live discard: `POST /cartographer/discards/{id}/revoke`. The row
+ *  comes back normal again (never a proposal). */
+export function revokeCartographerDiscard(id: number): Promise<CartographerDiscardItem> {
+  return discardMutation<CartographerDiscardItem>(`${API_BASE}/cartographer/discards/${id}/revoke`, {
+    method: "POST",
+  });
 }

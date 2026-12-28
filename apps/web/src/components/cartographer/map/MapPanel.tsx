@@ -3,8 +3,9 @@
  * or one route (all of its rows). Everything rendered here comes from the
  * server payloads as plain text (never HTML), and endpoints of one route are
  * listed row by row so none of them is lost when several share a method.
- * Discard actions are not part of this panel yet: an empty slot marks where
- * they will live.
+ * The discard actions live in the shared `DiscardControls` the map hands
+ * down (reason menu, proposal decision, Undo); a node that may not be
+ * discarded gets nothing.
  */
 import type { ComponentChildren } from "preact";
 import type {
@@ -27,10 +28,11 @@ import {
   evidenceLabel,
   evidenceTitle,
   formatCount,
-  humanize,
   shortAsset,
 } from "../cartographerLabels";
 import { Notes, RiskBadge, Snippet, categoryLabel } from "../cartographerBits";
+import { DiscardCardTrigger, DiscardControls } from "./discardControls";
+import type { DiscardApi } from "./discardControls";
 import { rowsForRouteCard } from "./treeState";
 import type { RouteSelection } from "./treeState";
 
@@ -64,6 +66,10 @@ export interface OpenTrailRequest {
   trail: readonly string[] | null | undefined;
   host: string;
   pathTemplate: string;
+  /** Set on banner jumps only (never on panel connections): the discard's id,
+   *  so a node compression folded away as a card is still found — by the
+   *  covered card or row carrying that id. */
+  discardId?: number;
 }
 
 function TrailButton({
@@ -122,9 +128,15 @@ export interface BranchPanelProps {
   /** The node's opened level (its connections), or null when not loaded. */
   level: CartographerTreeLevel | null;
   onOpenTrail: (request: OpenTrailRequest) => void;
+  /** The discard control for this node, or null when it may not be
+   *  discarded (a category group). */
+  discardApi: DiscardApi | null;
+  /** When a HIGHER card answers for this node's discard: the coverage
+   *  sentence («This proposal/discard covers …») painted above the block. */
+  coverageNote?: string | null;
 }
 
-export function BranchPanel({ node, level, onOpenTrail }: BranchPanelProps) {
+export function BranchPanel({ node, level, onOpenTrail, discardApi, coverageNote = null }: BranchPanelProps) {
   const kindWord =
     node.level === "category" ? categoryLabel(node.category) : node.level === "host" ? "Host" : "Branch";
   const title = node.level === "category" ? categoryLabel(node.category) : node.label;
@@ -173,14 +185,6 @@ export function BranchPanel({ node, level, onOpenTrail }: BranchPanelProps) {
           </p>
         )}
       </Section>
-
-      {node.discard && (
-        <Section title="Discard">
-          <p class="text-xs text-neutral-300">
-            {humanize(node.discard.status)}: {humanize(node.discard.reason)}
-          </p>
-        </Section>
-      )}
 
       <Section title="Source JavaScript">
         {level === null ? (
@@ -264,7 +268,19 @@ export function BranchPanel({ node, level, onOpenTrail }: BranchPanelProps) {
         </Section>
       )}
 
-      <div data-discard-slot />
+      {coverageNote !== null && coverageNote !== "" && (
+        <p class="mt-3 text-xs leading-snug text-neutral-300">{coverageNote}</p>
+      )}
+      {discardApi !== null && (
+        <>
+          {discardApi.targetNodeId !== null && discardApi.annotation === null && (
+            <div class="mt-3">
+              <DiscardCardTrigger api={discardApi} label={title} panel />
+            </div>
+          )}
+          <DiscardControls api={discardApi} label={title} />
+        </>
+      )}
     </div>
   );
 }
@@ -431,6 +447,19 @@ export interface RoutePanelProps {
   fullError: string;
   onRetryFull: () => void;
   onPickRow: (selection: RouteSelection) => void;
+  /** The discard control for the branch this route's rows name, or null
+   *  (the rows name none: the whole-branch case below covers it). */
+  discardApi: DiscardApi | null;
+  /** Every row of this card belongs to the opened node: discarding "this
+   *  route" would take the WHOLE branch, daughters included. The panel
+   *  offers it by name and count — the card itself stays silent. Null when
+   *  the rows name their own branch (`discardApi` covers that). */
+  wholeBranch?: { label: string; routeCount: number; api: DiscardApi } | null;
+  /** When a HIGHER card answers for this route's discard (its opened branch
+   *  carries the same id): the coverage sentence («This proposal/discard
+   *  covers … and everything under it: N routes.») painted above the block,
+   *  which then acts on the covering item. */
+  coverageNote?: string | null;
 }
 
 export function RoutePanel({
@@ -441,6 +470,9 @@ export function RoutePanel({
   fullError,
   onRetryFull,
   onPickRow,
+  discardApi,
+  wholeBranch = null,
+  coverageNote = null,
 }: RoutePanelProps) {
   // The complete read returns every row of the owner branch: narrow it to
   // the chosen card before painting or acting, and fall back to the card's
@@ -501,7 +533,34 @@ export function RoutePanel({
         {rows.length === 0 && !fullLoading && <p class="text-xs text-neutral-500">This route has no rows in the current view.</p>}
       </div>
 
-      <div data-discard-slot />
+      {coverageNote !== null && coverageNote !== "" && (
+        <p class="mt-4 text-xs leading-snug text-neutral-300">{coverageNote}</p>
+      )}
+
+      {wholeBranch !== null && (
+        <section class="mt-4">
+          <p class="text-xs leading-snug text-neutral-300">
+            This route has no branch of its own. Discarding it takes{" "}
+            <span class="font-mono text-[11px] text-neutral-100">{wholeBranch.label}</span> and everything under
+            it: {formatCount(wholeBranch.routeCount)} {wholeBranch.routeCount === 1 ? "route" : "routes"}.
+          </p>
+          <div class="mt-1.5">
+            <DiscardCardTrigger api={wholeBranch.api} label={wholeBranch.label} panel />
+            <DiscardControls api={wholeBranch.api} label={wholeBranch.label} />
+          </div>
+        </section>
+      )}
+
+      {discardApi !== null && (
+        <>
+          {discardApi.targetNodeId !== null && discardApi.annotation === null && (
+            <div class="mt-3">
+              <DiscardCardTrigger api={discardApi} label={pathTemplate} panel />
+            </div>
+          )}
+          <DiscardControls api={discardApi} label={pathTemplate} />
+        </>
+      )}
     </div>
   );
 }
