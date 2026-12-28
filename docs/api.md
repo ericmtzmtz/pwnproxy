@@ -180,6 +180,59 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/pro
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/proxy/status
 ```
 
+## OOB Callback Server
+
+The OOB callback servers (HTTP + DNS) listen on the machine where pwnproxy runs. When a remote target
+must reach them, the advertised address is reconfigured **hot** — `get_callback_url()` reads it on
+every payload, so nothing restarts. Both endpoints work with either token scope (no `require_scope`).
+
+#### Get OOB server status
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/oob/status
+```
+
+```json
+{
+  "http": {
+    "bind_host": "0.0.0.0",
+    "bind_port": 16378,
+    "public_host": "abc123.ngrok-free.app",
+    "public_port": 443,
+    "public_scheme": "https",
+    "is_running": true,
+    "sample_callback_url": "https://abc123.ngrok-free.app:443/sample"
+  },
+  "dns": {
+    "bind_host": "0.0.0.0",
+    "bind_port": 53,
+    "domain": "oob.pwnproxy.local",
+    "is_running": true
+  }
+}
+```
+
+`public_host: null` means the bind address is advertised. A server that was never started (or is
+stopped) reports `is_running: false` and `sample_callback_url: null` — the endpoint itself never
+fails for that reason.
+
+#### Set the public address
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"host": "abc123.ngrok-free.app", "port": 443, "scheme": "https"}' \
+  http://127.0.0.1:17171/api/v1/oob/public-address
+```
+
+Body: `host` (string or null), `port` (int or null), `scheme` (`"http"` default, `"https"` allowed).
+`host: null` clears the public address — the server goes back to advertising its bind address. The
+response is the `http` block of the status above.
+
+Validation is the same `pwnproxy start` applies (`check_public_address`): a pasted URL, a port
+embedded in the host, or a scheme other than http/https is refused with `422` and the exact message
+the CLI prints (including the `--oob-public-*` flags to use instead). With no OOB server running the
+endpoint answers `503` (`"Start pwnproxy and its OOB callback server first"`).
+
 ## Traffic (Flows)
 
 #### List flows

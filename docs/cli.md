@@ -187,6 +187,31 @@ pwnproxy session delete acme                  # final copy first, then remove
 |------------|-------------|
 | `config backups` | List the copies of `config.toml` |
 | `config restore` | Restore the newest copy (`--from <stamp>` picks another); restart to apply |
+
+## pwnproxy oob
+
+Configure the address the OOB callback server advertises in its payloads, without restarting
+pwnproxy. The tunnel URL (ngrok and friends) is only known after `pwnproxy start` is already
+running, so these commands talk to the running API process.
+
+```bash
+pwnproxy oob status                          # what the callback servers advertise
+pwnproxy oob tunnel                          # interactive: shows the ngrok hint, pastes the URL
+pwnproxy oob tunnel --url https://abc123.ngrok-free.app    # non-interactive (scripts)
+pwnproxy oob tunnel --url https://abc.example:8443         # explicit port
+pwnproxy oob tunnel --clear                  # back to advertising the bind address
+```
+
+| Subcommand | Description |
+|------------|-------------|
+| `status` | Bind and public addresses of the HTTP and DNS callback servers, plus a sample callback URL. Exits `1` (with a clear sentence, no traceback) when the API is unreachable |
+| `tunnel --url <url>` | Advertise `<url>`'s host/port/scheme. Parses with `urllib.parse`; a non-http(s) URL or one without a host exits `1` without calling the API. The API's refusal (a `422` from validation, a `503` when the OOB server is not running) is printed verbatim |
+| `tunnel --clear` | Clear the public address; payloads go back to advertising the bind address |
+| `tunnel` (no flags) | Shows the local bind port and the `ngrok http <port>` hint, then asks for the tunnel URL. Blank input cancels (exit `0`, nothing changed). Exits `1` without prompting when the OOB server is not running |
+
+Both commands print the sample callback URL the server will now generate (e.g.
+`https://abc123.ngrok-free.app:443/sample`). `--url` and `--clear` together exit `2`.
+
 ## pwnproxy scan url
 
 Headless scan a target URL without starting the proxy.

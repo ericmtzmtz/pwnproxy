@@ -17,6 +17,7 @@ from pwnproxy.transport.rest import (
     health,
     interceptor,
     intruder,
+    oob,
     plugin_config,
     plugins,
     proxy,
@@ -106,6 +107,7 @@ app.include_router(crawler)
 app.include_router(cartographer)
 app.include_router(cartographer_discards)
 app.include_router(proxy)
+app.include_router(oob)
 app.include_router(health)
 app.include_router(workers)
 app.include_router(auth)

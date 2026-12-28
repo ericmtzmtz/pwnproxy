@@ -6,6 +6,7 @@ from apps.terminal.cli.config import app as config_app
 from apps.terminal.cli.findings import findings
 from apps.terminal.cli.history import app as history_app
 from apps.terminal.cli.import_cmd import app as import_app
+from apps.terminal.cli.oob import app as oob_app
 from apps.terminal.cli.plugin import app as plugin_app
 from apps.terminal.cli.scan import app as scan_app
 from apps.terminal.cli.session import app as session_app
@@ -32,6 +33,11 @@ app.add_typer(
     help="Map JS bundles, hidden endpoints, ghost fields, and boundaries",
 )
 app.add_typer(import_app, name="import", help="Import configurations from other tools")
+app.add_typer(
+    oob_app,
+    name="oob",
+    help="Configure the public address the OOB callback server advertises",
+)
 app.command()(findings)
 
 
