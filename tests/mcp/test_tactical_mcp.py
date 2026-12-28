@@ -191,8 +191,20 @@ class TestToolParity:
     as in the root CI); with the SDK present the real FastMCP surface too.
     """
 
+    @pytest.mark.flaky
     @pytest.mark.asyncio
     async def test_fastmcp_and_tool_definitions_declare_the_same_tools(self):
+        """Known-intermittent only at full-suite scale (28-dic-2026).
+
+        Passes standalone and alongside the rest of ``tests/mcp/`` +
+        ``apps/mcp/tests/`` (141 tests, confirmed by hand); it was seen
+        failing once inside the ~4800-test full run. No conftest.py patches
+        import machinery and ``mcp.server.fastmcp`` imports cleanly on its
+        own, so this is not a missing/renamed module -- root cause (resource
+        exhaustion or event-loop state from the surrounding suite, most
+        likely) is still open. Marked ``flaky`` rather than guessed-fixed;
+        keep running it in CI and re-open the investigation if it recurs.
+        """
         recorder = _ToolRecorder()
         server._register_tools(recorder)
         declared = {t["name"] for t in server.TOOL_DEFINITIONS}
