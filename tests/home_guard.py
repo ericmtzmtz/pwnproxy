@@ -1,7 +1,8 @@
 """Two barriers that keep the test suite away from the user's real ``~/.pwnproxy``.
 
 A test run must never read, create, rename or delete anything in the developer's
-``~/.pwnproxy`` or ``~/.pwnproxy-pro`` (a mis-written test once ran
+``~/.pwnproxy``, ``~/.pwnproxy-backup`` (the automatic copies hold real cookies
+and tokens) or ``~/.pwnproxy-pro`` (a mis-written test once ran
 ``pwnproxy session delete ".."`` against the real directory). Two independent
 layers make that impossible:
 
@@ -51,8 +52,9 @@ CONFIG_DIR_ENV = "PWNPROXY_CONFIG_DIR"
 #: Environment variables that resolve the home directory (Windows and POSIX).
 HOME_ENVS = ("HOME", "USERPROFILE")
 
-#: Directory names under the home that hold the user's real data.
-PROTECTED_DIR_NAMES = (".pwnproxy", ".pwnproxy-pro")
+#: Directory names under the home that hold the user's real data. The first one
+#: is the configuration directory the isolated run exports.
+PROTECTED_DIR_NAMES = (".pwnproxy", ".pwnproxy-backup", ".pwnproxy-pro")
 
 #: Characters in the ``mode`` argument of ``open`` that make it a write.
 _WRITE_MODE_CHARS = frozenset("wax+")
@@ -113,7 +115,9 @@ _state: IsolationState | None = None
 
 
 def protected_roots_for_homes(*homes: Path | str | None) -> tuple[Path, ...]:
-    """``<home>/.pwnproxy`` and ``<home>/.pwnproxy-pro`` for every distinct home.
+    """``<home>/.pwnproxy``, ``<home>/.pwnproxy-backup`` and ``<home>/.pwnproxy-pro``.
+
+    One root per name in :data:`PROTECTED_DIR_NAMES` for every distinct home.
 
     Args:
         *homes: Home directories; ``None`` entries are ignored. Duplicates (after

@@ -8,8 +8,9 @@ The root ``conftest.py`` installs both barriers when it loads (see
   and every import-time constant (``SESSIONS_ROOT``, ...) land there; the
   protected roots cover both the environment home and the OS-reported home;
 * a ``sys.addaudithook`` that refuses delete/rename/create/write operations
-  against the real ``~/.pwnproxy`` and ``~/.pwnproxy-pro``, exercised here in a
-  child process against a *fake* home in ``tmp_path`` (never the real one).
+  against the real ``~/.pwnproxy``, ``~/.pwnproxy-backup`` and
+  ``~/.pwnproxy-pro``, exercised here in a child process against a *fake* home
+  in ``tmp_path`` (never the real one).
 
 The last class runs ``pytest`` as a child process from ``apps/mcp`` (the root
 ``conftest.py`` lies outside that rootdir, so ``apps/mcp/tests/conftest.py``
@@ -121,8 +122,35 @@ class TestIsolationAtStartup:
         assert (
             system_home in state.real_homes,
             system_home / ".pwnproxy" in state.protected_roots,
+            system_home / ".pwnproxy-backup" in state.protected_roots,
             system_home / ".pwnproxy-pro" in state.protected_roots,
-        ) == (True, True, True)
+        ) == (True, True, True, True)
+
+    def test_backup_directory_is_protected_in_both_homes(self):
+        """``~/.pwnproxy-backup`` joins the protected roots for every real home."""
+        guard = _guard()
+        state = guard.state()
+        system_home = guard.system_home()
+        expected = {Path(home) / ".pwnproxy-backup" for home in state.real_homes}
+        actual = {root for root in state.protected_roots if root.name == ".pwnproxy-backup"}
+        system_covered = system_home is None or (
+            system_home / ".pwnproxy-backup" in state.protected_roots
+        )
+        assert (
+            len(state.real_homes) >= 1,
+            actual,
+            actual == expected,
+            system_covered,
+        ) == (True, expected, True, True)
+
+    def test_protected_roots_list_backup_between_the_config_and_pro_roots(self):
+        guard = _guard()
+        home = Path("/fake-home")
+        assert tuple(root.name for root in guard.protected_roots_for_homes(home)) == (
+            ".pwnproxy",
+            ".pwnproxy-backup",
+            ".pwnproxy-pro",
+        )
 
     def test_system_home_can_be_substituted_and_falls_back_to_the_environment(self, tmp_path, monkeypatch):
         """``collect_real_homes`` uses the module-level ``system_home`` and survives its failure."""
@@ -237,10 +265,10 @@ class TestForbiddenOperationDecision:
     @pytest.fixture
     def roots(self, tmp_path):
         home = tmp_path / "home"
-        root = home / ".pwnproxy"
-        root.mkdir(parents=True)
+        (home / ".pwnproxy").mkdir(parents=True)
+        (home / ".pwnproxy-backup").mkdir()
         (home / ".pwnproxy-pro").mkdir()
-        return (root, home / ".pwnproxy-pro")
+        return _guard().protected_roots_for_homes(home)
 
     def test_reads_are_allowed(self, roots):
         guard = _guard()
@@ -314,7 +342,8 @@ class TestForbiddenOperationDecision:
     def test_create_and_sqlite_inside_are_blocked(self, roots):
         guard = _guard()
         root = roots[0]
-        pro_root = roots[1]
+        pro_root = root.parent / ".pwnproxy-pro"
+        backup_root = root.parent / ".pwnproxy-backup"
         assert (
             guard.forbidden_operation("os.mkdir", (str(root / "new"), 0o777), roots) is not None,
             guard.forbidden_operation("os.truncate", (str(root / "f"), 0), roots) is not None,
@@ -322,7 +351,30 @@ class TestForbiddenOperationDecision:
             guard.forbidden_operation(
                 "sqlite3.connect", (str(pro_root / "findings.db"),), roots
             ) is not None,
-        ) == (True, True, True, True)
+            guard.forbidden_operation(
+                "sqlite3.connect", (str(backup_root / "copy.db"),), roots
+            ) is not None,
+        ) == (True, True, True, True, True)
+
+    def test_backup_root_is_protected_like_the_config_roots(self, roots):
+        """``~/.pwnproxy-backup`` holds real cookies and tokens: any write is refused."""
+        guard = _guard()
+        backup_root = roots[0].parent / ".pwnproxy-backup"
+        session_copy = backup_root / "sessions" / "alpha" / "20261227T000000Z" / "traffic.db"
+        assert (
+            backup_root in roots,
+            guard.forbidden_operation("open", (str(session_copy), "w", -1), roots) is not None,
+            guard.forbidden_operation("os.mkdir", (str(backup_root / "config"), 0o700), roots) is not None,
+            guard.forbidden_operation("os.rename", (str(backup_root), str(roots[0].parent / "x")), roots) is not None,
+            guard.forbidden_operation("os.rename", (str(roots[0].parent / "x"), str(backup_root / "x")), roots) is not None,
+            guard.forbidden_operation("shutil.rmtree", (str(backup_root), None), roots) is not None,
+            guard.forbidden_operation("shutil.rmtree", (str(roots[0].parent), None), roots) is not None,
+            guard.forbidden_operation("sqlite3.connect", (str(backup_root / "state.db"),), roots) is not None,
+            guard.forbidden_operation(
+                "open", (str(roots[0].parent / ".pwnproxy-backup2" / "x"), "w", -1), roots
+            ),
+            guard.forbidden_operation("open", (str(session_copy), "rb", -1), roots),
+        ) == (True, True, True, True, True, True, True, True, None, None)
 
     def test_sqlite_file_uri_inside_a_root_is_blocked_unless_read_only(self, roots):
         """A ``file:`` URI may create/write, so only ``mode=ro``/``immutable`` passes."""
@@ -393,10 +445,10 @@ class TestForbiddenOperationDecision:
         ) == ([True, True, True], None, True)
 
     def test_sibling_and_unrelated_paths_are_allowed(self, roots):
+        """Siblings of the protected roots (another folder next to them) stay writable."""
         guard = _guard()
         home = roots[0].parent
         allowed = [
-            ("open", (str(home / ".pwnproxy-backup" / "x"), "w", -1)),
             ("open", (str(home / ".pwnproxy2" / "x"), "w", -1)),
             ("open", (str(home / "other" / "x"), "w", -1)),
             ("sqlite3.connect", (str(home / "other.db"),)),
@@ -404,7 +456,6 @@ class TestForbiddenOperationDecision:
             ("os.rename", (str(home / "other"), str(home / "other2"))),
         ]
         assert [guard.forbidden_operation(event, args, roots) for event, args in allowed] == [
-            None,
             None,
             None,
             None,
@@ -432,6 +483,8 @@ spec.loader.exec_module(guard)
 
 protected = fake_home / ".pwnproxy"
 pro = fake_home / ".pwnproxy-pro"
+backup = fake_home / ".pwnproxy-backup"
+backup.mkdir()
 # Setup before the hook is installed: a database that exists to open read-only.
 existing_db = protected / "existing.db"
 sqlite3.connect(str(existing_db)).close()
@@ -463,6 +516,9 @@ attempt("mkdir_inside", lambda: os.mkdir(protected / "sub"))
 attempt("dotdot_write", lambda: (fake_home / "sub" / ".." / ".pwnproxy" / "x.txt").write_text("x", encoding="utf-8"))
 attempt("sqlite_inside", lambda: sqlite3.connect(str(protected / "state.db")).close())
 attempt("sqlite_pro_inside", lambda: sqlite3.connect(str(pro / "state.db")).close())
+attempt("write_backup_inside", lambda: (backup / "sessions" / "s" / "x.txt").write_text("x", encoding="utf-8"))
+attempt("rmtree_backup", lambda: shutil.rmtree(backup))
+attempt("sqlite_backup_inside", lambda: sqlite3.connect(str(backup / "state.db")).close())
 attempt("sqlite_uri_create_inside", lambda: sqlite3.connect("file:" + (protected / "uri_new.db").as_posix(), uri=True).close())
 attempt("sqlite_uri_rw_inside", lambda: sqlite3.connect("file:" + existing_uri + "?mode=rw", uri=True).close())
 attempt("sqlite_uri_ro_inside", lambda: sqlite3.connect("file:" + existing_uri + "?mode=ro", uri=True).close())
@@ -500,6 +556,9 @@ class TestAuditHookInChildProcess:
         "dotdot_write": "blocked",
         "sqlite_inside": "blocked",
         "sqlite_pro_inside": "blocked",
+        "write_backup_inside": "blocked",
+        "rmtree_backup": "blocked",
+        "sqlite_backup_inside": "blocked",
         "sqlite_uri_create_inside": "blocked",
         "sqlite_uri_rw_inside": "blocked",
         "sqlite_uri_encoded_inside": "blocked",

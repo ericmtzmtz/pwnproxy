@@ -344,6 +344,13 @@ def start(
             console.print(f"[red]{exc}[/]")
             raise typer.Exit(1) from exc
 
+        if session_manager.active_name is None:
+            from pwnproxy.services.session.backup import no_sessions_notice
+
+            notice = no_sessions_notice()
+            if notice:
+                console.print(f"[yellow]{notice}[/]")
+
         # Auto-save starts on every path, even with no session yet: the
         # interactive picker never calls session_manager.start(), and a session
         # created or loaded later from the Web UI must auto-save too. The loop

@@ -571,6 +571,64 @@ This keeps testing data isolated and portable.
 
 A complete session is one directory and can be backed up or moved as such.
 
+### Backups
+
+pwnproxy copies sessions and `config.toml` on its own, into a folder **outside** the working
+folder — `~/.pwnproxy-backup` by default, the sibling of `~/.pwnproxy`:
+
+```text
+~/.pwnproxy-backup/
+├── config/<stamp>/config.toml
+└── sessions/<session>/<stamp>/
+    ├── manifest.json          # reason, fingerprint, database quick_check
+    ├── session.json, traffic.db, ...   # the session files as they were
+    └── ...
+```
+
+| Moment | What gets copied |
+|---|---|
+| opening a session | that session |
+| switching sessions | the one left behind |
+| every `[backup] interval_minutes` (default 30) | the active session, if it changed |
+| clean shutdown | the active session, if it changed, and `config.toml` |
+| `config.toml` changed (startup, each check, shutdown) | the config |
+| `pwnproxy session delete` (or the API delete) | the session, one final copy **before** removing it |
+
+- Each copy is verified before it counts: the databases are copied with SQLite's own backup API
+  from a read-only connection and checked with `PRAGMA quick_check`. A copy that fails leaves the
+  session untouched, and the API answers `409` instead of deleting it.
+- Copies are kept for **two newest plus the newest of an earlier day**; the final copy made by a
+  delete is never pruned, so a deleted session can always be restored.
+- **A reused session name never loses the old evidence.** When a session folder is created again
+  with a name that already has copies (a lost `~/.pwnproxy` and a new `default`), the newest
+  previous copy is protected like a delete copy *before* the first copy of the new session: it does
+  not count for retention and is never removed automatically. Each reuse protects one more copy;
+  restoring with the same name continues the same history. If the old copy cannot be protected, no
+  copy of the new session is made and the reason is recorded. `pwnproxy session backups` marks
+  protected copies in words.
+- One copy per session at a time, across processes and threads: an OS lock on the lock file
+  (released by the OS when the process dies; the PID inside is informative only).
+- Copying never blocks opening or switching a session — it runs in a background thread.
+- A restore in progress unpacks into a hidden `.restore-*` folder, never listed as a session; a
+  leftover from a restore that died is removed by the next restore unless still in use.
+- `[backup] enabled = false` in `config.toml` stops only the automatic copies. Manual copies and
+  the delete copy keep working. `[backup] path` or `PWNPROXY_BACKUP_DIR` pick another folder; one
+  inside, equal to, or above `~/.pwnproxy` (or its `sessions/`) is refused.
+- A backup folder that ends up deleted entirely still leaves the working folder intact — the
+  copies are a safety net, not a second live database.
+
+CLI:
+
+```bash
+pwnproxy session backup [name]                 # copy a session now (defaults to the last one)
+pwnproxy session backups [name]                # list copies of one session or of all of them
+pwnproxy session restore <name> [--from <stamp>] [--as <new>]   # bring a copy back
+pwnproxy session delete <name>                 # final copy first, then remove
+pwnproxy session delete <name> --no-backup     # skip the copy (asks for confirmation)
+pwnproxy config backups                        # list copies of config.toml
+pwnproxy config restore [--from <stamp>]       # restore config.toml (restart to apply)
+```
+
 For larger collaborative or infrastructure deployments, the storage layer is designed around SQLAlchemy async abstractions.
 
 ## Development

@@ -6,6 +6,8 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from pwnproxy.services.session.backup import BackupFailedError
+
 router = APIRouter(prefix="/api/v1", tags=["sessions"])
 
 logger = logging.getLogger(__name__)
@@ -189,6 +191,10 @@ async def manage_session(request: Request, body: SessionManageRequest):
             return {"status": "ok", "message": f"Renamed session '{name}' -> '{new_name}'"}
         else:
             raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
+    except BackupFailedError as e:
+        # Deleting makes a final verified copy first; the session stays whole
+        # when that copy fails and the reason travels in the 409 body.
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 

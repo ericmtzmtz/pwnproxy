@@ -9,7 +9,15 @@ from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from pwnproxy.services.session.backup import (
+    REASON_DELETE,
+    BackupError,
+    backup_session,
+    protect_previous_copies_on_creation,
+)
+from pwnproxy.services.session.backup_auto import AutoBackupRunner
 from pwnproxy.services.session.names import (
+    RESTORE_TEMP_PREFIX,
     existing_session_path,
     new_session_path,
     removable_session_path,
@@ -257,6 +265,10 @@ class SessionManager:
         self._save_lock = asyncio.Lock()
         self._auto_save_task: asyncio.Task | None = None
         self._running = False
+        #: Automatic backups (open/switch/interval/close and config.toml). It only
+        #: schedules copies in background threads; the copy logic lives in
+        #: :mod:`pwnproxy.services.session.backup`.
+        self._backups = AutoBackupRunner()
 
         self.scope = ScopeConfig()
         self.proxy_config = ProxyConfig()
@@ -361,6 +373,9 @@ class SessionManager:
         if self._auto_save_task is not None and not self._auto_save_task.done():
             return
         self._auto_save_task = asyncio.create_task(self._auto_save_loop())
+        backups = getattr(self, "_backups", None)
+        if backups is not None:
+            backups.start()
 
     async def start(self) -> None:
         SESSIONS_ROOT.mkdir(parents=True, exist_ok=True)
@@ -380,6 +395,12 @@ class SessionManager:
                 await self._auto_save_task
         if self._unsaved and self._active_name:
             await self.save()
+        backups = getattr(self, "_backups", None)
+        if backups is not None:
+            await backups.stop(
+                self._active_path if self._active_name else None,
+                self._active_name,
+            )
 
     async def create(self, name: str) -> None:
         # ``new_session_path`` validates the name: a folder is only ever made
@@ -387,7 +408,9 @@ class SessionManager:
         path = new_session_path(name)
         if path.exists():
             raise ValueError(f"Session '{name}' already exists")
+        previous = self._active_snapshot()
         path.mkdir(parents=True)
+        self._protect_on_session_created(path)
         meta = {
             "name": name,
             "created_at": datetime.now().isoformat(),
@@ -412,6 +435,57 @@ class SessionManager:
         await self._write_last_session(name)
         await self._apply_proxy_config()
         await self._notify_change()
+        self._note_backup_open(path)
+        self._note_backup_left(previous, path)
+
+    @staticmethod
+    def _protect_on_session_created(path: Path) -> None:
+        """Protect the previous copies when a session folder is created again.
+
+        If the backup folder already keeps copies of that name (the working
+        folder was lost and a new session got the same name), the newest one is
+        marked protected before the first copy of the new session. A failure
+        never stops the session from being created: it is recorded in the backup
+        status and the pending marker keeps the new session from being copied
+        until the old copy is protected.
+        """
+        try:
+            protect_previous_copies_on_creation(path.name)
+        except (BackupError, OSError) as exc:
+            logger.warning(
+                "Could not protect the previous backup copies of session '%s': %s",
+                path.name,
+                exc,
+            )
+
+    def _active_snapshot(self) -> tuple[str, Path] | None:
+        """The active session before a change, or ``None`` when there is none."""
+        name = getattr(self, "_active_name", None)
+        if not name:
+            return None
+        return (name, Path(self._active_path))
+
+    def _note_backup_open(self, path: Path) -> None:
+        """Tell the backup runner a session was opened (schedules the ``open`` copy)."""
+        backups = getattr(self, "_backups", None)
+        if backups is not None:
+            backups.session_opened(path, path.name)
+
+    def _note_backup_left(self, previous: tuple[str, Path] | None, new_path: Path) -> None:
+        """Tell the backup runner the previous session was left (schedules ``switch``).
+
+        Called only after ``_point_engines`` released the old engines, with the
+        folder captured *before* the change.
+        """
+        if previous is None:
+            return
+        previous_name, previous_path = previous
+        with contextlib.suppress(OSError):
+            if Path(previous_path).resolve() == Path(new_path).resolve():
+                return
+        backups = getattr(self, "_backups", None)
+        if backups is not None:
+            backups.session_left(previous_path, previous_name)
 
     def _gather_module_state(self) -> dict:
         """Return the session-scoped module state.
@@ -457,7 +531,11 @@ class SessionManager:
         if not self._active_name:
             return
         async with self._save_lock:
+            folder_existed = self._active_path.exists()
             self._active_path.mkdir(parents=True, exist_ok=True)
+            if not folder_existed:
+                # The folder vanished and is being made again: a creation.
+                self._protect_on_session_created(self._active_path)
             meta = {
                 "name": self._active_name,
                 "last_modified": datetime.now().isoformat(),
@@ -486,6 +564,7 @@ class SessionManager:
         path = existing_session_path(name)
         if self._unsaved:
             await self.save()
+        previous = self._active_snapshot()
         self._active_name = path.name
         self._active_path = path
         await self._point_engines(path)
@@ -516,19 +595,52 @@ class SessionManager:
         await self._write_last_session(name)
         await self._apply_proxy_config()
         await self._notify_change()
+        self._note_backup_open(path)
+        self._note_backup_left(previous, path)
 
-    async def delete(self, name: str) -> None:
+    @staticmethod
+    async def delete_session(name: str, *, backup: bool = True) -> Path:
+        """Delete a session folder: the one deletion path, used by the API and the CLI.
+
+        Order: validate the name (:func:`existing_session_path`), make the final
+        verified copy (reason ``delete``), check the folder once more
+        (:func:`removable_session_path`) and remove it. When the copy fails the
+        session stays whole and the raised exception carries the reason.
+
+        Args:
+            name: Session name.
+            backup: Whether to make the final copy. Only the CLI's
+                ``--no-backup`` (confirmed by the user) passes ``False``; the
+                API always copies.
+
+        Returns:
+            The removed session folder.
+        """
+        path = removable_session_path(existing_session_path(name))
+        if backup:
+            await asyncio.to_thread(
+                backup_session, path, REASON_DELETE, session_name=path.name
+            )
+        # Checked once more: copying takes time and the folder may have
+        # changed while it ran.
+        path = removable_session_path(path)
+        shutil.rmtree(path)
+        return path
+
+    async def delete(self, name: str, *, backup: bool = True) -> None:
         # ``existing_session_path`` refuses anything that is not a session
         # folder: an empty name used to point at the sessions root itself and
         # ``..`` at the whole config folder. ``removable_session_path`` checks
-        # the folder once more right before the removal.
-        path = existing_session_path(name)
-        path = removable_session_path(path)
-        shutil.rmtree(path)
+        # the folder once more right before the removal. ``delete_session``
+        # makes the final backup copy between the two checks.
+        path = await SessionManager.delete_session(name, backup=backup)
         if path.name == self._active_name:
             self._active_name = None
             self._active_path = SESSIONS_ROOT / "default"
             self._unsaved = False
+            backups = getattr(self, "_backups", None)
+            if backups is not None:
+                backups.forget_active()
 
     @staticmethod
     def list() -> list[dict]:
@@ -536,7 +648,9 @@ class SessionManager:
             return []
         sessions = []
         for entry in sorted(SESSIONS_ROOT.iterdir()):
-            if entry.is_dir():
+            # ``.restore-*`` folders are a restore in progress (or a leftover
+            # of one that died): never a session.
+            if entry.is_dir() and not entry.name.startswith(RESTORE_TEMP_PREFIX):
                 meta_file = entry / "session.json"
                 meta = {}
                 if meta_file.exists():
@@ -557,6 +671,11 @@ class SessionManager:
         new_path = new_session_path(new)
         if new_path.exists():
             raise ValueError(f"Session '{new}' already exists")
+        # A background backup of the folder reads its files: on Windows an open
+        # database handle makes the rename fail, so wait for those copies.
+        from pwnproxy.services.session.backup_fs import wait_for_session_copies
+
+        await asyncio.to_thread(wait_for_session_copies, old_path, 15.0)
         old_path.rename(new_path)
         meta_file = new_path / "session.json"
         if meta_file.exists():
@@ -607,6 +726,7 @@ class SessionManager:
                 self._pending_module_state = state
         await self._apply_proxy_config()
         await self._notify_change()
+        self._note_backup_open(default)
 
     async def _point_engines(self, session_path: Path) -> None:
         """Point every session engine (and the task store) at *session_path*.
@@ -618,7 +738,12 @@ class SessionManager:
         from sqlalchemy.ext.asyncio import create_async_engine
 
         self._engines_path = None
+        folder_existed = session_path.exists()
         session_path.mkdir(parents=True, exist_ok=True)
+        if not folder_existed:
+            # Created here (the automatic ``default`` session, or a folder
+            # deleted and reopened): protect copies of a previous same name.
+            self._protect_on_session_created(session_path)
 
         traffic_db = session_path / "traffic.db"
         traffic_url = f"sqlite+aiosqlite:///{traffic_db.absolute()}"

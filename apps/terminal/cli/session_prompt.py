@@ -88,6 +88,11 @@ async def _interactive_session_prompt(session_manager) -> str | None:
             return last
         return sessions[0]["name"]
     else:
+        from pwnproxy.services.session.backup import no_sessions_notice
+
+        notice = no_sessions_notice()
+        if notice:
+            console.print(f"[yellow]{notice}[/]")
         console.print(Panel("[yellow]No sessions found. Create one to get started.[/]", title="[bold]Session[/]"))
         answer = Prompt.ask("[1] Create a new session  [q] Quit", choices=["1", "q"], default="1")
         if answer == "q":

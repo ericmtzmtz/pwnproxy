@@ -34,6 +34,10 @@ from pathlib import Path
 #: Longest name a new session may have (characters).
 MAX_SESSION_NAME_LENGTH = 100
 
+#: Prefix of the temporary folder a restore unpacks into (inside the sessions
+#: folder). Never a session: hidden from every list and refused as a name.
+RESTORE_TEMP_PREFIX = ".restore-"
+
 #: Characters no session folder may contain, on any platform: the Windows set
 #: plus both path separators (on POSIX only ``/`` separates, but a name with a
 #: backslash cannot be created on Windows and sessions are meant to move).
@@ -81,6 +85,10 @@ def validate_session_name(name: str) -> str:
         raise ValueError("Session name cannot be empty")
     if name in (".", ".."):
         raise ValueError("Session name cannot be '.' or '..'")
+    if name.startswith(RESTORE_TEMP_PREFIX):
+        raise ValueError(
+            f"Session name cannot start with '{RESTORE_TEMP_PREFIX}' (reserved for restores)"
+        )
     if len(name) > MAX_SESSION_NAME_LENGTH:
         raise ValueError(
             f"Session name cannot be longer than {MAX_SESSION_NAME_LENGTH} characters"
@@ -144,7 +152,7 @@ def existing_session_path(name: str) -> Path:
         ValueError: ``Session '<name>' not found``.
     """
     not_found = ValueError(f"Session '{name}' not found")
-    if not isinstance(name, str) or name in ("", ".", ".."):
+    if not isinstance(name, str) or name in ("", ".", "..") or name.startswith(RESTORE_TEMP_PREFIX):
         raise not_found
     if "/" in name or "\\" in name or "\x00" in name:
         raise not_found

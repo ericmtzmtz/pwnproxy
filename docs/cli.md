@@ -140,28 +140,33 @@ pwnproxy findings --scanner sqli --limit 20
 
 ## pwnproxy session
 
-Manage stored session tokens.
+Manage the proxy sessions and their backup copies (see "Backups" in the README).
 
 ```bash
-# List all tokens
 pwnproxy session list
-
-# Filter by type
-pwnproxy session list --token-type jwt
-
-# Get token details
-pwnproxy session get 1
-
-# Delete a token
-pwnproxy session delete 1
+pwnproxy session backup                       # copy the last session now
+pwnproxy session backups acme                 # copies kept for one session
+pwnproxy session restore acme --as acme-old   # never overwrites an existing session
+pwnproxy session delete acme                  # final copy first, then remove
 ```
 
 | Subcommand | Description |
 |------------|-------------|
-| `list` | List stored tokens (supports `--token-type`, `--search`) |
-| `get <id>` | Show full token details |
-| `delete <id>` | Remove a token from storage |
+| `list` | List the sessions |
+| `info <name>` | Show one session |
+| `pick` | Choose the session the dev scripts resume |
+| `rename <old> <new>` | Rename a session |
+| `delete <name>` | Copy the session and remove it. If the copy fails nothing is deleted (exit 1). `--no-backup` skips the copy and asks first |
+| `backup [name]` | Copy a session now (default: the last one) |
+| `backups [name]` | List the copies of one session, or of all of them |
+| `restore <name>` | Restore the newest copy; `--from <stamp>` picks another, `--as <new>` another name |
 
+### pwnproxy config
+
+| Subcommand | Description |
+|------------|-------------|
+| `config backups` | List the copies of `config.toml` |
+| `config restore` | Restore the newest copy (`--from <stamp>` picks another); restart to apply |
 ## pwnproxy scan url
 
 Headless scan a target URL without starting the proxy.

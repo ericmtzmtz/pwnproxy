@@ -28,6 +28,7 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 - `pwnproxy session delete` and the session API can no longer delete or write outside the sessions folder. An empty name used to delete every session and `..` the whole `~/.pwnproxy`. Names are validated in one place and the folder is checked again right before it is removed.
 
 #### Fixed
+- **Automatic backups** of sessions and `config.toml` in `~/.pwnproxy-backup`, outside the working folder: on open, switch and close, every 30 minutes if something changed, and always before a delete. If that last copy fails, nothing is deleted. Reusing a session name never pushes out the copies of the old session. New `session backup|backups|restore` and `config backups|restore`.
 - After switching sessions, the crawler, the scan log and `GET /workers` use the session that is open now; they used to keep writing to the one the process started with.
 - Saving the active session no longer cancels the scans, Intruder attacks and Cartographer runs in progress: a scope change, a save from the Web UI or the auto-save used to kill them. Auto-save now also works when the session is picked in the `pwnproxy start` prompt or created later from the Web UI.
 - `pwnproxy cartographer` and `pwnproxy plugin config` call the API at `PUBLIC_API_BASE` or `PWNPROXY_API_PORT` when they are set, instead of always port 17171, and a connection error names the address that was called.
