@@ -49,6 +49,17 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 - The XXE scanner sends well-formed XML and only reports a server that tried to load the entity: a control request rules out echoes, generic XML errors and servers that forbid DTDs. The callback test uses the real callback server. **Earlier XXE results, clean or not, are worth repeating.**
 - Scan coverage counts the requests that got no response (`requests_failed`). A scanner whose requests all failed is reported `failed`, not as run with nothing found.
 
+### OOB Callback Public Address
+
+#### Added
+- `HTTPCallbackServer` now separates the address it listens on (`host`/`port`) from the address advertised in every OOB payload (`public_host`/`public_port`/`public_scheme`), exposed as three new `pwnproxy start` options (`--oob-public-host`, `--oob-public-port`, `--oob-public-scheme`). Without them the URL format does not change. A `--oob-public-host` value that is not a bare host name (e.g. a pasted `https://…` tunnel URL) is rejected at startup, saying which options to use instead.
+- A one-time startup warning when the listen address cannot be reached by a real remote target (`0.0.0.0`, `127.0.0.1`, loopback, private), suggesting `--oob-public-host`.
+
+#### Fixed
+- SQLi: the only OOB payload that truly confirms is the Oracle one (`UTL_HTTP.request`), and it now carries the real callback URL. The other three payloads were repaired to valid syntax and are documented as not confirmable by this process (they used to break syntax).
+- The per-scanner `callback_host`/`callback_port` config, which had done nothing for a long time, was removed from the SSRF TUI; the screen now only shows the server state (read-only).
+- A scanner that reports its own error without raising (e.g. the callback server not running) now shows up in the scan coverage, like an exception does. The CLI, the Web UI and the MCP guide show it as incomplete (a `ran` entry with an `error`, printed as an `Incomplete:` line) instead of clean.
+
 ### Plugin Activation
 
 #### Added

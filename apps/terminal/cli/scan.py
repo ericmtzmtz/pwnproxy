@@ -103,9 +103,13 @@ def _resolve_scanner_config(
     """Deprecated alias of :func:`pwnproxy.plugins.core.catalog.scan_config`.
 
     Kept for one release so out-of-tree callers keep working; new code must
-    import ``scan_config`` from the catalog.
+    import ``scan_config`` from the catalog. ``callback_port`` is accepted and
+    **ignored**: the OOB callback address is a process-wide property of the
+    global ``HTTPCallbackServer`` (``pwnproxy start --oob-public-host`` and
+    friends), no longer a per-scan setting (openspec ``oob-public-address``).
+    It is not forwarded to ``scan_config``, which no longer takes it.
     """
-    return scan_config(detection_depth, evasion_level, callback_port)
+    return scan_config(detection_depth, evasion_level)
 
 
 async def _build_scan_loader(

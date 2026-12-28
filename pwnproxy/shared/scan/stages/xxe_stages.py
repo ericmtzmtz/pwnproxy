@@ -466,7 +466,14 @@ class XxeOOBStage(_XxeStageBase):
         server = await _live_callback_server()
         if server is None:
             logger.debug("XxeOOBStage: callback server not running, fail-closed")
-            return StageResult(findings=findings, confirmed_points=confirmed)
+            return StageResult(
+                findings=findings,
+                confirmed_points=confirmed,
+                errors=[
+                    "OOB callback server not running — "
+                    "XXE OOB confirmation skipped"
+                ],
+            )
         registry = get_registry()
 
         for point in injection_points:

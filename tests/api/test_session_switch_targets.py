@@ -182,7 +182,6 @@ class TestScanLogFollowsTheActiveSession:
                         scanner_engine=startup_scanner_engine,
                         hook_bus=None,
                         plugin_loader=None,
-                        callback_port=1234,
                     )
                 )
             )

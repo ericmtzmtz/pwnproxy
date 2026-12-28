@@ -44,6 +44,9 @@ pwnproxy start --proxy-port 17170 --api-port 17171
 | `--session-name` | — | Create and activate a new session on boot |
 | `--no-restore-session` | — | Start with empty state, do not restore last session |
 | `--callback-port` | `17173` | Port for the SSRF callback server |
+| `--oob-public-host` | — | Host name only — no `https://` — advertised in OOB callback URLs (e.g. an ngrok domain); a value that is not a bare host is rejected at startup naming the flags to use; unset advertises the bind host, with a startup warning when that looks unreachable from a real remote target |
+| `--oob-public-port` | — | Public port advertised in OOB callback URLs; omit for tunnels with an implied port (e.g. ngrok https) |
+| `--oob-public-scheme` | `http` | Scheme advertised in OOB callback URLs (`http` or `https`) |
 
 Output on start:
 

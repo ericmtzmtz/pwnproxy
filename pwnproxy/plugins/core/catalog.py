@@ -45,7 +45,6 @@ from typing import Any
 
 from pwnproxy.plugins.core.base import PluginMetadata, PwnPlugin
 from pwnproxy.plugins.core.config import activation_line, load_activation
-from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
 
 logger = logging.getLogger(__name__)
 
@@ -384,14 +383,13 @@ def _coerce_plugin(target: Any) -> tuple[Any | None, str | None]:
 def scan_config(
     detection_depth: str = "fast",
     evasion_level: str = "none",
-    callback_port: int = DEFAULT_CALLBACK_PORT,
 ) -> dict:
     """Map request parameters to the plugin config keys read in ``on_load()``.
 
-    ``callback_port`` is the port this process' OOB callback listener is bound
-    to; only the SSRF plugin reads it (it goes into the OOB payloads), the rest
-    ignore the extra key. Without it the SSRF payloads would knock on the
-    default port while the listener sits elsewhere.
+    The OOB callback address is a process-wide property of the global
+    ``HTTPCallbackServer`` (configured at startup with ``--oob-public-host``
+    and friends), not a per-scan plugin setting, so it is not part of this
+    config.
 
     ``manual_scan`` is always ``True`` here: this config feeds the one-shot
     scan path (CLI, ``POST /scan``, MCP), which is manual by definition and
@@ -401,7 +399,6 @@ def scan_config(
     Args:
         detection_depth: ``fast`` | ``standard`` | ``deep`` | ``hunt``.
         evasion_level: ``none`` | ``light`` | ``aggressive``.
-        callback_port: Port of the local OOB listener.
 
     Returns:
         The ``PluginContext.config`` dict handed to every loaded plugin.
@@ -409,7 +406,6 @@ def scan_config(
     return {
         "depth": detection_depth,
         "evasion_level": evasion_level,
-        "callback_port": callback_port,
         "manual_scan": True,
     }
 

@@ -179,9 +179,16 @@ Findings use three confidence levels — **tentative**, **inferred**, and **conf
 
 Scanners consume captured flows and can also be executed directly in headless mode.
 
+OOB confirmation is fail-closed: a stage whose callback server is not running leaves a short note in
+the scan coverage instead of failing silently. The address carried in OOB payloads is the
+process-wide public address, configured once at startup with `pwnproxy start --oob-public-host <host>
+--oob-public-port <port> --oob-public-scheme <http|https>` — not a per-scanner setting.
+
 Every scan reports per-scanner coverage — `ran`, `skipped` (with `skip_reason`) or `failed` (with a
 sanitized `error`), plus `points_total`, `points_truncated`, `requests_sent` and `capped` — printed
-by `pwnproxy scan url`, returned in `coverage` by the API and carried in the SARIF export.
+by `pwnproxy scan url`, returned in `coverage` by the API and carried in the SARIF export. A `ran`
+entry with a non-empty `error` means the scan is incomplete: the scanner ran but could not make one
+of its checks, so a missing finding proves nothing.
 
 Detection depth is `fast`, `standard`, `deep` or `hunt`; `hunt` is manual-only (accepted by
 `pwnproxy scan url` and `POST /api/v1/scan`, not by the proxy's automatic scan) and runs every

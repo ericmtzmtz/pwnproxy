@@ -463,6 +463,11 @@ class TestOobStage:
 
         result, count = asyncio.run(_scenario())
         assert (result.findings, count) == ([], 0)
+        # Fail-closed must leave a self-reported note so the chain can surface
+        # it in the coverage instead of a mute zero-finding run.
+        assert result.errors == [
+            "OOB callback server not running — XXE OOB confirmation skipped"
+        ]
 
     def test_parameter_entity_mutated_param_point(self):
         async def _scenario():

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from apps.api.server import start_api_server
@@ -24,6 +25,7 @@ from pwnproxy.shared.db import create_engine as create_traffic_engine
 from pwnproxy.shared.db import init_db
 from pwnproxy.shared.flow_filter import FlowFilter
 from pwnproxy.shared.hooks import HookBus
+from pwnproxy.shared.http_server import check_public_address
 from pwnproxy.shared.ports import DEFAULT_API_PORT, DEFAULT_CALLBACK_PORT, DEFAULT_PROXY_PORT, DEFAULT_WEB_PORT
 
 logger = logging.getLogger(__name__)
@@ -111,16 +113,6 @@ def startup_panel_lines(
     return lines
 
 
-def _plugin_configs(callback_port: int) -> dict[str, dict]:
-    """Per-plugin config handed to the scanners ``PluginLoader`` auto-discovers.
-
-    The SSRF plugin builds its OOB payloads from ``callback_port``, so it has to
-    be the same port the callback server in ``start`` listens on. Without this
-    the scanner probed a hardcoded port and every blind SSRF stayed silent.
-    """
-    return {"ssrf": {"callback_port": callback_port}}
-
-
 def start(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind address for both proxy and API"),
     proxy_port: int = typer.Option(DEFAULT_PROXY_PORT, "--proxy-port", help="Proxy listen port"),
@@ -133,6 +125,9 @@ def start(
     no_restore_session: bool = typer.Option(False, "--no-restore-session", help="Start with empty state, do not restore last session"),
     resume_last: bool = typer.Option(False, "--resume-last", help="Restore the last used session without asking (used by dev scripts after 'session pick'); falls back to 'default' when none is recorded"),
     callback_port: int = typer.Option(DEFAULT_CALLBACK_PORT, "--callback-port", help="Port for SSRF callback server"),
+    oob_public_host: str = typer.Option(None, "--oob-public-host", help="Host name only, without http:// (e.g. an ngrok domain), advertised in OOB callback URLs; a pasted full URL is rejected at startup naming the flags to use. Unset: the bind host is advertised, and a warning prints if that looks unreachable from a real remote target."),
+    oob_public_port: int | None = typer.Option(None, "--oob-public-port", min=1, max=65535, help="Public port advertised in OOB callback URLs. Omit for tunnels with an implied port (e.g. ngrok https)."),
+    oob_public_scheme: str = typer.Option("http", "--oob-public-scheme", help="Scheme advertised in OOB callback URLs (http|https)."),
 ):
     # Fail fast on flag combinations that contradict each other: --resume-last
     # already decides which session to use, so mixing it with the explicit
@@ -147,6 +142,16 @@ def start(
     if resume_last and conflicts:
         console.print(f"[bold red]ERROR:[/] --resume-last cannot be combined with {', '.join(conflicts)}.")
         raise typer.Exit(2)
+
+    # Reject an advertised OOB address that cannot form a callback URL before
+    # any engine, port or folder is touched: a pasted tunnel URL used to be
+    # embedded verbatim in every payload (http://https://...), a silent
+    # false negative. escape() keeps bracketed values out of Rich markup.
+    try:
+        check_public_address(oob_public_host, oob_public_scheme)
+    except ValueError as exc:
+        console.print(f"[bold red]ERROR:[/] {escape(str(exc))}")
+        raise typer.Exit(2) from exc
 
     # Validate the explicit session flags before any engine, port or folder is
     # touched: a bad name used to surface as a traceback from inside the run.
@@ -163,7 +168,7 @@ def start(
     async def _run():
         # Reconfigure logging based on mode
         for h in logging.root.handlers[:]:
-            logging.root.removeChild(h)
+            logging.root.removeHandler(h)
 
         if tui:
             log_file = config_dir() / "proxy.log"
@@ -399,17 +404,26 @@ def start(
         autoscan = AutoScanTracker(hook_bus=hook_bus)
         autoscan.start()
         plugin_loader.autoscan = autoscan
-        # Give the auto-discovered scanners the real callback port (see
-        # _plugin_configs) — the plugin payloads must match the listener below.
-        plugin_loader.plugin_configs = _plugin_configs(callback_port)
 
         # Start the OOB callback server on the configured port so SSRF/OOB
         # scanners probe the real callback listener instead of a hardcoded port.
+        # The public address advertised in the payload URLs is a separate,
+        # explicit setting (--oob-public-host/--oob-public-port/--oob-public-
+        # scheme): the bind host is not necessarily reachable by a remote target.
         try:
             import pwnproxy.shared.http_server as _http_mod
-            _http_mod._server = _http_mod.HTTPCallbackServer(host="127.0.0.1", port=callback_port)
+            _http_mod._server = _http_mod.HTTPCallbackServer(
+                host="127.0.0.1",
+                port=callback_port,
+                public_host=oob_public_host,
+                public_port=oob_public_port,
+                public_scheme=oob_public_scheme,
+            )
             cb = await _http_mod.get_server()
             await cb.start()
+            warning = cb.looks_unreachable()
+            if warning:
+                console.print(f"[yellow]{warning}[/]")
             logger.info("OOB callback server started on 127.0.0.1:%s", callback_port)
         except Exception as _e:
             logger.warning("Could not start OOB callback server on port %s: %s", callback_port, _e)
@@ -433,7 +447,6 @@ def start(
             host=host,
             port=api_port,
             proxy_port=proxy_port,
-            callback_port=callback_port,
         )
 
         # Ensure crawler is running for the initial session (idempotent if already started via callback).

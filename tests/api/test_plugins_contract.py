@@ -74,13 +74,12 @@ def make_client(monkeypatch, api_client):
         app.state.hook_bus = hook_bus
         app.state.plugin_loader = loader
         app.state.session_manager = MagicMock()
-        app.state.callback_port = 17173
         client = api_client(app)
         return client, loader
 
     yield build
 
-    for attribute in ("plugin_loader", "hook_bus", "session_manager", "callback_port"):
+    for attribute in ("plugin_loader", "hook_bus", "session_manager"):
         if hasattr(app.state, attribute):
             delattr(app.state, attribute)
 

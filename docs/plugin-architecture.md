@@ -134,8 +134,12 @@ class PluginContext:
 | `depth` | str | `fast` \| `standard` \| `deep` | `fast` | all scanners |
 | `evasion_level` | str | `none` \| `light` \| `aggressive` | `none` | all scanners |
 | `aggressive_status` | bool | — | `False` | SQLi |
-| `callback_host` | str | — | `127.0.0.1` | SSRF / OOB |
-| `callback_port` | int | — | `DEFAULT_CALLBACK_PORT` (`17173`) | SSRF / OOB |
+
+- The OOB callback address is **not** a plugin config key: it is process-wide and
+  configured once at startup, via `pwnproxy start --oob-public-host <host>
+  --oob-public-port <port> --oob-public-scheme <http|https>`. Scanners build every
+  payload URL from the callback server's `get_callback_url(token)`; when no public
+  address is configured the URL keeps the historical bind-address form.
 
 - The `scanners` allow-list is **not** a plugin concern: the caller decides which plugin
   classes to load. A plugin never filters itself out.

@@ -383,7 +383,14 @@ class TestOobDepth:
 
 
 @pytest.mark.parametrize("depth", ["standard", "deep"])
-def test_xml_body_with_no_other_points_stays_at_one_payload_for_benign(depth):
+def test_xml_body_with_no_other_points_stays_at_one_payload_for_benign(depth, monkeypatch):
+    # This test assumes no callback server is available, so the deep OOB
+    # stage fails closed and sends nothing there. Make that condition
+    # explicit instead of relying on test order: another test may leave a
+    # global server running in this process.
+    import pwnproxy.shared.http_server as http_mod
+    monkeypatch.setattr(http_mod, "_server", None)
+
     async def _scenario():
         plugin = await _load(depth)
         async with RecordingHTTPServer(benign_json_and_xml) as server:
@@ -397,7 +404,7 @@ def test_xml_body_with_no_other_points_stays_at_one_payload_for_benign(depth):
     findings, requests, coverage = asyncio.run(_scenario())
     assert findings == []
     # benign server answers 200 XML without the token/signature: no controls.
-    # deep adds the OOB probe only when the callback server is unavailable in
-    # this test, so the stage sends nothing there.
+    # The deep OOB probe sends nothing because no callback server is running
+    # (pinned above), so the budget stays at the single payload request.
     assert len(requests) == 1
     assert coverage["points_total"] == 1

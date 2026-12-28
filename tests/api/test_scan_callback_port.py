@@ -1,47 +1,105 @@
-"""POST /scan must hand the SSRF plugin the callback port of *this* API process.
+"""Regression guards for the deleted ``callback_port`` plumbing (oob-public-address).
 
-The server is started with ``pwnproxy start --callback-port``, which binds the
-OOB listener; the port is stored on ``app.state.callback_port``. A scan launched
-from that process has to use it, otherwise the SSRF payloads knock on the
-default port while the listener sits somewhere else and no blind SSRF is ever
-confirmed.
+``POST /scan`` used to hand ``app.state.callback_port`` to the SSRF plugin via
+``scan_config()``, and the plugin carried it into ``SSRFScanner`` — a value that
+was captured and never read (both OOB stages always built their URLs from the
+process-global ``HTTPCallbackServer``). The whole chain is gone; these tests pin
+the new contract so the dead plumbing cannot creep back:
+
+- ``start_api_server`` no longer accepts/stores ``callback_port``.
+- ``scan_config()`` no longer accepts a callback port nor returns the key.
+- ``SSRFScanner`` no longer exposes ``callback_host``/``callback_port``.
+- The deprecated ``apps.terminal.cli.scan._resolve_scanner_config`` alias keeps
+  its ``callback_port`` parameter for one release but ignores it (it must not
+  crash out-of-tree callers that still pass it, nor forward it to
+  ``scan_config``).
 """
 
 import importlib
 import inspect
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 from starlette.requests import Request as StarletteRequest
 
 from pwnproxy.plugins.core.catalog import scan_config
-from pwnproxy.services.session.store import TaskStore
-from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
-from pwnproxy.shared.task_model import create_task_engine, init_task_db
 
 plugins_rest = importlib.import_module("pwnproxy.transport.rest.plugins")
 
 
-async def _wait_terminal(store, task_id, timeout_s=5.0):
-    import asyncio
+def test_start_api_server_no_longer_takes_callback_port():
+    from apps.api.server import start_api_server
 
-    loop = asyncio.get_event_loop()
-    deadline = loop.time() + timeout_s
-    while loop.time() < deadline:
-        task = await store.get(task_id)
-        if task and task["status"] in ("completed", "failed", "cancelled"):
-            return task
-        await asyncio.sleep(0.02)
-    raise AssertionError("scan task did not reach terminal state in time")
+    parameters = inspect.signature(start_api_server).parameters
+    assert "callback_port" not in parameters
+    assert "app.state.callback_port" not in inspect.getsource(start_api_server)
 
 
-async def _launch_ssrf_scan(tmp_path, callback_port):
-    """Run POST /scan end to end, returning the loader the scan really built.
+def test_run_scan_does_not_read_app_state_callback_port():
+    module = importlib.import_module("pwnproxy.transport.rest.tasks")
+    source = inspect.getsource(module._run_scan)
+    assert "callback_port" not in source
 
-    ``callback_port`` is set on ``app.state`` only when not None, so the
-    fallback path (server started without the attribute) is covered too.
+
+def test_scan_config_has_no_callback_port():
+    assert scan_config("deep", "aggressive") == {
+        "depth": "deep",
+        "evasion_level": "aggressive",
+        "manual_scan": True,
+    }
+    assert scan_config() == {
+        "depth": "fast",
+        "evasion_level": "none",
+        "manual_scan": True,
+    }
+    with pytest.raises(TypeError):
+        scan_config("fast", "none", 19994)
+
+
+def test_ssrf_scanner_has_no_callback_config_surface():
+    from pwnproxy.plugins.scanners.ssrf.scanner import SSRFScanner
+
+    parameters = inspect.signature(SSRFScanner.__init__).parameters
+    assert "callback_host" not in parameters
+    assert "callback_port" not in parameters
+    assert not hasattr(SSRFScanner, "configure")
+    assert not hasattr(SSRFScanner, "callback_host")
+    assert not hasattr(SSRFScanner, "callback_port")
+
+
+def test_deprecated_alias_keeps_its_signature_and_ignores_callback_port():
+    """``_resolve_scanner_config`` must not crash callers that still pass a port.
+
+    Regression (oob-public-address follow-up): the alias used to forward a
+    third ``callback_port`` argument to ``scan_config``, which no longer takes
+    one — every call raised ``TypeError``. The parameter stays for one release
+    (out-of-tree callers keep working) but is ignored, never forwarded.
     """
+    from apps.terminal.cli.scan import _resolve_scanner_config
+
+    assert _resolve_scanner_config() == scan_config()
+    assert _resolve_scanner_config("standard", "light", 19995) == scan_config(
+        "standard", "light"
+    )
+    assert _resolve_scanner_config(
+        "standard", "light", callback_port=19996
+    ) == scan_config("standard", "light")
+
+
+@pytest.mark.asyncio
+async def test_scan_launches_without_app_state_callback_port(tmp_path):
+    """``/scan`` must not need ``app.state.callback_port`` to complete.
+
+    Same harness as the deleted end-to-end test (real route + TaskStore +
+    loader, ``_scan_target`` faked), minus the port assertion: the scan builds
+    its loader from ``scan_config()`` and finishes ``completed``.
+    """
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from pwnproxy.services.session.store import TaskStore
+    from pwnproxy.shared.task_model import create_task_engine, init_task_db
+
     engine = create_task_engine(str(tmp_path / "tasks.db"))
     await init_task_db(engine)
     store = TaskStore(engine)
@@ -54,19 +112,20 @@ async def _launch_ssrf_scan(tmp_path, callback_port):
         hook_bus=None,
         plugin_loader=None,
     )
-    if callback_port is not None:
-        state.callback_port = callback_port
+    assert not hasattr(state, "callback_port")
     request = StarletteRequest({"type": "http", "app": SimpleNamespace(state=state)})
 
     captured = {}
 
     async def fake_scan_target(loader, url, timeout, **kwargs):
-        # The loader is unloaded right after the task finishes, so read the
-        # value the scan actually used while it is still alive.
-        captured["ssrf_callback_port"] = loader.get_plugin("ssrf")._scanner.callback_port
-        captured["_loader"] = loader
+        # The loader is unloaded right after the task finishes, so inspect it
+        # while it is still alive: the SSRF plugin loaded from the scan config.
+        ssrf = loader.get_plugin("ssrf")
+        captured["ssrf_depth"] = ssrf.context.config["depth"]
+        captured["has_callback_key"] = "callback_port" in ssrf.context.config
         return []
 
+    loop = asyncio.get_event_loop()
     try:
         with patch("pwnproxy.services.scan.runner.scan_target", new=fake_scan_target):
             resp = await plugins_rest.launch_scan(
@@ -74,80 +133,17 @@ async def _launch_ssrf_scan(tmp_path, callback_port):
                 request=request,
                 scanners="ssrf",
             )
-            captured["task"] = await _wait_terminal(store, resp["task_id"])
+            deadline = loop.time() + 5.0
+            task = None
+            while loop.time() < deadline:
+                task = await store.get(resp["task_id"])
+                if task and task["status"] in ("completed", "failed", "cancelled"):
+                    break
+                await asyncio.sleep(0.02)
+            captured["task"] = task
     finally:
-        loader = captured.pop("_loader", None)
-        if loader is not None:
-            await loader.shutdown()  # closes the SSRF replayer's http client
         await engine.dispose()
-    return captured
 
-
-@pytest.mark.asyncio
-async def test_scan_uses_the_callback_port_of_the_api_process(tmp_path):
-    captured = await _launch_ssrf_scan(tmp_path, callback_port=19992)
-
-    assert (captured["task"]["status"], captured["ssrf_callback_port"]) == ("completed", 19992)
-
-
-@pytest.mark.asyncio
-async def test_scan_falls_back_to_the_shared_callback_port(tmp_path):
-    captured = await _launch_ssrf_scan(tmp_path, callback_port=None)
-
-    assert (captured["task"]["status"], captured["ssrf_callback_port"]) == (
-        "completed",
-        DEFAULT_CALLBACK_PORT,
-    )
-    # The constant the OOB listener and the payloads share is 17173.
-    assert DEFAULT_CALLBACK_PORT == 17173
-
-
-def test_scan_config_carries_the_callback_port():
-    """The config the scan builds from the request reaches the plugins' on_load."""
-    assert scan_config("deep", "aggressive", 19994) == {
-        "depth": "deep",
-        "evasion_level": "aggressive",
-        "callback_port": 19994,
-        "manual_scan": True,
-    }
-
-
-def test_scan_config_defaults_to_the_shared_callback_port():
-    assert scan_config() == {
-        "depth": "fast",
-        "evasion_level": "none",
-        "callback_port": DEFAULT_CALLBACK_PORT,
-        "manual_scan": True,
-    }
-
-
-def test_deprecated_aliases_still_delegate_to_the_catalog():
-    """``apps.terminal.cli.scan`` keeps one release of compatibility aliases.
-
-    They moved to ``pwnproxy.plugins.core.catalog`` so the transport layer stops
-    importing ``apps/``; an out-of-tree caller of the old names must keep
-    working during the transition.
-    """
-    from apps.terminal.cli.scan import _resolve_scanner_config
-
-    assert _resolve_scanner_config("standard", "light", 19995) == scan_config(
-        "standard", "light", 19995
-    )
-
-
-def test_api_server_stores_the_callback_port_on_app_state():
-    """``/scan`` reads ``app.state.callback_port``; ``start`` must pass it in.
-
-    Behavioral coverage of ``start_api_server`` would boot uvicorn and the whole
-    triage/room stack, so this guards the wiring the same way
-    ``tests/architecture/test_ports.py`` guards the other defaults.
-    """
-    from apps.api.server import start_api_server
-    from apps.terminal.cli.start import start
-
-    parameters = inspect.signature(start_api_server).parameters
-    assert (
-        parameters["callback_port"].default,
-        "app.state.callback_port = callback_port" in inspect.getsource(start_api_server),
-        "callback_port=callback_port" in inspect.getsource(start),
-    ) == (DEFAULT_CALLBACK_PORT, True, True)
+    assert captured["task"]["status"] == "completed"
+    assert captured["has_callback_key"] is False
+    assert captured["ssrf_depth"] == "fast"

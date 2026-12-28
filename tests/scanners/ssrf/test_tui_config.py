@@ -1,20 +1,41 @@
-"""The SSRF TUI config modal must work against the public ``SSRFScanner`` API.
+"""The SSRF TUI screen is a read-only display of the global OOB callback server.
 
-It used to read ``self._scanner._payload_gen`` (an attribute the scanner never
-had) and call a ``configure(listen_port=...)`` method that did not exist, so the
-modal raised ``AttributeError`` as soon as it composed.
+It used to be a full config modal (``ConfigScreen``) writing to
+``SSRFScanner.configure()`` — an API that never affected anything, because both
+OOB stages build their URLs from the process-global ``HTTPCallbackServer``.
+The scanner now has no callback config at all and the screen only shows the
+bind address, the advertised callback URL and the reachability warning.
 """
 
 import asyncio
+from unittest.mock import patch
 
-import pytest
 from textual.app import App
-from textual.widgets import Input, Static
+from textual.widgets import Static
 
-from pwnproxy.plugins.scanners.ssrf.scanner import SSRFScanner
-from pwnproxy.plugins.scanners.ssrf.tui.screen import ConfigScreen, SsrfScannerScreen
-from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
-from pwnproxy.shared.scan.replayer import RequestReplayer
+from pwnproxy.plugins.scanners.ssrf.tui.screen import SsrfScannerScreen
+
+
+class _FakeServer:
+    """Stands in for the process-global ``HTTPCallbackServer``."""
+
+    def __init__(self, host="127.0.0.1", port=17173, running=True, warning=None,
+                 advertised="http://127.0.0.1:17173/<token>"):
+        self.host = host
+        self.port = port
+        self._running = running
+        self._warning = warning
+        self._advertised = advertised
+
+    @property
+    def is_running(self):
+        return self._running
+
+    def get_callback_url(self, token):
+        return self._advertised.replace("<token>", token)
+
+    def looks_unreachable(self):
+        return self._warning
 
 
 class _Harness(App):
@@ -28,81 +49,65 @@ class _Harness(App):
         self.push_screen(self._initial_screen)
 
 
-@pytest.fixture
-def scanner():
-    replayer = RequestReplayer()
-    scanner = SSRFScanner(replayer, callback_host="10.1.2.3", callback_port=18001)
-    yield scanner
-    asyncio.run(replayer.close())
+def _run_screen(server, *, press: str | None = None):
+    """Run ``SsrfScannerScreen`` against ``server``; return (status, detail, screen, has_config_button).
+
+    ``press`` optionally sends a key after the screen has rendered.
+    """
+
+    async def _get_server():
+        return server
+
+    async def _collect():
+        app = _Harness(SsrfScannerScreen())
+        with patch(
+            "pwnproxy.plugins.scanners.ssrf.tui.screen.get_server",
+            new=_get_server,
+        ):
+            async with app.run_test() as pilot:
+                await pilot.pause()
+                await pilot.pause()
+                has_config_button = len(list(app.screen.query("#btn-config"))) > 0
+                if press is not None:
+                    await pilot.press(press)
+                    await pilot.pause()
+                status = str(app.screen.query_one("#ssrf-status-text", Static).content)
+                detail = str(app.screen.query_one("#ssrf-detail", Static).content)
+                return status, detail, app.screen, has_config_button
+
+    return asyncio.run(_collect())
 
 
-@pytest.mark.asyncio
-async def test_config_modal_prefills_the_scanner_callback_config(scanner):
-    app = _Harness(ConfigScreen(scanner))
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        shown = (
-            app.screen.query_one("#config-host", Input).value,
-            app.screen.query_one("#config-port", Input).value,
-        )
-    assert shown == ("10.1.2.3", "18001")
-
-
-@pytest.mark.asyncio
-async def test_save_applies_the_new_callback_config_to_the_scanner(scanner):
-    app = _Harness(ConfigScreen(scanner))
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app.screen.query_one("#config-host", Input).value = "203.0.113.7"
-        app.screen.query_one("#config-port", Input).value = "19992"
-        await pilot.click("#btn-save")
-        await pilot.pause()
-        modal_closed = not isinstance(app.screen, ConfigScreen)
-    assert ((scanner.callback_host, scanner.callback_port), modal_closed) == (
-        ("203.0.113.7", 19992),
-        True,
+def test_screen_shows_bind_and_advertised_address():
+    server = _FakeServer(
+        host="127.0.0.1",
+        port=19990,
+        advertised="http://203.0.113.7:19990/<token>",
     )
+    status, detail, _, _ = _run_screen(server)
+    assert "127.0.0.1:19990" in status
+    assert "http://203.0.113.7:19990/" in status
 
 
-@pytest.mark.asyncio
-async def test_cancel_leaves_the_scanner_config_untouched(scanner):
-    app = _Harness(ConfigScreen(scanner))
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app.screen.query_one("#config-host", Input).value = "203.0.113.7"
-        app.screen.query_one("#config-port", Input).value = "19992"
-        await pilot.click("#btn-cancel")
-        await pilot.pause()
-    assert (scanner.callback_host, scanner.callback_port) == ("10.1.2.3", 18001)
+def test_screen_shows_the_unreachable_warning_in_yellow():
+    server = _FakeServer(warning="Bind host 0.0.0.0 is not publicly reachable")
+    _, detail, _, _ = _run_screen(server)
+    assert "not publicly reachable" in detail
+    assert "[yellow]" in detail
 
 
-@pytest.mark.asyncio
-async def test_unparsable_port_falls_back_to_the_shared_default(scanner):
-    app = _Harness(ConfigScreen(scanner))
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        app.screen.query_one("#config-port", Input).value = "not-a-port"
-        await pilot.click("#btn-save")
-        await pilot.pause()
-    assert (scanner.callback_host, scanner.callback_port) == ("10.1.2.3", DEFAULT_CALLBACK_PORT)
+def test_screen_without_warning_has_no_yellow_markup():
+    _, detail, _, _ = _run_screen(_FakeServer(warning=None))
+    assert "[yellow]" not in detail
 
 
-@pytest.mark.asyncio
-async def test_screen_binding_opens_the_modal_and_shows_the_applied_config(scanner):
-    app = _Harness(SsrfScannerScreen(scanner))
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        await pilot.press("c")
-        await pilot.pause()
-        assert isinstance(app.screen, ConfigScreen)
-        app.screen.query_one("#config-host", Input).value = "198.51.100.9"
-        app.screen.query_one("#config-port", Input).value = "19993"
-        await pilot.click("#btn-save")
-        await pilot.pause()
-        status = str(app.screen.query_one("#ssrf-status-text", Static).content)
-        applied = not isinstance(app.screen, ConfigScreen)
-    assert (
-        (scanner.callback_host, scanner.callback_port),
-        "198.51.100.9:19993" in status,
-        applied,
-    ) == (("198.51.100.9", 19993), True, True)
+def test_screen_says_when_the_server_is_not_running():
+    status, _, _, _ = _run_screen(_FakeServer(running=False))
+    assert "not running" in status
+
+
+def test_screen_has_no_config_binding_or_button():
+    """The dead config modal is gone: pressing 'c' keeps this screen, no button."""
+    _, _, screen_after, has_config_button = _run_screen(_FakeServer(), press="c")
+    assert isinstance(screen_after, SsrfScannerScreen)
+    assert has_config_button is False

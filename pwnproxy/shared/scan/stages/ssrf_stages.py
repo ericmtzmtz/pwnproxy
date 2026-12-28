@@ -13,7 +13,6 @@ from dataclasses import replace
 from pwnproxy.shared.canary import get_registry
 from pwnproxy.shared.http_server import get_server
 from pwnproxy.shared.models import Flow
-from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
 from pwnproxy.shared.scan.finding import Finding
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request, serialize_response
@@ -52,10 +51,8 @@ class SsrfSimpleStage(DetectionStage):
     min_depth = DetectionDepth.FAST
     capability = "ssrf-simple"
 
-    def __init__(self, replayer: RequestReplayer, callback_host: str = "127.0.0.1", callback_port: int = DEFAULT_CALLBACK_PORT, evasion_level: str = "none"):
+    def __init__(self, replayer: RequestReplayer, evasion_level: str = "none"):
         self._replayer = replayer
-        self._callback_host = callback_host
-        self._callback_port = callback_port
         self._evasion = evasion_level
 
     async def execute(self, flow: Flow, injection_points: list[InjectionPoint]) -> StageResult:
@@ -66,7 +63,11 @@ class SsrfSimpleStage(DetectionStage):
         live = await _live_callback(server)
         if live is None:
             logger.debug("SsrfSimpleStage: callback server not running, fail-closed")
-            return StageResult(findings=findings, confirmed_points=confirmed)
+            return StageResult(
+                findings=findings,
+                confirmed_points=confirmed,
+                errors=["OOB callback server not running — SSRF confirmation skipped"],
+            )
 
         registry = get_registry()
 
@@ -168,20 +169,27 @@ class SsrfOOBStage(DetectionStage):
     min_depth = DetectionDepth.DEEP
     capability = "ssrf-oob"
 
-    def __init__(self, replayer: RequestReplayer, callback_host: str = "127.0.0.1", callback_port: int = DEFAULT_CALLBACK_PORT, evasion_level: str = "none"):
+    def __init__(self, replayer: RequestReplayer, evasion_level: str = "none"):
         self._replayer = replayer
-        self._callback_host = callback_host
-        self._callback_port = callback_port
         self._evasion = evasion_level
 
     async def execute(self, flow: Flow, injection_points: list[InjectionPoint]) -> StageResult:
         findings: list[Finding] = []
         confirmed: set[tuple] = set()
 
-        registry = get_registry()
-        # Ensure callback server is running
+        # Fail closed like SsrfSimpleStage: no running callback server means no
+        # OOB confirmation is possible, so send nothing at all.
         server = await get_server()
+        live = await _live_callback(server)
+        if live is None:
+            logger.debug("SsrfOOBStage: callback server not running, fail-closed")
+            return StageResult(
+                findings=findings,
+                confirmed_points=confirmed,
+                errors=["OOB callback server not running — SSRF confirmation skipped"],
+            )
 
+        registry = get_registry()
         for point in injection_points:
             if self._deadline_exceeded():
                 break
