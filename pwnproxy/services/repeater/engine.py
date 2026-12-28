@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 import httpx
 
 from pwnproxy.services.repeater.raw_transport import pair_evidence, single_evidence
 from pwnproxy.shared.multipart import normalize_multipart_body
-from pwnproxy.shared.wire import RawHttp1Client, RawWireRequest, RawWireTarget
+from pwnproxy.shared.tested_routes import record_tested
+from pwnproxy.shared.wire import (
+    RawHttp1Client,
+    RawWireRequest,
+    RawWireResponse,
+    RawWireTarget,
+)
 
 
 class RepeaterEngine:
@@ -76,6 +83,11 @@ class RepeaterEngine:
             headers=send_headers,
             content=body.encode("utf-8") if body else None,
         )
+        # An answered send from the Repeater tested the route: the URL is the
+        # one httpx was given (flow replay knows it verbatim; the standard
+        # path derives it from Host/scheme exactly as it travels). The body
+        # feeds the operation key only, never the record.
+        record_tested("repeater", method, url, response.status_code, body=body)
         return response
 
     async def send_raw(
@@ -105,8 +117,13 @@ class RepeaterEngine:
         client = RawHttp1Client(scope_checker, ssl_insecure=True)
         if follow_up is not None:
             pair = await client.send_pair(target, request, follow_up, pause_ms=request.pause_ms)
+            # Only the FIRST request of a pair is a test of its own route:
+            # the follow-up travels on the same socket as a framing probe.
+            _record_raw_probe(target, request, pair.first)
             return pair_evidence(pair)
-        return single_evidence(await client.send_single(target, request))
+        response = await client.send_single(target, request)
+        _record_raw_probe(target, request, response)
+        return single_evidence(response)
 
     async def close(self) -> None:
         if self._client:
@@ -120,3 +137,58 @@ def _header(headers: dict, name: str) -> str:
         if key.lower() == name.lower():
             return val or ""
     return ""
+
+
+def _record_raw_probe(
+    target: RawWireTarget, request: RawWireRequest, response: RawWireResponse
+) -> None:
+    """Note that a raw probe tested its route; never raises.
+
+    The host comes from ``target.url`` — where the socket actually connected,
+    because the ``Host`` header may be spoofed on purpose — while the method,
+    path and body come from the exact bytes sent. Without an HTTP status line
+    there was no response, so nothing was tested.
+    """
+    if response.status_code is None:
+        return
+    shape = _raw_request_shape(request)
+    if shape is None:
+        return
+    method, path, body = shape
+    record_tested("repeater", method, f"{target.url}{path}", response.status_code, body=body)
+
+
+def _raw_request_shape(request: RawWireRequest) -> tuple[str, str, str | None] | None:
+    """``(method, path, body)`` from the exact bytes sent, or ``None``.
+
+    The path is the request target's path — origin-form, or the path
+    component of an absolute-form target (the host of that URL is ignored:
+    the connection target is the one that counts). A target that is not a
+    path (``*``, empty, malformed) names no route.
+    """
+    text = request.raw_bytes.decode("utf-8", "replace")
+    head = text
+    body: str | None = None
+    for separator in ("\r\n\r\n", "\n\n"):
+        head, found, rest = text.partition(separator)
+        if found:
+            body = rest
+            break
+    lines = head.splitlines()
+    if not lines:
+        return None
+    parts = lines[0].split(" ", 2)
+    if len(parts) < 2 or not parts[1]:
+        return None
+    method = parts[0].upper()
+    raw_target = parts[1]
+    if raw_target.lower().startswith(("http://", "https://")):
+        try:
+            path = urlsplit(raw_target).path or "/"
+        except ValueError:
+            return None
+    elif raw_target.startswith("/"):
+        path = raw_target
+    else:
+        return None
+    return method, path, body or None

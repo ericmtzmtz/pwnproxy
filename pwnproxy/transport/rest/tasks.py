@@ -267,7 +267,9 @@ async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: R
     await store.update(task_id, status="running", total=total)
 
     results: list[dict] = []
-    async for result in engine.execute(gen, total):
+    # The marked request (with its §markers§) is the route identity of the
+    # whole attack: the engine records ONE route-test annotation from it.
+    async for result in engine.execute(gen, total, marked_request=raw_request):
         results.append({
             "request_id": result.request_id,
             "payload": result.payload,

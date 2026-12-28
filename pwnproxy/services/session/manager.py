@@ -1229,7 +1229,10 @@ class SessionManager:
         repointing step (:meth:`_point_engines`) recreates them at the new
         folder (or the deletion proceeds with the folder gone). The task store
         is shut down BEFORE its engine goes away, exactly like
-        :meth:`_point_engines` does. ``_engines_path`` is cleared so a save
+        :meth:`_point_engines` does. The cartographer engine flushes the
+        session's pending route-test annotations BEFORE it goes away (the
+        folder may move or vanish next, and a disposed engine must never
+        reopen the old file). ``_engines_path`` is cleared so a save
         after a failure repoints instead of trusting a half-closed state.
         """
         self._engines_path = None
@@ -1241,7 +1244,19 @@ class SessionManager:
         if self._crawler_engine is not None:
             await self._crawler_engine.dispose()
         if self._cartographer_engine is not None:
+            # Route-test annotations made while this session was active
+            # belong to ITS cartographer.db: flush them before the engine
+            # goes away — the folder may be renamed or deleted right after
+            # (Windows refuses to move or remove a folder with an open
+            # file), and a disposed engine must never reopen the old file.
+            # Anything that still cannot be written is dropped here (with a
+            # warning) rather than kept for the next session. The same call
+            # guards the repointing path in ``_point_engines``.
+            from pwnproxy.services.cartographer.route_tests import flush_route_tests
+
+            await flush_route_tests()
             await self._cartographer_engine.dispose()
+            self._cartographer_engine = None
 
     async def _point_engines(self, session_path: Path) -> None:
         """Point every session engine (and the task store) at *session_path*.
@@ -1308,11 +1323,23 @@ class SessionManager:
         # to the old session's cartographer.db.
         cartographer_db = session_path / "cartographer.db"
         cartographer_url = f"sqlite+aiosqlite:///{cartographer_db.absolute()}"
+        from pwnproxy.services.cartographer.route_tests import (
+            create_route_test_tables,
+            flush_route_tests,
+        )
+
         if self._cartographer_engine is not None:
+            # Route tests: see ``_close_engines`` — flush before the old
+            # engine goes away, drop what cannot be written.
+            await flush_route_tests()
             await self._cartographer_engine.dispose()
+            self._cartographer_engine = None
         self._cartographer_engine = create_async_engine(cartographer_url, echo=False)
         from pwnproxy.services.cartographer.storage import CartographerStorage
         await CartographerStorage(self._cartographer_engine).create_table()
+        # The route-test tables live in the SAME per-session database with
+        # their own metadata; ``tested_since`` is seeded once, here.
+        await create_route_test_tables(self._cartographer_engine)
 
         self._engines_path = session_path
 

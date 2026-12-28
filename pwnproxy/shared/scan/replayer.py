@@ -14,6 +14,7 @@ from pwnproxy.shared.scan.params import (
     _is_json_content_type,
     _set_header,
 )
+from pwnproxy.shared.tested_routes import record_tested
 
 logger = logging.getLogger(__name__)
 
@@ -269,6 +270,19 @@ class RequestReplayer:
                     logger.debug("Replayer error for %s: %s", point.key, exc)
                     return None
                 self._requests_answered += 1
+                # The payload replay got an HTTP response (any status): the
+                # route was tested. What is recorded is the ROUTE, not the
+                # load: the point's original URL (the payload lives inside
+                # it, the route identity does not) and the original body —
+                # read only for the GraphQL/RPC operation key, never stored.
+                # A send without a response (the branch above) is not a test.
+                record_tested(
+                    "scan",
+                    point.method.upper(),
+                    point.url,
+                    resp.status_code,
+                    body=point.original_body,
+                )
                 return resp
 
     async def close(self) -> None:

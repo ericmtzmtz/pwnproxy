@@ -384,6 +384,18 @@ def start(
         intruder_engine = IntruderEngine()
         repeater_engine = RepeaterEngine()
 
+        # Route-test recording (the cartographer's "tested" signal): the
+        # destination is ONE per process and the entry point owns it — the
+        # provider reads the session's cartographer database from the
+        # manager on every write, so it follows session switches. Removed
+        # with a final flush at shutdown.
+        from pwnproxy.services.cartographer.route_tests import (
+            install_route_tests_sink,
+            shutdown_route_tests,
+        )
+
+        install_route_tests_sink(session_manager.get_cartographer_engine)
+
         if upstream:
             valid_schemes = ("http://", "https://", "socks5://")
             if not upstream.lower().startswith(valid_schemes):
@@ -527,6 +539,9 @@ def start(
         await plugin_loader.shutdown()
         await session_consumer.stop()
         await session_manager.stop()
+        # Final route-test flush: the destination leaves with nothing
+        # pending (the session engines are still open at this point).
+        await shutdown_route_tests()
         api_task.cancel()
         if dashboard_task:
             dashboard_task.cancel()

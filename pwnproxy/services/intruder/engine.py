@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from pwnproxy.services.intruder.parser import describe_marked_request
 from pwnproxy.shared.multipart import multipart_boundary, normalize_multipart_request
+from pwnproxy.shared.tested_routes import record_tested
 
 
 @dataclass
@@ -43,8 +45,22 @@ class IntruderEngine:
         self,
         request_generator: AsyncIterator[tuple[str, str]],
         total: int,
+        marked_request: str | None = None,
     ) -> AsyncIterator[IntruderResult]:
-        """Execute fuzzing requests, yielding results as they complete."""
+        """Execute fuzzing requests, yielding results as they complete.
+
+        Args:
+            request_generator: yields ``(payload, raw_request)`` per payload.
+            total: how many payloads the attack declares.
+            marked_request: the ORIGINAL request with its ``§marker§`` marks,
+                when the caller has it. ONE route-test annotation is recorded
+                for the whole attack from it (never per payload, and never
+                from the rendered ``{0}`` template, whose slots would name
+                the wrong route), when the attack ends — also when it is
+                cancelled midway — and only if at least one payload got a
+                response; the recorded status is the last one that arrived.
+                Without it nothing is recorded.
+        """
         self._request_id = 0
         # Generators built by parse_markers publish whether a §marker§ fuzzes
         # the Content-Length header itself (template-derived). Foreign
@@ -52,6 +68,13 @@ class IntruderEngine:
         # captured staleness and recomputed.
         content_length_fuzzed = bool(getattr(request_generator, "fuzzes_content_length", False))
         client = await self._get_client()
+
+        # Route identity of the attack, derived ONCE from the marked request.
+        # ``None`` when the caller did not provide it or the request carries
+        # no readable host: an attack without one is not recorded.
+        target = describe_marked_request(marked_request) if marked_request else None
+        answered = 0
+        last_status: int | None = None
 
         async def _send_one(payload: str, raw_request: str) -> IntruderResult:
             async with self._semaphore:
@@ -111,8 +134,27 @@ class IntruderEngine:
         async for payload, raw_request in request_generator:
             tasks.append(asyncio.create_task(_send_one(payload, raw_request)))
 
-        for task in asyncio.as_completed(tasks):
-            yield await task
+        try:
+            for task in asyncio.as_completed(tasks):
+                result = await task
+                if result.error is None:
+                    # An answered send: the attack tested the route, and the
+                    # status of the LAST arrival is the one that counts.
+                    answered += 1
+                    last_status = result.status_code
+                yield result
+        finally:
+            # Recorded even when the attack is cancelled midway: what
+            # arrived by then is what was tested. ``record_tested`` never
+            # raises, so this is safe inside a closing generator.
+            if target is not None and answered > 0 and last_status is not None:
+                record_tested(
+                    "intruder",
+                    target.method,
+                    target.url,
+                    last_status,
+                    body=target.body,
+                )
 
     async def close(self) -> None:
         if self._client:
