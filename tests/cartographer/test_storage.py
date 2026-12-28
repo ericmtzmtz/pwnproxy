@@ -1860,6 +1860,7 @@ class TestGetTree:
                 "shared_id_keys": [],
                 "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
             },
+            "trail": [],
             "discarded_count": 0,
             "discarded_new_count": 0,
         }
@@ -1912,6 +1913,7 @@ class TestGetTree:
         await _seed_tree_scenario(storage)
 
         root = await storage.get_tree()
+        assert root["trail"] == []
         assert [child["id"] for child in root["children"]] == [
             "in_scope",
             "related",
@@ -1934,6 +1936,7 @@ class TestGetTree:
 
         category = await storage.get_tree(node=root["children"][0]["id"])
         assert category["node"]["id"] == "in_scope"
+        assert category["trail"] == ["in_scope"]
         assert [child["label"] for child in category["children"]] == ["app.acme.example"]
         assert category["connections"] == {
             "source_assets": [],
@@ -1943,6 +1946,7 @@ class TestGetTree:
         }
 
         app = await storage.get_tree(node=category["children"][0]["id"])
+        assert app["trail"] == ["in_scope", "in_scope|app.acme.example"]
         # /api branches into /api/v1 (4 rows) plus two single-row branches
         # (/api/me, /api/secret) exposed in /api's endpoints, so the host's
         # only child node is /api.
@@ -1974,12 +1978,28 @@ class TestGetTree:
                 "method": "PUT",
                 "host": "app.acme.example",
                 "path_template": "/api/v1/users/{id}",
+                # The write route materializes /api -> /api/v1 -> /api/v1/users
+                # and ends at the row-level node of the route itself.
+                "trail": [
+                    "in_scope",
+                    "in_scope|app.acme.example",
+                    "in_scope|app.acme.example|/api",
+                    "in_scope|app.acme.example|/api/v1",
+                    "in_scope|app.acme.example|/api/v1/users",
+                    "in_scope|app.acme.example|/api/v1/users/%7Bid%7D",
+                ],
             },
-            "read": {"host": "other.acme.example", "path_template": "/me"},
+            # The read route has no row: not in the view.
+            "read": {"host": "other.acme.example", "path_template": "/me", "trail": None},
         }
         assert app["connections"]["entities"] == [expected_entity]
 
         api = await storage.get_tree(node=app["children"][0]["id"])
+        assert api["trail"] == [
+            "in_scope",
+            "in_scope|app.acme.example",
+            "in_scope|app.acme.example|/api",
+        ]
         assert [child["label"] for child in api["children"]] == ["/api/v1"]
         # 404-only row (/api/secret) last, then D12.
         assert [ep["path_template"] for ep in api["endpoints"]] == [
@@ -1991,17 +2011,35 @@ class TestGetTree:
 
         v1 = await storage.get_tree(node=api["children"][0]["id"])
         assert v1["node"]["label"] == "/api/v1"
+        assert v1["trail"] == [
+            "in_scope",
+            "in_scope|app.acme.example",
+            "in_scope|app.acme.example|/api",
+            "in_scope|app.acme.example|/api/v1",
+        ]
         assert [child["label"] for child in v1["children"]] == [
             "/api/v1/users",
             "/api/v1/orders/{id}",
         ]
         assert v1["endpoints"] == []
         # user_id is in two routes inside /api/v1 and one route outside it.
+        # /api/me is a single-row branch: its trail ends at the row-level node.
         assert v1["connections"]["shared_id_keys"] == [
             {
                 "key": "user_id",
                 "inside_count": 2,
-                "outside": [{"host": "app.acme.example", "path_template": "/api/me"}],
+                "outside": [
+                    {
+                        "host": "app.acme.example",
+                        "path_template": "/api/me",
+                        "trail": [
+                            "in_scope",
+                            "in_scope|app.acme.example",
+                            "in_scope|app.acme.example|/api",
+                            "in_scope|app.acme.example|/api/me",
+                        ],
+                    }
+                ],
             }
         ]
         children = {child["label"]: child for child in v1["children"]}
@@ -2729,8 +2767,18 @@ class TestCachedConnectionEvidence:
                     "method": "PUT",
                     "host": "app.acme.example",
                     "path_template": "/api/v1/users",
+                    "trail": [
+                        "in_scope",
+                        "in_scope|app.acme.example",
+                        "in_scope|app.acme.example|/api/v1/users",
+                    ],
                 },
-                "read": {"host": "other.acme.example", "path_template": "/me"},
+                # The read route has no row: not in the view.
+                "read": {
+                    "host": "other.acme.example",
+                    "path_template": "/me",
+                    "trail": None,
+                },
             }
 
         def _connections(field_keys: list[str], loaded_from: str | None) -> dict:
@@ -3667,6 +3715,10 @@ class TestDiscardEmptiedNodeStillExists:
             "shared_id_keys": [],
             "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
         }
+        # The trail is the structural chain in the discard-free view: the
+        # placement has no rows here, but the node still opens through its
+        # category and host ids.
+        assert level["trail"] == ["related", "related|h.acme.test"]
         assert level["category_counts"] == _counts(related=1)
         await engine.dispose()
 
@@ -5306,4 +5358,108 @@ class TestD20ColumnsAndFirstRunId:
         assert row["in_js"] is True
         assert row["source_asset"] == "https://app.acme.example/app.js"
         assert row["kind"] != "shadow"
+        await engine.dispose()
+
+
+# ── Full endpoint rows (tree ``full=true``) ───────────────────────────────────
+
+
+class TestFullTreeRows:
+    """``full=True``: complete endpoint rows, resolved for the page only."""
+
+    @staticmethod
+    async def _seed_two_rows(engine) -> CartographerStorage:
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        await storage.save_run(
+            _sample_summary(run_id="run-1", session_id="sess-a"),
+            endpoints=[
+                _ep(
+                    host="app.acme.example",
+                    path="/api/v1/users",
+                    category="in_scope",
+                    slice_snippet="users snippet",
+                ),
+                _ep(
+                    host="app.acme.example",
+                    path="/api/v1/users/{id}",
+                    category="in_scope",
+                    slice_snippet="",
+                ),
+            ],
+        )
+        return storage
+
+    @pytest.mark.asyncio
+    async def test_full_row_equals_the_map_row_plus_the_tree_fields(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await self._seed_two_rows(engine)
+
+        # The node whose branches expose both rows (the host node itself
+        # exposes none: both live under /api/v1/users).
+        node = "in_scope|app.acme.example|/api/v1/users"
+        tree = await storage.get_tree(node=node, full=True)
+        mapped = await storage.get_map(section="endpoints", limit=100)
+
+        assert tree["total_endpoints"] == 2
+        assert [row["path_template"] for row in tree["endpoints"]] == [
+            "/api/v1/users",
+            "/api/v1/users/{id}",
+        ]
+        # The winning snippet is resolved for the page rows (by primary key).
+        by_path = {row["path_template"]: row for row in tree["endpoints"]}
+        assert by_path["/api/v1/users"]["slice_snippet"] == "users snippet"
+        assert by_path["/api/v1/users/{id}"]["slice_snippet"] == ""
+        expected_nodes = {
+            # The own row of the opened node publishes no row-level id.
+            "/api/v1/users": None,
+            "/api/v1/users/{id}": "in_scope|app.acme.example|/api/v1/users/%7Bid%7D",
+        }
+        for map_row in mapped["endpoints"]:
+            full = dict(by_path[map_row["path_template"]])
+            discard = full.pop("discard")
+            row_node = full.pop("node")
+            # Everything else is exactly the /map row for the same endpoint.
+            assert full == map_row
+            assert discard is None
+            assert row_node == expected_nodes[map_row["path_template"]]
+
+        # The default (compact) shape is unchanged: full-only fields absent.
+        compact = await storage.get_tree(node=node)
+        assert "semantic_notes" not in compact["endpoints"][0]
+        assert "slice_snippet" not in compact["endpoints"][0]
+        assert "semantic_notes" in tree["endpoints"][0]
+        assert "slice_snippet" in tree["endpoints"][0]
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_full_respects_pagination_and_never_pollutes_the_cache(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = await self._seed_two_rows(engine)
+        node = "in_scope|app.acme.example|/api/v1/users"
+
+        first_page = await storage.get_tree(node=node, full=True, limit=1, offset=0)
+        second_page = await storage.get_tree(node=node, full=True, limit=1, offset=1)
+        assert [row["path_template"] for row in first_page["endpoints"]] == [
+            "/api/v1/users"
+        ]
+        assert [row["path_template"] for row in second_page["endpoints"]] == [
+            "/api/v1/users/{id}"
+        ]
+        assert first_page["total_endpoints"] == second_page["total_endpoints"] == 2
+        # Each page resolves its own snippets (no whole-view read).
+        assert first_page["endpoints"][0]["slice_snippet"] == "users snippet"
+        assert second_page["endpoints"][0]["slice_snippet"] == ""
+
+        original = await storage.get_tree(node=node, full=True)
+        tampered = await storage.get_tree(node=node, full=True)
+        tampered["endpoints"][0]["path_template"] = "tampered"
+        tampered["endpoints"][0]["observed_statuses"].append(418)
+        tampered["trail"].append("tampered")
+        tampered["connections"]["entities"].clear()
+        again = await storage.get_tree(node=node, full=True)
+        assert again == original
+        # The compact shape stays compact too (no pollution between reads).
+        compact = await storage.get_tree(node=node)
+        assert "slice_snippet" not in compact["endpoints"][0]
         await engine.dispose()

@@ -124,7 +124,7 @@ def _level(
     **kwargs,
 ) -> dict[str, Any]:
     ref = parse_node_id(node) if node is not None else None
-    return build_tree_level(
+    level = build_tree_level(
         rows,
         node=ref,
         ghost_fields=[record.data for record in merge_ghost_fields(ghost_records)],
@@ -133,6 +133,10 @@ def _level(
         ),
         **kwargs,
     )
+    # The page's records are a private side-channel for the caller's snippet
+    # resolution (storage pops them); the response contract is what stays.
+    level.pop("_page_records", None)
+    return level
 
 
 def _node(rows, node: str, **kwargs) -> dict[str, Any]:
@@ -179,6 +183,7 @@ class TestRootAndCategoryLevels:
                 "shared_id_keys": [],
                 "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
             },
+            "trail": [],
         }
 
     def test_category_children_order_from_d12_then_non_404_first(self):
@@ -577,6 +582,7 @@ class TestNodeIds:
                 "shared_id_keys": [],
                 "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
             },
+            "trail": [],
             "discarded_count": 0,
             "discarded_new_count": 0,
         }
@@ -718,20 +724,44 @@ class TestConnections:
         )["connections"]
 
         assert connections["totals"]["entities"] == 2
+        inside_trail = [
+            "in_scope",
+            "in_scope|app.acme.example",
+            encode_node_id("in_scope", "app.acme.example", "/api/v1/users/{id}"),
+        ]
         assert connections["entities"] == [
             {
                 "entity_family": "org",
                 "field_key": "plan_tier",
                 "direction": "blind_write_field",
-                "write": {"method": "POST", "host": "other.acme.example", "path_template": "/orgs/settings"},
-                "read": {"host": "app.acme.example", "path_template": "/api/v1/users/{id}"},
+                "write": {
+                    "method": "POST",
+                    "host": "other.acme.example",
+                    "path_template": "/orgs/settings",
+                    # No row for the write side: not in the view.
+                    "trail": None,
+                },
+                "read": {
+                    "host": "app.acme.example",
+                    "path_template": "/api/v1/users/{id}",
+                    "trail": inside_trail,
+                },
             },
             {
                 "entity_family": "user",
                 "field_key": "approval_state",
                 "direction": "unsent_entity_field",
-                "write": {"method": "PUT", "host": "app.acme.example", "path_template": "/api/v1/users/{id}"},
-                "read": {"host": "other.acme.example", "path_template": "/me"},
+                "write": {
+                    "method": "PUT",
+                    "host": "app.acme.example",
+                    "path_template": "/api/v1/users/{id}",
+                    "trail": inside_trail,
+                },
+                "read": {
+                    "host": "other.acme.example",
+                    "path_template": "/me",
+                    "trail": None,
+                },
             },
         ]
 
@@ -780,20 +810,47 @@ class TestConnections:
         connections = _level(rows, node="in_scope|app.acme.example|/api/v1")["connections"]
 
         # ``id`` alone, ``name``, inside-only keys and ``generic_key`` (too
-        # many outside routes) are not shared identifier keys.
+        # many outside routes) are not shared identifier keys. Each outside
+        # route carries the trail of the deepest node holding it.
         assert connections["shared_id_keys"] == [
             {
                 "key": "user_id",
                 "inside_count": 2,
                 "outside": [
-                    {"host": "app.acme.example", "path_template": "/admin/users"},
-                    {"host": "other.acme.example", "path_template": "/v1/profile"},
+                    {
+                        "host": "app.acme.example",
+                        "path_template": "/admin/users",
+                        "trail": [
+                            "in_scope",
+                            "in_scope|app.acme.example",
+                            "in_scope|app.acme.example|/admin/users",
+                        ],
+                    },
+                    {
+                        "host": "other.acme.example",
+                        "path_template": "/v1/profile",
+                        "trail": [
+                            "in_scope",
+                            "in_scope|other.acme.example",
+                            "in_scope|other.acme.example|/v1/profile",
+                        ],
+                    },
                 ],
             },
             {
                 "key": "account_uuid",
                 "inside_count": 1,
-                "outside": [{"host": "app.acme.example", "path_template": "/ext/a"}],
+                "outside": [
+                    {
+                        "host": "app.acme.example",
+                        "path_template": "/ext/a",
+                        "trail": [
+                            "in_scope",
+                            "in_scope|app.acme.example",
+                            "in_scope|app.acme.example|/ext/a",
+                        ],
+                    }
+                ],
             },
         ]
         assert connections["totals"]["shared_id_keys"] == 2
@@ -828,7 +885,15 @@ class TestConnections:
                 "key": "five_id",
                 "inside_count": 1,
                 "outside": [
-                    {"host": f"h{index}.acme.example", "path_template": f"/r{index}"}
+                    {
+                        "host": f"h{index}.acme.example",
+                        "path_template": f"/r{index}",
+                        "trail": [
+                            "in_scope",
+                            f"in_scope|h{index}.acme.example",
+                            encode_node_id("in_scope", f"h{index}.acme.example", f"/r{index}"),
+                        ],
+                    }
                     for index in range(5)
                 ],
             }
@@ -869,12 +934,36 @@ class TestConnections:
             {
                 "key": "account_uuid",
                 "inside_count": 1,
-                "outside": [{"host": "app.acme.example", "path_template": "/v1/other"}],
+                "outside": [
+                    {
+                        "host": "app.acme.example",
+                        "path_template": "/v1/other",
+                        # /v1 materializes (two rows under it), /v1/other is a
+                        # single-row branch: the trail ends at its row-level node.
+                        "trail": [
+                            "in_scope",
+                            "in_scope|app.acme.example",
+                            "in_scope|app.acme.example|/v1",
+                            "in_scope|app.acme.example|/v1/other",
+                        ],
+                    }
+                ],
             },
             {
                 "key": "user_id",
                 "inside_count": 1,
-                "outside": [{"host": "app.acme.example", "path_template": "/v1/profile"}],
+                "outside": [
+                    {
+                        "host": "app.acme.example",
+                        "path_template": "/v1/profile",
+                        "trail": [
+                            "in_scope",
+                            "in_scope|app.acme.example",
+                            "in_scope|app.acme.example|/v1",
+                            "in_scope|app.acme.example|/v1/profile",
+                        ],
+                    }
+                ],
             },
         ]
         assert json.loads(json.dumps(connections)) == connections
@@ -1132,4 +1221,236 @@ class TestDiscardAnnotations:
                 "shared_id_keys": [],
                 "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0},
             },
+            "trail": [],
         }
+
+    def test_empty_node_level_carries_the_trail_the_caller_computed(self):
+        trail = ["in_scope", "in_scope|app.acme.example"]
+        level = empty_node_level(
+            parse_node_id("in_scope|app.acme.example"),
+            trail=trail,
+        )
+        assert level["trail"] == trail
+        # The trail is a copy: mutating the response cannot poison the caller.
+        level["trail"].append("extra")
+        assert trail == ["in_scope", "in_scope|app.acme.example"]
+
+
+# ── Trails ─────────────────────────────────────────────────────────────────────
+
+
+class TestTrails:
+    """``trail``: the ordered node ids a level was opened through.
+
+    The central property: opening the trail one id at a time from the root,
+    every id appears in the ``children`` of the previous level (paginating
+    when needed) and each opened level carries its own prefix as its trail —
+    the trail IS the path ``children`` returns, compressed branches included.
+    """
+
+    @staticmethod
+    def _scenario_rows() -> list[MergeRecord]:
+        return [
+            _row(row_id=1, path="/api/v1/users"),
+            _row(row_id=2, path="/api/v1/users/123"),
+            _row(row_id=3, path="/api/v1/orders"),
+            _row(row_id=4, path="/api/v1/orders/456"),
+            _row(row_id=5, path="/deep/x/y/leaf1"),
+            _row(row_id=6, path="/deep/x/y/leaf2"),
+        ]
+
+    @staticmethod
+    def _all_child_ids(rows, node: str | None, *, limit: int = 1) -> list[str]:
+        """Collect every children page of one level (``limit`` forces pages)."""
+        ids: list[str] = []
+        offset = 0
+        while True:
+            level = _level(rows, node=node, limit=limit, offset=offset)
+            ids.extend(child["id"] for child in level["children"])
+            offset += len(level["children"])
+            if not level["children"] or offset >= level["total_children"]:
+                return ids
+
+    def test_every_trail_id_is_a_child_of_the_level_before_it(self):
+        rows = self._scenario_rows()
+        targets = {
+            # Group (category).
+            "in_scope": ["in_scope"],
+            # Host.
+            "in_scope|app.acme.example": [
+                "in_scope",
+                "in_scope|app.acme.example",
+            ],
+            # Compressed branch: /api compresses into /api/v1 (single-child
+            # chain), so the trail carries only the materialized id.
+            "in_scope|app.acme.example|/api/v1": [
+                "in_scope",
+                "in_scope|app.acme.example",
+                "in_scope|app.acme.example|/api/v1",
+            ],
+            # Deep compressed branch: /deep/x/y materializes in one node.
+            "in_scope|app.acme.example|/deep/x/y": [
+                "in_scope",
+                "in_scope|app.acme.example",
+                "in_scope|app.acme.example|/deep/x/y",
+            ],
+        }
+        for node, trail in targets.items():
+            for depth in range(len(trail)):
+                parent = trail[depth - 1] if depth else None
+                assert trail[depth] in self._all_child_ids(rows, parent)
+                assert _level(rows, node=parent)["trail"] == trail[:depth]
+            level = _level(rows, node=node)
+            assert level["trail"] == trail
+            assert level["node"]["id"] == node
+
+    def test_root_trail_is_empty_and_category_trail_is_its_own_id(self):
+        rows = self._scenario_rows()
+        assert _level(rows)["trail"] == []
+        category = _level(rows, node="in_scope")
+        assert category["trail"] == ["in_scope"]
+
+    def test_row_level_node_trail_ends_at_the_ancestors_endpoint_row(self):
+        rows = self._scenario_rows()
+        node = "in_scope|app.acme.example|/api/v1/users/%7Bid%7D"
+        trail = [
+            "in_scope",
+            "in_scope|app.acme.example",
+            "in_scope|app.acme.example|/api/v1",
+            "in_scope|app.acme.example|/api/v1/users",
+            node,
+        ]
+        level = _level(rows, node=node)
+        assert level["trail"] == trail
+        # The single-row branch never appears in children: the ancestor's
+        # endpoints publish this very node id on the row.
+        users = _level(rows, node="in_scope|app.acme.example|/api/v1/users")
+        assert users["trail"] == trail[:4]
+        assert users["children"] == []
+        published = {ep["node"] for ep in users["endpoints"]}
+        assert node in published
+
+    def test_trail_reflects_only_the_rows_it_received(self):
+        # A filtered request hands build_tree_level fewer rows: the walk runs
+        # over exactly those (the kind/discarded filters drop rows upstream).
+        rows = self._scenario_rows()
+        shadow_only = [record for record in rows if record.row_id <= 4]
+        trail = _level(shadow_only, node="in_scope|app.acme.example|/api/v1")[
+            "trail"
+        ]
+        assert trail == [
+            "in_scope",
+            "in_scope|app.acme.example",
+            "in_scope|app.acme.example|/api/v1",
+        ]
+        # With the deep rows gone the write side of a ghost is not in the
+        # view any more: null, while the inside side still walks.
+        connections = _level(
+            shadow_only,
+            node="in_scope|app.acme.example",
+            ghost_records=[
+                _ghost_record(
+                    1,
+                    field_key="state",
+                    write_host="app.acme.example",
+                    write_path_template="/deep/x/y/leaf1",
+                    read_host="app.acme.example",
+                    read_path_template="/api/v1/users",
+                )
+            ],
+        )["connections"]
+        entity = connections["entities"][0]
+        assert entity["write"]["trail"] is None
+        assert entity["read"]["trail"] == [
+            "in_scope",
+            "in_scope|app.acme.example",
+            "in_scope|app.acme.example|/api/v1",
+            "in_scope|app.acme.example|/api/v1/users",
+        ]
+
+
+class TestTrailConnections:
+    """Connection trails: entities sides and shared outside routes."""
+
+    def test_entity_trails_reach_another_host_and_the_open_node(self):
+        rows = [
+            _row(row_id=1, path="/api/v1/users"),
+            _row(row_id=2, path="/api/v1/users/123"),
+            # A second branch under /api/v1 keeps it a real node (otherwise
+            # the single-child chains compress /api and /api/v1 away).
+            _row(row_id=3, path="/api/v1/orders"),
+            _row(row_id=4, path="/api/v1/orders/456"),
+            _row(row_id=5, host="api.acme.example", path="/v2/profile"),
+        ]
+        ghosts = [
+            _ghost_record(
+                1,
+                field_key="state",
+                write_host="api.acme.example",
+                write_path_template="/v2/profile",
+                read_host="app.acme.example",
+                read_path_template="/api/v1/users",
+            ),
+        ]
+
+        connections = _level(
+            rows,
+            node="in_scope|app.acme.example|/api/v1/users",
+            ghost_records=ghosts,
+        )["connections"]
+
+        assert connections["entities"] == [
+            {
+                "entity_family": "user",
+                "field_key": "state",
+                "direction": "unsent_entity_field",
+                "write": {
+                    "method": "PUT",
+                    "host": "api.acme.example",
+                    "path_template": "/v2/profile",
+                    # Single row on the other host: row-level node.
+                    "trail": [
+                        "in_scope",
+                        "in_scope|api.acme.example",
+                        "in_scope|api.acme.example|/v2/profile",
+                    ],
+                },
+                "read": {
+                    "host": "app.acme.example",
+                    "path_template": "/api/v1/users",
+                    # The opened node itself (materialized above it).
+                    "trail": [
+                        "in_scope",
+                        "in_scope|app.acme.example",
+                        "in_scope|app.acme.example|/api/v1",
+                        "in_scope|app.acme.example|/api/v1/users",
+                    ],
+                },
+            }
+        ]
+
+    def test_pathless_route_sits_at_the_host_node(self):
+        rows = [_row(row_id=1, path="/")]
+        ghosts = [
+            _ghost_record(
+                1,
+                field_key="state",
+                write_host="app.acme.example",
+                write_path_template="/",
+                read_host="app.acme.example",
+                read_path_template="/api/v1/users",
+            ),
+        ]
+        # The write route "/" is an own row of the host node: its deepest node
+        # IS the host. The read side has no row here: null.
+        connections = _level(
+            rows,
+            node="in_scope|app.acme.example",
+            ghost_records=ghosts,
+        )["connections"]
+        entity = connections["entities"][0]
+        assert entity["write"]["trail"] == [
+            "in_scope",
+            "in_scope|app.acme.example",
+        ]
+        assert entity["read"]["trail"] is None

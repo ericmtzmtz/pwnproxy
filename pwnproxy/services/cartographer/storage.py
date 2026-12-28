@@ -92,6 +92,7 @@ from pwnproxy.services.cartographer.tree import (
     empty_node_level,
     empty_tree_envelope,
     filter_rows_for_node,
+    node_trail,
     parse_node_id,
 )
 from pwnproxy.services.cartographer.view_cache import (
@@ -1333,6 +1334,7 @@ class CartographerStorage:
         offset: int = 0,
         run_id: str | None = None,
         session_id: str | None = None,
+        full: bool = False,
     ) -> dict[str, Any]:
         """One level of the endpoint tree over the SAME view as :meth:`get_map`.
 
@@ -1347,12 +1349,25 @@ class CartographerStorage:
         filter still applies, and an explicit ``category`` that differs from
         the node's still answers not-found.
 
+        The envelope carries ``trail``: the ordered node ids from the category
+        down to the requested node (this one included, ``[]`` at the root) —
+        exactly the ids ``children`` returns when opening the tree one level
+        at a time with the same filters. Every side of the connection
+        ``entities`` and every ``shared_id_keys`` outside route carries the
+        trail of the deepest node holding that route in the filtered view, or
+        ``null`` when the route is not in the view.
+
         D19: active discards are applied AFTER the cache, through the same
         placement pass as ``get_map``. Opening a node wholly covered by an
         active discard implies ``include_discarded=True``; a node that exists
         only in the discard-free view (all its rows hidden or moved to another
         host) answers ``200`` with lists empty, counters at zero and its
         ``discarded_count`` instead of ``404``.
+
+        ``full=True`` exposes the endpoint rows of the page complete (the
+        ``/map`` row shape plus the tree's ``discard``/``node`` annotations)
+        instead of the compact shape; the winning snippet is resolved for the
+        page rows only, never for the whole view.
 
         Raises:
             InvalidNodeId: malformed ``node`` id (a ``ValueError`` subclass).
@@ -1407,7 +1422,13 @@ class CartographerStorage:
                 if picked.node_state == _NODE_MISSING:
                     raise NodeNotFound(node_ref)
                 if picked.node_state == _NODE_EMPTY:
-                    level = empty_node_level(node_ref, discards=discards)
+                    # No filtered rows here: the trail is the structural chain
+                    # in the discard-free view (the placement has nothing).
+                    level = empty_node_level(
+                        node_ref,
+                        discards=discards,
+                        trail=node_trail(view.rows, view.segments, node_ref),
+                    )
                 else:
                     level = await asyncio.to_thread(
                         build_tree_level,
@@ -1421,6 +1442,7 @@ class CartographerStorage:
                         offset=offset,
                         discards=discards,
                         discarded_ids=picked.discarded_ids,
+                        full=full,
                     )
             else:
                 level = await asyncio.to_thread(
@@ -1436,6 +1458,22 @@ class CartographerStorage:
                     discards=discards,
                     discarded_ids=picked.discarded_ids,
                 )
+            page_records = level.pop("_page_records", None)
+            if full and page_records:
+                # The page's records are known (light read): resolve their
+                # winning snippets by primary key and fill the fresh full rows
+                # (never the cached view rows).
+                page_keys = {_endpoint_key_of(record.data) for record in page_records}
+                candidates = {
+                    key: list(view.key_rows[key])
+                    for key in page_keys
+                    if key in view.key_rows
+                }
+                snippets = await self._snippets_for_page(session, candidates)
+                for record, row in zip(page_records, level["endpoints"], strict=True):
+                    row["slice_snippet"] = snippets.get(
+                        _endpoint_key_of(record.data), ""
+                    )
             return {
                 "has_run": True,
                 "run_id": selection.run_rows[-1].run_id,
@@ -1447,6 +1485,7 @@ class CartographerStorage:
                 "endpoints": level["endpoints"],
                 "total_endpoints": level["total_endpoints"],
                 "connections": level["connections"],
+                "trail": level["trail"],
                 "discarded_count": picked.discarded_count,
                 "discarded_new_count": picked.discarded_new_count,
             }

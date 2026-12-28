@@ -1244,6 +1244,7 @@ grouping, `can_target`), so with the same filters the sum of the root's `endpoin
 | `category` | — | One of the eight view categories (same rule as `/map`: an explicit `category` wins over `include_hidden`) |
 | `include_hidden` | `false` | Include the endpoint rows of the hidden categories |
 | `include_discarded` | `false` | Also return the rows covered by an active branch discard (marked `discarded`) |
+| `full` | `false` | Return complete endpoint rows (the `/map` row shape, plus `discard` and `node`) instead of compact rows; snippets are resolved only for the returned page. The default keeps the compact shape |
 | `risk` | — | `high`, `medium` or `low` |
 | `kind` | — | `shadow` (mentioned in the JS; no response has confirmed it), `blocked` (denied every useful response) or `observed` (seen answering in the captured traffic); anything else answers `400`. Filters the rows of the level; the envelope's `kind_counts` is the whole request without `kind` |
 | `host` | — | Matches the row's `host` or any of its `candidate_hosts` |
@@ -1268,6 +1269,13 @@ hidden-category node needs no
 `kind` and ignores `category` and `include_hidden`). The envelope's `kind_counts` is likewise the
 WHOLE request without `kind` (global even with `node`; each child carries its own `kind_counts`).
 
+The envelope also carries `trail`: the ordered node ids from the category down to the opened node,
+itself included — exactly the ids `children` returns when the tree is opened level by level with the
+same filters (compressed branches included); `[]` at the root. On `connections`, each `entities`
+write/read side and each `shared_id_keys[].outside` route carries the same `trail` of the deepest
+node holding that route under the request filters, or `null` when the route is not in the view
+(hidden category, discarded, or dropped by a filter).
+
 An `active` branch discard hides the rows it covers; `include_discarded=true` returns them marked
 `discarded`, and a node covered by an active discard opens without asking for it. A child whose
 rows are ALL discarded does not appear in `children` without `include_discarded`. The envelope adds
@@ -1287,10 +1295,10 @@ is capped at 20 items and its pre-cap total travels in `connections.totals`:
 - `source_assets` — `{asset, loaded_from, endpoint_count}`: JS assets that expose rows of the
   node; `loaded_from` is the chunk's `from_asset` (`null` when unknown).
 - `entities` — ghost fields whose write or read side falls in the node:
-  `{entity_family, field_key, direction, write: {method, host, path_template}, read: {host, path_template}}`.
+  `{entity_family, field_key, direction, write: {method, host, path_template, trail}, read: {host, path_template, trail}}`.
 - `shared_id_keys` — identifier key NAMES (never values; the last dotted part ends in `_id`, `Id`,
   `ID` or `uuid`) present inside the node and in 1 to 5 routes outside it:
-  `{key, inside_count, outside: [{host, path_template}]}`. A key present in more than 5 routes
+  `{key, inside_count, outside: [{host, path_template, trail}]}`. A key present in more than 5 routes
   outside is treated as generic and omitted.
 
 | Code | When | `detail` |
@@ -1303,7 +1311,7 @@ is capped at 20 items and its pre-cap total travels in `connections.totals`:
 | `503` | the session has no cartographer storage engine | `Cartographer storage engine not available` |
 
 Without runs (or for an unknown `run_id`) the answer is `200` with `has_run: false`, `node: null`,
-empty lists and every `category_counts`/`kind_counts` counter at zero.
+`trail: []`, empty lists and every `category_counts`/`kind_counts` counter at zero.
 
 Root call, captured from a real response over synthetic traffic (one child shown):
 
@@ -1336,6 +1344,7 @@ Root call, captured from a real response over synthetic traffic (one child shown
     "source_assets": [], "entities": [], "shared_id_keys": [],
     "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0}
   },
+  "trail": [],
   "discarded_count": 0,
   "discarded_new_count": 0
 }
@@ -1419,13 +1428,14 @@ one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `
     "entities": [
       {
         "entity_family": "user", "field_key": "institutionAdmin", "direction": "unsent_entity_field",
-        "write": {"method": "POST", "host": "app.example.com", "path_template": "/api/user"},
-        "read": {"host": "app.example.com", "path_template": "/api/user"}
+        "write": {"method": "POST", "host": "app.example.com", "path_template": "/api/user", "trail": ["in_scope", "in_scope|app.example.com", "in_scope|app.example.com|/api", "in_scope|app.example.com|/api/user"]},
+        "read": {"host": "app.example.com", "path_template": "/api/user", "trail": ["in_scope", "in_scope|app.example.com", "in_scope|app.example.com|/api", "in_scope|app.example.com|/api/user"]}
       }
     ],
     "shared_id_keys": [],
     "totals": {"source_assets": 1, "entities": 1, "shared_id_keys": 0}
   },
+  "trail": ["in_scope", "in_scope|app.example.com", "in_scope|app.example.com|/api"],
   "discarded_count": 0,
   "discarded_new_count": 0
 }

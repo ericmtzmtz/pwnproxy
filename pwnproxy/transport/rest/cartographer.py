@@ -292,6 +292,7 @@ async def get_cartographer_tree(
     limit: int = Query(default=100, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     run_id: str | None = Query(default=None),
+    full: bool = Query(default=False),
 ):
     """Return ONE level of the endpoint tree over the same view as ``/map``.
 
@@ -313,6 +314,16 @@ async def get_cartographer_tree(
     the rows of the level; ``kind_counts`` on the envelope is the whole
     request without ``kind`` (like ``category_counts``). An unknown ``kind``
     is ``400`` with the list of valid values.
+
+    The envelope carries ``trail``: the ordered node ids from the category
+    down to the requested node (this one included; ``[]`` at the root) — the
+    ids ``children`` returns when the tree is opened one level at a time with
+    the same filters. Each side of the connection ``entities`` and each
+    ``shared_id_keys`` outside route carries the trail of the deepest node
+    holding that route in the filtered view, or ``null`` when the route is
+    not in the view. ``full=true`` (default ``false``) exposes the endpoint
+    rows of the page complete (the ``/map`` row shape plus ``discard`` and
+    ``node``); the snippet is resolved for the page rows only.
     """
     if category is not None and category not in _VALID_CATEGORIES:
         raise HTTPException(
@@ -335,6 +346,7 @@ async def get_cartographer_tree(
             offset=offset,
             run_id=run_id,
             session_id=session_name,
+            full=full,
         )
     except InvalidNodeId as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

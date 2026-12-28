@@ -25,7 +25,18 @@ Contract (D17 of ``openspec/changes/cartographer-signal-map``):
 - connections exist only with persisted evidence, only on ``host``/``path``
   nodes (``source_assets``, ghost-field ``entities``, ``shared_id_keys`` by
   key NAME — never values), each list capped at 20 with its total in
-  ``connections.totals``.
+  ``connections.totals``;
+- the envelope carries ``trail``: the ordered node ids from the category down
+  to the requested node (this one included, ``[]`` at the root) — exactly the
+  ids ``children`` returns when the level is opened one step at a time with
+  the same request filters, compressed branches included; every side of
+  ``entities`` and every ``shared_id_keys`` outside route carries the trail of
+  the deepest node holding that route in the filtered view, or ``null`` when
+  the route is not in the view;
+- ``full=true`` exposes the endpoint rows of the page complete (the ``/map``
+  row shape plus the tree's own ``discard``/``node`` annotations) instead of
+  the compact shape; the page snippet is resolved by the caller for the page
+  only, never for the whole view.
 """
 
 from __future__ import annotations
@@ -393,6 +404,236 @@ def _has_materialized_children(node: _TrieNode) -> bool:
     return any(child.stats["endpoint_count"] > 1 for child in node.children.values())
 
 
+# ── Trails ────────────────────────────────────────────────────────────────────
+
+
+class _BranchNode:
+    """Count-only mirror of a path trie, used ONLY by the trail walks.
+
+    ``own`` counts the rows exactly at this prefix and ``count`` the rows at
+    or below it; ``children`` is keyed by the next canonical segment. The
+    materialization rules the trail walk applies to it are the SAME ones
+    ``_trie_level`` applies to the ``_TrieNode`` behind ``children`` (a child
+    with a single row is a row of its ancestor, never a node; a chain with a
+    single child and no own rows compresses into one node) over the same
+    request-filtered rows; the property test that walks a ``trail`` through
+    the real ``children`` of every level keeps the two constructions from
+    drifting apart.
+    """
+
+    __slots__ = ("own", "count", "children")
+
+    def __init__(self) -> None:
+        self.own = 0
+        self.count = 0
+        self.children: dict[str, _BranchNode] = {}
+
+
+class _TrailIndex:
+    """Trail computation over the request-filtered rows of ONE request.
+
+    Lazy: the root/category/host trails need no data (they are the node's own
+    ids); the first path trail or connection trail runs ONE pass over the rows
+    (a ``(category, host) -> rows`` partition plus a route index keyed by
+    ``(host, canonical segments)``) and builds one count trie per
+    ``(category, host)`` a trail touches, memoized for the request. Nothing
+    is shared between requests and no cached view row is ever mutated.
+    """
+
+    __slots__ = ("_rows", "_segments_of", "_partition", "_routes", "_tries")
+
+    def __init__(
+        self,
+        rows: Sequence[MergeRecord],
+        segments_of: Mapping[int, tuple[str, ...]],
+    ) -> None:
+        self._rows = rows
+        self._segments_of = segments_of
+        self._partition: dict[
+            tuple[str, str], list[tuple[MergeRecord, tuple[str, ...]]]
+        ] | None = None
+        self._routes: dict[tuple[str, tuple[str, ...]], str] | None = None
+        self._tries: dict[tuple[str, str], _BranchNode] = {}
+
+    # -- public ---------------------------------------------------------------
+
+    def trail_for_node(self, node: NodeRef) -> list[str]:
+        """Node ids from the category down to *node*, this one included.
+
+        The ids are exactly what ``children`` returns when the tree is opened
+        one level at a time with the request filters: intermediate branches
+        come out compressed (one id per materialized node), and a node whose
+        branch holds a single row ends the trail as the row-level node the
+        ancestor's ``endpoints`` publish.
+        """
+        category_id = encode_node_id(node.category)
+        if node.level == LEVEL_CATEGORY:
+            return [category_id]
+        host_id = encode_node_id(node.category, node.host)
+        if node.level == LEVEL_HOST:
+            return [category_id, host_id]
+        segments = canonical_segments(node.path_prefix)
+        node_id = encode_node_id(
+            node.category, node.host, prefix_from_segments(segments)
+        )
+        chain = self._materialized_chain(node.category, node.host, segments)
+        if not chain or chain[-1] != node_id:
+            chain.append(node_id)
+        return [category_id, host_id, *chain]
+
+    def trail_for_route(self, host: str, path_template: str) -> list[str] | None:
+        """Trail of the deepest node holding this route, or ``None``.
+
+        The route is in the view when a request-filtered row sits at its own
+        canonical position (a hidden category, a discarded row or a row the
+        ``kind``/``risk``/``host`` filter dropped is NOT in the view:
+        ``None``). The trail ends at the node of the route's exact position —
+        the deepest node that contains it — through the same walk the
+        envelope trail uses; a pathless route sits at the host node itself.
+        """
+        segments = canonical_segments(path_template)
+        category = self._routes_index().get((host, segments))
+        if category is None:
+            return None
+        if not segments:
+            return [encode_node_id(category), encode_node_id(category, host)]
+        return self.trail_for_node(
+            NodeRef(
+                level=LEVEL_PATH,
+                category=category,
+                host=host,
+                path_prefix=path_template,
+            )
+        )
+
+    # -- lazy construction ------------------------------------------------------
+
+    def _ensure_indexes(self, *, want_routes: bool) -> None:
+        """One pass over the rows fills the ``(category, host)`` partition
+        and — when *want_routes* — the ``(host, segments)`` route index.
+
+        The two live apart so a read that only walks the envelope trail never
+        pays for the route index; when both are needed (connection trails) a
+        single pass fills both. Each structure is filled at most once.
+        """
+        fill_partition = self._partition is None
+        need_routes = want_routes and self._routes is None
+        if not fill_partition and not need_routes:
+            return
+        partition = self._partition if self._partition is not None else {}
+        routes = self._routes if self._routes is not None else None
+        if need_routes:
+            routes = {}
+        segments_of_get = self._segments_of.get
+        canonical = canonical_segments
+        categories = _CATEGORIES
+        for record in self._rows:
+            data = record.data
+            category = data.get("category")
+            if not isinstance(category, str) or category not in categories:
+                category = "unknown"
+            host = data.get("host")
+            if not isinstance(host, str):
+                host = ""
+            segments = segments_of_get(id(record))
+            if segments is None:
+                segments = canonical(str(data.get("path_template") or ""))
+            if fill_partition:
+                key = (category, host)
+                bucket = partition.get(key)
+                if bucket is None:
+                    bucket = partition[key] = []
+                bucket.append((record, segments))
+            if routes is not None:
+                # First row in view order wins the category of a route shared
+                # by several categories (deterministic: D12 view order).
+                routes.setdefault((host, segments), category)
+        self._partition = partition
+        if routes is not None:
+            self._routes = routes
+
+    def _ensure_partition(self) -> Mapping[tuple[str, str], list[tuple[MergeRecord, tuple[str, ...]]]]:
+        """The ``(category, host)`` partition, built on first use."""
+        self._ensure_indexes(want_routes=False)
+        assert self._partition is not None
+        return self._partition
+
+    def _ensure_routes(self) -> Mapping[tuple[str, tuple[str, ...]], str]:
+        """Route index ``(host, canonical segments)`` -> category (first wins)."""
+        self._ensure_indexes(want_routes=True)
+        assert self._routes is not None
+        return self._routes
+
+    def _routes_index(self) -> Mapping[tuple[str, tuple[str, ...]], str]:
+        return self._ensure_routes()
+
+    def _branch_trie(self, category: str, host: str) -> _BranchNode:
+        key = (category, host)
+        trie = self._tries.get(key)
+        if trie is None:
+            partition = self._ensure_partition()
+            trie = _BranchNode()
+            entries = partition.get(key, ())
+            for _record, segments in entries:
+                cursor = trie
+                for segment in segments:
+                    children = cursor.children
+                    child = children.get(segment)
+                    if child is None:
+                        child = _BranchNode()
+                        children[segment] = child
+                    child.count += 1
+                    cursor = child
+                cursor.own += 1
+            self._tries[key] = trie
+        return trie
+
+    def _materialized_chain(
+        self, category: str, host: str, segments: tuple[str, ...]
+    ) -> list[str]:
+        """Materialized node ids strictly between the host node and *segments*.
+
+        Mirrors ``_trie_level``/``_compressed_child``: a level's children are
+        the first-segment branches with more than one row, compressed through
+        chains with a single child and no own rows. The walk stops where the
+        region holds a single row (the node is then a row-level node) or where
+        compression would dive deeper than the node (the node ends the trail).
+        """
+        cursor = self._branch_trie(category, host)
+        ids: list[str] = []
+        position = 0
+        while position < len(segments):
+            child = cursor.children.get(segments[position])
+            if child is None or child.count == 1:
+                break
+            depth = position + 1
+            while child.own == 0 and len(child.children) == 1:
+                child = next(iter(child.children.values()))
+                depth += 1
+            if depth > len(segments):
+                break
+            ids.append(
+                encode_node_id(category, host, prefix_from_segments(segments[:depth]))
+            )
+            cursor = child
+            position = depth
+        return ids
+
+
+def node_trail(
+    rows: Sequence[MergeRecord],
+    segments_of: Mapping[int, tuple[str, ...]],
+    node: NodeRef,
+) -> list[str]:
+    """Trail of *node* over request-filtered rows (for nodes without rows here).
+
+    Same construction as the envelope ``trail`` of a ``node=`` read; exposed
+    for callers that answer a node which exists but holds no rows in this
+    placement (D19: a node covered by discards still has its chain to open).
+    """
+    return _TrailIndex(rows, segments_of).trail_for_node(node)
+
+
 def _child_sort_key(entry: tuple[dict[str, Any], dict[str, Any], str]) -> tuple:
     payload, stats, label = entry
     return (
@@ -490,6 +731,32 @@ def _compact_endpoint(
     }
 
 
+def _full_endpoint(
+    data: Mapping[str, Any],
+    *,
+    discarded: bool,
+    discard: dict[str, Any] | None,
+    node: str | None,
+) -> dict[str, Any]:
+    """Full endpoint row (``full=true``): the ``/map`` row plus the tree fields.
+
+    Same shape as the endpoint rows of ``/map`` (every view field, ``bundle_offset``
+    dropped, ``discarded`` appended; the caller fills ``slice_snippet`` with the
+    page's resolved snippet) plus the tree's own ``discard`` and ``node``
+    annotations. The copy is caller-owned (list fields copied): a cached view
+    row is never mutated.
+    """
+    row = {
+        name: list(value) if isinstance(value, list) else value
+        for name, value in data.items()
+    }
+    row.pop("bundle_offset", None)
+    row["discarded"] = discarded
+    row["discard"] = discard
+    row["node"] = node
+    return row
+
+
 def _row_node_id(
     data: Mapping[str, Any],
     segments: tuple[str, ...],
@@ -545,6 +812,7 @@ def _build_connections(
     all_rows: Sequence[MergeRecord],
     ghost_fields: Sequence[Mapping[str, Any]],
     chunk_loaded_from: Mapping[str, str | None],
+    trail_index: _TrailIndex,
 ) -> dict[str, Any]:
     connections = _empty_connections()
 
@@ -595,8 +863,13 @@ def _build_connections(
                     "method": str(ghost.get("write_method") or ""),
                     "host": write_host,
                     "path_template": write_path,
+                    "trail": trail_index.trail_for_route(write_host, write_path),
                 },
-                "read": {"host": read_host, "path_template": read_path},
+                "read": {
+                    "host": read_host,
+                    "path_template": read_path,
+                    "trail": trail_index.trail_for_route(read_host, read_path),
+                },
             }
         )
     entities.sort(
@@ -643,7 +916,11 @@ def _build_connections(
                 "key": name,
                 "inside_count": len(routes_inside),
                 "outside": [
-                    {"host": host, "path_template": path}
+                    {
+                        "host": host,
+                        "path_template": path,
+                        "trail": trail_index.trail_for_route(host, path),
+                    }
                     for host, path in sorted(outside)
                 ],
             }
@@ -836,6 +1113,8 @@ def _host_or_path_level(
     offset: int,
     discards: Any = None,
     discarded_ids: AbstractSet[int] = frozenset(),
+    trail_index: _TrailIndex | None = None,
+    full: bool = False,
 ) -> dict[str, Any]:
     if node.level == LEVEL_HOST:
         prefix_segments: tuple[str, ...] = ()
@@ -898,6 +1177,7 @@ def _host_or_path_level(
         all_rows=all_rows,
         ghost_fields=ghost_fields,
         chunk_loaded_from=chunk_loaded_from,
+        trail_index=trail_index or _TrailIndex(all_rows, segments_of),
     )
     endpoints: list[dict[str, Any]] = []
     for record in endpoint_page:
@@ -907,18 +1187,28 @@ def _host_or_path_level(
             row_segments = canonical_segments(str(data.get("path_template") or ""))
         category = _category_of(data)
         host = _host_of(data)
-        endpoints.append(
-            _compact_endpoint(
-                data,
-                discarded=id(record) in discarded_ids,
-                discard=(
-                    discards.discard_at(host, row_segments, category)
-                    if discards is not None
-                    else None
-                ),
-                node=_row_node_id(data, row_segments, prefix_segments),
-            )
+        discarded = id(record) in discarded_ids
+        discard = (
+            discards.discard_at(host, row_segments, category)
+            if discards is not None
+            else None
         )
+        row_node = _row_node_id(data, row_segments, prefix_segments)
+        if full:
+            endpoints.append(
+                _full_endpoint(
+                    data, discarded=discarded, discard=discard, node=row_node
+                )
+            )
+        else:
+            endpoints.append(
+                _compact_endpoint(
+                    data,
+                    discarded=discarded,
+                    discard=discard,
+                    node=row_node,
+                )
+            )
     return {
         "node": payload,
         "children": [entry[0] for entry in children],
@@ -926,6 +1216,10 @@ def _host_or_path_level(
         "endpoints": endpoints,
         "total_endpoints": len(exposed),
         "connections": connections,
+        # The page's records, for the caller to resolve the snippets of the
+        # ``full=true`` rows (same order as ``endpoints``); popped before the
+        # response leaves the storage layer.
+        "_page_records": list(endpoint_page),
     }
 
 
@@ -945,6 +1239,7 @@ def build_tree_level(
     offset: int = 0,
     discards: Any = None,
     discarded_ids: AbstractSet[int] = frozenset(),
+    full: bool = False,
 ) -> dict[str, Any]:
     """Build ONE tree level from the already request-filtered endpoint rows.
 
@@ -967,10 +1262,16 @@ def build_tree_level(
         discards: discard index (D19) that annotates every node and row with
             its ``discard``; ``None`` (unit tests) means no annotation.
         discarded_ids: ``id(record)`` of the rows marked as discarded.
+        full: expose the endpoint rows of the page complete (the ``/map`` row
+            shape plus ``discard``/``node``) instead of the compact shape;
+            ``slice_snippet`` stays ``""`` until the caller resolves it for
+            the page.
 
     Returns:
         The level payload (``node``, ``children``, ``total_children``,
-        ``endpoints``, ``total_endpoints``, ``connections``).
+        ``endpoints``, ``total_endpoints``, ``connections``, ``trail``, and
+        ``_page_records`` — the page's records for the caller's snippet
+        resolution, popped before the response leaves the storage layer).
 
     Raises:
         NodeNotFound: *node* is well formed but no row falls inside it.
@@ -984,7 +1285,9 @@ def build_tree_level(
         }
     )
     if node is None:
-        return _root_level(all_rows, keys, limit=limit, offset=offset)
+        level = _root_level(all_rows, keys, limit=limit, offset=offset)
+        level["trail"] = []
+        return level
     segments_of: Mapping[int, tuple[str, ...]] = (
         segments
         if segments is not None
@@ -997,7 +1300,7 @@ def build_tree_level(
     if not rows:
         raise NodeNotFound(node)
     if node.level == LEVEL_CATEGORY:
-        return _category_level(
+        level = _category_level(
             node,
             rows,
             keys,
@@ -1006,7 +1309,10 @@ def build_tree_level(
             offset=offset,
             discards=discards,
         )
-    return _host_or_path_level(
+        level["trail"] = [encode_node_id(node.category)]
+        return level
+    trail_index = _TrailIndex(all_rows, segments_of)
+    level = _host_or_path_level(
         node=node,
         rows=rows,
         keys=keys,
@@ -1018,15 +1324,30 @@ def build_tree_level(
         offset=offset,
         discards=discards,
         discarded_ids=discarded_ids,
+        trail_index=trail_index,
+        full=full,
     )
+    level["trail"] = trail_index.trail_for_node(node)
+    return level
 
 
-def empty_node_level(node: NodeRef, *, discards: Any = None) -> dict[str, Any]:
+def empty_node_level(
+    node: NodeRef,
+    *,
+    discards: Any = None,
+    trail: Sequence[str] = (),
+) -> dict[str, Any]:
     """Level payload for a node that exists but has no rows in this placement (D19).
 
     It answered ``200`` because the discard-free view still had rows inside the
     node: lists empty, counters at zero, ``expandable: false`` and the node's
     own ``discard`` annotation.
+
+    Args:
+        node: the parsed node id.
+        discards: discard index for the node's own ``discard`` annotation.
+        trail: the node's trail (the caller computes it over the discard-free
+            view, since the filtered placement has no rows here).
     """
     stats = _empty_aggregate()
     if node.level == LEVEL_CATEGORY:
@@ -1074,6 +1395,7 @@ def empty_node_level(node: NodeRef, *, discards: Any = None) -> dict[str, Any]:
         "endpoints": [],
         "total_endpoints": 0,
         "connections": _empty_connections(),
+        "trail": list(trail),
     }
 
 
@@ -1090,6 +1412,7 @@ def empty_tree_envelope() -> dict[str, Any]:
         "endpoints": [],
         "total_endpoints": 0,
         "connections": _empty_connections(),
+        "trail": [],
         "discarded_count": 0,
         "discarded_new_count": 0,
     }
