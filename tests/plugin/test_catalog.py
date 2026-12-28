@@ -164,18 +164,171 @@ class TestInstalledDiscovery:
 
         assert (record.version, record.package) == (fake.package_version, fake.package)
 
-    def test_name_collision_keeps_the_builtin_and_reports_the_installed(self, install_fake_plugin):
+    def test_name_collision_keeps_the_builtin_and_renames_the_installed(self, install_fake_plugin):
         install_fake_plugin(dist="pwnproxy-shadow", plugin_name="sqli")
 
         records = discover_plugins()
-        same_name = [record for record in records if record.name == "sqli"]
+        sqli = [record for record in records if record.name == "sqli"]
+        collided = [record for record in records if record.source == SOURCE_INSTALLED]
 
-        assert [(r.source, r.error) for r in same_name] == [
-            (SOURCE_BUILTIN, None),
-            (SOURCE_INSTALLED, "name collision with builtin 'sqli'"),
+        assert (len(sqli), sqli[0].source, sqli[0].error, callable(sqli[0].factory)) == (
+            1,
+            SOURCE_BUILTIN,
+            None,
+            True,
+        )
+        assert [
+            (r.name, r.package, r.error, r.factory) for r in collided
+        ] == [
+            (
+                "sqli@pwnproxy-shadow",
+                "pwnproxy-shadow",
+                "name collision with builtin 'sqli': pwnproxy's own is used and this copy "
+                "is ignored; uninstall pwnproxy-shadow only if you need nothing else from it",
+                None,
+            )
         ]
-        assert same_name[0].factory is not None
-        assert same_name[1].factory is None
+
+    def test_two_installed_packages_with_the_same_name_rename_the_loser_and_name_the_winner(
+        self, install_fake_plugin
+    ):
+        install_fake_plugin(dist="pwnproxy-pkg-a", plugin_name="x")
+        install_fake_plugin(dist="pwnproxy-pkg-b", plugin_name="x")
+
+        records = discover_plugins()
+        by_name = {record.name: record for record in records if record.source == SOURCE_INSTALLED}
+        winner = by_name["x"]
+        loser = next(record for name, record in by_name.items() if name != "x")
+
+        assert sorted(by_name) == sorted(["x", f"x@{loser.package}"])
+        assert (winner.factory is not None, loser.factory) == (True, None)
+        assert loser.error == (
+            f"name collision with 'x' from package '{winner.package}': that one is used and "
+            f"this copy is ignored; uninstall {loser.package} only if you need nothing else from it"
+        )
+        assert "builtin" not in loser.error
+        # The winner of a collision is the same on every discovery.
+        again = {record.name: record.package for record in discover_plugins()}
+        assert again == {record.name: record.package for record in records}
+
+    def _same_package_copies(self, monkeypatch, install_fake_plugin, package: str, count: int,
+                             *, plugin_name: str = "x", dist: str | None = None):
+        """Patch the entry-point seam with ``count`` copies from the same package.
+
+        ``install_fake_plugin`` writes one ``*.dist-info`` per package name, so
+        three copies of one package are built as entry points that all point at
+        the fake module instead.
+        """
+        from types import SimpleNamespace
+
+        from pwnproxy.plugins.core import catalog
+
+        fake = install_fake_plugin(dist=dist or package, plugin_name=plugin_name)
+        plugin_class = importlib.import_module(fake.module).FakeScanner
+        entry_points = [
+            SimpleNamespace(
+                name=plugin_name,
+                value=f"{fake.module}:FakeScanner",
+                dist=SimpleNamespace(name=package, version="1.2.0"),
+                load=lambda: plugin_class,
+            )
+            for _ in range(count)
+        ]
+        monkeypatch.setattr(catalog, "_iter_entry_points", lambda: entry_points)
+        return entry_points
+
+    def test_a_third_copy_of_the_same_name_gets_a_numbered_suffix(
+        self, install_fake_plugin, monkeypatch
+    ):
+        self._same_package_copies(monkeypatch, install_fake_plugin, "pwnproxy-dup", 3)
+
+        names = sorted(
+            record.name for record in discover_plugins() if record.source == SOURCE_INSTALLED
+        )
+
+        assert names == ["x", "x@pwnproxy-dup", "x@pwnproxy-dup.2"]
+
+    def test_every_catalog_name_is_unique(self, install_fake_plugin, monkeypatch):
+        from types import SimpleNamespace
+
+        copies = self._same_package_copies(
+            monkeypatch, install_fake_plugin, "pwnproxy-dup", 2, plugin_name="x"
+        )
+        shadow = install_fake_plugin(dist="pwnproxy-shadow", plugin_name="sqli")
+        shadow_class = importlib.import_module(shadow.module).FakeScanner
+        copies.append(
+            SimpleNamespace(
+                name="sqli",
+                value=f"{shadow.module}:FakeScanner",
+                dist=SimpleNamespace(name="pwnproxy-shadow", version="1.2.0"),
+                load=lambda: shadow_class,
+            )
+        )
+
+        names = [record.name for record in discover_plugins()]
+
+        assert len(names) == len(set(names))
+        assert sorted(name for name in names if name not in BUILTIN_NAMES) == [
+            "sqli@pwnproxy-shadow",
+            "x",
+            "x@pwnproxy-dup",
+        ]
+
+    def test_a_broken_copy_keeps_its_own_error_and_still_gets_a_name_of_its_own(
+        self, install_fake_plugin
+    ):
+        install_fake_plugin(dist="pwnproxy-broken", plugin_name="x", target="module_that_does_not_exist:Thing")
+        install_fake_plugin(dist="pwnproxy-healthy", plugin_name="x")
+
+        records = [r for r in discover_plugins() if r.source == SOURCE_INSTALLED]
+        by_name = {r.name: r for r in records}
+        loser = next(r for name, r in by_name.items() if name != "x")
+
+        assert loser.name == f"x@{loser.package}"
+        assert loser.error.startswith("import failed (ModuleNotFoundError:")
+
+
+class TestBuiltinNames:
+    """The published name of a built-in: its metadata's, else the folder with ``-``."""
+
+    def test_every_builtin_folder_publishes_the_name_its_metadata_declares(self):
+        from pwnproxy.plugins.core.catalog import builtin_scanners_path
+
+        folders = [
+            path for path in builtin_scanners_path().iterdir() if (path / "plugin.py").exists()
+        ]
+        records = discover_plugins()
+
+        assert len(records) == len(folders)
+        assert [(r.name, r.name == r.metadata.name) for r in records] == [
+            (r.name, True) for r in records
+        ]
+
+    def test_a_broken_builtin_folder_publishes_a_dashed_name(self, tmp_path):
+        scanners = tmp_path / "scanners"
+        (scanners / "my_broken").mkdir(parents=True)
+        (scanners / "my_broken" / "plugin.py").write_text(
+            "import a_module_that_does_not_exist\n", encoding="utf-8"
+        )
+
+        records = discover_plugins(scanners)
+
+        assert [(r.name, r.error.startswith("ModuleNotFoundError:")) for r in records] == [
+            ("my-broken", True)
+        ]
+
+    def test_a_working_builtin_uses_its_declared_metadata_name(self, tmp_path):
+        scanners = tmp_path / "scanners"
+        (scanners / "folder_name").mkdir(parents=True)
+        (scanners / "folder_name" / "plugin.py").write_text(
+            _plugin_source("DeclaredPlugin", "declared-name"), encoding="utf-8"
+        )
+
+        records = discover_plugins(scanners)
+
+        assert [(r.name, r.error, callable(r.factory)) for r in records] == [
+            ("declared-name", None, True)
+        ]
 
 
 class TestCatalogOrder:

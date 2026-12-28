@@ -4,6 +4,7 @@ import time
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from pwnproxy.plugins.core.base import Finding
 from pwnproxy.plugins.core.catalog import build_scan_loader, scan_config
@@ -56,7 +57,10 @@ def url(
         if headers:
             for item in headers:
                 if not item or ":" not in item:
-                    console.print(f"[yellow]Ignoring malformed header (expected \"Name: Value\"):[/yellow] {item}")
+                    console.print(
+                        "[yellow]Ignoring malformed header (expected \"Name: Value\"):[/yellow] "
+                        f"{escape(item)}"
+                    )
                     continue
                 name, _, value = item.partition(":")
                 extra_headers[name.strip()] = value.strip()
@@ -83,7 +87,9 @@ def url(
         if e.exit_code:
             raise
     except Exception as e:
-        console.print(f"[red]Scan failed:[/red] {e}")
+        # ``escape``: the message may name ``[plugin.activation]``, which Rich
+        # would otherwise swallow as markup.
+        console.print(f"[red]Scan failed:[/red] {escape(str(e))}")
         if logger.isEnabledFor(logging.DEBUG):
             logger.exception("Scan error")
         raise typer.Exit(2) from e
@@ -142,7 +148,7 @@ async def _scan_target(
             coverage_out=coverage,
         )
     except Exception as exc:
-        console.print(f"[red]Request failed:[/red] {exc}")
+        console.print(f"[red]Request failed:[/red] {escape(str(exc))}")
         raise
     elapsed = time.monotonic() - start
     console.print(f"[cyan]Completed in[/cyan] {elapsed:.1f}s — [bold]{len(findings)}[/bold] finding(s)")
@@ -177,10 +183,10 @@ def _print_coverage_note(coverage: dict[str, dict]) -> None:
         status = entry.get("status") or "ran"
         if status == "skipped":
             reason = entry.get("skip_reason") or "no injectable parameters"
-            console.print(f"Skipped: {name} ({reason})")
+            console.print(f"Skipped: {escape(str(name))} ({escape(str(reason))})")
         elif status == "failed":
             error = entry.get("error") or "unknown error"
-            console.print(f"Failed: {name} ({error})")
+            console.print(f"Failed: {escape(str(name))} ({escape(str(error))})")
 
 
 def _print_xss_scope_note(findings: list[Finding]) -> None:

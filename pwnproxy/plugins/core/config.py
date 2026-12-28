@@ -13,10 +13,10 @@ one plugin loader per process, so a per-session switch would silently change
 what scans the live traffic when the user opens another session, and a plugin
 package is a machine-level trust decision (it runs inside the proxy process).
 
-Default when a name is absent from ``[plugin.activation]``: a **built-in** is
-enabled (every install that never touched the file keeps today's behaviour) and
-an **installed** package is disabled (a ``pip install`` must not start scanning
-a client's traffic on its own).
+What a name absent from ``[plugin.activation]`` means is **not** decided here:
+:func:`pwnproxy.plugins.core.catalog.record_enabled` owns that rule (a built-in
+runs unless its metadata says it ships off; an installed package never runs on
+its own). This module only reads and writes the table.
 
 The config directory defaults to ``~/.pwnproxy`` and can be overridden with
 ``PWNPROXY_CONFIG_DIR`` (used by the tests so they never touch the real file).
@@ -100,8 +100,9 @@ def load_activation() -> dict[str, bool]:
 
     Missing file, missing table, unreadable TOML or non-boolean values all yield
     ``{}`` / skip the offending entry: this reader runs at startup and must
-    never stop the proxy. Absent names fall back to :func:`plugin_enabled`'s
-    rule (built-in enabled, installed disabled).
+    never stop the proxy. What an absent name means is
+    :func:`pwnproxy.plugins.core.catalog.record_enabled`'s rule, not this
+    module's.
     """
     path = config_path()
     if not path.exists():
@@ -124,22 +125,21 @@ def load_activation() -> dict[str, bool]:
     return activation
 
 
-def plugin_enabled(name: str, source: str, activation: dict[str, bool] | None = None) -> bool:
-    """Return the effective configured state of ``name``.
+def activation_line(name: str, enabled: bool = True) -> str:
+    """Render the ``name = true|false`` line written under ``[plugin.activation]``.
+
+    A name that is not a bare TOML key comes out quoted, exactly as it is
+    written to the file. The scan path reuses this to show the line a user has
+    to add, so the hint and the file never disagree on quoting.
 
     Args:
         name: Plugin name as published by the catalog.
-        source: ``"builtin"`` or ``"installed"``.
-        activation: Table from :func:`load_activation`; re-read when omitted.
+        enabled: Value to render (default ``true``).
 
     Returns:
-        ``True`` when ``[plugin.activation]`` says ``true``; when the name is
-        absent, built-ins default to enabled and installed packages to disabled.
+        The single ``config.toml`` line that sets ``name`` to ``enabled``.
     """
-    table = load_activation() if activation is None else activation
-    if name in table:
-        return table[name]
-    return source == "builtin"
+    return f"{_key_text(name)} = {'true' if enabled else 'false'}"
 
 
 def set_plugin_enabled(name: str, enabled: bool) -> None:
@@ -207,7 +207,7 @@ def _rewrite_activation(text: str, name: str, enabled: bool) -> str:
     it is missing and replaces (never duplicates) an existing entry for
     ``name``.
     """
-    key_line = f"{_key_text(name)} = {'true' if enabled else 'false'}"
+    key_line = activation_line(name, enabled)
     lines = text.splitlines()
 
     start = next(

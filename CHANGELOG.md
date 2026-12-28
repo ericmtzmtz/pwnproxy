@@ -24,12 +24,26 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 
 ### Intruder, Proxy, Scope, Session and CLI Fixes
 
+#### Security
+- `pwnproxy session delete` and the session API can no longer delete or write outside the sessions folder. An empty name used to delete every session and `..` the whole `~/.pwnproxy`. Names are validated in one place and the folder is checked again right before it is removed.
+
 #### Fixed
+- After switching sessions, the crawler, the scan log and `GET /workers` use the session that is open now; they used to keep writing to the one the process started with.
 - Saving the active session no longer cancels the scans, Intruder attacks and Cartographer runs in progress: a scope change, a save from the Web UI or the auto-save used to kill them. Auto-save now also works when the session is picked in the `pwnproxy start` prompt or created later from the Web UI.
 - `pwnproxy cartographer` and `pwnproxy plugin config` call the API at `PUBLIC_API_BASE` or `PWNPROXY_API_PORT` when they are set, instead of always port 17171, and a connection error names the address that was called.
 - Intruder attacks on captured requests with JSON/GraphQL bodies now work: marker braces no longer break payload generation, and `Content-Length` is recomputed per request (chunked requests stay without it).
 - The proxy no longer loses captured requests while the session database is busy: a single writer saves them in arrival order with retries, and gives one up (counted in a single error) only after 60 s of a locked database.
 - Checking a URL against a scope with hundreds of patterns is about 150 times faster (8 ms down to 0.04 ms with 750 patterns), with the same verdicts. It runs for every captured request and every route of the map.
+
+### Plugin Activation
+
+#### Added
+- A built-in plugin can ship turned off (`PluginMetadata.enabled_by_default = False`) until the user enables it.
+
+#### Changed
+- Asking for a scanner that is off no longer looks like a clean result: it is reported `skipped` with the `config.toml` line that enables it, and the scan fails before sending anything when every requested scanner is off.
+- An enabled scanner that is broken is reported `failed` in API scans instead of disappearing.
+- Two plugins with the same name no longer hide each other: the first keeps the name and the other is listed as `<name>@<package>` with the reason.
 
 ### Raw HTTP/1.1 Wire Transport (PR #78)
 

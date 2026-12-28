@@ -124,6 +124,10 @@ class PluginMetadata:
     consumes: list[str] = field(default_factory=list)
     produces: list[str] = field(default_factory=list)
     storage: type | None = None
+    #: Whether a **built-in** plugin runs when ``[plugin.activation]`` says
+    #: nothing about it. An installed package is never on by default, whatever
+    #: this field says. Only the catalog reads it (``catalog.enabled_by_default``).
+    enabled_by_default: bool = True
 
 
 @dataclass

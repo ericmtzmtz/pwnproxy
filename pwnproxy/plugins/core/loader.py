@@ -17,6 +17,7 @@ from pwnproxy.plugins.core.catalog import (
     SOURCE_BUILTIN,
     PluginRecord,
     discover_plugins,
+    record_enabled,
 )
 from pwnproxy.plugins.core.config import (
     ActivationConfigError,
@@ -128,6 +129,11 @@ class UniversalPluginLoader:
         # or raised during ``run_scan``. Consumed (read + cleared) by
         # ``collect_coverage`` so the next scan starts clean.
         self._plugin_failures: dict[str, str] = {}
+        # Skip registry: ``{plugin_name: sanitized_reason}`` for a scanner that
+        # was requested by name but is off, so it did not run. Consumed (read +
+        # cleared) by ``collect_coverage`` like the failure registry; a failure
+        # for the same name wins over the skip.
+        self._plugin_skips: dict[str, str] = {}
 
     def record_plugin_failure(self, name: str, error: str) -> None:
         """Register why a scanner could not run in this scan.
@@ -139,6 +145,17 @@ class UniversalPluginLoader:
         entry, whether or not the scanner also reported coverage of its own.
         """
         self._plugin_failures[name] = sanitize_coverage_error(error)
+
+    def record_plugin_skip(self, name: str, reason: str) -> None:
+        """Register why a scanner that was asked for did not run this scan.
+
+        Twin of :meth:`record_plugin_failure` (same sanitizing): the reason
+        reaches the public scan report. :meth:`collect_coverage` consumes the
+        registry and turns it into the scanner's ``status="skipped"`` coverage
+        entry with the 0-request fields the coverage model already has. When a
+        name has both a failure and a skip recorded, the failure wins.
+        """
+        self._plugin_skips[name] = sanitize_coverage_error(reason)
 
     async def load(
         self, 
@@ -393,11 +410,26 @@ class UniversalPluginLoader:
         plugin = self._plugins.get(name)
         if plugin is not None and plugin.metadata is not None and plugin.metadata.disabled:
             return False
-        return self._activation.get(name, record.source == SOURCE_BUILTIN)
+        return record_enabled(record, self._activation)
 
     def disabled_names(self) -> list[str]:
-        """Return the names whose effective state is off (used by one-shot scans)."""
-        return [record.name for record in self._catalog if not self.plugin_enabled(record.name)]
+        """Return the names that are off, broken or not (used by one-shot scans).
+
+        "Off" means the activation rule says no (``catalog.record_enabled``)
+        or the plugin is paused at runtime (``metadata.disabled``). A plugin
+        that is on but broken is **not** listed here: it is not off, and a
+        one-shot scan has to report it as ``failed`` instead of dropping it
+        silently. Broken and off stays listed (it is off).
+        """
+        disabled: list[str] = []
+        for record in self._catalog:
+            if not record_enabled(record, self._activation):
+                disabled.append(record.name)
+                continue
+            plugin = self._plugins.get(record.name)
+            if plugin is not None and plugin.metadata is not None and plugin.metadata.disabled:
+                disabled.append(record.name)
+        return disabled
 
     def _replace_record(self, record: PluginRecord) -> None:
         """Swap ``record`` into the catalog, keeping the catalog's order."""
@@ -751,11 +783,14 @@ class UniversalPluginLoader:
 
         Calls ``take_coverage()`` on each loaded :class:`ScannerPlugin` (the
         read resets their accumulators, so one call per scan) and keeps only
-        the scanners that reported something. Then consumes the glass-box
-        failure registry (:meth:`record_plugin_failure`): each recorded
-        failure becomes a ``status="failed"`` entry — upgrading the scanner's
-        own report when it also produced coverage, or standing in for a
-        scanner that never reported at all (it failed before it could run).
+        the scanners that reported something. Then consumes the skip registry
+        (:meth:`record_plugin_skip`): each recorded skip becomes a
+        ``status="skipped"`` entry with its reason. Finally consumes the
+        glass-box failure registry (:meth:`record_plugin_failure`): each
+        recorded failure becomes a ``status="failed"`` entry — upgrading the
+        scanner's own report when it also produced coverage, or standing in for
+        a scanner that never reported at all (it failed before it could run).
+        A name with both a failure and a skip is reported as ``failed``.
 
         Returns:
             ``{plugin_name: ScanCoverage.to_dict()}`` — points counted in
@@ -776,6 +811,17 @@ class UniversalPluginLoader:
                 continue
             if coverage:
                 collected[getattr(plugin.metadata, "name", "?")] = coverage
+
+        # Requested-but-off scanners: read + clear so the next scan starts clean.
+        skips = dict(self._plugin_skips)
+        self._plugin_skips.clear()
+        for name, reason in skips.items():
+            if name in collected:
+                collected[name]["status"] = "skipped"
+                collected[name]["skip_reason"] = reason
+                collected[name]["error"] = None
+            else:
+                collected[name] = ScanCoverage(scanner=name, status="skipped", skip_reason=reason).to_dict()
 
         # Glass-box failures: read + clear so the next scan starts clean.
         failures = dict(self._plugin_failures)

@@ -328,6 +328,15 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/plugins
   `produces`, `loaded`.
 - `enabled` is the effective state (config **and** ability to run). Order is stable:
   built-ins first, then `name`.
+- A built-in can ship off (`PluginMetadata.enabled_by_default = False`): it is listed with
+  `enabled: false` and `error: null` until the user turns it on. An installed package is
+  never on by default, whatever its metadata says. `[plugin.activation]` in
+  `~/.pwnproxy/config.toml` always wins.
+- Names are unique. When a package brings a name that is already taken, the first record
+  keeps it and the copy is listed as `<name>@<package>` (or `.2`, `.3`… when that is taken)
+  with no ability to run and the collision in `error`, e.g. `name collision with builtin
+  'jwt': pwnproxy's own is used and this copy is ignored; uninstall pwnproxy-pro only if you
+  need nothing else from it`.
 - Without a live loader the answer is `{"plugins": [], "error": "<reason>"}`.
 
 #### Toggle plugin (enable/disable)
@@ -340,7 +349,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/plu
 The state is **machine-wide** and persisted in `[plugin.activation]` of
 `~/.pwnproxy/config.toml` before the call returns; it does not depend on the session.
 Codes: `404` the name is not in the catalog; `409` the plugin exists but cannot run
-(broken package or failing `on_load`), with the reason; `500` the config file cannot be
+(broken package, failing `on_load`, or a renamed collision copy such as `jwt@pwnproxy-pro`),
+with the reason and nothing written to `config.toml`; `500` the config file cannot be
 written, in which case the in-memory state is left untouched.
 
 The **body is ignored**: the route flips the current state. There is no `enabled` field to send (a
@@ -591,6 +601,15 @@ The endpoint takes query params: `url` (required), `scanners` (comma-separated),
 accepted by this endpoint and by `pwnproxy scan url`; the proxy's automatic scan keeps to `fast`,
 `standard` and `deep`.
 
+`scanners` never turns a scanner on. A requested scanner that is off does not run and its
+coverage entry is `status: "skipped"` with `skip_reason` naming the `config.toml` line that
+turns it on (`Scanner is off: turn it on in Settings, or set jwt = true under
+[plugin.activation] in config.toml`); the others still run. An unknown name, a broken plugin,
+or a request where **every** named scanner is off fails the task before any request is sent,
+with the message in `error` (e.g. `Scanner 'jwt' is off: ...` or `Scanners 'hpp', 'jwt' are
+off: ...`). Without `scanners` the scan runs every enabled plugin: plugins that are off stay
+silent and an enabled plugin that is broken is reported `failed` in the coverage.
+
 An unknown value answers `400` with the exact list of valid values, and no task is created:
 
 ```json
@@ -607,8 +626,9 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/scan/<scan_
 The response carries the findings and a `coverage` object keyed by scanner. Each entry reports
 `status` (`ran` | `skipped` | `failed`), `points_total`, `points_truncated`, `requests_sent`,
 `points` (the truncated points as `{name, location, truncated}`), `capped`, `skip_reason` (when
-the scanner had nothing injectable) and `error` (when it raised or a detection stage failed;
-paths are replaced by `[path]` and the text is capped at 160 characters).
+the scanner had nothing injectable, or when it was requested but is off) and `error` (when it
+raised or a detection stage failed; paths are replaced by `[path]` and the text is capped at
+160 characters).
 
 ## Burp Import (API)
 

@@ -207,6 +207,14 @@ before any request is sent.
 
 **Exit codes**: `0` = no findings, `1` = findings found, `2` = error.
 
+`--scanners` never turns a scanner on: a named scanner that is off does not run and prints a
+`Skipped:` line with the reason and the `config.toml` line that enables it (`set jwt = true
+under [plugin.activation]`); the rest of the scan runs. If every named scanner is off (or a
+name is unknown or its plugin is broken), the command fails with exit code `2` and sends no
+request. `_` is accepted for `-` in scanner names (`command_injection` =
+`command-injection`). Without `--scanners`, plugins that are off stay silent and an enabled
+plugin that is broken prints a `Failed:` line.
+
 The scan command uses httpx directly (no proxy needed) and returns results in-memory. Findings include `request_data` — the exact payload request — so you can send them to the Repeater for manual validation.
 
 **Coverage.** After the scan the CLI prints what the scan budget did and why a scanner stayed
@@ -397,6 +405,11 @@ pwnproxy plugin create --template scanner my-scanner
 | `search <term>` | Search PyPI for `pwnproxy-*` packages |
 | `install <name>` | Install a plugin via pip |
 | `create --template scanner\|hook <name>` | Scaffold a PyPI-ready plugin project |
+
+`plugin list` shows every catalog record with its source, package, version, `Enabled` and
+`Error`. A plugin whose name is already taken is listed as `<name>@<package>` with the
+collision in `Error`; a built-in that ships off shows `no` until it is enabled. The footer
+names the file and table the state lives in: `~/.pwnproxy/config.toml [plugin.activation]`.
 
 ### pwnproxy plugin config
 

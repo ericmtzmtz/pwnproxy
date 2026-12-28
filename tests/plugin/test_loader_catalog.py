@@ -228,7 +228,8 @@ class TestFailureIsolation:
     @pytest.mark.asyncio
     async def test_a_collided_installed_plugin_never_runs(self, install_fake_plugin, activation_config):
         # Same name as a built-in, explicitly enabled: the collision still wins
-        # and the built-in is what scans.
+        # and the built-in is what scans. The copy is republished under its own
+        # name, still in the catalog, with the collision as its reason.
         shadow = install_fake_plugin(
             dist="pwnproxy-shadow", plugin_name="sqli",
             class_name="ShadowSQLi", source=SHADOW_COLLISION_SOURCE,
@@ -239,15 +240,72 @@ class TestFailureIsolation:
 
         await loader.refresh_catalog()
 
-        collided = [r for r in loader.catalog() if r.name == "sqli"]
-        assert [(r.source, r.error) for r in collided] == [
-            ("builtin", None),
-            ("installed", "name collision with builtin 'sqli'"),
+        assert [
+            (r.name, r.source, r.error)
+            for r in loader.catalog()
+            if r.source == "installed" or r.name == "sqli"
+        ] == [
+            ("sqli", "builtin", None),
+            (
+                "sqli@pwnproxy-shadow",
+                "installed",
+                "name collision with builtin 'sqli': pwnproxy's own is used and this copy "
+                "is ignored; uninstall pwnproxy-shadow only if you need nothing else from it",
+            ),
         ]
         assert module.LOADS == []  # the installed one never even got instantiated by the loader
         assert loader.plugin_enabled("sqli") is True
         assert loader.get_plugin("sqli").metadata.author != "shadow"
         await loader.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_toggling_the_collided_copy_conflicts_and_writes_nothing(
+        self, install_fake_plugin, activation_config
+    ):
+        install_fake_plugin(
+            dist="pwnproxy-shadow", plugin_name="sqli",
+            class_name="ShadowSQLi", source=SHADOW_COLLISION_SOURCE,
+        )
+        activation_config("")
+        loader = PluginLoader(HookBus())
+        await loader.refresh_catalog()
+
+        with pytest.raises(PluginUnavailableError) as excinfo:
+            await loader.toggle("sqli@pwnproxy-shadow")
+
+        assert str(excinfo.value) == (
+            "plugin 'sqli@pwnproxy-shadow' cannot run: name collision with builtin 'sqli': "
+            "pwnproxy's own is used and this copy is ignored; uninstall pwnproxy-shadow only "
+            "if you need nothing else from it"
+        )
+        assert (config_path().read_text(encoding="utf-8"), loader.plugin_enabled("sqli")) == (
+            "",
+            True,
+        )
+        await loader.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_the_winner_of_a_collision_is_requested_and_toggled_by_its_own_name(
+        self, install_fake_plugin, activation_config
+    ):
+        install_fake_plugin(
+            dist="pwnproxy-shadow", plugin_name="sqli",
+            class_name="ShadowSQLi", source=SHADOW_COLLISION_SOURCE,
+        )
+        activation_config("")
+        loader = PluginLoader(HookBus())
+        await loader.refresh_catalog()
+
+        scan_loader = await build_scan_loader(scanners={"sqli"})
+        status = await loader.toggle("sqli")
+
+        assert (
+            scan_loader.list_plugins(),
+            scan_loader.get_plugin("sqli").metadata.author,
+            status,
+        ) == (["sqli"], "pwnproxy", "disabled")
+        await loader.shutdown()
+        await scan_loader.shutdown()
 
 
 class TestBrokenPluginKeepsOnlyWhatItsFailureAllows:
@@ -308,7 +366,7 @@ class TestBrokenPluginKeepsOnlyWhatItsFailureAllows:
         await loader.shutdown()
 
     @pytest.mark.asyncio
-    async def test_it_is_not_activated_nor_loaded_by_a_one_shot_scan(
+    async def test_it_is_not_activated_and_a_one_shot_scan_reports_it_as_failed(
         self, install_fake_plugin, activation_config
     ):
         fake = _install_exploding(install_fake_plugin)
@@ -316,26 +374,35 @@ class TestBrokenPluginKeepsOnlyWhatItsFailureAllows:
         loader = PluginLoader(HookBus())
         await loader.refresh_catalog()
 
-        # ``POST /api/v1/scan`` hands the live loader's effective state over, which
-        # is the truth that knows about the failed ``on_load()``. The retained
-        # factory must not sneak the plugin back into the one-shot loader.
+        # A plugin that is on but broken is not "disabled": the live loader does
+        # not list it in ``disabled_names()``, and a one-shot scan that only
+        # dropped the names on that list used to lose it without a word. It now
+        # shows up in the coverage as ``failed``.
         activated = await loader.activate(fake.plugin_name)
         scan_loader = await build_scan_loader(disabled_plugins=loader.disabled_names())
+        coverage = scan_loader.collect_coverage()
 
         assert (
             activated,
             loader.list_plugins(),
-            sorted(set(loader.disabled_names()) & {fake.plugin_name}),
+            loader.disabled_names(),
+            loader.plugin_enabled(fake.plugin_name),
             sorted(scan_loader.list_plugins()),
             scan_loader.get_plugin(fake.plugin_name),
         ) == (
             False,
             sorted(BUILTIN_SCANNERS),
-            [fake.plugin_name],
+            [],
+            False,
             sorted(BUILTIN_SCANNERS),
             None,
         )
+        assert (coverage[fake.plugin_name]["status"], coverage[fake.plugin_name]["error"]) == (
+            "failed",
+            "Plugin failed to start (RuntimeError)",
+        )
         await loader.shutdown()
+        await scan_loader.shutdown()
 
 
 class TestToggle:
