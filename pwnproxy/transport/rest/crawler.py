@@ -187,6 +187,13 @@ def _enforce_target_policy(request: Request, urls: list[str], job_type: str) -> 
         reason, blocked = scope.targets_blocked(urls)
     if reason is None:
         return
+    _raise_target_blocked(request, job_type, reason, blocked)
+
+
+def _raise_target_blocked(
+    request: Request, job_type: str, reason: str, blocked: list[str]
+) -> None:
+    """Publish the refusal and raise its ``409``/``422`` HTTPException."""
     message = build_target_blocked_message(
         reason, job=TARGET_JOB_LABELS[job_type], urls=blocked
     )
@@ -198,6 +205,38 @@ def _enforce_target_policy(request: Request, urls: list[str], job_type: str) -> 
             reason=reason, message=message, urls=blocked
         ).model_dump(),
     )
+
+
+def enforce_single_target_policy(request: Request, url: str, job_type: str) -> None:
+    """Refuse a single target that violates the scope policy, or return.
+
+    Same gate, detail and ``crawl.blocked`` event as
+    :func:`_enforce_target_policy`, reduced to one URL through
+    ``ScopeConfig.target_blocked_reason``: ``409`` when the global gate is
+    closed (scope off / no include rules, or the live scope cannot be read),
+    ``422`` when *url* matches no include rule. Callers run it before any
+    task row exists, any wordlist is read or any socket opens, so a refusal
+    leaves no trace beyond the published event.
+
+    Args:
+        request: FastAPI request (reads ``session_manager`` / ``hook_bus``).
+        url: The exact URL about to be touched.
+        job_type: Label key in ``TARGET_JOB_LABELS`` (``"repeater"``,
+            ``"intruder"``, ``"replay"``, ...).
+
+    Raises:
+        HTTPException: ``409``/``422`` with the structured detail.
+    """
+    scope = _target_policy_scope(request)
+    if scope is None:
+        logger.warning("start refused: session scope unavailable")
+        _raise_target_blocked(request, job_type, TARGET_SCOPE_OFF, [])
+        return  # unreachable at runtime (the helper always raises)
+    reason = scope.target_blocked_reason(url)
+    if reason is None:
+        return
+    blocked = [url] if reason == TARGET_OUT_OF_SCOPE else []
+    _raise_target_blocked(request, job_type, reason, blocked)
 
 
 # ── Discovered URLs ──────────────────────────────────────────────────────

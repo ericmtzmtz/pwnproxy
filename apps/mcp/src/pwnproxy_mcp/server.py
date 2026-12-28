@@ -508,6 +508,15 @@ def _register_tools(mcp):
 
     @mcp.tool()
     async def repeater_send(raw_request: str, tab_id: int = 0) -> str:
+        """Send a raw HTTP request via the Repeater (standard httpx mode).
+
+        Scope rule: this server's token is never ``full``, so the request
+        only goes out when the session scope is ON with at least one
+        include rule covering the resolved target URL. Otherwise the API
+        refuses before creating any task or opening a connection: ``409``
+        (scope off / no include rules) or ``422`` (target out of scope),
+        with the refusal sentence in the error detail.
+        """
         return _ok(await get_client().post("/repeater/send", json={"raw_request": raw_request, "tab_id": tab_id}))
 
     @mcp.tool()
@@ -516,6 +525,16 @@ def _register_tools(mcp):
 
     @mcp.tool()
     async def intruder_run(url: str, payload_positions: list[str] = [], wordlist: list[str] = [], mode: str = "sniper", concurrency: int = 5) -> str:
+        """Launch an Intruder attack.
+
+        Scope rule: an attack only starts when the session scope is ON
+        with at least one include rule covering the template target URL —
+        for every token, no exceptions. The API refuses before reading any
+        wordlist or creating the task (``409`` scope off / no include
+        rules, ``422`` target out of scope), and each rendered payload is
+        re-checked against the live scope at send time: a payload that
+        lands outside the scope is reported blocked and never sent.
+        """
         return _ok(await get_client().post("/intruder/run", json={"url": url, "payload_positions": payload_positions, "wordlist": wordlist, "mode": mode, "concurrency": concurrency}))
 
     @mcp.tool()
@@ -976,11 +995,11 @@ TOOL_DEFINITIONS = [
     {"name": "get_active_session", "description": "The session currently active (name is null when none is loaded)", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "get_scope", "description": "Get current scope config", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "update_scope", "description": "Update scope rules", "inputSchema": {"type": "object", "properties": {"in_scope": {"type": "array", "items": {"type": "string"}}, "out_of_scope": {"type": "array", "items": {"type": "string"}}, "enabled": {"type": "boolean"}}}},
-    {"name": "repeater_send", "description": "Send raw HTTP request via repeater", "inputSchema": {"type": "object", "properties": {"raw_request": {"type": "string"}, "tab_id": {"type": "integer"}}, "required": ["raw_request"]}},
-    {"name": "replay_flow", "description": "Re-send a captured flow with surgical mutations (path override, header deletion, JSON patch) reusing its real session; request cookies/Authorization never appear in the answer; keep_content_length=true lets the captured Content-Length travel as written (default drops/recomputes it)", "inputSchema": {"type": "object", "properties": {"flow_id": {"type": "integer"}, "method": {"type": "string"}, "url": {"type": "string"}, "path": {"type": "string"}, "header_overrides": {"type": "object"}, "json_patch": {"type": "object"}, "body": {"type": "string"}, "save_tab": {"type": "boolean"}, "tab_name": {"type": "string"}, "keep_content_length": {"type": "boolean"}}, "required": ["flow_id"]}},
-    {"name": "raw_send", "description": "Send a raw HTTP/1.1 request byte for byte (wire_mode raw_http1: no header rewriting, no Content-Length recomputation). Real sending requires a full-scope token; the agent token only accepts dry_run=true, which returns the validated byte/pause plan without sending. Out-of-scope targets answer 409 (target gate) without opening a socket; malformed requests answer 400", "inputSchema": {"type": "object", "properties": {"raw_request": {"type": "string"}, "url": {"type": "string"}, "pause_offset": {"type": "integer"}, "pause_ms": {"type": "integer"}, "detect_early_response": {"type": "boolean"}, "abort_on_early_response": {"type": "boolean"}, "follow_up_raw_request": {"type": "string"}, "dry_run": {"type": "boolean"}}, "required": ["raw_request"]}},
+    {"name": "repeater_send", "description": "Send raw HTTP request via repeater (standard mode). The MCP token is never full-scope, so the session scope must be ON with an include rule covering the resolved target URL; otherwise the API refuses before any task or connection (409 scope off/no rules, 422 out of scope)", "inputSchema": {"type": "object", "properties": {"raw_request": {"type": "string"}, "tab_id": {"type": "integer"}}, "required": ["raw_request"]}},
+    {"name": "replay_flow", "description": "Re-send a captured flow with surgical mutations (path override, header deletion, JSON patch) reusing its real session; request cookies/Authorization never appear in the answer; keep_content_length=true lets the captured Content-Length travel as written (default drops/recomputes it). Scope rule: always required, for every token — the session scope must be ON with an include rule covering the final URL, or the API refuses before any task, tab or credential is sent (409 scope off/no rules, 422 out of scope)", "inputSchema": {"type": "object", "properties": {"flow_id": {"type": "integer"}, "method": {"type": "string"}, "url": {"type": "string"}, "path": {"type": "string"}, "header_overrides": {"type": "object"}, "json_patch": {"type": "object"}, "body": {"type": "string"}, "save_tab": {"type": "boolean"}, "tab_name": {"type": "string"}, "keep_content_length": {"type": "boolean"}}, "required": ["flow_id"]}},
+    {"name": "raw_send", "description": "Send a raw HTTP/1.1 request byte for byte (wire_mode raw_http1: no header rewriting, no Content-Length recomputation). Real sending requires a full-scope token; the agent token only accepts dry_run=true, which returns the validated byte/pause plan without sending. Out-of-scope targets answer 409 (scope off/no rules) or 422 (target out of scope) without opening a socket; malformed requests answer 400", "inputSchema": {"type": "object", "properties": {"raw_request": {"type": "string"}, "url": {"type": "string"}, "pause_offset": {"type": "integer"}, "pause_ms": {"type": "integer"}, "detect_early_response": {"type": "boolean"}, "abort_on_early_response": {"type": "boolean"}, "follow_up_raw_request": {"type": "string"}, "dry_run": {"type": "boolean"}}, "required": ["raw_request"]}},
     {"name": "list_repeater_tabs", "description": "List repeater tabs", "inputSchema": {"type": "object", "properties": {}}},
-    {"name": "intruder_run", "description": "Launch intruder attack", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "payload_positions": {"type": "array", "items": {"type": "string"}}, "wordlist": {"type": "array", "items": {"type": "string"}}, "mode": {"type": "string"}, "concurrency": {"type": "integer"}}, "required": ["url"]}},
+    {"name": "intruder_run", "description": "Launch intruder attack. Scope rule: always required, for every token — the session scope must be ON with an include rule covering the template target URL, or the API refuses before reading any wordlist (409 scope off/no rules, 422 out of scope); each payload is re-checked at send time and blocked payloads are reported, never sent", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "payload_positions": {"type": "array", "items": {"type": "string"}}, "wordlist": {"type": "array", "items": {"type": "string"}}, "mode": {"type": "string"}, "concurrency": {"type": "integer"}}, "required": ["url"]}},
     {"name": "get_intruder_results", "description": "Get intruder attack results", "inputSchema": {"type": "object", "properties": {"attack_id": {"type": "string"}}, "required": ["attack_id"]}},
     {"name": "list_tasks", "description": "List tasks (scan/intruder/repeater)", "inputSchema": {"type": "object", "properties": {"type": {"type": "string"}}}},
     {"name": "get_task", "description": "Get task status and result", "inputSchema": {"type": "object", "properties": {"task_id": {"type": "string"}}, "required": ["task_id"]}},

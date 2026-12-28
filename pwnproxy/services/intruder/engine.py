@@ -1,7 +1,7 @@
 import asyncio
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 
 import httpx
@@ -46,6 +46,7 @@ class IntruderEngine:
         request_generator: AsyncIterator[tuple[str, str]],
         total: int,
         marked_request: str | None = None,
+        target_allowed: Callable[[str], bool] | None = None,
     ) -> AsyncIterator[IntruderResult]:
         """Execute fuzzing requests, yielding results as they complete.
 
@@ -60,6 +61,15 @@ class IntruderEngine:
                 cancelled midway — and only if at least one payload got a
                 response; the recorded status is the last one that arrived.
                 Without it nothing is recorded.
+            target_allowed: optional per-payload gate. When given, it is
+                called with the exact URL string about to be handed to the
+                HTTP client, immediately before that send. A ``False``
+                verdict (or an exception) skips the network for that
+                payload: the result carries ``status_code=0`` and the
+                blocked-target error, counts as no answer for route-test
+                recording, and does not stop the remaining payloads.
+                ``None`` disables the check (library use without a session
+                scope).
         """
         self._request_id = 0
         # Generators built by parse_markers publish whether a §marker§ fuzzes
@@ -93,6 +103,26 @@ class IntruderEngine:
                     send_headers, sent_raw, chunked = _prepare_send(
                         sent_raw, parsed, content_length_fuzzed=content_length_fuzzed
                     )
+                    if target_allowed is not None:
+                        # The gate sees the very URL string the client is
+                        # about to receive: a payload that rewrote the host
+                        # (injected header, absolute-form target, ...) is
+                        # judged on where the request would really go.
+                        try:
+                            allowed = bool(target_allowed(parsed["url"]))
+                        except Exception:
+                            allowed = False
+                        if not allowed:
+                            elapsed = (time.monotonic() - start) * 1000
+                            return IntruderResult(
+                                request_id=rid,
+                                payload=payload,
+                                status_code=0,
+                                response_length=0,
+                                timing_ms=round(elapsed, 1),
+                                error="Blocked: target outside the session scope",
+                                raw_request=sent_raw,
+                            )
                     content = parsed["body"]
                     if chunked and content:
                         # httpx stamps Content-Length onto byte content; an

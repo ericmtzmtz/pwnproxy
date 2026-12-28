@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from pwnproxy.services.repeater.parser import resolve_request_url
 from pwnproxy.services.repeater.raw_transport import pair_evidence, single_evidence
 from pwnproxy.shared.multipart import normalize_multipart_body
 from pwnproxy.shared.tested_routes import record_tested
@@ -50,14 +51,7 @@ class RepeaterEngine:
         """
         client = await self._get_client()
         headers = parsed.get("headers", {})
-        host = _header(headers, "host") or "localhost"
-        path = parsed.get("path", "/")
-        url = parsed.get("url")
-        if not url and path.lower().startswith(("http://", "https://")):
-            url = path
-        if not url:
-            scheme = _header(headers, "x-forwarded-proto") or "http"
-            url = f"{scheme}://{host}{path}"
+        url = resolve_request_url(parsed, default_scheme="http")
         method = parsed.get("method", "GET")
         body = parsed.get("body", "")
         if isinstance(body, str) and not parsed.get("_multipart_normalized"):
@@ -129,14 +123,6 @@ class RepeaterEngine:
         if self._client:
             await self._client.aclose()
             self._client = None
-
-
-def _header(headers: dict, name: str) -> str:
-    """Case-insensitive header lookup (HTTP header names are case-insensitive)."""
-    for key, val in headers.items():
-        if key.lower() == name.lower():
-            return val or ""
-    return ""
 
 
 def _record_raw_probe(

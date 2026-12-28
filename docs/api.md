@@ -905,6 +905,23 @@ curl -X POST http://127.0.0.1:17171/api/v1/intruder/run \
 
 Supported modes: `sniper` (default), `cluster_bomb`.
 
+### Scope requirement for Repeater, replay and Intruder
+
+| Route | Token | Requirement |
+|---|---|---|
+| `POST /repeater/replay-flow` | any, `full` included | scope on, at least one include rule, final URL in scope |
+| `POST /intruder/run`, `POST /tasks` with `type="intruder"` | any, `full` included | same, on the request with its markers at their base values |
+| `POST /repeater/send`, both wire modes | anything but `full` | same, on the resolved URL |
+| `POST /repeater/send` | `full` | none in the default mode; `raw_http1` keeps its own check |
+
+A refusal happens before a task or tab is created, the wordlist is read or anything is sent:
+`409` (`scope_off`, `scope_no_rules`) or `422` (`out_of_scope`, with the URL in `urls`). `detail` is the
+same `{reason, message, urls}` object the crawler returns, and the same `crawl.blocked` event is published.
+
+Intruder also checks every rendered request against the live scope right before sending it, because a
+payload can change the host. A blocked payload never reaches the network; it is listed with
+`status_code: 0` and `error: "Blocked: target outside the session scope"`, and the others continue.
+
 ## Scanners
 
 Both trigger routes run the scanners **on the live plugin loader**, each in a tracked background

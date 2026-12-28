@@ -23,6 +23,15 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 - **Storage**: per-session `cartographer.db` (eight tables, additive schema) and `cartographer_cache/`; bundle parse cache keyed by `(sha256, SLICER_VERSION)`.
 - LLM annotation (`use_llm`) is opt-in and degrades gracefully (`llm_status`: `skipped`, `ok`, `degraded`).
 
+### Scope Gate for Repeater, Replay and Intruder
+
+#### Security
+- `POST /repeater/replay-flow`, `POST /intruder/run` and `POST /tasks` with `type="intruder"` now require the session scope on, at least one include rule and the target in scope, for every token. Before this, an `agent` token could replay a captured flow, cookies and `Authorization` included, to any host.
+- `POST /repeater/send` requires the same for any token other than `full`. Manual sends with the `full` token are unchanged.
+- Intruder checks every rendered request against the live scope before sending it, so a payload cannot move the attack to another host.
+
+#### Changed
+- The Web UI and scripts get `409` or `422` from Intruder and flow replay when the scope is off, has no include rules or does not cover the target.
 ### Intruder, Proxy, Scope, Session and CLI Fixes
 
 #### Security

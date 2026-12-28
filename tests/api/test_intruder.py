@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from starlette.requests import Request as StarletteRequest
 
 from pwnproxy.services.intruder.engine import IntruderEngine
+from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.services.session.store import TaskStore
 from pwnproxy.shared.db import Base as CoreBase
 from pwnproxy.shared.hooks import HookBus
@@ -46,6 +47,9 @@ def test_app(api_client):
         session_mgr = MagicMock()
         session_mgr.active_name = "default"
         session_mgr.task_store = task_store
+        # Intruder requires the strict scope gate for every token: enable it
+        # with the loopback host these attacks run against.
+        session_mgr.scope = ScopeConfig({"enabled": True, "in_scope": ["127.0.0.1:*"]})
 
         app.state.hook_bus = hook_bus
         app.state.traffic_engine = traffic_engine
@@ -272,8 +276,15 @@ class TestIntruderResultRawRequest:
         task_id = await store.create("intruder", config, session_name="default")
 
         intruder_engine = IntruderEngine(concurrency=1)
+        # The per-payload gate reads the live session scope: provide a real
+        # one covering the loopback target, as production does.
+        session_manager = SimpleNamespace(
+            active_name="default",
+            scope=ScopeConfig({"enabled": True, "in_scope": ["127.0.0.1:*"]}),
+        )
         request = StarletteRequest(
-            {"type": "http", "app": SimpleNamespace(state=SimpleNamespace(intruder_engine=intruder_engine))}
+            {"type": "http", "app": SimpleNamespace(state=SimpleNamespace(
+                intruder_engine=intruder_engine, session_manager=session_manager))}
         )
 
         try:

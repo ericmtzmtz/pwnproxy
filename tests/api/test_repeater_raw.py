@@ -251,7 +251,10 @@ class TestRawDryRunAndTokenGate:
         assert "full" in detail and "dry_run" in detail
 
     def test_agent_token_can_dry_run(self, agent_app):
-        client = agent_app[0]
+        client, _, session_mgr = agent_app
+        # A non-full token passes the strict scope gate: enable it with the
+        # target host of the dry-run plan.
+        session_mgr.scope = ScopeConfig({"enabled": True, "in_scope": ["127.0.0.1:*"]})
         r = client.post(
             "/api/v1/repeater/send",
             json={

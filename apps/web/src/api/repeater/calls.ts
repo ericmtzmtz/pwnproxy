@@ -2,6 +2,20 @@ import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
 import type { RepeaterRequest, RepeaterResponse, RepeaterTab, CreateRepeaterTab, UpdateRepeaterTab } from "./types";
 
+/**
+ * Scope-gate wording: the server owns it. The target policy answers with a
+ * structured `detail` (`{reason, message, urls}` — see TargetBlockedDetail);
+ * show `message` verbatim instead of rendering "[object Object]". Plain-text
+ * details (validation, token scope) still work.
+ */
+function errorMessage(detail: unknown, fallback: string): string {
+  if (typeof detail === "string") return detail || fallback;
+  if (detail && typeof detail === "object" && typeof (detail as { message?: unknown }).message === "string") {
+    return (detail as { message: string }).message;
+  }
+  return fallback;
+}
+
 export async function sendRequest(body: RepeaterRequest): Promise<RepeaterResponse> {
   const res = await apiFetch(`${API_BASE}/repeater/send`, {
     method: "POST",
@@ -10,7 +24,7 @@ export async function sendRequest(body: RepeaterRequest): Promise<RepeaterRespon
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail ?? "Failed to send request");
+    throw new Error(errorMessage(err.detail, "Failed to send request"));
   }
   return res.json();
 }
