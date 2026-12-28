@@ -31,9 +31,6 @@ class XXEScanner:
         replayer: XxeReplayer,
         depth: DetectionDepth = DetectionDepth.FAST,
         evasion: str = "none",
-        error_template: str = "",
-        json_template: str = "",
-        oob_template: str = "",
     ):
         self._replayer = replayer
         self._depth = depth
@@ -41,9 +38,9 @@ class XXEScanner:
 
         self.chain = chain_from_depth(
             stages=[
-                XxeErrorBasedStage(self._replayer, evasion_level=self._evasion, entity_xml=error_template),
-                JSONMutateStage(self._replayer, evasion_level=self._evasion, xml_template=json_template),
-                XxeOOBStage(self._replayer, evasion_level=self._evasion, oob_template=oob_template),
+                XxeErrorBasedStage(self._replayer, evasion_level=self._evasion),
+                JSONMutateStage(self._replayer, evasion_level=self._evasion),
+                XxeOOBStage(self._replayer, evasion_level=self._evasion),
             ],
             depth=self._depth,
         )

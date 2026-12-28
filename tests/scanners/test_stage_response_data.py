@@ -243,15 +243,46 @@ class TestSsrfSimpleStageResponseData:
         )
 
 
+class _XxeReplayerStub:
+    """Scripted XML replayer for the differential XXE stage.
+
+    The payload replay (referenced external entity) answers with the injected
+    response and the control replay (same declaration, not referenced) answers
+    benignly, so the injected response is proven absent from the control.
+    """
+
+    def __init__(self, injected: httpx.Response):
+        self._injected = injected
+        self.entities = []
+
+    async def replay_entity(self, point, entity, timeout=5.0, evasion_level="none"):
+        self.entities.append(entity)
+        if not entity.referenced:
+            return httpx.Response(200, text="<ok/>")
+        return self._injected
+
+    async def send_clean(self, point, timeout=10.0):
+        return httpx.Response(200, text="ok")
+
+    def build_document(self, point, entity):
+        return (
+            '<!DOCTYPE r [<!ENTITY xxe SYSTEM "file:///nonexistent/xxe-token">]>'
+            "<r>&xxe;</r>"
+        )
+
+    def build_entity_request(self, point, entity, evasion_level="none"):
+        return httpx.Request("GET", point.url, headers={"host": "example.com"})
+
+
 class TestXxeErrorBasedStageResponseData:
     def test_xxe_error_based_carries_the_xml_error_response(self):
         injected = httpx.Response(
-            422,
-            text="XML parsing error: unexpected token at line 1",
+            400,
+            text='parser error: failed to load external entity "file:///nonexistent/xxe-token"',
             headers={"content-type": "text/html; charset=utf-8"},
         )
-        replayer = _Replayer(injected=injected)
-        stage = XxeErrorBasedStage(replayer, entity_xml="<!DOCTYPE foo><foo/>")
+        replayer = _XxeReplayerStub(injected)
+        stage = XxeErrorBasedStage(replayer)
 
         result = asyncio.run(stage.execute(_flow(), [_point("xml", "x")]))
 
