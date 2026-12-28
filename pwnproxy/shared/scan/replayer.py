@@ -54,11 +54,40 @@ class RequestReplayer:
         #: HTTP requests sent since the last :meth:`take_requests_sent` (glass-box
         #: coverage: the scan report says how much work each scanner did).
         self._requests_sent: int = 0
+        #: Requests that got no response since the last
+        #: :meth:`take_requests_failed`: network errors, timeouts and requests
+        #: that could not be built. Kept apart from ``requests_sent`` so the
+        #: coverage report can tell a clean scan from one whose requests never
+        #: reached a server (and never claim "tested and clean" for the latter).
+        self._requests_failed: int = 0
+        #: Requests that got an HTTP response since the last
+        #: :meth:`take_requests_answered`. Needed for the coverage message's
+        #: total (answered + failed), because ``requests_sent`` includes
+        #: network failures and excludes unbuildable requests.
+        self._requests_answered: int = 0
+        #: Exception *type* of the last failed request (e.g. ``"ReadTimeout"``).
+        #: Never the exception text: it can carry the URL or secrets.
+        self._last_failure_type: str | None = None
 
     @property
     def requests_sent(self) -> int:
         """HTTP requests sent so far (payload replays + clean baselines)."""
         return self._requests_sent
+
+    @property
+    def requests_failed(self) -> int:
+        """Requests that got no response so far."""
+        return self._requests_failed
+
+    @property
+    def requests_answered(self) -> int:
+        """Requests that got an HTTP response so far."""
+        return self._requests_answered
+
+    @property
+    def last_failure_type(self) -> str | None:
+        """Type name of the last failed request, or ``None``."""
+        return self._last_failure_type
 
     def take_requests_sent(self) -> int:
         """Return the requests-sent counter and reset it to zero.
@@ -70,6 +99,29 @@ class RequestReplayer:
         taken = self._requests_sent
         self._requests_sent = 0
         return taken
+
+    def take_requests_failed(self) -> int:
+        """Return the failed-requests counter and reset it to zero."""
+        taken = self._requests_failed
+        self._requests_failed = 0
+        return taken
+
+    def take_requests_answered(self) -> int:
+        """Return the answered-requests counter and reset it to zero."""
+        taken = self._requests_answered
+        self._requests_answered = 0
+        return taken
+
+    def take_last_failure_type(self) -> str | None:
+        """Return the last failure type name and clear it."""
+        taken = self._last_failure_type
+        self._last_failure_type = None
+        return taken
+
+    def _record_failure(self, exc: BaseException) -> None:
+        """Count a request that got no response, keeping only the error type."""
+        self._requests_failed += 1
+        self._last_failure_type = type(exc).__name__
 
     def _build_request(
         self,
@@ -151,16 +203,31 @@ class RequestReplayer:
         return self._build_request(point, payload, evasion_level)
 
     async def send_clean(self, point: InjectionPoint, timeout: float = 10.0) -> httpx.Response | None:
+        """Send a request without a payload; ``None`` when it got no response.
+
+        A request that cannot be built counts as failed and not as sent; a
+        sent request that raises counts in both, and only the exception type
+        is kept (see :meth:`_record_failure`). ``CancelledError`` is not an
+        ``Exception`` and therefore propagates without being counted.
+        """
         headers = dict(point.original_headers)
         body = point.original_body.encode() if point.original_body else None
-        self._requests_sent += 1
         try:
             request = _build_httpx_request(point.method.upper(), point.url, headers, body)
             request.extensions["timeout"] = httpx.Timeout(timeout).as_dict()
-            return await self._client.send(request)
         except Exception as e:
+            self._record_failure(e)
             logger.debug(f"Clean request failed: {e}")
             return None
+        self._requests_sent += 1
+        try:
+            resp = await self._client.send(request)
+        except Exception as e:
+            self._record_failure(e)
+            logger.debug(f"Clean request failed: {e}")
+            return None
+        self._requests_answered += 1
+        return resp
 
     async def _send(
         self,
@@ -174,6 +241,12 @@ class RequestReplayer:
         The per-request ``timeout`` is applied through the request ``timeout``
         extension: ``httpx.AsyncClient.send()`` takes no ``timeout`` keyword, so
         without the extension httpx would fall back to the client default (30 s).
+
+        Requests that got no response are counted in ``requests_failed`` (with
+        the exception type kept as ``last_failure_type``) separately from
+        ``requests_sent``: an unbuildable request is failed and not sent, while
+        a sent request that times out or errors is both. A cancellation is
+        never counted and propagates.
         """
         async with self._global_semaphore:
             async with self._host_lock:
@@ -184,12 +257,19 @@ class RequestReplayer:
                 try:
                     request = self._build_request(point, payload, evasion_level)
                     request.extensions["timeout"] = httpx.Timeout(timeout).as_dict()
-                    self._requests_sent += 1
-                    resp = await self._client.send(request)
-                    return resp
                 except Exception as exc:
+                    self._record_failure(exc)
                     logger.debug("Replayer error for %s: %s", point.key, exc)
                     return None
+                self._requests_sent += 1
+                try:
+                    resp = await self._client.send(request)
+                except Exception as exc:
+                    self._record_failure(exc)
+                    logger.debug("Replayer error for %s: %s", point.key, exc)
+                    return None
+                self._requests_answered += 1
+                return resp
 
     async def close(self) -> None:
         await self._client.aclose()

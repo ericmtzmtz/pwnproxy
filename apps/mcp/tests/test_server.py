@@ -1118,3 +1118,20 @@ def test_hunt_and_coverage_are_documented_in_the_mcp_surface():
     assert "requests_sent" in results_doc
     assert "skip_reason" in results_doc
 
+
+def test_requests_failed_is_documented_and_marked_not_clean_in_the_mcp_surface():
+    """``requests_failed`` > 0 means the scan is NOT clean, and the MCP says so."""
+    from pwnproxy_mcp import server
+    from pwnproxy_mcp.instructions import MCP_INSTRUCTIONS
+
+    recorder = _ToolRecorder()
+    server._register_tools(recorder)
+
+    results_def = next(t for t in server.TOOL_DEFINITIONS if t["name"] == "get_scan_results")
+    assert "requests_failed" in results_def["description"]
+    results_doc = recorder.tools["get_scan_results"].__doc__ or ""
+    assert "requests_failed" in results_doc
+    assert "NOT" in results_doc
+    assert "requests_failed" in MCP_INSTRUCTIONS
+    assert "NOT clean" in MCP_INSTRUCTIONS
+

@@ -12,7 +12,11 @@ from unittest.mock import MagicMock
 
 import httpx
 
-from pwnproxy.plugins.core.base import _take_replayer_requests
+from pwnproxy.plugins.core.base import (
+    _take_replayer_answered,
+    _take_replayer_failures,
+    _take_replayer_requests,
+)
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.replayer import RequestReplayer
 
@@ -124,3 +128,39 @@ class TestTakeReplayerRequestsDefensive:
         assert _take_replayer_requests(replayer) == 0
         replayer = SimpleNamespace(take_requests_sent=lambda: True)  # bool is not int
         assert _take_replayer_requests(replayer) == 0
+
+
+class TestTakeReplayerFailuresDefensive:
+    def test_real_replayer_failures_and_type_are_read_and_reset(self):
+        replayer = RequestReplayer()
+        replayer._requests_failed = 3
+        replayer._last_failure_type = "ReadTimeout"
+        assert _take_replayer_failures(replayer) == (3, "ReadTimeout")
+        assert (replayer._requests_failed, replayer._last_failure_type) == (0, None)
+
+    def test_real_replayer_answered_is_read_and_reset(self):
+        replayer = RequestReplayer()
+        replayer._requests_answered = 4
+        assert _take_replayer_answered(replayer) == 4
+        assert replayer._requests_answered == 0
+
+    def test_none_and_old_replayer_contribute_zero_and_no_type(self):
+        assert _take_replayer_failures(None) == (0, None)
+        assert _take_replayer_failures(SimpleNamespace()) == (0, None)
+        assert _take_replayer_answered(None) is None
+        assert _take_replayer_answered(SimpleNamespace()) is None
+
+    def test_mock_contributes_zero_and_no_type(self):
+        assert _take_replayer_failures(MagicMock()) == (0, None)
+        assert _take_replayer_answered(MagicMock()) is None
+
+    def test_negative_or_non_int_values_are_ignored(self):
+        replayer = SimpleNamespace(take_requests_failed=lambda: -3,
+                                   take_last_failure_type=lambda: "ReadTimeout")
+        assert _take_replayer_failures(replayer) == (0, "ReadTimeout")
+        replayer = SimpleNamespace(take_requests_failed=lambda: "5",
+                                   take_last_failure_type=lambda: 123)
+        assert _take_replayer_failures(replayer) == (0, None)
+        replayer = SimpleNamespace(take_requests_failed=lambda: True)
+        assert _take_replayer_failures(replayer) == (0, None)
+        assert _take_replayer_answered(SimpleNamespace(take_requests_answered=lambda: "5")) is None

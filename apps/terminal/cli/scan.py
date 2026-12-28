@@ -12,7 +12,7 @@ from pwnproxy.plugins.core.loader import PluginLoader
 from pwnproxy.services.findings.engine import ExportEngine
 from pwnproxy.services.scan.runner import scan_target
 from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
-from pwnproxy.shared.scan.coverage import summarize
+from pwnproxy.shared.scan.coverage import summarize, summarize_scanners
 from pwnproxy.shared.scan.stage import MANUAL_SCAN_DEPTHS
 
 logger = logging.getLogger(__name__)
@@ -166,8 +166,11 @@ def _print_coverage_note(coverage: dict[str, dict]) -> None:
       budget`` when at least one point was cut (nothing when none was).
     * Skipped scanners: ``Skipped: <name> (<skip_reason>)`` — one line per
       scanner that had nothing injectable to test.
-    * Failed scanners: ``Failed: <name> (<error>)`` — one line per scanner
-      that raised during the scan.
+    * Failed scanners: ``Failed: <name> (<error>)`` - one line per scanner
+      that raised during the scan (or whose requests all got no response).
+    * Lost requests: ``Requests: <sent> sent, <failed> failed`` - only when
+      at least one request of the scan got no response; a legacy coverage
+      dict without ``requests_failed`` never prints it.
 
     A clean run where every scanner ran (or a legacy dict without ``status``)
     and nothing was truncated prints nothing extra.
@@ -176,6 +179,11 @@ def _print_coverage_note(coverage: dict[str, dict]) -> None:
     if truncated > 0:
         console.print(
             f"Coverage: {truncated} of {total} point(s) truncated by the scan budget"
+        )
+    summary = summarize_scanners(coverage)
+    if summary.requests_failed > 0:
+        console.print(
+            f"Requests: {summary.requests_sent} sent, {summary.requests_failed} failed"
         )
     for name, entry in coverage.items():
         if not isinstance(entry, dict):

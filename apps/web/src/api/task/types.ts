@@ -54,6 +54,12 @@ export interface ScannerCoverageEntry {
   points_total: number;
   points_truncated: number;
   requests_sent: number;
+  /**
+   * Requests that got no response (network error, timeout, unbuildable).
+   * Absent on reports persisted before this field existed — never defaulted
+   * to 0 here, so the UI can tell "none failed" from "unknown".
+   */
+  requests_failed?: number;
   points: ScanPointCoverage[];
   capped: boolean;
   skip_reason: string | null;
@@ -68,6 +74,11 @@ function coverageRecord(value: unknown): Record<string, unknown> | null {
 
 function coverageCount(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+/** Like {@link coverageCount} but keeps absence: `undefined` when the field is missing. */
+function coverageOptionalCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
 function coverageText(value: unknown): string {
@@ -112,12 +123,14 @@ export function scanCoverage(result: Record<string, unknown> | null): ScannerCov
         points.push({ name, location, truncated: point["truncated"] === true });
       }
     }
+    const requestsFailed = coverageOptionalCount(entry["requests_failed"]);
     entries.push({
       scanner: coverageText(entry["scanner"]),
       status,
       points_total: coverageCount(entry["points_total"]),
       points_truncated: coverageCount(entry["points_truncated"]),
       requests_sent: coverageCount(entry["requests_sent"]),
+      ...(requestsFailed !== undefined ? { requests_failed: requestsFailed } : {}),
       points,
       capped: entry["capped"] === true,
       skip_reason: typeof entry["skip_reason"] === "string" ? entry["skip_reason"] : null,

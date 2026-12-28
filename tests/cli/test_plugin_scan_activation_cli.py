@@ -105,6 +105,7 @@ class TestMarkupEscaping:
                 "points_total": 0,
                 "points_truncated": 0,
                 "requests_sent": 0,
+                "requests_failed": 0,
                 "points": [],
                 "capped": False,
                 "skip_reason": (

@@ -625,10 +625,20 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/scan/<scan_
 
 The response carries the findings and a `coverage` object keyed by scanner. Each entry reports
 `status` (`ran` | `skipped` | `failed`), `points_total`, `points_truncated`, `requests_sent`,
-`points` (the truncated points as `{name, location, truncated}`), `capped`, `skip_reason` (when
-the scanner had nothing injectable, or when it was requested but is off) and `error` (when it
-raised or a detection stage failed; paths are replaced by `[path]` and the text is capped at
-160 characters).
+`requests_failed`, `points` (the truncated points as `{name, location, truncated}`), `capped`,
+`skip_reason` (when the scanner had nothing injectable, or when it was requested but is off) and
+`error` (when it raised, a detection stage failed, or requests got no response; paths are replaced
+by `[path]` and the text is capped at 160 characters).
+
+`requests_failed` counts requests that got **no response** (network error, timeout, or a request
+that could not be built). An HTTP answer of any status — including 4xx/5xx — is a response, not a
+failure. When every request of a scanner got no response the entry is `status: "failed"` with an
+`error` such as `None of the 5 requests got a response (last error: ReadTimeout)`; when only some
+failed the scanner stays `ran` with `requests_failed` > 0 and
+`K of N requests got no response (last error: <Type>)`. Only the exception type is reported, never
+its message (which can carry URLs or secrets). A `requests_failed` > 0 means the scan is **not**
+clean: a missing finding proves nothing. Older reports without the field are treated as having
+failed 0.
 
 ## Burp Import (API)
 
@@ -801,7 +811,17 @@ Supported modes: `sniper` (default), `cluster_bomb`.
 
 ## Scanners
 
-#### Trigger scanner on a captured flow
+Both trigger routes run the scanners **on the live plugin loader**, each in a tracked background
+task: the response returns immediately and the flow never travels through the shared flow queue,
+so only the requested scanners run. Running them bypasses a full queue, and a per-plugin lock keeps
+an explicit trigger from overlapping with the plugin's consumer or another trigger.
+
+A scan trigger's target must satisfy the target gate before anything launches: the scope must be
+on with at least one include rule and the flow URL must be in scope, otherwise the route answers
+`409` with the structured `{"reason", "message", "urls"}` detail (same shape as the crawler gate;
+`message` is server-owned text).
+
+#### Trigger scanners on a captured flow
 
 ```bash
 curl -X POST http://127.0.0.1:17171/api/v1/scanners/trigger \
@@ -812,6 +832,43 @@ curl -X POST http://127.0.0.1:17171/api/v1/scanners/trigger \
     "scanners": ["sqli", "xss"]
   }'
 ```
+
+- `scanners` names the scanners to run. Matching is exact first, then case-insensitive and with
+  `_` read as `-`; duplicates run a plugin once. An **empty or absent list** runs every enabled
+  healthy scanner in the catalog.
+- Off and broken plugins do not run: they appear in `skipped` with the reason, and when at least
+  one scanner still runs the response is `200`:
+
+```json
+{
+  "status": "triggered",
+  "flow_id": 42,
+  "scanners": ["sqli", "xss"],
+  "skipped": {"lfi": "Scanner is off: turn it on in Settings, or set lfi = true under [plugin.activation] in config.toml"}
+}
+```
+
+- Errors: `400` for an unknown scanner name (`Unknown scanner(s): [...]. Available: [...]`), `404`
+  for a missing flow, `409` when no requested scanner can run (all off/broken, detail is the
+  reason) or when the target gate rejects the flow, `503` when the plugin loader is unavailable.
+
+#### Trigger scanners on an inline flow
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/scanners/trigger-flow \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "f1",
+    "method": "GET",
+    "url": "https://target.com/search?q=1",
+    "request_headers": {"Host": "target.com"}
+  }'
+```
+
+There is no scanner list: every enabled healthy scanner runs. The response keeps
+`"status": "scanning"` plus the same `scanners` and `skipped` fields as above; the target gate and
+the `409`/`503` refusals apply here too.
 
 ## WebSocket Events
 

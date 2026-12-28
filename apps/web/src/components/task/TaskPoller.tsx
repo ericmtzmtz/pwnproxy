@@ -194,6 +194,7 @@ function ScanResults({ findings, coverage }: { findings: ScanFinding[]; coverage
 interface CoverageMetrics {
   ran: number;
   requests: number;
+  requestsFailed: number;
   skipped: number;
   failed: number;
   truncated: number;
@@ -201,12 +202,14 @@ interface CoverageMetrics {
 }
 
 function coverageMetrics(coverage: ScannerCoverageEntry[]): CoverageMetrics {
-  const metrics: CoverageMetrics = { ran: 0, requests: 0, skipped: 0, failed: 0, truncated: 0, capped: 0 };
+  const metrics: CoverageMetrics = { ran: 0, requests: 0, requestsFailed: 0, skipped: 0, failed: 0, truncated: 0, capped: 0 };
   for (const entry of coverage) {
     if (entry.status === "ran") metrics.ran += 1;
     else if (entry.status === "skipped") metrics.skipped += 1;
     else metrics.failed += 1;
     metrics.requests += entry.requests_sent;
+    // Absent on reports persisted before requests_failed existed: not a zero.
+    if (typeof entry.requests_failed === "number") metrics.requestsFailed += entry.requests_failed;
     metrics.truncated += entry.points_truncated;
     if (entry.capped) metrics.capped += 1;
   }
@@ -222,6 +225,19 @@ function coverageStatusBadge(entry: ScannerCoverageEntry): { label: string; clas
 
 /** A zero that never applied (skipped/failed scanner) is not a measurement. */
 function coverageRequests(entry: ScannerCoverageEntry) {
+  const failed = entry.requests_failed ?? 0;
+  // Only when the report actually carries lost requests; legacy entries
+  // without the field render exactly as before.
+  if (failed > 0) {
+    return (
+      <span>
+        <span class="font-mono text-neutral-300">{entry.requests_sent}</span>
+        <span class="text-neutral-400"> sent, </span>
+        <span class="font-mono text-red-400">{failed}</span>
+        <span class="text-red-400"> failed</span>
+      </span>
+    );
+  }
   if (entry.status !== "ran" && entry.requests_sent === 0) return <span class="text-neutral-600">—</span>;
   return <span class="font-mono text-neutral-300">{entry.requests_sent}</span>;
 }
@@ -273,7 +289,14 @@ export function ScanCoveragePanel({ coverage, defaultOpen }: { coverage: Scanner
           <span class="text-neutral-600">·</span>
           <span><span class="font-mono text-neutral-300">{metrics.ran}</span> ran</span>
           <span class="text-neutral-600">·</span>
-          <span><span class="font-mono text-neutral-300">{metrics.requests}</span> requests</span>
+          {metrics.requestsFailed > 0 ? (
+            <span>
+              <span class="font-mono text-neutral-300">{metrics.requests}</span> sent,{" "}
+              <span class="font-mono text-red-400">{metrics.requestsFailed}</span> failed
+            </span>
+          ) : (
+            <span><span class="font-mono text-neutral-300">{metrics.requests}</span> requests</span>
+          )}
           {metrics.skipped > 0 && (
             <>
               <span class="text-neutral-600">·</span>

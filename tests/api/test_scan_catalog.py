@@ -232,6 +232,7 @@ async def test_an_enabled_and_an_off_scanner_runs_only_the_enabled_one_with_a_sk
                 "points_total": 0,
                 "points_truncated": 0,
                 "requests_sent": 0,
+                "requests_failed": 0,
                 "points": [],
                 "capped": False,
                 "skip_reason": OFF_REASON,

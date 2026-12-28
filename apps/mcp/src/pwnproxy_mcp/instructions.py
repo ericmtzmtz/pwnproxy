@@ -59,7 +59,8 @@ Step 4 — Targeted Glass-Box Hunt (trigger_scan):
   method=..., status_code=...).
 - trigger_scan(url=..., detection_depth="hunt", ...) -> get_scan_results(scan_id=...)
   and ALWAYS read coverage per plugin:
-  - status="ran" with findings_count=0 -> tested and clean.
+  - status="ran" with findings_count=0 and requests_failed=0 -> tested and clean.
+  - status="ran" but requests_failed > 0 -> NOT clean: read error and retry.
   - status="skipped" (reason, e.g. jwt skips POST/PUT/DELETE or baseline 426)
     -> NOT safe: test it manually with replay_flow.
   - points_truncated > 0 (budget cut) -> retry against a single parameter/endpoint.

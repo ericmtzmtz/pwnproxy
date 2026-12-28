@@ -56,6 +56,7 @@ class TestScanCoverage:
             "points_total": 12,
             "points_truncated": 1,
             "requests_sent": 40,
+            "requests_failed": 0,
             "points": [{"name": "id", "location": "query", "truncated": True}],
             "capped": True,
             "skip_reason": None,
@@ -69,8 +70,10 @@ class TestScanCoverage:
         payload = ScanCoverage(scanner="cors").to_dict()
         assert set(payload) == {
             "scanner", "status", "points_total", "points_truncated",
-            "requests_sent", "points", "capped", "skip_reason", "error",
+            "requests_sent", "requests_failed", "points", "capped",
+            "skip_reason", "error",
         }
+        assert payload["requests_failed"] == 0
         assert payload["status"] == "ran"
 
 
@@ -86,6 +89,7 @@ class TestCoverageAccumulator:
             "points_total": 12,
             "points_truncated": 2,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [
                 {"name": "id", "location": "query", "truncated": True},
                 {"name": "tag", "location": "header", "truncated": True},
@@ -146,6 +150,7 @@ class TestCoverageStatuses:
             "points_total": 0,
             "points_truncated": 0,
             "requests_sent": 3,
+            "requests_failed": 0,
             "points": [],
             "capped": False,
             "skip_reason": None,
@@ -180,6 +185,7 @@ class TestCoverageStatuses:
             "points_total": 0,
             "points_truncated": 0,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [],
             "capped": False,
             "skip_reason": "No injectable parameters found in request",
@@ -255,6 +261,128 @@ class TestCoverageStatuses:
         assert taken["requests_sent"] == 0
 
 
+class TestRequestFailures:
+    """Requests that got no response: failed status / partial error + counter."""
+
+    def test_all_requests_failed_marks_scanner_failed(self):
+        acc = CoverageAccumulator("sqli")
+        acc.add_flow(
+            2, [], requests_sent=5, requests_failed=5,
+            requests_answered=0, last_failure_type="ReadTimeout",
+        )
+        taken = acc.take()
+        assert taken == {
+            "scanner": "sqli",
+            "status": "failed",
+            "points_total": 2,
+            "points_truncated": 0,
+            "requests_sent": 5,
+            "requests_failed": 5,
+            "points": [],
+            "capped": False,
+            "skip_reason": None,
+            "error": "None of the 5 requests got a response (last error: ReadTimeout)",
+        }
+
+    def test_partial_failure_stays_ran_with_exact_counts(self):
+        acc = CoverageAccumulator("sqlite")
+        acc.add_flow(
+            2, [], requests_sent=5, requests_failed=2,
+            requests_answered=3, last_failure_type="ConnectError",
+        )
+        taken = acc.take()
+        assert taken["status"] == "ran"
+        assert taken["requests_sent"] == 5
+        assert taken["requests_failed"] == 2
+        assert taken["error"] == (
+            "2 of 5 requests got no response (last error: ConnectError)"
+        )
+
+    def test_answered_defaults_from_sent_when_the_replayer_does_not_report_it(self):
+        acc = CoverageAccumulator("x")
+        acc.add_flow(
+            1, [], requests_sent=10, requests_failed=3, last_failure_type="ReadTimeout"
+        )
+        taken = acc.take()
+        assert taken["status"] == "ran"
+        assert taken["error"] == (
+            "3 of 10 requests got no response (last error: ReadTimeout)"
+        )
+
+    def test_stage_error_and_request_error_are_both_kept_within_the_limit(self):
+        acc = CoverageAccumulator("sqli")
+        acc.add_flow(
+            1, [], requests_sent=4, requests_failed=1,
+            requests_answered=3, last_failure_type="ReadTimeout",
+        )
+        stage_error = "_Stage: RuntimeError: " + "x" * 300
+        acc.add_partial_error(stage_error)
+        taken = acc.take()
+        assert taken["status"] == "ran"
+        error = taken["error"]
+        assert error.startswith(
+            "1 of 4 requests got no response (last error: ReadTimeout); "
+            "_Stage: RuntimeError: "
+        )
+        assert len(error) <= 160
+
+    def test_explicit_failure_wins_over_request_failures(self):
+        acc = CoverageAccumulator("xss")
+        acc.add_flow(
+            1, [], requests_sent=2, requests_failed=2,
+            requests_answered=0, last_failure_type="ReadTimeout",
+        )
+        acc.add_failure("stage boom")
+        taken = acc.take()
+        assert taken["status"] == "failed"
+        assert taken["error"] == "stage boom"
+        assert taken["requests_failed"] == 2
+
+    def test_request_failures_alone_are_activity_even_with_zero_sent(self):
+        acc = CoverageAccumulator("xss")
+        acc.add_flow(
+            0, [], requests_sent=0, requests_failed=1,
+            requests_answered=0, last_failure_type="ValueError",
+        )
+        taken = acc.take()
+        assert taken == {
+            "scanner": "xss",
+            "status": "failed",
+            "points_total": 0,
+            "points_truncated": 0,
+            "requests_sent": 0,
+            "requests_failed": 1,
+            "points": [],
+            "capped": False,
+            "skip_reason": None,
+            "error": "None of the 1 requests got a response (last error: ValueError)",
+        }
+
+    def test_non_integer_requests_failed_and_bad_error_type_are_ignored(self):
+        acc = CoverageAccumulator("x")
+        acc.add_flow(
+            1, [], requests_sent=2, requests_failed="3",  # type: ignore[arg-type]
+            last_failure_type=object(),  # type: ignore[arg-type]
+        )
+        taken = acc.take()
+        assert taken["status"] == "ran"
+        assert taken["requests_failed"] == 0
+        assert taken["error"] is None
+
+    def test_take_resets_request_failures(self):
+        acc = CoverageAccumulator("x")
+        acc.add_flow(
+            1, [], requests_sent=2, requests_failed=2,
+            requests_answered=0, last_failure_type="ReadTimeout",
+        )
+        assert acc.take()["status"] == "failed"
+        acc.add_flow(1, [])
+        taken = acc.take()
+        assert taken["status"] == "ran"
+        assert taken["requests_failed"] == 0
+        assert taken["error"] is None
+
+
 class TestSanitizeCoverageError:
     def test_collapses_whitespace_and_newlines(self):
         from pwnproxy.shared.scan.coverage import sanitize_coverage_error
@@ -305,6 +433,19 @@ class TestSummarizeScanners:
         from pwnproxy.shared.scan.coverage import CoverageSummary, summarize_scanners
 
         assert summarize_scanners({}) == CoverageSummary()
+
+    def test_sums_requests_failed_and_ignores_non_integer_values(self):
+        from pwnproxy.shared.scan.coverage import CoverageSummary, summarize_scanners
+
+        coverage = {
+            "xss": {"status": "ran", "requests_sent": 10, "requests_failed": 3},
+            "sqli": {"status": "failed", "requests_sent": 5, "requests_failed": 5},
+            "lfi": {"status": "ran", "requests_sent": 2, "requests_failed": "4"},
+            "cors": {"status": "ran", "requests_sent": 1},  # legacy: no field
+        }
+        assert summarize_scanners(coverage) == CoverageSummary(
+            ran_count=3, failed_count=1, requests_sent=18, requests_failed=8,
+        )
 
 
 class TestSummarize:

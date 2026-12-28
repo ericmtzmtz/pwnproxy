@@ -40,6 +40,11 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 #### Fixed
 - Scanners now test the body and the cookies of requests captured over HTTP/1.1. Header names were matched in lower case only, so those probes were cut off or never built while the report said the scanner had run. **Earlier clean results on HTTP/1.1 traffic are worth repeating.**
 - JSON fields inside lists, or with a dot in their name, receive the payload; the body used to go out unchanged. `application/*+json` bodies are tested like JSON.
+- Repeater and Intruder send multipart bodies with CRLF framing; editing a file upload used to turn it into LF, which strict servers reject. Part content is not touched.
+- `POST /scanners/trigger` runs only the scanners you ask for. It used to run every enabled one. It reports the ones that are off or broken, and refuses a flow out of scope (`409`).
+- A scanner no longer stops for good when one message makes it fail.
+- The XXE scanner sends well-formed XML and only reports a server that tried to load the entity: a control request rules out echoes, generic XML errors and servers that forbid DTDs. The callback test uses the real callback server. **Earlier XXE results, clean or not, are worth repeating.**
+- Scan coverage counts the requests that got no response (`requests_failed`). A scanner whose requests all failed is reported `failed`, not as run with nothing found.
 
 ### Plugin Activation
 

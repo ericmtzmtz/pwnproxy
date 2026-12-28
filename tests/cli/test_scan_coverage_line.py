@@ -164,6 +164,49 @@ class TestSkippedAndFailedLines:
         assert "Failed: xss (unknown error)" in stdout
 
 
+FAILED_REQUESTS_COVERAGE = {
+    "xss": {
+        "scanner": "xss",
+        "status": "ran",
+        "points_total": 1,
+        "points_truncated": 0,
+        "requests_sent": 10,
+        "requests_failed": 3,
+        "points": [],
+        "capped": False,
+        "skip_reason": None,
+        "error": "3 of 10 requests got no response (last error: ReadTimeout)",
+    },
+    "sqli": {
+        "scanner": "sqli",
+        "status": "ran",
+        "points_total": 1,
+        "points_truncated": 0,
+        "requests_sent": 2,
+        "requests_failed": 0,
+        "points": [],
+        "capped": False,
+        "skip_reason": None,
+        "error": None,
+    },
+}
+
+
+class TestFailedRequestSummaryLine:
+    def test_summary_line_appears_only_when_requests_failed(self, capsys):
+        cli_scan._print_coverage_note(FAILED_REQUESTS_COVERAGE)
+        out = capsys.readouterr().out
+        assert "Requests: 12 sent, 3 failed" in out
+
+    def test_no_summary_line_without_failed_requests(self, capsys):
+        cli_scan._print_coverage_note(CLEAN_COVERAGE)
+        assert "Requests:" not in capsys.readouterr().out
+
+    def test_no_summary_line_for_legacy_dict_without_the_field(self, capsys):
+        cli_scan._print_coverage_note(SKIPPED_COVERAGE)
+        assert "Requests:" not in capsys.readouterr().out
+
+
 class TestDepthValidation:
     def test_invalid_depth_exits_with_code_two(self):
         from typer.testing import CliRunner

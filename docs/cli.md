@@ -222,17 +222,27 @@ silent:
 
 ```text
 Coverage: <truncated> of <total> point(s) truncated by the scan budget
+Requests: <sent> sent, <failed> failed
 Skipped: <scanner> (<skip_reason>)
 Failed: <scanner> (<error>)
 ```
 
 The `Coverage:` line appears only when the budget truncated at least one injection point;
-`Skipped:` and `Failed:` appear for the scanners in those states, and a scanner that ran and tested
-everything prints nothing extra. The same per-scanner coverage
-(`scanner`, `status`, `points_total`, `points_truncated`, `requests_sent`, `points`, `capped`,
-`skip_reason`, `error`) travels in `--output sarif`. Each scanner reports one `status`: `ran`,
-`skipped` (with `skip_reason`) or `failed` (with the error text, paths replaced by `[path]` and
-truncated to 160 characters).
+`Requests:` appears only when at least one request of the scan got no response (network error,
+timeout, or a request that could not be built; an HTTP 4xx/5xx answer is a response, not a
+failure). `Skipped:` and `Failed:` appear for the scanners in those states, and a scanner that ran
+and tested everything prints nothing extra. A scanner whose requests *all* got no response reports
+`failed` with an `error` such as `None of the 5 requests got a response (last error: ReadTimeout)`;
+one where only some failed stays `ran` with an error like
+`2 of 4 requests got no response (last error: ConnectError)`. Only the error type is shown, never
+the exception text (it can carry URLs or secrets). A non-zero failed count means the scan is not
+clean.
+
+The same per-scanner coverage
+(`scanner`, `status`, `points_total`, `points_truncated`, `requests_sent`, `requests_failed`,
+`points`, `capped`, `skip_reason`, `error`) travels in `--output sarif`. Each scanner reports one
+`status`: `ran`, `skipped` (with `skip_reason`) or `failed` (with the error text, paths replaced by
+`[path]` and truncated to 160 characters).
 
 ## pwnproxy cartographer
 
