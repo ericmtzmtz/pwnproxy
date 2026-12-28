@@ -2,6 +2,11 @@
 
 pwnproxy ships a Typer CLI. Run `pwnproxy --help` for the full command tree.
 
+Commands that talk to a running pwnproxy (`cartographer`, `plugin config`) call the API at
+`PUBLIC_API_BASE` if it is set, else at `http://127.0.0.1:$PWNPROXY_API_PORT/api/v1`, else at
+`http://127.0.0.1:17171/api/v1`. A value that is not a usable URL or port stops the command with
+exit code `1` and names the variable.
+
 ## pwnproxy start
 
 Start the proxy server and API control plane.

@@ -39,7 +39,11 @@ import httpx
 import typer
 
 from pwnproxy.services.cartographer.schemas import HIDDEN_CATEGORIES
-from pwnproxy.shared.api_client import auth_error_message, create_sync_api_client
+from pwnproxy.shared.api_client import (
+    InvalidApiBaseError,
+    auth_error_message,
+    create_sync_api_client,
+)
 
 app = typer.Typer(
     help="Map hidden application surface from JS bundles, extensions, and traffic",
@@ -67,8 +71,17 @@ SUMMARY_LABEL_WIDTH = 22
 
 
 def _client() -> httpx.Client:
-    """Build the API client (``full`` token). Tests replace this factory."""
-    return create_sync_api_client(timeout=TIMEOUT)
+    """Build the API client (``full`` token). Tests replace this factory.
+
+    Raises:
+        typer.Exit: ``1`` after printing the reason, when the environment names
+            an invalid API base or port (no traceback).
+    """
+    try:
+        return create_sync_api_client(timeout=TIMEOUT)
+    except InvalidApiBaseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
 
 
 def _detail(response: httpx.Response) -> Any:
@@ -162,9 +175,11 @@ def _call(client: httpx.Client, method: str, path: str, **kwargs: Any) -> Any:
     try:
         response = client.request(method, path, **kwargs)
     except httpx.HTTPError as exc:
+        address = str(client.base_url).rstrip("/")
         typer.echo(
             _safe_text(
-                f"Cannot reach the pwnproxy API ({exc.__class__.__name__}: {exc}) — is it running?"
+                f"Cannot reach the pwnproxy API at {address} "
+                f"({exc.__class__.__name__}: {exc}) — is it running?"
             ),
             err=True,
         )
@@ -840,8 +855,10 @@ def _discard_request(
     try:
         response = client.request(method, path, **kwargs)
     except httpx.HTTPError as exc:
+        address = str(client.base_url).rstrip("/")
         message = (
-            f"Cannot reach the pwnproxy API ({exc.__class__.__name__}: {exc}) — is it running?"
+            f"Cannot reach the pwnproxy API at {address} "
+            f"({exc.__class__.__name__}: {exc}) — is it running?"
         )
         return "abort", _safe_text(message)
     if response.status_code >= 400:

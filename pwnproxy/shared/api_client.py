@@ -22,6 +22,14 @@ share a string (``tests/architecture/test_layering.py``).
 A token rotated while a client is alive is not picked up by that client: build a
 new one (the API itself re-reads the file on every request, so the server side
 needs no restart).
+
+The API base is decided by :func:`resolve_api_base` when the caller does not pass
+one: ``PUBLIC_API_BASE``, then ``PWNPROXY_API_PORT`` (host from ``ports.py``),
+then :data:`pwnproxy.shared.ports.DEFAULT_API_BASE`. It is read when the client
+is created, not when this module is imported, so an environment change between
+clients takes effect. A value that is set but invalid raises
+:class:`InvalidApiBaseError` naming the variable and its value: it is never
+ignored and the request never goes to another address.
 """
 
 from __future__ import annotations
@@ -38,7 +46,7 @@ from pwnproxy.shared.api_token import (
     WS_UNAUTHORIZED_CLOSE_CODE,
     read_token,
 )
-from pwnproxy.shared.ports import DEFAULT_API_BASE
+from pwnproxy.shared.ports import DEFAULT_API_BASE, DEFAULT_HOST
 
 #: Default timeout for a local API call, in seconds.
 DEFAULT_TIMEOUT = 10.0
@@ -47,16 +55,100 @@ DEFAULT_TIMEOUT = 10.0
 #: both transports, so HTTP and WebSocket failures ask for the same thing.
 TOKEN_HELP = "run 'pwnproxy api token' in another terminal to see the token"
 
+#: Environment variables that select the API base (checked in this order).
+PUBLIC_API_BASE_ENV = "PUBLIC_API_BASE"
+API_PORT_ENV = "PWNPROXY_API_PORT"
+
+#: Valid TCP port range, inclusive.
+_MIN_PORT = 1
+_MAX_PORT = 65535
+
+
+class InvalidApiBaseError(ValueError):
+    """Raised when ``PUBLIC_API_BASE`` or ``PWNPROXY_API_PORT`` is not usable.
+
+    The message always names the variable and its value so the person can fix
+    the environment without guessing which setting was read.
+    """
+
+
 __all__ = [
+    "API_PORT_ENV",
     "DEFAULT_TIMEOUT",
+    "PUBLIC_API_BASE_ENV",
     "TOKEN_HELP",
+    "InvalidApiBaseError",
     "api_headers",
     "auth_error_message",
     "create_api_client",
     "create_sync_api_client",
+    "resolve_api_base",
     "websocket_error_message",
     "websocket_subprotocols",
 ]
+
+
+def _validated_public_base(raw_value: str) -> str:
+    """Validate and normalize a ``PUBLIC_API_BASE`` value (trailing ``/`` removed).
+
+    Raises:
+        InvalidApiBaseError: When the value does not start with ``http://`` or
+            ``https://``.
+    """
+    base = raw_value.strip().rstrip("/")
+    if not base.lower().startswith(("http://", "https://")):
+        raise InvalidApiBaseError(
+            f"{PUBLIC_API_BASE_ENV}={raw_value!r} is not a valid API base: "
+            "it must start with http:// or https://"
+        )
+    return base
+
+
+def _validated_port(raw_value: str) -> int:
+    """Parse and validate a ``PWNPROXY_API_PORT`` value as a TCP port.
+
+    Raises:
+        InvalidApiBaseError: When the value is not a whole number from 1 to
+            65535.
+    """
+    text = raw_value.strip()
+    # ``isdecimal`` (not ``isdigit``) so superscript digits like "²" — which
+    # ``int()`` rejects — are refused as an invalid port, not a traceback.
+    port = int(text) if text.isdecimal() else None
+    if port is None or not _MIN_PORT <= port <= _MAX_PORT:
+        raise InvalidApiBaseError(
+            f"{API_PORT_ENV}={raw_value!r} is not a valid port: "
+            f"expected a whole number from {_MIN_PORT} to {_MAX_PORT}"
+        )
+    return port
+
+
+def resolve_api_base() -> str:
+    """Return the API base URL selected by the environment, else the default.
+
+    Resolution order (a variable that is unset or empty counts as absent):
+
+    1. ``PUBLIC_API_BASE`` — used as given, minus any trailing ``/``.
+    2. ``PWNPROXY_API_PORT`` — ``http://<DEFAULT_HOST>:<port>/api/v1``.
+    3. :data:`pwnproxy.shared.ports.DEFAULT_API_BASE`.
+
+    Returns:
+        The base URL without a trailing slash.
+
+    Raises:
+        InvalidApiBaseError: When a set variable is not a usable base URL or
+            port; the message names the variable and its value.
+    """
+    public_base = os.environ.get(PUBLIC_API_BASE_ENV, "")
+    if public_base.strip():
+        return _validated_public_base(public_base)
+
+    api_port = os.environ.get(API_PORT_ENV, "")
+    if api_port.strip():
+        port = _validated_port(api_port)
+        return f"http://{DEFAULT_HOST}:{port}/api/v1"
+
+    return DEFAULT_API_BASE
 
 
 def api_headers(scope: str = SCOPE_FULL) -> dict[str, str]:
@@ -100,16 +192,22 @@ def create_api_client(
     """Build an ``httpx.AsyncClient`` pointed at the API, with the token set.
 
     Args:
-        base_url: Overrides :data:`pwnproxy.shared.ports.DEFAULT_API_BASE`.
+        base_url: Overrides the environment and
+            :data:`pwnproxy.shared.ports.DEFAULT_API_BASE`.
         scope: Which token to send (``"full"`` by default).
         timeout: Per-request timeout in seconds.
         **kwargs: Forwarded to ``httpx.AsyncClient`` (``transport``, ``headers``…).
 
     Returns:
         A client whose default headers carry ``Authorization: Bearer``.
+
+    Raises:
+        InvalidApiBaseError: When ``base_url`` is omitted and the environment
+            names an invalid base or port.
     """
     headers = {**api_headers(scope), **kwargs.pop("headers", {})}
-    return httpx.AsyncClient(base_url=base_url or DEFAULT_API_BASE, timeout=timeout, headers=headers, **kwargs)
+    base = base_url if base_url else resolve_api_base()
+    return httpx.AsyncClient(base_url=base, timeout=timeout, headers=headers, **kwargs)
 
 
 def create_sync_api_client(
@@ -121,9 +219,14 @@ def create_sync_api_client(
     """Synchronous twin of :func:`create_api_client` (CLI, scripts).
 
     Same arguments and semantics; returns an ``httpx.Client``.
+
+    Raises:
+        InvalidApiBaseError: When ``base_url`` is omitted and the environment
+            names an invalid base or port.
     """
     headers = {**api_headers(scope), **kwargs.pop("headers", {})}
-    return httpx.Client(base_url=base_url or DEFAULT_API_BASE, timeout=timeout, headers=headers, **kwargs)
+    base = base_url if base_url else resolve_api_base()
+    return httpx.Client(base_url=base, timeout=timeout, headers=headers, **kwargs)
 
 
 def auth_error_message(response: httpx.Response) -> str | None:
