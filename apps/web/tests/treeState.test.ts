@@ -11,15 +11,19 @@ import assert from "node:assert/strict";
 import {
   MAX_TREE_PAGE_LIMIT,
   ROOT_KEY,
+  activateReloadNeeded,
   appendPage,
   applyLevel,
   buildCrumbs,
+  canOpenNode,
   chainNext,
   chainStart,
   closeNode,
+  crumbDisplayLabel,
   crumbsForTrail,
   emptyTreeState,
   groupRouteCards,
+  isAbortError,
   markPending,
   nearestVisibleAncestor,
   navigateTree,
@@ -29,6 +33,8 @@ import {
   pruneMissing,
   refreshTargets,
   routeCardKey,
+  routeRowMatches,
+  rowsForRouteCard,
   routeCrumbs,
   routeSelectionKey,
   selectNode,
@@ -225,7 +231,10 @@ test("selectNode sets selection and focus together", () => {
   });
   assert.equal(withRoute.selectedId, null);
   assert.equal(withRoute.selectedRoute?.ownerId, "b1");
-  assert.equal(withRoute.focusedId, "b1");
+  assert.equal(
+    withRoute.focusedId,
+    routeSelectionKey("b1", routeCardKey("api.acme.example", "/api/v1/orders")),
+  );
   const cleared = selectNode(withRoute, "g1");
   assert.equal(cleared.selectedRoute, null);
   assert.equal(cleared.selectedId, "g1");
@@ -490,7 +499,7 @@ test("a surviving selection is kept as it is", () => {
 });
 
 test("a refresh drops the stale levels of nodes it did not re-request", () => {
-  // Probe k1b #4: x was fetched before the refresh and is closed now; its
+  // x was fetched before the refresh and is closed now; its
   // level must not survive the refresh (reopening refetches).
   let s = emptyTreeState();
   s = applyLevel(s, ROOT_KEY, rootLevel([node("g", "category", "In scope")]));
@@ -508,7 +517,7 @@ test("a refresh drops the stale levels of nodes it did not re-request", () => {
 });
 
 test("the walk keeps climbing past a partial parent that is itself gone", () => {
-  // Probe k1b #5: k's parent p is partially loaded (proves nothing about
+  // k's parent p is partially loaded (proves nothing about
   // k), but p's mother g is fully loaded and no longer lists p: p is gone,
   // so k goes with it.
   let q = applyLevel(emptyTreeState(), ROOT_KEY, rootLevel([node("g", "category", "In scope")]));
@@ -569,7 +578,10 @@ test("a route selection falls to its mother when the card is gone", () => {
   let s = routeFixture();
   s = selectRoute(s, routeSelection("GET"));
   assert.equal(s.selectedId, null);
-  assert.equal(s.focusedId, "b1");
+  assert.equal(
+    s.focusedId,
+    routeSelectionKey("b1", routeCardKey("api.acme.example", "/api/v1/orders")),
+  );
   // Refresh: b1 comes back fully loaded without the card's rows.
   s = applyLevel(
     s,
@@ -599,7 +611,7 @@ test("a gone method keeps the card selected", () => {
     }),
   );
   const pruned = pruneMissing(s);
-  assert.deepEqual(pruned.selectedRoute, routeSelection(null));
+  assert.deepEqual(pruned.selectedRoute, { ...routeSelection(null), operationKey: null });
   assert.equal(pruned.selectedId, null);
 });
 
@@ -806,8 +818,8 @@ test("groupRouteCards never invents a tested flag", () => {
   assert.equal("tested" in cards[0].entries[0], false);
 });
 
-test("the tested signal is the D21 J4b record, kept as-is (null and absent stay)", () => {
-  // A tested row carries the accumulated record (D21, Lote J4b): tools in
+test("the tested signal is the accumulated record, kept as-is (null and absent stay)", () => {
+  // A tested row carries the accumulated record: tools in
   // scan/repeater/intruder order, count, last_status and last_at.
   const tested = { tools: ["scan", "repeater"], count: 3, last_status: 200, last_at: "2026-12-28T00:00:00Z" };
   const rows = [
@@ -889,4 +901,191 @@ test("no state function mutates the state it receives", () => {
   treeItemAria({ depth: 0, setSize: 1, posInSet: 1, expandable: false, isOpen: false, selected: false });
 
   assert.deepStrictEqual(s, before);
+});
+
+/* ---------- one route, several rows with the same method ---------- */
+
+test("routeRowMatches tells same-method rows apart by operation key", () => {
+  const selection: RouteSelection = {
+    ownerId: "b1",
+    cardKey: routeCardKey("api.acme.example", "/graphql"),
+    method: "POST",
+    operationKey: "GetUser",
+  };
+  assert.equal(
+    routeRowMatches(selection, endpoint({ method: "POST", operation_key: "GetUser", path_template: "/graphql" })),
+    true,
+  );
+  assert.equal(
+    routeRowMatches(selection, endpoint({ method: "POST", operation_key: "DeleteUser", path_template: "/graphql" })),
+    false,
+  );
+  // A legacy selection without an operation key still matches on the method.
+  const legacy: RouteSelection = { ownerId: "b1", cardKey: selection.cardKey, method: "POST" };
+  assert.equal(
+    routeRowMatches(legacy, endpoint({ method: "POST", operation_key: "DeleteUser", path_template: "/graphql" })),
+    true,
+  );
+  // A whole-card selection chooses no single row.
+  assert.equal(
+    routeRowMatches({ ...selection, method: null, operationKey: null }, endpoint({ method: "POST", operation_key: "GetUser", path_template: "/graphql" })),
+    false,
+  );
+});
+
+test("pruneMissing drops only the chosen operation row, keeping the card", () => {
+  let s = routeFixture();
+  // Two POST rows on one card, told apart only by operation key.
+  s = applyLevel(
+    s,
+    "b1",
+    level({
+      node: node("b1", "path", "/api/v1"),
+      children: [],
+      total_children: 0,
+      endpoints: [
+        endpoint({ method: "POST", operation_key: "GetUser", path_template: "/api/v1/orders" }),
+        endpoint({ method: "POST", operation_key: "DeleteUser", path_template: "/api/v1/orders" }),
+      ],
+      total_endpoints: 2,
+    }),
+  );
+  s = selectRoute(s, {
+    ownerId: "b1",
+    cardKey: routeCardKey("api.acme.example", "/api/v1/orders"),
+    method: "POST",
+    operationKey: "GetUser",
+  });
+  // Refresh: the GetUser row is gone, DeleteUser stays.
+  s = applyLevel(
+    s,
+    "b1",
+    level({
+      node: node("b1", "path", "/api/v1"),
+      children: [],
+      total_children: 0,
+      endpoints: [endpoint({ method: "POST", operation_key: "DeleteUser", path_template: "/api/v1/orders" })],
+      total_endpoints: 1,
+    }),
+  );
+  const pruned = pruneMissing(s);
+  assert.deepEqual(pruned.selectedRoute, {
+    ownerId: "b1",
+    cardKey: routeCardKey("api.acme.example", "/api/v1/orders"),
+    method: null,
+    operationKey: null,
+  });
+});
+
+/* ---------- route panel rows, leaf opening, focus ---------- */
+
+test("rowsForRouteCard keeps only the chosen route's rows of the owner", () => {
+  const ownerRows = [
+    endpoint({ method: "GET", path_template: "/a", operation_key: "op-a" }),
+    endpoint({ method: "GET", path_template: "/b", operation_key: "op-b-get" }),
+    endpoint({ method: "POST", path_template: "/b", operation_key: "op-b-post" }),
+  ];
+  const picked = rowsForRouteCard(ownerRows, routeCardKey("api.acme.example", "/b"));
+  assert.deepEqual(
+    picked.map((row) => `${row.method} ${row.operation_key}`),
+    ["GET op-b-get", "POST op-b-post"],
+  );
+  assert.deepEqual(rowsForRouteCard(ownerRows, routeCardKey("api.acme.example", "/missing")), []);
+});
+
+test("canOpenNode opens a leaf branch that owns routes, by keyboard too", () => {
+  const leaf = node("b1", "path", "/api/v1/orders", { expandable: false, endpoint_count: 2 });
+  const leafLevel = level({ node: leaf, endpoints: [endpoint(), endpoint()], total_endpoints: 2 });
+  assert.equal(canOpenNode(leaf, leafLevel), true);
+  // Even before its level loads, its published count says it owns routes.
+  assert.equal(canOpenNode(leaf, null), true);
+  assert.equal(canOpenNode(node("x", "path", "/empty", { expandable: false, endpoint_count: 0 }), null), false);
+  assert.equal(canOpenNode(node("y", "host", "api.acme.example", { expandable: true, endpoint_count: 0 }), null), true);
+  const items: VisibleTreeItem[] = [
+    { id: "s", depth: 0, parentId: null, expandable: true, isOpen: true },
+    { id: "b1", depth: 1, parentId: "s", expandable: canOpenNode(leaf, leafLevel), isOpen: false },
+  ];
+  assert.deepEqual(navigateTree(items, "b1", "ArrowRight"), { focusId: "b1", action: "open" });
+  assert.deepEqual(navigateTree(items, "b1", " "), { focusId: "b1", action: "open" });
+});
+
+test("selectRoute leaves the keyboard focus on the route card", () => {
+  const s = selectRoute(loadedState(), {
+    ownerId: "b1",
+    cardKey: routeCardKey("api.acme.example", "/api/v1/orders"),
+    method: "GET",
+  });
+  assert.equal(
+    s.focusedId,
+    routeSelectionKey("b1", routeCardKey("api.acme.example", "/api/v1/orders")),
+  );
+});
+
+test("closing the branch that holds the selection moves it to that branch", () => {
+  let s = routeFixture();
+  s = selectRoute(s, routeSelection("GET"));
+  const closed = closeNode(s, "b1");
+  assert.equal(closed.selectedRoute, null);
+  assert.equal(closed.selectedId, "b1");
+  assert.equal(closed.focusedId, "b1");
+  // Same for a selected descendant node: closing its ancestor selects the ancestor.
+  let s2 = openNode(routeFixture(), "h1");
+  s2 = selectNode(s2, "b1");
+  const closed2 = closeNode(s2, "h1");
+  assert.equal(closed2.selectedId, "h1");
+  // Closing an unrelated branch leaves the selection alone.
+  const other = closeNode(openNode(s, "other"), "other");
+  assert.deepEqual(other.selectedRoute, routeSelection("GET"));
+});
+/* ---------- breadcrumb words, activation reload, aborts ---------- */
+
+const categoryWords = (key: string): string =>
+  ({ in_scope: "In scope", related: "Related" })[key] ?? key;
+
+test("crumbDisplayLabel writes category nodes in words, keeps other labels", () => {
+  const crumb = { id: "n1", label: "in_scope" };
+  // A category node carries its raw key as label: the crumb gets the words.
+  assert.equal(
+    crumbDisplayLabel(crumb, { level: "category", category: "in_scope", label: "in_scope" }, categoryWords),
+    "In scope",
+  );
+  // Without a `category` field the raw label is the key.
+  assert.equal(
+    crumbDisplayLabel(crumb, { level: "category", label: "related" }, categoryWords),
+    "Related",
+  );
+  // Host and branch labels stay exactly as the server sent them.
+  assert.equal(
+    crumbDisplayLabel({ id: "n2", label: "api.acme.example" }, { level: "host", label: "api.acme.example" }, categoryWords),
+    "api.acme.example",
+  );
+  assert.equal(
+    crumbDisplayLabel({ id: "n3", label: "/api/v1" }, { level: "path", label: "/api/v1" }, categoryWords),
+    "/api/v1",
+  );
+  // An unknown node (a route-card crumb): the crumb label stays.
+  assert.equal(crumbDisplayLabel({ id: "r", label: "/orders" }, undefined, categoryWords), "/orders");
+});
+
+test("activateReloadNeeded reloads on moved filters, pending refresh or an interruption", () => {
+  const no = { pendingKey: null, loadedKey: "A", refreshPending: false, interrupted: false };
+  assert.equal(activateReloadNeeded(no), false);
+  // Filter changed while hidden (even back to the loaded key after A-B-A,
+  // when something was cut mid-flight along the way).
+  assert.equal(activateReloadNeeded({ ...no, pendingKey: "B" }), true);
+  assert.equal(activateReloadNeeded({ ...no, pendingKey: "A", interrupted: true }), true);
+  // An event refresh that arrived while hidden.
+  assert.equal(activateReloadNeeded({ ...no, refreshPending: true }), true);
+  // Nothing pending, nothing interrupted, same key: stay put.
+  assert.equal(activateReloadNeeded({ ...no, pendingKey: "A" }), false);
+  // Never loaded anything: a pending key always loads.
+  assert.equal(activateReloadNeeded({ pendingKey: "A", loadedKey: null, refreshPending: false, interrupted: false }), true);
+});
+
+test("isAbortError recognises abort rejections only", () => {
+  assert.equal(isAbortError(new DOMException("This operation was aborted", "AbortError")), true);
+  assert.equal(isAbortError(new Error("The operation was aborted.")), false);
+  assert.equal(isAbortError(new Error("boom")), false);
+  assert.equal(isAbortError(null), false);
+  assert.equal(isAbortError("AbortError"), false);
 });

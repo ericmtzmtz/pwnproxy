@@ -5,7 +5,7 @@
  * every function returns a new state and never mutates the one it receives.
  *
  * Node ids are opaque: they are stored and compared, never built or parsed.
- * The `tested` signal (D21, Lote J4b) is an object or null on the rows, and
+ * The `tested` signal is an object or null on the rows, and
  * `tested_count` / `tested_since` / `tested_truncated` ride the envelopes:
  * they stay optional and are never defaulted to a fake 0 or false. The
  * connection `trail`s arrive with the same envelope.
@@ -14,6 +14,7 @@
 import type {
   CartographerTreeEndpoint,
   CartographerTreeLevel,
+  CartographerTreeNode,
 } from "../../../api/cartographer/types.ts";
 
 /** Key of the root level (the session card has no opaque node id). */
@@ -21,9 +22,12 @@ export const ROOT_KEY = "";
 
 /** A selected route card. The card is unique in the whole map by its owner
  *  node plus the card key (host + path template); its mother is the owner
- *  node. The selection includes the chosen method: when that method
- *  disappears but the card stays, the method drops to null and the card
- *  remains selected. */
+ *  node. The selection includes the chosen row: when that row disappears
+ *  but the card stays, the method (and operation key) drop to null and the
+ *  card remains selected. One route may carry several rows with the same
+ *  method and different operation keys (for example GraphQL operations on
+ *  one endpoint), so a row is identified by method plus operation key;
+ *  `operationKey` is optional only for selections built before it existed. */
 export interface RouteSelection {
   /** Owner node id — the card's mother. */
   ownerId: string;
@@ -31,6 +35,58 @@ export interface RouteSelection {
   cardKey: string;
   /** The chosen method, or null when the whole card is selected. */
   method: string | null;
+  /** The chosen row's operation key, or null/absent when the whole card is
+   *  selected (or the selection predates operation keys). */
+  operationKey?: string | null;
+}
+
+/** True when an endpoint row is the row a route selection chose. A selection
+ *  with a method but no operation key matches on the method alone (the
+ *  legacy shape); a selection carrying an operation key (even an empty
+ *  string) requires both to match, so two same-method rows that differ only
+ *  by operation key never collapse into one another. */
+export function routeRowMatches(
+  selection: RouteSelection,
+  row: CartographerTreeEndpoint,
+): boolean {
+  if (row.host + "\u0000" + row.path_template !== selection.cardKey) return false;
+  if (selection.method === null) return false;
+  if (row.method !== selection.method) return false;
+  if (selection.operationKey === undefined || selection.operationKey === null) return true;
+  return row.operation_key === selection.operationKey;
+}
+
+/** The rows of one route card out of an owner's whole row list, matched by
+ *  card key (host + path template). A complete-rows read returns every row
+ *  of the owner branch, so the route panel must narrow it to the chosen
+ *  card before painting or acting on any row. */
+export function rowsForRouteCard<R extends { host: string; path_template: string }>(
+  rows: readonly R[],
+  cardKey: string,
+): R[] {
+  return rows.filter((row) => `${row.host}\u0000${row.path_template}` === cardKey);
+}
+
+/** Whether a node can be opened to reveal what it holds: it has child
+ *  nodes (`expandable`) or it owns endpoint rows. A leaf branch
+ *  (`expandable: false`) still opens to show its route cards. This is the
+ *  single rule behind the mouse toggle, the keyboard and `aria-expanded`. */
+export function canOpenNode(
+  node: CartographerTreeNode | null | undefined,
+  level?: CartographerTreeLevel | null,
+): boolean {
+  if (!node) return false;
+  if (node.expandable) return true;
+  if ((node.endpoint_count ?? 0) > 0) return true;
+  if (level) {
+    return (
+      level.total_endpoints > 0 ||
+      level.endpoints.length > 0 ||
+      level.total_children > 0 ||
+      level.children.length > 0
+    );
+  }
+  return false;
 }
 
 /** The map state: the root level, every fetched level by node id, what is
@@ -132,14 +188,42 @@ export function openNode(state: CartographerTreeState, nodeId: string): Cartogra
 }
 
 /** Close a node id (idempotent). The fetched level is kept, so reopening
- *  does not refetch it. */
+ *  does not refetch it. When the selection (or the focus) sits inside the
+ *  branch being closed, it moves to the branch being closed, so nothing
+ *  points at a hidden card. */
 export function closeNode(state: CartographerTreeState, nodeId: string): CartographerTreeState {
   if (!state.opened.has(nodeId)) return state;
   const opened = new Set(state.opened);
   opened.delete(nodeId);
   const pending = new Set(state.pending);
   pending.delete(nodeId);
-  return { ...state, opened, pending };
+
+  const inside = (id: string | null): boolean => {
+    let cur: string | undefined = id ?? undefined;
+    const seen = new Set<string>();
+    while (cur !== undefined && cur !== ROOT_KEY) {
+      if (cur === nodeId) return true;
+      if (seen.has(cur)) return false;
+      seen.add(cur);
+      cur = state.parents.get(cur);
+    }
+    return false;
+  };
+
+  let selectedId = state.selectedId;
+  let selectedRoute = state.selectedRoute;
+  let focusedId = state.focusedId;
+  if (selectedRoute !== null && inside(selectedRoute.ownerId)) {
+    selectedRoute = null;
+    selectedId = nodeId;
+  } else if (selectedId !== null && selectedId !== nodeId && inside(selectedId)) {
+    selectedId = nodeId;
+  }
+  if (focusedId !== null) {
+    const focusOwner = focusedId.includes("\u0000") ? focusedId.split("\u0000")[0] : focusedId;
+    if (inside(focusOwner)) focusedId = nodeId;
+  }
+  return { ...state, opened, pending, selectedId, selectedRoute, focusedId };
 }
 
 /** Select a node: the selection and the keyboard focus land on it. Clears
@@ -151,8 +235,9 @@ export function selectNode(
   return { ...state, selectedId: nodeId, selectedRoute: null, focusedId: nodeId };
 }
 
-/** Select a route card: the card (plus its chosen method) is the selection;
- *  the keyboard focus lands on its mother, the owner node. */
+/** Select a route card: the card (plus its chosen method) is the selection
+ *  and the keyboard focus lands on the card itself, so choosing a route
+ *  with the keyboard does not jump back to the mother branch. */
 export function selectRoute(
   state: CartographerTreeState,
   selection: RouteSelection,
@@ -161,7 +246,7 @@ export function selectRoute(
     ...state,
     selectedId: null,
     selectedRoute: selection,
-    focusedId: selection.ownerId,
+    focusedId: routeSelectionKey(selection.ownerId, selection.cardKey),
   };
 }
 
@@ -317,11 +402,11 @@ export function pruneMissing(state: CartographerTreeState): CartographerTreeStat
           complete &&
           selectedRoute !== null &&
           selectedRoute.method !== null &&
-          !cardRows.some((row) => row.method === selectedRoute?.method)
+          !cardRows.some((row) => routeRowMatches(selectedRoute as RouteSelection, row))
         ) {
-          // The chosen method is gone from a fully loaded owner but the
-          // card survives: the card stays selected, without the method.
-          selectedRoute = { ...selectedRoute, method: null };
+          // The chosen row is gone from a fully loaded owner but the card
+          // survives: the card stays selected, without the chosen row.
+          selectedRoute = { ...selectedRoute, method: null, operationKey: null };
         }
       }
       // Owner level dropped (closed) or rows partial: nothing proven, the
@@ -352,6 +437,24 @@ export function pruneMissing(state: CartographerTreeState): CartographerTreeStat
     if (opened.has(id)) finalLevels.set(id, level);
   }
 
+  // Focus: a route-card focus (the selection key shape) stays on the card
+  // while the card survives in the fresh owner level and falls back to the
+  // owner (or above) only when the card is gone.
+  let focusedId: string | null;
+  const rawFocus = state.focusedId;
+  if (rawFocus !== null && rawFocus.includes("\u0000")) {
+    const sep = rawFocus.indexOf("\u0000");
+    const ownerId = rawFocus.slice(0, sep);
+    const cardKey = rawFocus.slice(sep + 1);
+    const ownerLevel = levelOf(ownerId);
+    const cardAlive =
+      ownerLevel !== undefined &&
+      ownerLevel.endpoints.some((row) => routeCardKey(row.host, row.path_template) === cardKey);
+    focusedId = cardAlive && !gone(ownerId) ? rawFocus : fallback(ownerId);
+  } else {
+    focusedId = routeFellBack ? selectedId : fallback(state.focusedId);
+  }
+
   return {
     ...state,
     opened,
@@ -359,7 +462,7 @@ export function pruneMissing(state: CartographerTreeState): CartographerTreeStat
     levels: finalLevels,
     selectedRoute,
     selectedId,
-    focusedId: routeFellBack ? selectedId : fallback(state.focusedId),
+    focusedId,
   };
 }
 
@@ -678,4 +781,42 @@ export function nearestVisibleAncestor(
     if (isVisible(id)) return id;
   }
   return null;
+}
+
+/** True when `err` is the rejection of an aborted fetch. An abort is never
+ *  an error worth showing: it means a newer request took over. */
+export function isAbortError(err: unknown): boolean {
+  if (err === null || typeof err !== "object") return false;
+  return (err as { name?: unknown }).name === "AbortError";
+}
+
+/** Whether returning to the visible map must reload once: filters moved
+ *  while hidden, an event refresh arrived, or something was cut mid-flight
+ *  (`interrupted`) — including an A→B→A trip whose keys land back on the
+ *  loaded ones but left a load half-done. */
+export function activateReloadNeeded(input: {
+  /** Filter key recorded while hidden; null when none changed. */
+  pendingKey: string | null;
+  /** Filter key the loaded data answers. */
+  loadedKey: string | null;
+  /** An event refresh arrived while hidden. */
+  refreshPending: boolean;
+  /** A request was aborted before finishing. */
+  interrupted: boolean;
+}): boolean {
+  if (input.interrupted || input.refreshPending) return true;
+  return input.pendingKey !== null && input.pendingKey !== input.loadedKey;
+}
+
+/** Display label of one breadcrumb: a category node carries its raw category
+ *  key as server label (`in_scope`), so the crumb gets the readable words;
+ *  every other label (hosts, branches, route cards, an unknown node) stays
+ *  exactly as it came. `categoryWords` is the shared label table. */
+export function crumbDisplayLabel(
+  crumb: Crumb,
+  node: { level?: string; category?: string; label: string } | undefined,
+  categoryWords: (key: string) => string,
+): string {
+  if (!node || node.level !== "category") return crumb.label;
+  return categoryWords(node.category || node.label);
 }

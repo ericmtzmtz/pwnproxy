@@ -1,0 +1,507 @@
+/**
+ * Detail panel of the node map ("Map" tab): one node (group, host or branch)
+ * or one route (all of its rows). Everything rendered here comes from the
+ * server payloads as plain text (never HTML), and endpoints of one route are
+ * listed row by row so none of them is lost when several share a method.
+ * Discard actions are not part of this panel yet: an empty slot marks where
+ * they will live.
+ */
+import type { ComponentChildren } from "preact";
+import type {
+  CartographerConnectionSide,
+  CartographerTreeEndpoint,
+  CartographerTreeEndpointFull,
+  CartographerTreeLevel,
+  CartographerTreeNode,
+} from "@/api/cartographer/types";
+import {
+  sendEndpointToRepeater,
+  sendEndpointToScanner,
+  targetUnavailableMessage,
+} from "../cartographerActions";
+import {
+  accessVariesLabel,
+  accessVariesTitle,
+  endpointKindLabel,
+  endpointKindTitle,
+  evidenceLabel,
+  evidenceTitle,
+  formatCount,
+  humanize,
+  shortAsset,
+} from "../cartographerLabels";
+import { Notes, RiskBadge, Snippet, categoryLabel } from "../cartographerBits";
+import { rowsForRouteCard } from "./treeState";
+import type { RouteSelection } from "./treeState";
+
+const sectionLabelCls = "text-[11px] font-semibold uppercase tracking-wide text-neutral-300";
+const chipCls =
+  "inline-block rounded border border-neutral-700 bg-neutral-950 px-1.5 py-0.5 font-mono text-[11px] text-neutral-200";
+
+function Section({ title, children }: { title: string; children: ComponentChildren }) {
+  return (
+    <section class="mt-4">
+      <h3 class={sectionLabelCls}>{title}</h3>
+      <div class="mt-1.5">{children}</div>
+    </section>
+  );
+}
+
+function KeyLine({ label, keys }: { label: string; keys?: string[] }) {
+  return (
+    <p class="text-xs">
+      <span class="text-neutral-500">{label}: </span>
+      {keys && keys.length > 0 ? (
+        <span class="font-mono text-[11px] text-neutral-200">{keys.join(", ")}</span>
+      ) : (
+        <span class="text-neutral-500">—</span>
+      )}
+    </p>
+  );
+}
+
+export interface OpenTrailRequest {
+  trail: readonly string[] | null | undefined;
+  host: string;
+  pathTemplate: string;
+}
+
+function TrailButton({
+  request,
+  label,
+  text = "Open",
+  onOpenTrail,
+}: {
+  request: OpenTrailRequest;
+  label: string;
+  /** Visible button text; ghost fields say which side each button opens. */
+  text?: string;
+  onOpenTrail: (request: OpenTrailRequest) => void;
+}) {
+  if (!request.trail || request.trail.length === 0) {
+    return (
+      <span class="text-[11px] text-neutral-500" title="This route is not in the current view">
+        Not in this view
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      class="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-[11px] font-medium text-neutral-100 transition-colors hover:border-neutral-500 focus-visible:outline-2 focus-visible:outline-primary-200"
+      onClick={() => onOpenTrail(request)}
+      aria-label={`${text}: ${label}`}
+    >
+      {text}
+    </button>
+  );
+}
+
+function sideRouteText(side: CartographerConnectionSide): string {
+  const method = side.method ? `${side.method} ` : "";
+  return `${method}${side.host}${side.path_template}`.trim();
+}
+
+/** Ghost-field sentence in words, from the two sides the server published. */
+function entitySentence(
+  direction: string,
+  fieldKey: string,
+  write: CartographerConnectionSide,
+  read: CartographerConnectionSide,
+): string {
+  if (direction === "blind_write_field") {
+    return `"${fieldKey}" is sent by ${sideRouteText(write)} but never read back`;
+  }
+  // unsent entity field (and any other direction): read, never sent.
+  const writeMethod = write.method ? `${write.method} ` : "";
+  return `"${fieldKey}" is read in ${sideRouteText(read)}, never sent by ${writeMethod}${write.host}${write.path_template}`;
+}
+
+export interface BranchPanelProps {
+  node: CartographerTreeNode;
+  /** The node's opened level (its connections), or null when not loaded. */
+  level: CartographerTreeLevel | null;
+  onOpenTrail: (request: OpenTrailRequest) => void;
+}
+
+export function BranchPanel({ node, level, onOpenTrail }: BranchPanelProps) {
+  const kindWord =
+    node.level === "category" ? categoryLabel(node.category) : node.level === "host" ? "Host" : "Branch";
+  const title = node.level === "category" ? categoryLabel(node.category) : node.label;
+  const subtitle = node.level === "path" && node.host ? node.host : null;
+  const kindCounts = Object.entries(node.kind_counts ?? {}).filter(([, value]) => typeof value === "number");
+  const riskCounts = Object.entries(node.risk_counts ?? {}).filter(([, value]) => typeof value === "number");
+  const connections = level?.connections;
+  const entities = connections?.entities ?? [];
+  const shared = connections?.shared_id_keys ?? [];
+  const assets = connections?.source_assets ?? [];
+
+  return (
+    <div>
+      <p class="text-[11px] font-semibold uppercase tracking-wide text-neutral-300">{kindWord}</p>
+      <h2 class="mt-1 break-all font-mono text-base font-semibold leading-snug text-neutral-50" title={title}>
+        {title}
+      </h2>
+      {subtitle && (
+        <p class="mt-0.5 break-all font-mono text-[11px] text-neutral-300" title={subtitle}>
+          {subtitle}
+        </p>
+      )}
+
+      <Section title="Routes">
+        <p class="text-xs text-neutral-300">
+          {formatCount(node.endpoint_count)} {node.endpoint_count === 1 ? "route" : "routes"}
+          {typeof node.tested_count === "number" && <> · {formatCount(node.tested_count)} tested</>}
+        </p>
+        {kindCounts.length > 0 && (
+          <p class="mt-1.5 flex flex-wrap gap-1">
+            {kindCounts.map(([kind, count]) => (
+              <span key={kind} class="inline-block rounded-full bg-neutral-800 px-2 py-0.5 text-[10px] font-semibold text-neutral-300" title={endpointKindTitle(kind)}>
+                {endpointKindLabel(kind)}: {formatCount(count as number)}
+              </span>
+            ))}
+          </p>
+        )}
+        {riskCounts.length > 0 && (
+          <p class="mt-1.5 flex flex-wrap items-center gap-1">
+            {riskCounts.map(([risk, count]) => (
+              <span key={risk} class="inline-flex items-center gap-1">
+                <RiskBadge risk={risk} />
+                <span class="text-[11px] text-neutral-300">× {formatCount(count as number)}</span>
+              </span>
+            ))}
+          </p>
+        )}
+      </Section>
+
+      {node.discard && (
+        <Section title="Discard">
+          <p class="text-xs text-neutral-300">
+            {humanize(node.discard.status)}: {humanize(node.discard.reason)}
+          </p>
+        </Section>
+      )}
+
+      <Section title="Source JavaScript">
+        {level === null ? (
+          <p class="text-xs text-neutral-500">Open this branch to see where its routes come from.</p>
+        ) : assets.length === 0 ? (
+          <p class="text-xs text-neutral-500">No source asset recorded for these routes.</p>
+        ) : (
+          <ul class="space-y-1">
+            {assets.map((asset) => (
+              <li key={asset.asset} class="flex items-baseline justify-between gap-2 text-xs">
+                <span class="min-w-0 truncate font-mono text-[11px] text-neutral-200" title={asset.asset}>
+                  {shortAsset(asset.asset)}
+                </span>
+                <span class="whitespace-nowrap text-neutral-300">
+                  {formatCount(asset.endpoint_count)} {asset.endpoint_count === 1 ? "route" : "routes"}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Section>
+
+      {entities.length > 0 && (
+        <Section title="Ghost fields">
+          <ul class="space-y-2">
+            {entities.map((entity, index) => (
+              <li key={`${entity.entity_family}:${entity.field_key}:${index}`}>
+                <p class="text-xs leading-relaxed text-neutral-200">
+                  <span class={chipCls}>{entity.field_key}</span>{" "}
+                  {entitySentence(entity.direction, entity.field_key, entity.write, entity.read)}
+                </p>
+                <p class="mt-1 flex flex-wrap items-center gap-2">
+                  <TrailButton
+                    request={{ trail: entity.write.trail, host: entity.write.host, pathTemplate: entity.write.path_template }}
+                    label={`${entity.write.method ?? ""} ${entity.write.host}${entity.write.path_template}`.trim()}
+                    text="Open writer"
+                    onOpenTrail={onOpenTrail}
+                  />
+                  <TrailButton
+                    request={{ trail: entity.read.trail, host: entity.read.host, pathTemplate: entity.read.path_template }}
+                    label={`${entity.read.host}${entity.read.path_template}`}
+                    text="Open reader"
+                    onOpenTrail={onOpenTrail}
+                  />
+                </p>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
+
+      {shared.length > 0 && (
+        <Section title="Shares an identifier with">
+          <ul class="space-y-2">
+            {shared.map((group) => (
+              <li key={group.key}>
+                <p class="flex flex-wrap items-center gap-1.5 text-xs text-neutral-300">
+                  <span class={chipCls}>{group.key}</span>
+                  <span>
+                    inside × {formatCount(group.inside_count)}
+                  </span>
+                </p>
+                <ul class="mt-1 space-y-1">
+                  {group.outside.map((outside, index) => (
+                    <li key={`${outside.host}${outside.path_template}:${index}`} class="flex items-center justify-between gap-2">
+                      <span class="min-w-0 truncate font-mono text-[11px] text-neutral-300" title={`${outside.host}${outside.path_template}`}>
+                        {outside.host}
+                        {outside.path_template}
+                      </span>
+                      <TrailButton
+                        request={{ trail: outside.trail, host: outside.host, pathTemplate: outside.path_template }}
+                        label={`${outside.host}${outside.path_template}`}
+                        onOpenTrail={onOpenTrail}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
+
+      <div data-discard-slot />
+    </div>
+  );
+}
+
+const METHOD_CLASSES: Record<string, string> = {
+  GET: "border-neutral-500 text-neutral-100",
+  POST: "border-success-700 text-success-300",
+  PUT: "border-warning-700 text-warning-300",
+  PATCH: "border-info-700 text-info-300",
+  DELETE: "border-danger-700 text-danger-300",
+};
+
+function methodChipClass(method: string): string {
+  return METHOD_CLASSES[method.toUpperCase()] ?? "border-neutral-700 text-neutral-200";
+}
+
+type PanelRow = CartographerTreeEndpointFull | CartographerTreeEndpoint;
+
+function rowIsFull(row: PanelRow): row is CartographerTreeEndpointFull {
+  return Array.isArray((row as CartographerTreeEndpointFull).body_keys);
+}
+
+function rowTestedText(row: PanelRow): string | null {
+  // The field may be absent entirely (an older server): then no tested UI.
+  if (!("tested" in row)) return null;
+  const tested = row.tested;
+  if (tested === null || tested === undefined) return null;
+  const tools = Array.isArray(tested.tools) && tested.tools.length > 0 ? ` with ${tested.tools.join(", ")}` : "";
+  return `Tested × ${tested.count}${tools}`;
+}
+
+function RouteRow({
+  row,
+  selected,
+  onPick,
+}: {
+  row: PanelRow;
+  selected: boolean;
+  onPick: (row: PanelRow) => void;
+}) {
+  const full = rowIsFull(row) ? row : null;
+  const unavailable = full ? targetUnavailableMessage(full) : "Full route details are not available";
+  const canAct = full !== null && unavailable === null;
+  const actionCls =
+    "rounded-md border border-primary-700 px-2 py-1 text-[11px] font-medium text-primary-300 transition-colors hover:bg-primary-900/30 hover:text-primary-200 focus-visible:outline-2 focus-visible:outline-primary-200 disabled:cursor-not-allowed disabled:opacity-50";
+  const evidence = evidenceLabel(row.evidence);
+  const testedText = rowTestedText(row);
+
+  return (
+    <div class={`rounded-md border p-2 ${selected ? "border-primary-500 bg-neutral-950/60" : "border-neutral-800"}`}>
+      <button
+        type="button"
+        class="flex w-full flex-wrap items-center gap-1.5 text-left focus-visible:outline-2 focus-visible:outline-primary-200"
+        aria-pressed={selected}
+        onClick={() => onPick(row)}
+      >
+        <span class={`rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${methodChipClass(row.method)}`}>
+          {row.method || "—"}
+        </span>
+        {row.operation_key && (
+          <span class="font-mono text-[11px] text-neutral-200" title={row.operation_key}>
+            {row.operation_key}
+          </span>
+        )}
+        <span
+          class={`inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+            row.kind === "blocked"
+              ? "bg-red-900/40 text-red-400"
+              : row.kind === "observed"
+                ? "bg-neutral-800 text-neutral-300"
+                : "bg-blue-900/40 text-blue-400"
+          }`}
+          title={endpointKindTitle(row.kind)}
+        >
+          {endpointKindLabel(row.kind)}
+        </span>
+        <RiskBadge risk={row.risk} />
+        {selected && <span class="text-[10px] font-semibold uppercase text-primary-300">Selected row</span>}
+      </button>
+
+      <p class="mt-1.5 text-xs text-neutral-300">
+        {row.hit_count > 0 ? (
+          <>
+            Seen {formatCount(row.hit_count)}×
+            {row.observed_statuses.length > 0 && (
+              <span class="font-mono text-[11px] text-neutral-300"> · {row.observed_statuses.join(", ")}</span>
+            )}
+          </>
+        ) : (
+          <>No status recorded{evidence ? ` · ${evidence}` : ""}</>
+        )}
+        {row.access_varies === true && (
+          <span
+            class="ml-1.5 inline-block rounded bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-300"
+            title={accessVariesTitle()}
+          >
+            {accessVariesLabel()}
+          </span>
+        )}
+        {evidence && row.hit_count > 0 && (
+          <span class="ml-1.5 inline-block rounded bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-300" title={evidenceTitle(row.evidence)}>
+            {evidence}
+          </span>
+        )}
+      </p>
+      {testedText && <p class="mt-1 text-[11px] font-medium text-success-300">{testedText}</p>}
+
+      {full && (
+        <>
+          <div class="mt-1.5 space-y-0.5">
+            <KeyLine label="Body parameters" keys={full.body_keys} />
+            <KeyLine label="Query parameters" keys={full.query_keys} />
+            <KeyLine label="Permissions" keys={full.required_gates} />
+            <KeyLine label="Dangerous destinations" keys={full.sink_tags} />
+          </div>
+          {full.candidate_hosts && full.candidate_hosts.length > 1 && (
+            <p class="mt-1 text-[11px] text-neutral-400">
+              Candidate hosts: <span class="font-mono">{full.candidate_hosts.join(", ")}</span>
+            </p>
+          )}
+          {full.source_asset && (
+            <p class="mt-1 truncate font-mono text-[11px] text-neutral-400" title={full.source_asset}>
+              Source: {shortAsset(full.source_asset)}
+            </p>
+          )}
+          <Notes text={full.semantic_notes} />
+          <Snippet text={full.slice_snippet} />
+        </>
+      )}
+
+      <p class="mt-2 flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          class={actionCls}
+          disabled={!canAct}
+          title={unavailable ?? undefined}
+          onClick={() => full && sendEndpointToRepeater(full)}
+        >
+          Send to Repeater
+        </button>
+        <button
+          type="button"
+          class={actionCls}
+          disabled={!canAct}
+          title={unavailable ?? undefined}
+          onClick={() => full && sendEndpointToScanner(full)}
+        >
+          Scan
+        </button>
+      </p>
+      {!canAct && unavailable && <p class="mt-1 text-[11px] text-warning-300">{unavailable}</p>}
+    </div>
+  );
+}
+
+export interface RoutePanelProps {
+  selection: RouteSelection;
+  /** Compact rows of the card (always present while the card is on screen). */
+  compactRows: CartographerTreeEndpoint[];
+  /** Complete rows of the OWNER branch once loaded (every route of it);
+   *  null while loading or failed. The panel narrows them to this card. */
+  fullRows: CartographerTreeEndpointFull[] | null;
+  fullLoading: boolean;
+  fullError: string;
+  onRetryFull: () => void;
+  onPickRow: (selection: RouteSelection) => void;
+}
+
+export function RoutePanel({
+  selection,
+  compactRows,
+  fullRows,
+  fullLoading,
+  fullError,
+  onRetryFull,
+  onPickRow,
+}: RoutePanelProps) {
+  // The complete read returns every row of the owner branch: narrow it to
+  // the chosen card before painting or acting, and fall back to the card's
+  // compact rows when no complete row of this card came back. Title and
+  // host always come from the selection, never from a row.
+  const fullForCard = fullRows ? rowsForRouteCard(fullRows, selection.cardKey) : [];
+  const rows: PanelRow[] = fullForCard.length > 0 ? fullForCard : compactRows;
+  const cardParts = selection.cardKey.split("\u0000");
+  const host = cardParts[0] ?? "";
+  const pathTemplate = cardParts[1] ?? "";
+
+  function pick(row: PanelRow): void {
+    onPickRow({
+      ownerId: selection.ownerId,
+      cardKey: selection.cardKey,
+      method: row.method || null,
+      operationKey: row.operation_key ?? "",
+    });
+  }
+
+  function isSelected(row: PanelRow): boolean {
+    if (selection.method === null) return false;
+    if (row.method !== selection.method) return false;
+    if (selection.operationKey === undefined || selection.operationKey === null) return true;
+    return (row.operation_key ?? "") === selection.operationKey;
+  }
+
+  return (
+    <div>
+      <p class="text-[11px] font-semibold uppercase tracking-wide text-neutral-300">Route</p>
+      <h2 class="mt-1 break-all font-mono text-base font-semibold leading-snug text-neutral-50" title={pathTemplate}>
+        {pathTemplate || "—"}
+      </h2>
+      {host && (
+        <p class="mt-0.5 break-all font-mono text-[11px] text-neutral-300" title={host}>
+          {host}
+        </p>
+      )}
+
+      {fullLoading && <p class="mt-3 text-xs text-neutral-400">Loading route details…</p>}
+      {fullError && (
+        <div class="mt-3 rounded-md border border-red-800 bg-red-900/20 px-3 py-2 text-xs text-red-300" role="alert">
+          <p>{fullError}</p>
+          <button
+            type="button"
+            class="mt-1.5 rounded border border-red-700 px-2 py-1 text-[11px] font-medium hover:bg-red-900/40 focus-visible:outline-2 focus-visible:outline-primary-200"
+            onClick={onRetryFull}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+
+      <div class="mt-3 space-y-2">
+        {rows.map((row, index) => (
+          <RouteRow key={`${row.method}:${row.operation_key}:${index}`} row={row} selected={isSelected(row)} onPick={pick} />
+        ))}
+        {rows.length === 0 && !fullLoading && <p class="text-xs text-neutral-500">This route has no rows in the current view.</p>}
+      </div>
+
+      <div data-discard-slot />
+    </div>
+  );
+}

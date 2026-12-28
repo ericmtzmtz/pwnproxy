@@ -109,8 +109,8 @@ export interface EndpointEntry {
   can_target?: boolean;
   /** D19: true when the default view (without `include_discarded`) hides this row. */
   discarded?: boolean;
-  /** Whether the row was tested (D21, Lote J4b): null when never tested.
-   *  Optional until the field arrives; never a fake false. */
+  /** Whether the row was tested: null when never tested. Optional until
+   *  the field arrives; never a fake false. */
   tested?: CartographerTestedInfo | null;
 }
 
@@ -209,8 +209,8 @@ export interface CartographerMapResponse {
   /** D19: ghost fields hidden by an active discard; `null` with no ghost-field data. */
   discarded_ghost_fields_count?: number | null;
   /** Tested-row count of the same request without the `tested` filter,
-   *  before pagination (D21, Lote J4b). `null` when the read carries no
-   *  endpoint rows; optional and never a fake 0 until it arrives. */
+   *  before pagination. `null` when the read carries no endpoint rows;
+   *  optional and never a fake 0 until it arrives. */
   tested_count?: number | null;
   /** When the session started tracking tested routes (written once, when
    *  the tables are created); `null` when the read carries none. */
@@ -265,10 +265,10 @@ export interface CartographerDiscardListResponse {
   items: CartographerDiscardItem[];
 }
 
-/** The tested-route signal of one endpoint row (D21, Lote J4b): null when
- *  the row was never tested, otherwise the accumulated record. `tools` goes
- *  in the order `scan`, `repeater`, `intruder`; `count` sums; `last_status`
- *  and `last_at` are from the most recent send. */
+/** The tested-route signal of one endpoint row: null when the row was never
+ *  tested, otherwise the accumulated record. `tools` goes in the order
+ *  `scan`, `repeater`, `intruder`; `count` sums; `last_status` and `last_at`
+ *  are from the most recent send. */
 export interface CartographerTestedInfo {
   tools: string[];
   count: number;
@@ -302,9 +302,9 @@ export interface CartographerTreeNode {
   risk_counts: Record<string, number>;
   expandable: boolean;
   discard: CartographerTreeDiscard | null;
-  /** Tested-route count of the node (D21, Lote J4b): rows of the same
-   *  request without the `tested` filter, before pagination. `null` when the
-   *  read carries none; optional and never a fake 0 until it arrives. */
+  /** Tested-route count of the node: rows of the same request without the
+   *  `tested` filter, before pagination. `null` when the read carries none;
+   *  optional and never a fake 0 until it arrives. */
   tested_count?: number | null;
 }
 
@@ -330,9 +330,24 @@ export interface CartographerTreeEndpoint {
   /** Opaque id of the branch the row belongs to (null for the opened node's
    *  own rows or rows without a branch). */
   node: string | null;
-  /** Whether the row was tested (D21, Lote J4b): null when never tested.
-   *  Optional until the field arrives; never a fake false. */
+  /** Whether the row was tested: null when never tested. Optional until
+   *  the field arrives; never a fake false. */
   tested?: CartographerTestedInfo | null;
+}
+
+/**
+ * One complete endpoint row of `GET /cartographer/tree?full=true`: the
+ * endpoint-map row shape (parameters, permissions, snippet, notes) plus the
+ * tree annotations `discard` and `node`. The server builds it from the same
+ * view row the endpoint table renders, so a complete row can be handed to
+ * the table actions unchanged.
+ */
+export interface CartographerTreeEndpointFull extends EndpointEntry {
+  /** Discard annotation of the row, or null (see `CartographerTreeDiscard`). */
+  discard: CartographerTreeDiscard | null;
+  /** Opaque id of the branch the row belongs to (null for the opened node's
+   *  own rows). */
+  node: string | null;
 }
 
 /** One side (write or read) of a ghost-field entity connection. */
@@ -396,8 +411,8 @@ export interface CartographerTreeLevel {
   /** Opaque ids from the group down to this node; empty for the root. */
   trail?: string[];
   /** Tested-row count of the same request without the `tested` filter,
-   *  before pagination (D21, Lote J4b). `null` when the read carries no
-   *  endpoint rows; optional and never a fake 0 until it arrives. */
+   *  before pagination. `null` when the read carries no endpoint rows;
+   *  optional and never a fake 0 until it arrives. */
   tested_count?: number | null;
   /** When the session started tracking tested routes (written once, when
    *  the tables are created); `null` when the read carries none. */
@@ -407,6 +422,12 @@ export interface CartographerTreeLevel {
   tested_truncated?: boolean | null;
 }
 
+/** Envelope of `GET /cartographer/tree?full=true`: same level summary, with
+ *  complete endpoint rows instead of compact ones. */
+export interface CartographerTreeFullLevel extends Omit<CartographerTreeLevel, "endpoints"> {
+  endpoints: CartographerTreeEndpointFull[];
+}
+
 /** Query parameters of `GET /cartographer/tree`. */
 export interface CartographerTreeParams {
   /** Opaque node id; absent = root. */
@@ -414,6 +435,8 @@ export interface CartographerTreeParams {
   category?: string;
   includeHidden?: boolean;
   includeDiscarded?: boolean;
+  /** Ask for complete endpoint rows instead of compact ones. */
+  full?: boolean;
   risk?: string;
   kind?: string;
   host?: string;

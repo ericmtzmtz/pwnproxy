@@ -15,15 +15,18 @@ import { GhostFieldsSection } from "./GhostFieldsSection";
 import { EndpointsSection } from "./EndpointsSection";
 import { WebSocketsSection } from "./WebSocketsSection";
 import { ChunksSection } from "./ChunksSection";
+import { CartographerMap } from "./map/CartographerMap";
 import { KindFilterBar, MapFilterBar } from "./cartographerBits";
 import type { KindFilterItem } from "./cartographerBits";
 import { MapNotices, PendingDiscardsNotice } from "./cartographerDiscards";
 import { toast } from "./cartographerActions";
 import { endpointKindLabel, endpointKindTitle } from "./cartographerLabels";
+import { filtersSignature, publishedEndpointTotal, tabCounts } from "./pageTabs";
 
-type TabKey = "boundaries" | "ghost_fields" | "endpoints" | "websockets" | "chunks";
+type TabKey = "map" | "boundaries" | "ghost_fields" | "endpoints" | "websockets" | "chunks";
 
 const TABS: { key: TabKey; label: string }[] = [
+  { key: "map", label: "Map" },
   { key: "boundaries", label: "Boundaries" },
   { key: "ghost_fields", label: "Ghost Fields" },
   { key: "endpoints", label: "Endpoints" },
@@ -40,26 +43,6 @@ const MAX_PAGE_LIMIT = 1000;
 // The three endpoint kinds, in the server's vocabulary order.
 const KIND_KEYS = ["shadow", "blocked", "observed"] as const;
 
-/**
- * The published total of the endpoint section: the sum of `kind_counts` (the
- * same request without `kind`, before pagination), or the selected kind's own
- * counter while a kind filter is on. `null` when the response carries no
- * counts (older server): the client never guesses a total from loaded rows.
- */
-function publishedEndpointTotal(
-  map: CartographerMapResponse | null,
-  kind: string,
-): number | null {
-  const counts = map?.kind_counts;
-  if (!counts || typeof counts !== "object") return null;
-  if (kind) {
-    const value = counts[kind];
-    return typeof value === "number" ? value : null;
-  }
-  const values = Object.values(counts).filter((entry): entry is number => typeof entry === "number");
-  return values.length > 0 ? values.reduce((sum, value) => sum + value, 0) : null;
-}
-
 export function CartographerPage() {
   const [map, setMap] = useState<CartographerMapResponse | null>(null);
   const [mapLoading, setMapLoading] = useState(true);
@@ -67,7 +50,32 @@ export function CartographerPage() {
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [task, setTask] = useState<TaskStatus | null>(null);
   const [starting, setStarting] = useState(false);
-  const [tab, setTab] = useState<TabKey>("boundaries");
+  const [tab, setTab] = useState<TabKey>("map");
+  // Synchronous mirror of the active tab: `refreshMap` reads it to know the
+  // table reload must wait while the map is on screen (the map refreshes
+  // itself from `mapRefreshSignal` instead).
+  const tabRef = useRef<TabKey>("map");
+  // Bumped on run-completed / discards-changed (and poll completion) while
+  // the map is visible; the map groups bursts inside 500 ms.
+  const [mapRefreshSignal, setMapRefreshSignal] = useState(0);
+  // Applied filters as state (mirror of `appliedRef`) so the map re-renders
+  // with the same values the tables reload with.
+  const [appliedFilters, setAppliedFilters] = useState({
+    risk: undefined as string | undefined,
+    host: undefined as string | undefined,
+    kind: undefined as string | undefined,
+    includeHidden: false,
+    includeDiscarded: false,
+  });
+  // Tables no longer answer the applied filters (marked in `updateApplied`):
+  // reload once when a table tab opens again (`selectTab`).
+  const tablesStaleRef = useRef(false);
+  // Filter signature of the table map ON SCREEN (saved beside every successful
+  // load): the badges and the summary cards show their numbers only while it
+  // equals the signature of the applied filters — never data of another filter.
+  const [loadedSignature, setLoadedSignature] = useState<string | null>(null);
+  // The map container is always mounted (hidden while another tab is
+  // shown) so switching tabs never loses the open state, selection or pan.
   const [riskDraft, setRiskDraft] = useState("");
   const [hostDraft, setHostDraft] = useState("");
   const [filtersOn, setFiltersOn] = useState(false);
@@ -112,6 +120,22 @@ export function CartographerPage() {
     includeHidden: false,
     includeDiscarded: false,
   });
+
+  /** Update the applied filters in the ref (synchronous reads) and in state
+   *  (the map re-renders and re-requests with the new values). While the map
+   *  is visible nothing fetches `/cartographer/map`: the tables are marked
+   *  stale here (the one point) and reload once when a table tab opens again
+   *  (`selectTab`). On a table tab the reload happens right here — the marks
+   *  stay down, so switching between table tabs never repeats the request. */
+  function updateApplied(patch: Partial<typeof appliedRef.current>) {
+    appliedRef.current = { ...appliedRef.current, ...patch };
+    setAppliedFilters(appliedRef.current);
+    if (tabRef.current === "map") {
+      tablesStaleRef.current = true;
+    } else {
+      void refreshMap();
+    }
+  }
   // Sequence guard: ONLY `refreshMap` raises it. «Load more» reads it at
   // start and throws its answer away when it changed mid-flight, so a reload
   // (event, filter, switch, kind) always wins over a pending page append.
@@ -122,6 +146,23 @@ export function CartographerPage() {
   const busyRef = useRef<number | null>(null);
   const pollRef = useRef<number | null>(null);
   const policy = useCrawlPolicy();
+
+  const proposedSeqRef = useRef(0);
+
+  /** The pending-proposals count on its own read (never the table map): it
+   *  feeds the notice on entering the page (map tab included) and after
+   *  every discards-changed event. Last call wins. */
+  const refreshProposedCount = useCallback(async () => {
+    const mine = ++proposedSeqRef.current;
+    try {
+      const res = await getCartographerDiscards({ status: "proposed", limit: 1 });
+      if (mine !== proposedSeqRef.current) return;
+      const proposed = res.counts?.proposed;
+      setProposedCount(typeof proposed === "number" ? proposed : null);
+    } catch {
+      if (mine === proposedSeqRef.current) setProposedCount(null);
+    }
+  }, []);
 
   const loadProposedDiscards = useCallback(async (hasRun: boolean, mapRequestId: number) => {
     if (!hasRun) {
@@ -214,7 +255,16 @@ export function CartographerPage() {
    * the reader's place did not move).
    */
   const refreshMap = useCallback(
-    async (preserveLoaded = false) => {
+    async (preserveLoaded = false, notifyMap = true) => {
+      // The signal always goes out; the map itself defers it while hidden
+      // (applying it once on return), so no tree request happens off-tab.
+      if (notifyMap) setMapRefreshSignal((signal) => signal + 1);
+      // While the map is visible the tables must not fetch: mark them stale
+      // (one reload on switch) and let the map refresh only its open nodes.
+      if (tabRef.current === "map") {
+        tablesStaleRef.current = true;
+        return;
+      }
       const requestId = ++mapSeqRef.current;
       busyRef.current = requestId;
       const applied = appliedRef.current;
@@ -226,6 +276,9 @@ export function CartographerPage() {
         if (!result || requestId !== mapSeqRef.current) return;
         setMap(result);
         setMapKind(applied.kind ?? "");
+        // The data on screen now answers THESE filters: badges and summary
+        // cards may show their numbers again.
+        setLoadedSignature(filtersSignature(applied));
         loadedRef.current = result.endpoints.length;
         // The list now on screen belongs to THESE filters and this row count;
         // «Load more» continues it even if a newer request failed meanwhile.
@@ -335,9 +388,12 @@ export function CartographerPage() {
     [refreshMap, stopPolling],
   );
 
-  // Mount: map + any already-queued/running run of this session, in parallel.
+  // Mount: table map (only when a table tab opens the page; the default
+  // map tab fetches the tree itself), the pending-proposals count (shown
+  // with the map tab too) + any active run of this session.
   useEffect(() => {
-    refreshMap();
+    void refreshProposedCount();
+    if (tabRef.current !== "map") refreshMap();
     listTasks({ type: "cartographer", detail: true })
       .then((res) => {
         const active = res.tasks.find((t) => t.status === "queued" || t.status === "running");
@@ -348,7 +404,7 @@ export function CartographerPage() {
       })
       .catch(() => {});
     return stopPolling;
-  }, [refreshMap, startPolling, stopPolling]);
+  }, [refreshMap, refreshProposedCount, startPolling, stopPolling]);
 
   // Bus event: refresh without waiting for the next poll tick.
   useWebSocket({
@@ -365,8 +421,11 @@ export function CartographerPage() {
       }
       // A discard was proposed, confirmed, rejected or revoked (Web, CLI
       // or MCP): re-read the map with the applied filters still in place and
-      // the loaded row count kept.
-      if (msg.type === "cartographer.discards_changed") refreshMap(true);
+      // the loaded row count kept, and re-read the proposals count itself.
+      if (msg.type === "cartographer.discards_changed") {
+        refreshMap(true);
+        void refreshProposedCount();
+      }
     },
   });
 
@@ -403,36 +462,43 @@ export function CartographerPage() {
   function applyFilters() {
     const risk = riskDraft.trim() || undefined;
     const host = hostDraft.trim() || undefined;
-    appliedRef.current = { ...appliedRef.current, risk, host };
     setFiltersOn(Boolean(risk || host));
-    refreshMap();
+    updateApplied({ risk, host });
   }
 
   function resetFilters() {
     setRiskDraft("");
     setHostDraft("");
     setFiltersOn(false);
-    appliedRef.current = { ...appliedRef.current, risk: undefined, host: undefined };
-    refreshMap();
+    updateApplied({ risk: undefined, host: undefined });
   }
 
   function toggleHidden(next: boolean) {
     setShowHidden(next);
-    appliedRef.current = { ...appliedRef.current, includeHidden: next };
-    refreshMap();
+    updateApplied({ includeHidden: next });
   }
 
   function toggleDiscarded(next: boolean) {
     setShowDiscarded(next);
-    appliedRef.current = { ...appliedRef.current, includeDiscarded: next };
-    refreshMap();
+    updateApplied({ includeDiscarded: next });
   }
 
   /** Pick an endpoint kind (`""` = All): the server filters, the view restarts. */
   function selectKind(key: string) {
     setKindFilter(key);
-    appliedRef.current = { ...appliedRef.current, kind: key || undefined };
-    refreshMap();
+    updateApplied({ kind: key || undefined });
+  }
+
+  /** Switch tabs. Leaving the map reloads the tables once when they went
+   *  stale while the map was visible (or were never loaded). */
+  function selectTab(next: TabKey) {
+    tabRef.current = next;
+    setTab(next);
+    if (next !== "map" && (map === null || tablesStaleRef.current)) {
+      tablesStaleRef.current = false;
+      // A plain tab switch is not a data change: do not notify the map.
+      void refreshMap(false, false);
+    }
   }
 
   // The published total behind the endpoint rows: the sum of `kind_counts`
@@ -445,13 +511,13 @@ export function CartographerPage() {
   const endpointTotal = publishedEndpointTotal(map, mapKind);
   const kindCounts = map?.kind_counts ?? null;
 
-  const counts: Record<TabKey, number> = {
-    boundaries: map?.boundaries.length ?? 0,
-    ghost_fields: map?.ghost_fields.length ?? 0,
-    endpoints: endpointTotal ?? map?.endpoints.length ?? 0,
-    websockets: map?.websockets.length ?? 0,
-    chunks: map?.chunks.length ?? 0,
-  };
+  // Badge counts of the section tabs: only while the table map on screen
+  // answers the APPLIED filters. Before the first load, or after a filter
+  // change that has not reloaded them, every badge stays undefined (no
+  // number) instead of showing a zero or another filter's figures.
+  const tablesCurrent =
+    map !== null && loadedSignature !== null && loadedSignature === filtersSignature(appliedFilters);
+  const counts = tabCounts(map, tablesCurrent, mapKind);
 
   return (
     <div class="space-y-6">
@@ -463,7 +529,7 @@ export function CartographerPage() {
         </p>
       </div>
 
-      {map?.has_run && <PendingDiscardsNotice count={proposedCount} />}
+      <PendingDiscardsNotice count={proposedCount} />
 
       <CartographerRunForm
         policy={policy}
@@ -474,33 +540,34 @@ export function CartographerPage() {
         onStop={handleStop}
       />
 
-      {mapError && (
+      {mapError && tab !== "map" && (
         <div class="rounded-md border border-red-800 bg-red-900/20 px-3 py-2 text-xs text-red-400" role="alert">
           {mapError}
         </div>
       )}
 
-      {mapLoading && !map && <p class="text-xs text-neutral-500">Loading application map…</p>}
+      {mapLoading && !map && tab !== "map" && <p class="text-xs text-neutral-500">Loading application map…</p>}
 
-      {map && !map.has_run && <CartographerEmptyState />}
+      {map && !map.has_run && tab !== "map" && <CartographerEmptyState />}
 
-      {map && map.has_run && map.summary && (
-        <>
-          <CartographerSummaryCards summary={map.summary} />
+      {/* Summary cards come from the table map: while it is stale (or never
+          loaded) they would present another filter's figures as current. */}
+      {tablesCurrent && map?.has_run && map.summary && <CartographerSummaryCards summary={map.summary} />}
 
-          <div class="rounded-lg border border-neutral-700 bg-neutral-900">
-            <MapFilterBar
-              tabs={TABS.map(({ key, label }) => ({ key, label, count: counts[key] }))}
-              active={tab}
-              onSelect={setTab}
-              risk={riskDraft}
-              host={hostDraft}
-              onRiskChange={setRiskDraft}
-              onHostChange={setHostDraft}
-              onApply={applyFilters}
-              onReset={resetFilters}
-              resetDisabled={!filtersOn && !riskDraft && !hostDraft}
-            />
+      <div class="rounded-lg border border-neutral-700 bg-neutral-900">
+          <MapFilterBar
+            tabs={TABS.map(({ key, label }) => ({ key, label, count: counts[key] }))}
+            active={tab}
+            onSelect={selectTab}
+            risk={riskDraft}
+            host={hostDraft}
+            onRiskChange={setRiskDraft}
+            onHostChange={setHostDraft}
+            onApply={applyFilters}
+            onReset={resetFilters}
+            resetDisabled={!filtersOn && !riskDraft && !hostDraft}
+          />
+          {map && (
             <MapNotices
               tab={tab}
               map={map}
@@ -510,42 +577,63 @@ export function CartographerPage() {
               onToggleDiscarded={toggleDiscarded}
               busy={mapLoading}
             />
-            {/* The kind filter rides on the server's published counts: an older
-                server without `kind_counts` shows no bar (it would 400 too). */}
-            {tab === "endpoints" && kindCounts !== null && (
-              <KindFilterBar
-                items={[
-                  { key: "", label: "All", title: endpointKindTitle("") },
-                  ...KIND_KEYS.map((key) => ({
-                    key,
-                    label: endpointKindLabel(key),
-                    title: endpointKindTitle(key),
-                    count: typeof kindCounts[key] === "number" ? kindCounts[key] : undefined,
-                  })),
-                ]}
-                active={kindFilter}
-                onSelect={selectKind}
-                busy={mapLoading}
+          )}
+          {/* The kind filter rides on the server's published counts: an older
+              server without `kind_counts` shows no bar (it would 400 too). */}
+          {tab === "endpoints" && kindCounts !== null && (
+            <KindFilterBar
+              items={[
+                { key: "", label: "All", title: endpointKindTitle("") },
+                ...KIND_KEYS.map((key) => ({
+                  key,
+                  label: endpointKindLabel(key),
+                  title: endpointKindTitle(key),
+                  count: typeof kindCounts[key] === "number" ? kindCounts[key] : undefined,
+                })),
+              ]}
+              active={kindFilter}
+              onSelect={selectKind}
+              busy={mapLoading}
+            />
+          )}
+          <div class="p-1">
+            {/* The map stays mounted (hidden) across tab switches so its
+                open state, selection and pan survive; it fetches nothing
+                extra while another tab is shown. */}
+            <div hidden={tab !== "map"}>
+              <CartographerMap
+                filters={{
+                  risk: appliedFilters.risk,
+                  host: appliedFilters.host,
+                  kind: appliedFilters.kind,
+                  includeHidden: appliedFilters.includeHidden,
+                  includeDiscarded: appliedFilters.includeDiscarded,
+                }}
+                refreshSignal={mapRefreshSignal}
+                active={tab === "map"}
+                onToggleHidden={toggleHidden}
+                onToggleDiscarded={toggleDiscarded}
               />
-            )}
-            <div class="p-1">
-              {tab === "boundaries" && <BoundariesSection entries={map.boundaries} />}
-              {tab === "ghost_fields" && <GhostFieldsSection entries={map.ghost_fields} />}
-              {tab === "endpoints" && (
-                <EndpointsSection
-                  entries={map.endpoints}
-                  shown={map.endpoints.length}
-                  total={endpointTotal}
-                  loadingMore={loadingMore || mapLoading}
-                  onLoadMore={loadMoreEndpoints}
-                />
-              )}
-              {tab === "websockets" && <WebSocketsSection entries={map.websockets} />}
-              {tab === "chunks" && <ChunksSection entries={map.chunks} />}
             </div>
+            {map && tab !== "map" && (
+              <>
+                {tab === "boundaries" && <BoundariesSection entries={map.boundaries} />}
+                {tab === "ghost_fields" && <GhostFieldsSection entries={map.ghost_fields} />}
+                {tab === "endpoints" && (
+                  <EndpointsSection
+                    entries={map.endpoints}
+                    shown={map.endpoints.length}
+                    total={endpointTotal}
+                    loadingMore={loadingMore || mapLoading}
+                    onLoadMore={loadMoreEndpoints}
+                  />
+                )}
+                {tab === "websockets" && <WebSocketsSection entries={map.websockets} />}
+                {tab === "chunks" && <ChunksSection entries={map.chunks} />}
+              </>
+            )}
           </div>
-        </>
-      )}
+      </div>
     </div>
   );
 }

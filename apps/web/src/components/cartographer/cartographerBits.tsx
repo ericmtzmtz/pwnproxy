@@ -237,7 +237,7 @@ export function DataTable({ headers, children }: { headers: string[]; children: 
 const selectCls = "rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 focus:border-primary-500 focus:outline-none";
 const inputCls = "rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-neutral-600 focus:border-primary-500 focus:outline-none";
 
-export interface MapTabItem<T extends string> { key: T; label: string; count: number }
+export interface MapTabItem<T extends string> { key: T; label: string; count?: number }
 
 interface MapFilterBarProps<T extends string> {
   tabs: MapTabItem<T>[];
@@ -275,9 +275,11 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
             }`}
           >
             {tab.label}
-            <span class="ml-1.5 rounded-full bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-400">
-              {tab.count}
-            </span>
+            {typeof tab.count === "number" && (
+              <span class="ml-1.5 rounded-full bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-400">
+                {tab.count}
+              </span>
+            )}
           </button>
         ))}
       </div>

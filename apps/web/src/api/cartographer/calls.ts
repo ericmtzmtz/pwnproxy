@@ -6,6 +6,9 @@ import type {
   CartographerRunRequest,
   CartographerRunResponse,
   CartographerSection,
+  CartographerTreeFullLevel,
+  CartographerTreeLevel,
+  CartographerTreeParams,
 } from "./types";
 
 /**
@@ -93,7 +96,7 @@ export async function getCartographerMap(params?: CartographerMapParams): Promis
 }
 
 /**
- * Branch discards of the session (D19). Only what the page reads is used: the
+ * Branch discards of the session. Only what the page reads is used: the
  * four-status `counts` tally, published by the server (the page never counts).
  */
 export async function getCartographerDiscards(
@@ -111,4 +114,72 @@ export async function getCartographerDiscards(
     throw new Error(runErrorMessage(err.detail, `Failed to load cartographer discards: ${res.statusText}`));
   }
   return res.json();
+}
+
+/** A failed tree read. `status` lets the map tell a gone node (404) from a
+ *  transient failure without parsing the message. */
+export class CartographerTreeError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "CartographerTreeError";
+    this.status = status;
+  }
+}
+
+function treeSearch(params?: CartographerTreeParams): string {
+  const search = new URLSearchParams();
+  // An empty node id is the root: never sent. Empty risk/kind/host/category
+  // are "no filter", never sent (an empty category or kind would be a 400).
+  if (params?.node) search.set("node", params.node);
+  if (params?.category && params.category.trim()) search.set("category", params.category.trim());
+  if (params?.risk && params.risk.trim()) search.set("risk", params.risk.trim());
+  if (params?.kind && params.kind.trim()) search.set("kind", params.kind.trim());
+  if (params?.host && params.host.trim()) search.set("host", params.host.trim());
+  // Hidden categories and discarded rows are excluded by default; the flags
+  // are only sent when on.
+  if (params?.includeHidden) search.set("include_hidden", "true");
+  if (params?.includeDiscarded) search.set("include_discarded", "true");
+  if (params?.full) search.set("full", "true");
+  if (params?.limit !== undefined) search.set("limit", String(params.limit));
+  if (params?.offset !== undefined) search.set("offset", String(params.offset));
+  if (params?.runId) search.set("run_id", params.runId);
+  return search.toString();
+}
+
+async function fetchTreeLevel<T>(params: CartographerTreeParams | undefined, signal?: AbortSignal): Promise<T> {
+  const query = treeSearch(params);
+  const res = await apiFetch(`${API_BASE}/cartographer/tree${query ? `?${query}` : ""}`, { signal });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new CartographerTreeError(
+      runErrorMessage(err.detail, `Failed to load the application tree: ${res.statusText}`),
+      res.status,
+    );
+  }
+  return res.json() as Promise<T>;
+}
+
+/**
+ * One level of the endpoint tree (compact endpoint rows). One call reads one
+ * node; the root is read without a node id. Page with `limit`/`offset`.
+ */
+export function getCartographerTree(
+  params?: CartographerTreeParams,
+  signal?: AbortSignal,
+): Promise<CartographerTreeLevel> {
+  return fetchTreeLevel<CartographerTreeLevel>(params, signal);
+}
+
+/**
+ * One level with complete endpoint rows (`full=true`): parameters,
+ * permissions, snippet and notes ride along. The map asks for this only
+ * when a route is selected.
+ */
+export function getCartographerTreeFull(
+  params?: CartographerTreeParams,
+  signal?: AbortSignal,
+): Promise<CartographerTreeFullLevel> {
+  return fetchTreeLevel<CartographerTreeFullLevel>({ ...params, full: true }, signal);
 }
