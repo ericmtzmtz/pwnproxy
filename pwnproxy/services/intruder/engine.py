@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from pwnproxy.shared.multipart import multipart_boundary, normalize_multipart_request
+
 
 @dataclass
 class IntruderResult:
@@ -59,11 +61,14 @@ class IntruderEngine:
                 # Tracked before any I/O so the failure branch reports the
                 # request that was actually ATTEMPTED (recomputed
                 # Content-Length included), not the pre-render original.
-                sent_raw = raw_request
+                # Multipart framing is normalized to CRLF here — the one pass
+                # per rendered request — before it is parsed, sent or reported;
+                # ``_parse_raw_from_template`` does not normalize again.
+                sent_raw = normalize_multipart_request(raw_request)
                 try:
-                    parsed = _parse_raw_from_template(raw_request)
+                    parsed = _parse_raw_from_template(sent_raw)
                     send_headers, sent_raw, chunked = _prepare_send(
-                        raw_request, parsed, content_length_fuzzed=content_length_fuzzed
+                        sent_raw, parsed, content_length_fuzzed=content_length_fuzzed
                     )
                     content = parsed["body"]
                     if chunked and content:
@@ -188,9 +193,25 @@ def _rewrite_content_length(raw: str, length: int) -> str:
     return "".join(out)
 
 
+_BLANK_LINE_RE = re.compile(r"(?:\r?\n){2}")
+
+
 def _parse_raw_from_template(raw: str) -> dict:
-    """Minimal parser to extract method, URL, headers, body from template."""
-    lines = raw.splitlines()
+    """Minimal parser to extract method, URL, headers, body from template.
+
+    ``raw`` must already carry CRLF multipart framing: the engine normalizes
+    each rendered request once with ``normalize_multipart_request`` before it
+    gets here, and this function never normalizes again. A ``multipart/*``
+    body with a parseable boundary then keeps its raw line endings verbatim;
+    any other body keeps the historical LF-joined form. Only the header block
+    is split into lines, so a large body is never walked line by line.
+    """
+    match = _BLANK_LINE_RE.search(raw)
+    if match is None:
+        head, raw_body = raw, ""
+    else:
+        head, raw_body = raw[: match.start()], raw[match.end() :]
+    lines = head.splitlines()
     if not lines:
         raise ValueError("Empty request")
 
@@ -200,18 +221,10 @@ def _parse_raw_from_template(raw: str) -> dict:
     path = parts[1] if len(parts) > 1 else "/"
 
     headers: dict[str, str] = {}
-    body_lines: list[str] = []
-    in_body = False
     for line in lines[1:]:
-        if not in_body:
-            if line == "" or line == "\r":
-                in_body = True
-                continue
-            if ":" in line:
-                k, _, v = line.partition(":")
-                headers[k.strip()] = v.strip()
-        else:
-            body_lines.append(line)
+        if ":" in line:
+            k, _, v = line.partition(":")
+            headers[k.strip()] = v.strip()
 
     host = headers.get("Host", "localhost")
     if path.lower().startswith(("http://", "https://")):
@@ -220,7 +233,11 @@ def _parse_raw_from_template(raw: str) -> dict:
     else:
         scheme = headers.get("X-Forwarded-Proto", "https")
         url = f"{scheme}://{host}{path}"
-    body = "\n".join(body_lines) if body_lines else ""
+    boundary = multipart_boundary(headers)
+    if raw_body and boundary is not None and boundary in raw_body:
+        body = raw_body
+    else:
+        body = "\n".join(raw_body.splitlines()) if raw_body else ""
 
     return {
         "method": method,

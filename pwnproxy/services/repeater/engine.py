@@ -6,6 +6,7 @@ from collections.abc import Callable
 import httpx
 
 from pwnproxy.services.repeater.raw_transport import pair_evidence, single_evidence
+from pwnproxy.shared.multipart import normalize_multipart_body
 from pwnproxy.shared.wire import RawHttp1Client, RawWireRequest, RawWireTarget
 
 
@@ -52,6 +53,12 @@ class RepeaterEngine:
             url = f"{scheme}://{host}{path}"
         method = parsed.get("method", "GET")
         body = parsed.get("body", "")
+        if isinstance(body, str) and not parsed.get("_multipart_normalized"):
+            # Multipart framing must be CRLF on the wire. ``parse_raw_request``
+            # already normalized and marks the dict, so this only runs for a
+            # caller that builds the dict itself (``replay-flow``): one pass
+            # per request, either way. Part content is untouched.
+            body = normalize_multipart_body(headers, body)
 
         # Drop any stale Content-Length: the body may have been edited (or
         # patched) after capture, and a declared length shorter than the real
