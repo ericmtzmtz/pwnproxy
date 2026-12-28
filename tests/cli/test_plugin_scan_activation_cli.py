@@ -167,7 +167,9 @@ class TestPluginList:
         result = CliRunner().invoke(cli_plugin.app, ["list"], env={"COLUMNS": "400"})
 
         assert (result.exit_code, "[plugin.activation]" in result.output) == (0, True)
-        assert _normalized(result.output).endswith("~/.pwnproxy/config.toml [plugin.activation].")
+        # The footer names the config file where the activation state lives:
+        # the real path (config_dir()), never a hand-built home path.
+        assert _normalized(result.output).endswith("config.toml [plugin.activation].")
 
     def test_a_plugin_name_with_markup_is_printed_literally(
         self, activation_config, install_fake_plugin

@@ -19,6 +19,7 @@ from pwnproxy.services.proxy.proxy_process import ProxyProcess
 from pwnproxy.services.proxy.relay import relay_worker_event
 from pwnproxy.shared.api_token import SCOPE_FULL, TOKEN_ENV, read_token, token_path
 from pwnproxy.shared.bus.transports.inprocess import InProcessBus
+from pwnproxy.shared.config_dir import config_dir
 from pwnproxy.shared.db import create_engine as create_traffic_engine
 from pwnproxy.shared.db import init_db
 from pwnproxy.shared.flow_filter import FlowFilter
@@ -165,7 +166,7 @@ def start(
             logging.root.removeChild(h)
 
         if tui:
-            log_file = Path.home() / ".pwnproxy" / "proxy.log"
+            log_file = config_dir() / "proxy.log"
             log_file.parent.mkdir(parents=True, exist_ok=True)
             logging.basicConfig(
                 filename=str(log_file),
@@ -350,6 +351,15 @@ def start(
             notice = no_sessions_notice()
             if notice:
                 console.print(f"[yellow]{notice}[/]")
+
+        # Sessions left in ~/.pwnproxy while PWNPROXY_CONFIG_DIR points
+        # elsewhere: stderr so a JSON consumer never sees it, and after the
+        # restore notice (the two can both be true and say different things).
+        from pwnproxy.services.session.legacy_notice import legacy_sessions_notice
+
+        moved_notice = legacy_sessions_notice()
+        if moved_notice:
+            Console(stderr=True).print(f"[yellow]{moved_notice}[/]")
 
         # Auto-save starts on every path, even with no session yet: the
         # interactive picker never calls session_manager.start(), and a session

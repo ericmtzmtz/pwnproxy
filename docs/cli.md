@@ -7,6 +7,23 @@ Commands that talk to a running pwnproxy (`cartographer`, `plugin config`) call 
 `http://127.0.0.1:17171/api/v1`. A value that is not a usable URL or port stops the command with
 exit code `1` and names the variable.
 
+## Data directory (`PWNPROXY_CONFIG_DIR`)
+
+pwnproxy keeps all of its state in one folder: `~/.pwnproxy` by default. Setting
+`PWNPROXY_CONFIG_DIR` moves **all** of it — sessions, traffic and findings databases, tokens,
+`config.toml`, the AI usage ledger, wordlists, logs and the Repeater tabs — to that folder.
+Nothing is moved, copied or deleted for you, and nothing changes when the variable is unset.
+
+If the variable points somewhere else while `~/.pwnproxy/sessions` still holds sessions,
+`pwnproxy start` and `pwnproxy session list` print a notice (on stderr, so JSON output stays
+clean) telling you how many sessions are left behind and where pwnproxy looks now. Move the old
+sessions by hand:
+
+```bash
+# with pwnproxy closed
+cp -r ~/.pwnproxy/sessions/<name> "$PWNPROXY_CONFIG_DIR/sessions/"
+```
+
 ## pwnproxy start
 
 Start the proxy server and API control plane.

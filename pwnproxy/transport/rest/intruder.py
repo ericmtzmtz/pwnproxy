@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from pwnproxy.services.intruder.generator import read_wordlist
+from pwnproxy.shared.config_dir import config_dir
 
 router = APIRouter(prefix="/api/v1", tags=["intruder"])
 
@@ -118,7 +119,7 @@ async def poll_attack(attack_id: str, request: Request):
 
 @router.get("/intruder/wordlists", response_model=list[WordlistEntry])
 async def list_wordlists(dir: str = ""):
-    base = Path(dir) if dir else Path.home() / ".pwnproxy" / "wordlists"
+    base = Path(dir) if dir else config_dir() / "wordlists"
     if not base.exists() or not base.is_dir():
         return []
     entries: list[WordlistEntry] = []

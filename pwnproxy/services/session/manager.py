@@ -35,12 +35,16 @@ from pwnproxy.services.session.target_policy import (
     TARGET_SCOPE_NO_RULES,
     TARGET_SCOPE_OFF,
 )
+from pwnproxy.shared.config_dir import config_dir
 from pwnproxy.shared.ports import DEFAULT_PROXY_PORT
 from pwnproxy.shared.task_model import create_task_engine, init_task_db
 
 logger = logging.getLogger(__name__)
 
-SESSIONS_ROOT = Path.home() / ".pwnproxy" / "sessions"
+#: Sessions root, derived from :func:`config_dir` so ``PWNPROXY_CONFIG_DIR``
+#: moves the sessions with the rest of the data. Read through this module at
+#: call time (``names.py`` and the REST layer do) so patches take effect.
+SESSIONS_ROOT = config_dir() / "sessions"
 DEFAULT_SESSION_NAME = "default"
 LAST_SESSION_FILE = SESSIONS_ROOT / ".last_session"
 AUTO_SAVE_INTERVAL = 60

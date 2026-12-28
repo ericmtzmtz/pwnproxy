@@ -29,6 +29,7 @@ from pwnproxy.shared.api_client import (
 from pwnproxy.shared.api_token import SCOPE_FULL, read_token
 
 console = Console()
+err_console = Console(stderr=True)
 app = typer.Typer(help="Manage proxy sessions (save/load proxy state)", no_args_is_help=True)
 
 
@@ -121,6 +122,12 @@ def pick():
 @app.command()
 def list():
     """List all proxy sessions."""
+    # stderr: the list output stays clean for machines that parse it.
+    from pwnproxy.services.session.legacy_notice import legacy_sessions_notice
+
+    notice = legacy_sessions_notice()
+    if notice:
+        err_console.print(f"[yellow]{notice}[/]")
     sessions = SessionManager.list()
     if not sessions:
         console.print("[yellow]No sessions found. Start the proxy to create one.[/]")

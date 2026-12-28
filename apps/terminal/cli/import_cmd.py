@@ -6,6 +6,8 @@ from pathlib import Path
 import typer
 from rich.console import Console
 
+from pwnproxy.shared.config_dir import config_dir
+
 logger = logging.getLogger(__name__)
 console = Console()
 
@@ -103,7 +105,7 @@ def _parse_url_rule(rule: dict) -> str | None:
 
 
 def _write_scope(scope: dict, out_path: str | None = None) -> None:
-    out = Path(out_path) if out_path else Path.home() / ".pwnproxy" / "burp_scope.json"
+    out = Path(out_path) if out_path else config_dir() / "burp_scope.json"
 
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(scope, indent=2), encoding="utf-8")

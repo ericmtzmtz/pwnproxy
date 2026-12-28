@@ -47,7 +47,9 @@ def _create_traffic_engine() -> AsyncEngine:
 
 
 def _create_sessions_engine() -> AsyncEngine:
-    db_path = Path.home() / ".pwnproxy" / "sessions.db"
+    from pwnproxy.services.session.storage import default_sessions_db_path
+
+    db_path = default_sessions_db_path()
     db_url = f"sqlite+aiosqlite:///{db_path.absolute()}"
     return create_async_engine(db_url, echo=False)
 

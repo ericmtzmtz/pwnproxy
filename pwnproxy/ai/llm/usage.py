@@ -2,13 +2,13 @@
 import asyncio
 import logging
 from datetime import UTC, datetime
-from pathlib import Path
 
 from sqlalchemy import Boolean, Column, Integer, String, Text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
 from pwnproxy.ai.llm.models import LLMResponse
+from pwnproxy.shared.config_dir import config_dir
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ class UsageRecordORM(UsageBase):
 
 
 def default_ledger_engine() -> AsyncEngine:
-    db_path = Path.home() / ".pwnproxy" / "ai_usage.db"
+    db_path = config_dir() / "ai_usage.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
     return create_async_engine(f"sqlite+aiosqlite:///{db_path.absolute().as_posix()}", echo=False)
 

@@ -778,8 +778,12 @@ class TestDeleteActiveSession:
                 mgr.task_store,
             ) == (None, sessions / "default", False, False, None)
             # ...plus engines at the process defaults (the no-session start
-            # captures into them), not at the deleted folder.
-            defaults = Path.home() / ".pwnproxy"
+            # captures into them), not at the deleted folder. The defaults
+            # come from config_dir() (PWNPROXY_CONFIG_DIR wins), never from
+            # a hand-built home path.
+            from pwnproxy.shared.config_dir import config_dir
+
+            defaults = config_dir()
             assert (
                 Path(mgr.get_traffic_engine().url.database),
                 Path(mgr.get_scanner_engine().url.database),

@@ -13,6 +13,7 @@ from pwnproxy.plugins.core.discovery import (
     install_package,
     search_pypi,
 )
+from pwnproxy.shared.config_dir import config_path
 
 app = typer.Typer(help="Manage pwnproxy plugins")
 console = Console()
@@ -113,7 +114,7 @@ def list_plugins():
     console.print(
         "[dim]Enable or disable a plugin with `pwnproxy plugins` in the Web UI "
         "(POST /api/v1/plugins/{name}/toggle); the state lives in "
-        f"~/.pwnproxy/config.toml {escape('[plugin.activation]')}.[/dim]"
+        f"{config_path()} {escape('[plugin.activation]')}.[/dim]"
     )
 
 

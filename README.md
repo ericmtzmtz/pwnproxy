@@ -580,8 +580,11 @@ Example GitHub Actions workflow:
 
 ## Storage
 
-pwnproxy stores its data as local SQLite and JSON files under `~/.pwnproxy` (`PWNPROXY_CONFIG_DIR`
-overrides the directory):
+pwnproxy stores its data as local SQLite and JSON files under `~/.pwnproxy`. Setting
+`PWNPROXY_CONFIG_DIR` moves **all** of it there (sessions, databases, tokens, config, logs,
+wordlists); nothing is moved for you, and if the old folder still holds sessions `pwnproxy start`
+and `pwnproxy session list` tell you — copy the session folders into `<config dir>/sessions/` by
+hand, with pwnproxy closed. The layout:
 
 ```text
 ~/.pwnproxy/

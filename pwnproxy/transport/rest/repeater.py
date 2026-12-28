@@ -67,7 +67,12 @@ _next_ids: dict[str, int] = {}
 
 
 def _tabs_path(session_name: str) -> Path:
-    return Path.home() / ".pwnproxy" / "sessions" / session_name / "tabs.json"
+    # The manager owns the sessions root (SESSIONS_ROOT, derived from
+    # config_dir()); read it at call time so patches and PWNPROXY_CONFIG_DIR
+    # are honoured instead of a second hand-built path.
+    from pwnproxy.services.session import manager as session_manager_module
+
+    return Path(session_manager_module.SESSIONS_ROOT) / session_name / "tabs.json"
 
 
 def _load_tabs(session_name: str) -> dict[int, dict]:

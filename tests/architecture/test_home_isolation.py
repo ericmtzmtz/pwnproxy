@@ -196,9 +196,15 @@ class TestIsolationAtStartup:
         )
 
     def test_every_import_time_pwnproxy_constant_is_isolated(self):
-        """Every module-level ``Path.home()`` assignment that names ``.pwnproxy``."""
+        """No import-time constant builds ``.pwnproxy`` from the home anymore.
+
+        The data folder comes from ``config_dir()`` (``PWNPROXY_CONFIG_DIR``
+        wins over ``~/.pwnproxy``), so a module-level ``Path.home()`` constant
+        would split the data from the override. The scan expects none; if one
+        ever reappears it must still land inside the temporary home, and
+        ``SESSIONS_ROOT`` must stay isolated like every other constant.
+        """
         state = _guard().state()
-        checked: list[str] = []
         offenders: list[str] = []
         for path in _iter_product_modules():
             names = _module_level_home_assignments(path)
@@ -213,17 +219,16 @@ class TestIsolationAtStartup:
                     continue
                 if ".pwnproxy" not in str(value):
                     continue
-                checked.append(f"{module_name}.{name}")
                 resolved = Path(value).resolve()
                 try:
                     resolved.relative_to(state.temp_home.resolve())
                 except ValueError:
                     offenders.append(f"{module_name}.{name} -> {resolved}")
-        assert (
-            bool(checked),
-            "pwnproxy.services.session.manager.SESSIONS_ROOT" in checked,
-            offenders,
-        ) == (True, True, [])
+        manager = importlib.import_module("pwnproxy.services.session.manager")
+        sessions_root_isolated = Path(manager.SESSIONS_ROOT).is_relative_to(
+            state.temp_home.resolve()
+        )
+        assert (offenders, sessions_root_isolated) == ([], True)
 
     def test_child_process_inherits_the_isolation(self, tmp_path):
         script = tmp_path / "print_env.py"
