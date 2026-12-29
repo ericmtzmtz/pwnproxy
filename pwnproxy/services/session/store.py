@@ -2,7 +2,6 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -20,6 +19,12 @@ from pwnproxy.shared.task_model import TaskRecord, init_task_db
 logger = logging.getLogger(__name__)
 
 STALE_TIMEOUT = timedelta(minutes=5)
+
+#: Seconds :meth:`TaskStore.cancel_all` waits for cancelled runners to
+#: finish their cleanup before giving up and marking their records. Long
+#: enough for a well-behaved job's ``finally`` block; bounded so a runner
+#: that ignores cancellation cannot hang a session close forever.
+CANCEL_ALL_WAIT_S = 5.0
 
 # TaskRecord.status → canonical JobState. "pending" is the ORM default and an
 # alias of CREATED (the task has not started). "queued" is what create() writes.
@@ -97,49 +102,53 @@ class TaskStore:
                 await s.commit()
                 logger.info("TaskStore: swept %d orphaned task(s) as failed", len(rows))
 
-    @staticmethod
-    async def _wait_for_runners(runners: Iterable[asyncio.Task[Any]]) -> None:
-        """Wait for cancelled runners to finish their cleanup.
-
-        Runner exceptions are retrieved and discarded (``gather`` with
-        ``return_exceptions=True``): a runner that raised while cancelling has
-        still stopped, which is all cancel/dispose need to guarantee before
-        the database goes away. The current task is excluded so a runner that
-        calls back into cancel/dispose cannot await itself.
-        """
-        live = [runner for runner in runners if not runner.done()]
-        current_task = asyncio.current_task()
-        if current_task is not None:
-            live = [runner for runner in live if runner is not current_task]
-        if live:
-            await asyncio.gather(*live, return_exceptions=True)
-
     async def cancel_all(self) -> None:
         """Cancel every live task of this store and mark their records.
 
         Called before a session's engines are disposed (session switch or
-        shutdown): in-flight coroutines are cancelled *and awaited*, and
-        their persisted records move to a terminal state, so nothing is left
-        ``running`` against a database that is about to go away. Cancelling
-        without awaiting would leave the runner's cleanup (for example an
-        aiosqlite connection terminate) racing engine disposal and, under a
-        closing event loop, able to hang loop shutdown forever.
+        shutdown): in-flight coroutines get cancelled and their persisted
+        records move to a terminal state, so nothing is left ``running``
+        against a database that is about to go away.
+
+        After cancelling, waits up to :data:`CANCEL_ALL_WAIT_S` seconds for
+        the runners to actually finish (their ``finally`` cleanup may still
+        write to the records/engine about to be disposed) -- bounded, so a
+        runner that ignores cancellation cannot hang the close. The calling
+        task itself is never waited on (and never cancelled here): a job
+        that calls ``cancel_all`` from inside its own tracked coroutine
+        must not deadlock or cancel itself mid-sweep. One runner raising
+        during cleanup neither propagates nor stops the others.
         """
+        current = asyncio.current_task()
         runners = list(self._running_tasks.items())
         self._running_tasks.clear()
+        pending: list[asyncio.Task[Any]] = []
         for _task_id, runner in runners:
+            if runner is current:
+                continue
             if not runner.done():
                 runner.cancel()
-        if runners and self._session_factory is not None:
-            async with self._session_factory() as s:
-                for task_id, _runner in runners:
-                    record = await s.get(TaskRecord, task_id)
-                    if record is None or _task_is_terminal(record.status):
-                        continue
-                    record.status = "cancelled"
-                    record.completed_at = datetime.now(UTC).isoformat()
-                await s.commit()
-        await self._wait_for_runners(runner for _task_id, runner in runners)
+            pending.append(runner)
+        if pending:
+            done, _still = await asyncio.wait(pending, timeout=CANCEL_ALL_WAIT_S)
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    logger.warning(
+                        "TaskStore: cancelled task raised during cleanup: %r", exc
+                    )
+        if not runners or self._session_factory is None:
+            return
+        async with self._session_factory() as s:
+            for task_id, _runner in runners:
+                record = await s.get(TaskRecord, task_id)
+                if record is None or _task_is_terminal(record.status):
+                    continue
+                record.status = "cancelled"
+                record.completed_at = datetime.now(UTC).isoformat()
+            await s.commit()
 
     async def dispose(self) -> None:
         """Cancel live tasks and release the engine (session switch/shutdown).
@@ -314,7 +323,15 @@ class TaskStore:
         runner = self._running_tasks.pop(task_id, None)
         if runner is not None and not runner.done():
             runner.cancel()
-            await self._wait_for_runners([runner])
+            done, _still = await asyncio.wait({runner}, timeout=CANCEL_ALL_WAIT_S)
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    logger.warning(
+                        "TaskStore: cancelled task raised during cleanup: %r", exc
+                    )
         return True
 
     async def delete(self, task_id: str) -> bool:

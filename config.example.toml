@@ -44,6 +44,28 @@ enrich_fp_threshold = 0.85
 # payload_in_evidence = 0.15
 # request_context = 0.05
 
+# pwnagent spending/step brakes (the orchestrator harness, D4/D15). Every key
+# is optional; an invalid value (text, boolean, zero, negative, NaN, infinite)
+# is logged and that key alone falls back to the default shown here.
+#
+#   max_steps                  LLM steps one specialist loop may take (12).
+#   max_cost_per_task_usd      USD cap for one specialist task (0.15).
+#   max_cost_per_turn_usd      USD cap for one whole turn (0.50).
+#   max_cost_per_run_usd       USD cap for one run; each human confirmation of
+#                              the cost brake opens another tranche (5.00).
+#   max_turns_without_human    automatic turns allowed since the last human
+#                              signal before the run brake engages (20).
+#   turn_timeout_s             wall-clock cap for one turn, seconds (900).
+#   max_parallel_tasks         specialist loops per turn, 1..3 (3).
+[pwnagent]
+max_steps = 12
+max_cost_per_task_usd = 0.15
+max_cost_per_turn_usd = 0.50
+max_cost_per_run_usd = 5.00
+max_turns_without_human = 20
+turn_timeout_s = 900.0
+max_parallel_tasks = 3
+
 # Which plugins are enabled. This is machine-wide, not per session: there is one
 # plugin loader per process.
 #

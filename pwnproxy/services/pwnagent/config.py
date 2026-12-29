@@ -1,0 +1,191 @@
+"""``[pwnagent]`` section in ``~/.pwnproxy/config.toml``: spending brakes (D4, D15).
+
+Unlike :mod:`pwnproxy.ai.triage.config` (which silently falls back on any
+problem), an invalid value here is logged at ERROR naming the offending key
+and that key alone falls back to its default -- every other key in the
+section is still respected. A TOML file that cannot be read or parsed at
+all falls back to the full default configuration with one error logged. A
+missing file or a missing section is NOT an error: it simply means "use the
+defaults", the expected state of a fresh install.
+
+``max_parallel_tasks`` is bounded to 1..3 (D4: a turn dispatches at most
+three specialist loops at once); a value outside that range is invalid and
+falls back to the default (3) with an error logged, exactly like any other
+invalid value.
+
+No environment overrides: unlike ``[triage]``/``[ai]`` there is no
+``PWNPROXY_PWNAGENT_*`` variable -- the file is the whole surface. The file
+is re-read on every call (same as the triage loader), so editing it takes
+effect without a restart.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from pwnproxy.shared.config_dir import CONFIG_FILE_NAME
+from pwnproxy.shared.config_dir import config_dir as shared_config_dir
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PwnAgentConfig:
+    """pwnagent's spending/step brakes (``[pwnagent]`` in ``config.toml``, D4/D15).
+
+    Attributes:
+        max_steps: LLM steps one specialist loop may take before it is
+            stopped as ``blocked``.
+        max_cost_per_task_usd: USD cap for one specialist task's LLM calls.
+        max_cost_per_turn_usd: USD cap for one whole turn (orchestrator plus
+            every specialist loop it dispatched).
+        max_cost_per_run_usd: USD cap for one hunt run -- the base tranche;
+            each human confirmation of a cost brake question opens another
+            tranche of this size (see :mod:`.brake`).
+        max_turns_without_human: Consecutive automatic turns (triggers
+            ``task_result``/``approval_decided``) allowed since the last
+            human signal before the run brake engages.
+        turn_timeout_s: Wall-clock cap for one turn, in seconds.
+        max_parallel_tasks: Specialist loops one turn may run at once
+            (1..3).
+    """
+
+    max_steps: int = 12
+    max_cost_per_task_usd: float = 0.15
+    max_cost_per_turn_usd: float = 0.50
+    max_cost_per_run_usd: float = 5.00
+    max_turns_without_human: int = 20
+    turn_timeout_s: float = 900.0
+    max_parallel_tasks: int = 3
+
+
+def _section(config_dir: Path) -> dict[str, Any]:
+    """The raw ``[pwnagent]`` table, or ``{}`` when there is nothing usable.
+
+    A missing file yields ``{}`` silently (defaults are the expected state).
+    An unreadable/unparseable file, or a ``pwnagent`` key that is not a
+    table, logs one ERROR and also yields ``{}`` -- the caller then applies
+    the defaults key by key.
+    """
+    config_path = config_dir / CONFIG_FILE_NAME
+    if not config_path.exists():
+        return {}
+    try:
+        data = tomllib.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        # ValueError covers tomllib.TOMLDecodeError (a subclass) and a
+        # UnicodeDecodeError from a non-UTF-8 file.
+        logger.error(
+            "could not read [pwnagent] configuration from %s (%s); using defaults",
+            config_path,
+            exc,
+        )
+        return {}
+    section = data.get("pwnagent", {})
+    if not isinstance(section, dict):
+        logger.error(
+            "[pwnagent] section in %s is not a table (got %s); using defaults",
+            config_path,
+            type(section).__name__,
+        )
+        return {}
+    return section
+
+
+def _invalid(key: str, raw: Any, default: Any) -> None:
+    logger.error(
+        "invalid [pwnagent] %s=%r; using default %r",
+        key,
+        raw,
+        default,
+    )
+
+
+def _int_value(key: str, raw: Any, default: int, *, minimum: int, maximum: int | None = None) -> int:
+    """A strictly-positive (optionally range-capped) int, or *default*."""
+    if raw is None:
+        return default
+    # bool IS an int subclass -- a TOML `true` must never pass as 1.
+    if (
+        not isinstance(raw, int)
+        or isinstance(raw, bool)
+        or raw < minimum
+        or (maximum is not None and raw > maximum)
+    ):
+        _invalid(key, raw, default)
+        return default
+    return raw
+
+
+def _float_value(key: str, raw: Any, default: float) -> float:
+    """A finite, strictly-positive number, or *default*."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        _invalid(key, raw, default)
+        return default
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        _invalid(key, raw, default)
+        return default
+    return value
+
+
+def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
+    """Load ``[pwnagent]`` from ``config.toml``, key by key.
+
+    Args:
+        config_dir: Folder holding ``config.toml``. ``None`` resolves the
+            shared configuration directory (:func:`pwnproxy.shared.config_dir.config_dir`),
+            honouring ``PWNPROXY_CONFIG_DIR``.
+
+    Returns:
+        The validated configuration. Every invalid value (text, boolean,
+        zero, negative, ``NaN``, infinite, or ``max_parallel_tasks`` outside
+        1..3) is replaced by its default and logged at ERROR naming the key;
+        valid sibling keys are respected. A missing file/section yields the
+        pure defaults; a broken file yields the pure defaults plus one error.
+    """
+    section = _section(config_dir or shared_config_dir())
+    defaults = PwnAgentConfig()
+    return PwnAgentConfig(
+        max_steps=_int_value(
+            "max_steps", section.get("max_steps"), defaults.max_steps, minimum=1
+        ),
+        max_cost_per_task_usd=_float_value(
+            "max_cost_per_task_usd",
+            section.get("max_cost_per_task_usd"),
+            defaults.max_cost_per_task_usd,
+        ),
+        max_cost_per_turn_usd=_float_value(
+            "max_cost_per_turn_usd",
+            section.get("max_cost_per_turn_usd"),
+            defaults.max_cost_per_turn_usd,
+        ),
+        max_cost_per_run_usd=_float_value(
+            "max_cost_per_run_usd",
+            section.get("max_cost_per_run_usd"),
+            defaults.max_cost_per_run_usd,
+        ),
+        max_turns_without_human=_int_value(
+            "max_turns_without_human",
+            section.get("max_turns_without_human"),
+            defaults.max_turns_without_human,
+            minimum=1,
+        ),
+        turn_timeout_s=_float_value(
+            "turn_timeout_s", section.get("turn_timeout_s"), defaults.turn_timeout_s
+        ),
+        max_parallel_tasks=_int_value(
+            "max_parallel_tasks",
+            section.get("max_parallel_tasks"),
+            defaults.max_parallel_tasks,
+            minimum=1,
+            maximum=3,
+        ),
+    )
