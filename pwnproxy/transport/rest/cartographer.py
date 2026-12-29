@@ -1,6 +1,6 @@
-"""REST surface of the JS-application cartographer (Lote 3A).
+"""REST surface of the JS-application cartographer.
 
-Two endpoints, the contract frozen with the MCP server and the CLI (D11):
+Two endpoints, the contract frozen with the MCP server and the CLI:
 
 - ``POST /api/v1/cartographer/run`` (``202``): validates the request in a
   strict order — token scope for ``extension_dir`` (``403``), active session
@@ -13,7 +13,7 @@ Two endpoints, the contract frozen with the MCP server and the CLI (D11):
   run of the active session (or an explicit ``run_id``), with section, risk,
   host and pagination filters. Before any run it answers ``200`` with
   ``has_run: false`` and empty lists — never an error.
-- ``GET /api/v1/cartographer/tree`` (``200``, D17): ONE level of the endpoint
+- ``GET /api/v1/cartographer/tree`` (``200``): ONE level of the endpoint
   tree over the same view as ``/map`` (``node`` is an opaque id, absent for
   the root). A malformed ``node`` is ``400``; a well-formed ``node`` with no
   rows under the request filters is ``404``.
@@ -57,7 +57,7 @@ _DUPLICATE_RUN_DETAIL = "A cartographer run is already active in this session"
 #: The eight view categories accepted by the ``category`` query parameter.
 _VALID_CATEGORIES: tuple[str, ...] = tuple(get_args(EndpointCategory))
 
-#: The view kinds accepted by the ``kind`` query parameter (D20).
+#: The view kinds accepted by the ``kind`` query parameter.
 _VALID_KINDS: tuple[str, ...] = tuple(get_args(EndpointKind))
 
 
@@ -122,7 +122,7 @@ def _resolve_cartographer_storage(
 ) -> tuple[CartographerStorage, str]:
     """Cartographer storage of the active session plus its name.
 
-    ONE helper for ``GET /map`` and ``GET /tree`` (D17.6): session-scoped
+    ONE helper for ``GET /map`` and ``GET /tree``: session-scoped
     engine first, ``app.state.cartographer_engine`` when there is no session
     manager.
 
@@ -245,7 +245,7 @@ async def get_cartographer_map(
     ``category`` (one of the eight view categories) and ``include_hidden``
     (boolean, default ``false``) filter the endpoint section exactly as the
     storage contract defines: an explicit ``category`` wins over
-    ``include_hidden``; hidden categories (``unconfirmed`` included, D20) are
+    ``include_hidden``; hidden categories (``unconfirmed`` included) are
     excluded by default and counted in the envelope's ``category_counts``.
     An unknown ``category`` answers ``400`` with the list of valid values
     instead of a ``500`` or a silent empty map. ``kind`` (``shadow`` or
@@ -254,8 +254,8 @@ async def get_cartographer_map(
     ``kind`` (``null`` when the read has no endpoints section). The ``host``
     filter is delegated to storage (it matches the row's ``host`` or any of
     its ``candidate_hosts``). ``include_discarded`` (boolean, default
-    ``false``) shows the rows and ghost fields covered by an active discard
-    (D19); placement never changes between the two modes.
+    ``false``) shows the rows and ghost fields covered by an active discard;
+    placement never changes between the two modes.
 
     Every endpoint row carries ``tested``: ``null`` when no answered probe
     matched it, otherwise ``{tools, count, last_status, last_at}`` (the
@@ -321,7 +321,7 @@ async def get_cartographer_tree(
     — never an error. An unknown ``category`` or a malformed ``node``
     (including a path prefix deeper than 32 segments) is ``400``; a
     well-formed ``node`` with no row under these filters is ``404`` unless it
-    exists in the discard-free view (D19: then it is ``200`` with empty lists
+    exists in the discard-free view (then it is ``200`` with empty lists
     and its ``discarded_count``). ``include_discarded`` (default ``false``)
     shows rows covered by an active discard; a node wholly covered by one
     opens as if it were ``true``. ``kind`` (``shadow`` or ``blocked``) filters

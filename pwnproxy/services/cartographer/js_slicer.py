@@ -14,7 +14,7 @@ structured facts they carry:
 - ``WebSocketRouteEntry``: ``ws://``/``wss://`` routes with their in-band JSON
   action names and auth mode.
 - ``SliceRecord``: whitespace-canonical SHA-1 deduplicated windows ready to
-  feed the Lote 2 semantic pass.
+  feed the semantic pass.
 
 Noise is filtered deterministically: SVG path data, CSS-in-JS objects, i18n
 prose, MIME/date false positives, telemetry strings and ``MessageChannel``
