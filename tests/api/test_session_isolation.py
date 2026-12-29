@@ -1,3 +1,4 @@
+import json
 import tempfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,58 +14,66 @@ from pwnproxy.shared.db import Base, FlowRecord
 
 
 class TestProxyProcessArgs:
-    @pytest.mark.asyncio
-    async def test_start_without_db_or_scope(self):
-        proc = ProxyProcess()
-        config = ProxyConfig({"host": "127.0.0.1", "port": 8080})
-        mock_proc = AsyncMock()
-        mock_proc.stdout.readline = AsyncMock(return_value=b"EVENT_PORT=9999\n")
-        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=mock_proc)):
-            await proc.start(config)
-        assert proc._event_port == 9999
+    """The scope never travels on the command line any more: it is the
+    first stdin line ``WorkerProcess.start`` writes (see the real-worker
+    tests in ``test_rename_delete_proxy``). What's left to pin down here
+    is the argument list itself."""
 
-    @pytest.mark.asyncio
-    async def test_start_with_db_path(self):
-        proc = ProxyProcess()
+    def test_args_without_db_path(self):
         config = ProxyConfig({"host": "127.0.0.1", "port": 8080})
-        mock_proc = AsyncMock()
-        mock_proc.stdout.readline = AsyncMock(return_value=b"EVENT_PORT=9999\n")
-        with patch("asyncio.create_subprocess_exec") as mock_create:
-            mock_create.return_value = mock_proc
-            await proc.start(config, db_path="/tmp/session/traffic.db")
-            args, _ = mock_create.call_args
-        assert "--db-path" in args
+        args = ProxyProcess._build_args(config, None)
+        assert args == [
+            "-m",
+            "pwnproxy.services.proxy.proxy_worker",
+            "--listen-host",
+            "127.0.0.1",
+            "--listen-port",
+            "8080",
+            "--ssl-insecure",
+        ]
+
+    def test_args_with_db_path_and_no_tls_skipping(self):
+        config = ProxyConfig({"host": "127.0.0.1", "port": 8080, "ssl_insecure": False})
+        args = ProxyProcess._build_args(config, "/tmp/session/traffic.db")
         idx = args.index("--db-path")
         assert args[idx + 1] == "/tmp/session/traffic.db"
+        assert "--ssl-insecure" not in args
+        assert not any(arg.startswith("--scope") for arg in args)
 
     @pytest.mark.asyncio
-    async def test_start_with_scope_patterns(self):
+    async def test_start_with_same_params_only_resends_the_scope(self):
         proc = ProxyProcess()
         config = ProxyConfig({"host": "127.0.0.1", "port": 8080})
-        mock_proc = AsyncMock()
-        mock_proc.stdout.readline = AsyncMock(return_value=b"EVENT_PORT=9999\n")
-        scope = ["*://example.com/*", "*://*.example.com/*"]
-        with patch("asyncio.create_subprocess_exec") as mock_create:
-            mock_create.return_value = mock_proc
-            await proc.start(config, scope=scope)
-            args, _ = mock_create.call_args
-        assert "--scope-enabled" in args
-        assert args.count("--scope-pattern") == 2
-        idx1 = args.index("--scope-pattern")
-        assert args[idx1 + 1] == "*://example.com/*"
-        idx2 = args.index("--scope-pattern", idx1 + 1)
-        assert args[idx2 + 1] == "*://*.example.com/*"
+        sent: list[tuple[str, dict]] = []
+
+        class _FakeWorker:
+            running = True
+            alive = True
+
+            def send(self, topic, data):
+                sent.append((topic, data))
+                return True
+
+        fake = _FakeWorker()
+        proc._worker = fake
+        proc._last_params = ("127.0.0.1", 8080, True, None, "/db")
+        scope_json = ScopeConfig({"enabled": True, "in_scope": ["x.com"]}).to_dict()
+
+        await proc.start(config, db_path="/db", scope_json=json.dumps(scope_json))
+
+        assert proc._worker is fake
+        assert sent == [("scope.updated", scope_json)]
 
     @pytest.mark.asyncio
     async def test_restart_forwards_db_and_scope(self):
         proc = ProxyProcess()
         config = ProxyConfig({"host": "127.0.0.1", "port": 8080})
-        with patch.object(proc, "stop", AsyncMock()) as mock_stop:
-            with patch.object(proc, "start", AsyncMock()) as mock_start:
-                await proc.restart(config, db_path="/db", scope=["*://x.com/*"])
-                mock_stop.assert_awaited_once()
+        with patch.object(proc, "_stop_locked", AsyncMock()) as mock_stop:
+            with patch.object(proc, "_start_locked", AsyncMock()) as mock_start:
+                await proc.restart(config, db_path="/db", scope_json='{"enabled": false}')
+                mock_stop.assert_awaited_once_with(clear_last_error=False)
                 mock_start.assert_awaited_once_with(
-                    config, db_path="/db", scope=["*://x.com/*"], scope_json=None
+                    config, db_path="/db", scope_json='{"enabled": false}'
                 )
 
 
@@ -79,6 +88,7 @@ class TestSessionManagerApplyProxyConfig:
         sm._proxy_engine = AsyncMock()
         sm._proxy_engine.restart = AsyncMock()
         sm._proxy_engine.running = False
+        sm._proxy_engine.active = False
         sm._active_name = "test-session"
         sm._active_path = MagicMock()
         sm._active_path.__truediv__ = lambda self, other: MagicMock(
@@ -174,36 +184,43 @@ class TestSessionAtoBIsolation:
 
 
 class TestScopeFilterCapture:
-    """Integration: scope_filter callback in proxy_worker filters flows at capture time."""
+    """Integration: the scope the worker receives over stdin filters flows
+    at capture time."""
 
-    def _make_args(self, scope_enabled=True, scope_pattern=None):
+    def _make_worker(self, in_scope):
         import argparse
-        return argparse.Namespace(
-            scope_enabled=scope_enabled,
-            scope_pattern=scope_pattern or [],
-            scope_json=None,
+
+        from pwnproxy.services.proxy.proxy_worker import ProxyWorker
+
+        worker = ProxyWorker(argparse.Namespace(
             listen_host="127.0.0.1", listen_port=8080,
             ssl_insecure=True, upstream=None,
             capture_enabled=True, db_path=None, confdir="~/.mitmproxy",
-        )
+        ))
+        worker._on_parent_message("scope.updated", {
+            "enabled": True, "in_scope": in_scope, "out_of_scope": [],
+        })
+        return worker
 
     def test_scope_check_passes_in_scope(self):
-        from pwnproxy.services.proxy.proxy_worker import ProxyWorker
-        worker = ProxyWorker(self._make_args(
-            scope_enabled=True,
-            scope_pattern=["*://allowed.example.com/*"],
-        ))
+        worker = self._make_worker(["*://allowed.example.com/*"])
         assert worker._scope_filter("http://allowed.example.com/path") is True
 
     def test_scope_check_blocks_out_of_scope(self):
-        from pwnproxy.services.proxy.proxy_worker import ProxyWorker
-        worker = ProxyWorker(self._make_args(
-            scope_enabled=True,
-            scope_pattern=["*://allowed.example.com/*"],
-        ))
+        worker = self._make_worker(["*://allowed.example.com/*"])
         assert worker._scope_filter("http://evil.com/") is False
 
     def test_scope_check_passes_when_disabled(self):
+        import argparse
+
         from pwnproxy.services.proxy.proxy_worker import ProxyWorker
-        worker = ProxyWorker(self._make_args(scope_enabled=False))
+
+        worker = ProxyWorker(argparse.Namespace(
+            listen_host="127.0.0.1", listen_port=8080,
+            ssl_insecure=True, upstream=None,
+            capture_enabled=True, db_path=None, confdir="~/.mitmproxy",
+        ))
+        worker._on_parent_message("scope.updated", {
+            "enabled": False, "in_scope": [], "out_of_scope": [],
+        })
         assert worker._scope_filter("http://anything.com/") is True

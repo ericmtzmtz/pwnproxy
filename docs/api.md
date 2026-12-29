@@ -156,11 +156,46 @@ token decides who may call. `curl` ignores CORS, so the token is the boundary.
 
 ## Proxy Lifecycle
 
+The status is state the server publishes, never a guess from probing the port:
+`running` means the worker announced that it is listening and is still alive,
+`starting` means it was launched but has not announced yet, and `last_error`
+carries the sentence of the last failed start or unexpected end (`null` after a
+good start or a requested stop). `GET /proxy/status` returns all of them plus
+the configured `capture_enabled`, `host`, `port`, `ssl_insecure` and `upstream`:
+
+```json
+{
+  "capture_enabled": true,
+  "running": true,
+  "starting": false,
+  "last_error": null,
+  "host": "127.0.0.1",
+  "port": 17170,
+  "ssl_insecure": false,
+  "upstream": null
+}
+```
+
+The worker only announces itself once its listening port already accepts
+connections, so a `200` from start/restart means the proxy really is up. When
+the operating system rejects the bind, start/restart answer `503` with the
+reason in words in `detail` — for example `Port 17170 is already in use on
+127.0.0.1. Close the program that uses it or choose another --proxy-port.`, or
+the equivalent sentence for a forbidden port (permission denied) or a host
+that is not an address of this machine. A stop that wins over a start still in
+flight answers `409` (the detail says the proxy was stopped while it was
+starting) instead of leaving a worker behind. A start (or restart) that fails
+also leaves the sentence in `last_error` for `GET /proxy/status` to show.
+
 #### Start proxy
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/proxy/start
 ```
+
+Starting an already active proxy with the same host, port, `ssl_insecure`,
+`upstream` and database path does not launch a second worker: it only re-sends
+the current scope to the running one.
 
 #### Stop proxy
 
@@ -168,11 +203,16 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/pro
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/proxy/stop
 ```
 
+A stop during a start wins over that start: the start is cancelled right away
+and no worker is left behind.
+
 #### Restart proxy
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/proxy/restart
 ```
+
+Same `409`/`503` contract as start (see above).
 
 #### Get proxy status
 
@@ -706,6 +746,11 @@ curl -X POST http://127.0.0.1:17171/api/v1/import/burp \
   -F "file=@burp-config.json"
 ```
 
+The imported scope is stored through the same `manager.update_scope` write
+point as `PUT /sessions/scope` and then pushed live to the interceptor, the
+proxy (when active) and the crawler (when running) — the import does not
+restart any worker and does not leave the proxy filtering with the old scope.
+
 ## Sessions
 
 #### List sessions
@@ -801,6 +846,22 @@ The other blocked sentence is `"Scope has no include rules: add at least one tar
 `GET /api/v1/workers` publishes the same verdict and the same sentence (see
 [Target-policy state and events](#target-policy-state-and-events)). Capture and history are not
 affected by either: with the scope off, traffic keeps being captured, stored and shown.
+
+#### Update scope
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"in_scope": ["*.example.com"], "out_of_scope": ["ads.example.com"], "enabled": true}' \
+  http://127.0.0.1:17171/api/v1/sessions/scope
+```
+
+After the session manager stores the new scope, one server-side function
+(`push_scope` in `transport/rest/session.py`) pushes that same scope to every
+live component: the interceptor, the proxy subprocess when it is `active`
+(running or still starting) over its stdin control channel, and the crawler
+worker when it is `running`. No worker is restarted for a scope change. The
+same push runs after `POST /api/v1/import/burp`, so an imported Burp scope
+reaches the proxy and the crawler the same way (see [Burp Import (API)](#burp-import-api)).
 
 ## Interceptor
 
@@ -1655,6 +1716,16 @@ curl http://127.0.0.1:17171/api/v1/health
 ```
 
 The only route that needs no token. The dev scripts and the Docker entrypoint probe it.
+
+`checks.proxy` is read from the registered proxy engine's own published state
+(`running` / `starting`), never by opening a test connection to the proxy
+port. Because the route is public it only ever says one of three things, with
+the configured `port` alongside: `{"status": "ok", "message": "Proxy is
+accepting connections"}`, `{"status": "down", "message": "Proxy is starting"}`
+or `{"status": "down", "message": "Proxy is not running"}` (the last one also
+when no engine is registered). The failure reason is never exposed here; it
+lives only in `last_error` on `GET /api/v1/proxy/status`. Any `down` proxy
+check makes the overall `status` `degraded`.
 
 ## Not covered by the token
 

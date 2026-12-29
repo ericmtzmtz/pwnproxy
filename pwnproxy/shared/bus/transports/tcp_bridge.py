@@ -13,6 +13,11 @@ from pwnproxy.shared.bus.topics import DEFAULT_QOS, TOPIC_QOS, QoSClass
 
 logger = logging.getLogger(__name__)
 
+#: Largest single line the bridge accepts. Two 1 MiB bodies whose bytes are
+#: JSON-escaped as ``\u00XX`` need about 12.6 MB, so the limit has to sit
+#: comfortably above that or a large response costs every following event.
+BRIDGE_LINE_LIMIT = 16 * 1024 * 1024
+
 
 class _ClientQueues:
     """Per-client QoS queue set + consumer task."""
@@ -85,14 +90,22 @@ class TcpBridgeServer:
         return self._port
 
     async def stop(self) -> None:
-        # Stop all consumer tasks
+        # Closing the writers is what lets the connection handlers finish:
+        # without it, wait_closed() hangs on every still-connected client.
         async with self._lock:
-            for cq in self._client_queues.values():
-                cq.close()
+            client_queues = list(self._client_queues.values())
+            writers = list(self._client_queues)
             self._client_queues.clear()
+        for cq in client_queues:
+            cq.close()
+        for writer in writers:
+            writer.close()
         if self._server:
             self._server.close()
-            await self._server.wait_closed()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=1)
+            except TimeoutError:
+                logger.warning("TcpBridgeServer did not close within 1 second")
             self._server = None
 
     async def publish(self, topic: str, data: dict) -> None:
@@ -121,8 +134,10 @@ class TcpBridgeServer:
                 line = await reader.readline()
                 if not line:
                     break
-        except Exception:
-            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("TcpBridgeServer client connection ended: %s", exc)
         finally:
             cq.close()
             async with self._lock:
@@ -130,8 +145,10 @@ class TcpBridgeServer:
             try:
                 writer.close()
                 await writer.wait_closed()
-            except Exception:
-                pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("TcpBridgeServer closing a client connection failed: %s", exc)
 
     async def _consume(
         self, reader: StreamReader, writer: StreamWriter, cq: _ClientQueues
@@ -234,7 +251,7 @@ class TcpBridgeServer:
                             cq.best_effort.qsize, cq.best_effort.maxsize,
                         )
         except asyncio.CancelledError:
-            pass
+            raise
         except Exception as exc:
             logger.debug("TcpBridge consumer error: %s", exc)
 
@@ -271,34 +288,96 @@ class TcpBridgeClient:
         while True:
             try:
                 reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(self._host, self._port), timeout=10
+                    asyncio.open_connection(
+                        self._host, self._port, limit=BRIDGE_LINE_LIMIT
+                    ),
+                    timeout=10,
                 )
-                logger.info("TcpBridgeClient connected to %s:%s", self._host, self._port)
-                try:
-                    while True:
-                        line = await reader.readline()
-                        if not line:
-                            logger.warning("TcpBridgeClient connection closed by server")
-                            break
-                        text = line.decode().strip()
-                        if not text:
-                            continue
-                        msg = json.loads(text)
-                        if self._on_event:
-                            self._on_event(msg["topic"], msg["data"])
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        writer.close()
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
-            except (TimeoutError, ConnectionRefusedError, OSError):
+            except asyncio.CancelledError:
+                raise
+            except (TimeoutError, OSError):
                 logger.debug("TcpBridgeClient waiting for server...")
                 await asyncio.sleep(1)
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                logger.warning("TcpBridgeClient error: %s", e)
+                continue
+            except Exception as exc:
+                logger.warning("TcpBridgeClient error: %s", exc)
                 await asyncio.sleep(1)
+                continue
+
+            logger.info("TcpBridgeClient connected to %s:%s", self._host, self._port)
+            try:
+                while True:
+                    # A bad line loses only itself. After a ValueError from an
+                    # over-limit line the reader stays usable (asyncio empties
+                    # its buffer), so the loop keeps reading this connection:
+                    # the tail of that long line arrives as a line that is not
+                    # JSON and is discarded by the same rule below.
+                    try:
+                        line = await reader.readline()
+                    except ValueError as exc:
+                        logger.warning(
+                            "TcpBridgeClient dropped a line over the bridge limit: %s", exc
+                        )
+                        continue
+                    except asyncio.CancelledError:
+                        raise
+                    except OSError as exc:
+                        logger.warning("TcpBridgeClient connection failed: %s", exc)
+                        break
+
+                    if not line:
+                        logger.warning("TcpBridgeClient connection closed by server")
+                        break
+
+                    try:
+                        text = line.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        logger.warning(
+                            "TcpBridgeClient dropped a line that is not UTF-8: %s", exc
+                        )
+                        continue
+                    if not text.strip():
+                        continue
+
+                    try:
+                        msg = json.loads(text)
+                    except ValueError as exc:
+                        logger.warning(
+                            "TcpBridgeClient dropped a malformed event line: %r (%s)",
+                            text.strip()[:200],
+                            exc,
+                        )
+                        continue
+
+                    if (
+                        not isinstance(msg, dict)
+                        or not isinstance(msg.get("topic"), str)
+                        or "data" not in msg
+                    ):
+                        logger.warning(
+                            "TcpBridgeClient dropped an event without topic and data: %r",
+                            text.strip()[:200],
+                        )
+                        continue
+
+                    if self._on_event:
+                        try:
+                            self._on_event(msg["topic"], msg["data"])
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "TcpBridgeClient dropped event %r because its callback failed: %s",
+                                msg["topic"],
+                                exc,
+                                exc_info=True,
+                            )
+                            continue
+            finally:
+                try:
+                    writer.close()
+                    await writer.wait_closed()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug("TcpBridgeClient closing a connection failed: %s", exc)

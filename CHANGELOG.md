@@ -7,6 +7,26 @@ Versions are tagged; this file tracks work since the hardening cycle.
 
 ## Unreleased
 
+### Proxy Start Truth (28-dic-2026)
+
+#### Added
+- **Published proxy state**: `GET /api/v1/proxy/status` now carries `starting` (bool) and `last_error` (string or null) next to `running`, so clients no longer guess from port probes. `running` means the worker announced it is listening and is still alive; `starting` means launched but not yet announced. The Web UI proxy page shows a real "Starting…" state (Stop stays available), keeps the failure reason on the page until the next good start or stop, surfaces Stop errors, and shows the host and port the status actually reports.
+
+#### Changed
+- **Worker control over stdin** (`pwnproxy/shared/parent_channel.py`, new): the proxy and crawler workers take the scope in force as the first line of their stdin (`scope.updated`), read before anything is opened, instead of scope arguments on the command line or a watched scope file. Later scope changes arrive as `scope.updated` lines and mutate the live `FlowFilter`/`ScopeConfig` in place — no restart. The first line is sent whether or not a session is active (empty scope otherwise), so a worker never starts unfiltered for lack of a file.
+- **One shared launcher** (`pwnproxy/shared/worker_process.py`, new): `WorkerProcess` launches, watches and stops both subprocesses. It drains stdout/stderr from spawn to exit (no line limit, invalid UTF-8 replaced), and a start that fails, times out (20 s), is cancelled or is stopped mid-flight kills the process and waits for it before returning. Closing a worker's stdin is the stop signal and, for the proxy, flushes pending flows through mitmproxy's `done` hook before exit; if the parent dies, the worker detects the end of stdin and terminates in order — no orphans, no polling.
+- **Scope fan-out in one place**: `push_scope(request)` in `transport/rest/session.py` now sends a stored scope change to the interceptor, to the proxy (`send_scope_update`, also while it is still starting) and to the crawler (`send_to_worker`). `PUT /sessions/scope` and `POST /import/burp` both use it; the Burp import no longer mutates the session scope by hand, so an imported scope reaches the running proxy and crawler live.
+- **`GET /health` reads the engine, not the port**: `checks.proxy` (`status`/`message`/`port`) comes from the registered proxy engine's `running`/`starting` state — `Proxy is accepting connections`, `Proxy is starting` or `Proxy is not running` — with no test connection to the proxy port. The failure reason is never exposed on this public route; it lives in `last_error` on `/proxy/status`.
+- **`SessionManager._reset_proxy_config()`** is now the single reset used by create, load, `_ensure_default`, `_ensure_lazy` and `_leave_no_session`, always keeping the requested host and port; the lazy/no-session paths used to drop them back to the defaults.
+- **Automatic scan size gate**: a captured flow whose request body exceeds 64 KiB (`AUTO_SCAN_MAX_REQUEST_BODY` in `pwnproxy/services/proxy/relay.py`) is no longer published to the plugins for automatic scanning (the skip is logged at `info` level). The flow is still stored and announced on `flow_stored`; capture and history are unchanged.
+
+#### Fixed
+- **Proxy start no longer lies**: the worker announces `EVENT_PORT` from its `running` hook, only once the listening port accepts connections. `POST /proxy/start` and `/restart` answer `200` only then; they answer `409` when a stop won over a start in flight, and `503` with the reason in words when the bind was refused — port already in use, system forbids that port (permission denied), or the host is not an address of this machine — classified by error type/errno, never by locale-dependent message text and never as a raw errno. `last_error` keeps the sentence until a good start or a requested stop clears it.
+- **One delivery per flow**: `BridgeRelay` publishes `proxy.flow` exactly once, on response or on error (no `request` hook), so a captured request is no longer scanned twice.
+- **Readable `done` payload**: the `done` event is now `{**flow.to_dict(), "id": str(db_id)}` (plus `session_id` when known) — bodies travel as decoded text with `request_body_truncated` and `response_body_truncated` as fields, instead of the stringified `b'user=ana'` repr. The crawler's republish path stores both truncated flags too.
+- **Bridge lines up to 16 MiB, bad lines lose only themselves**: `TcpBridgeClient` reads with a 16 MiB limit; an over-limit, malformed or callback-failing line is dropped with a warning and the connection continues instead of discarding everything queued behind it. `TcpBridgeServer.stop()` closes client writers and waits at most 1 s for close.
+- **Concurrent starts/stops**: two starts at once converge on a single worker and listener, and a stop issued right after a start cancels that start cleanly instead of erroring or orphaning a process.
+
 ## 0.2.0 (2026-12-28)
 
 ### Changed (upgrading from 0.1.0)
