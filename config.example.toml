@@ -49,8 +49,9 @@ enrich_fp_threshold = 0.85
 #
 #   name absent + built-in   -> enabled  (an install that never touched this
 #                                         file keeps scanning as before),
-#                                         except hpp, header-pollution and jwt,
-#                                         which ship disabled
+#                                         except authorization-matrix, cors, hpp,
+#                                         header-pollution and jwt, which ship
+#                                         disabled
 #   name absent + installed  -> disabled (a `pip install` must not start
 #                                         scanning a client's traffic on its own)
 #
@@ -59,9 +60,16 @@ enrich_fp_threshold = 0.85
 # [plugin.activation]
 # sqli = false
 # authorization-matrix = true
+# cors = true
 # hpp = true
 # header-pollution = true
 # jwt = true
+#
+# Settings of the scanners that publish them live in
+# <config dir>/plugin-settings/<name>.json and are normally written through
+# PATCH /api/v1/plugins/{name}/settings. authorization-matrix keeps its
+# identities in <config dir>/identities.db instead (credentials are
+# write-only there).
 
 # Automatic copies of sessions and of this file (config.toml).
 #
