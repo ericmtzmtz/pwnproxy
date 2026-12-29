@@ -9,6 +9,12 @@ from __future__ import annotations
 
 from pwnproxy.shared.scan.impact.severity import ENVIRONMENT_CAPS
 
+#: Plugin name the core catalog publishes (``GET /api/v1/plugins``).
+PLUGIN_NAME = "authorization-matrix"
+
+#: Version published in the catalog metadata and written into every finding.
+PLUGIN_VERSION = "0.2.0"
+
 #: Deployment environments of the audited target. The impact scorer caps the severity
 #: per environment (``shared/scan/impact/severity.py``), so the two cannot disagree.
 ENVIRONMENTS: tuple[str, ...] = tuple(ENVIRONMENT_CAPS)
