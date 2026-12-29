@@ -237,6 +237,7 @@ ROLE_TO_HUNT_ROLE: dict[str, str] = {
     "triage-finder": "scorer",
     "pentest-report": "reporter",
     "taxonomy-planner": "scorer",
+    "surface-cleaner": "discovery",
 }
 
 

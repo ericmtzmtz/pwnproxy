@@ -35,6 +35,7 @@ jobs:
   changes:
     name: "Changed paths"
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # The action queries the GitHub API on pull_request events.
     permissions:
       contents: read
@@ -50,7 +51,7 @@ jobs:
           fetch-depth: 0
       - name: Python changes
         id: python
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           # Closed by exclusion (fails towards running): any file that is not
           # documentation and not Web UI triggers the suite.
@@ -63,7 +64,7 @@ jobs:
               - '!apps/web/**'
       - name: Web changes
         id: web
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           # Default quantifier ('some'): either pattern triggers.
           filters: |
@@ -83,6 +84,9 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
+    # Normal runtime is ~8-10 min; 30 ends a hung suite with the
+    # faulthandler dump already in the log instead of GitHub's 360-min default.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/prepare
@@ -96,6 +100,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/prepare
@@ -111,6 +116,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/prepare
@@ -122,6 +128,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     # Escape hatch for noisy shared runners: report the result as an artifact
     # instead of blocking PRs when the variance is environmental, not a real
     # regression. Flip to false once the baseline is stable on this image.
@@ -146,6 +153,7 @@ jobs:
   architecture:
     name: "Architecture guards"
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/prepare
@@ -159,9 +167,10 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -186,6 +195,7 @@ jobs:
     name: "Zero-flaky check (manual, N=3)"
     if: github.event_name == 'workflow_dispatch' && inputs.run_flaky_check
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/prepare
@@ -201,6 +211,7 @@ jobs:
     name: "Record perf baseline (manual)"
     if: github.event_name == 'workflow_dispatch' && inputs.run_perf_record
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/prepare

@@ -89,3 +89,19 @@ enrich_fp_threshold = 0.85
 # enabled = true
 # interval_minutes = 30
 # path = "~/pwnproxy-backups"
+
+# LLM providers: the [ai] section of config.toml (see pwnproxy/ai/llm/config.py).
+# Each provider lives in its own sub-section ([ai.ollama], [ai.openai],
+# [ai.anthropic]) with model / base_url / reasoning_effort keys.
+#
+# input_price_per_mtok / output_price_per_mtok: what the configured model
+# costs, in USD per million tokens. They price a call (LLMResponse.cost_usd,
+# and the cost_usd column of the ai_usage ledger) ONLY when the provider
+# reports no cost of its own — OpenRouter's usage.cost always wins, an
+# Ollama call is always 0.0 — and only when the requested model is the one
+# configured above. Set BOTH keys or NEITHER: a single one is a config
+# error, as are negative, infinite or NaN values. Left unset, the cost of a
+# call is simply unknown (NULL), never read as free.
+# [ai.openai]
+# input_price_per_mtok = 0.15
+# output_price_per_mtok = 0.60

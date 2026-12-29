@@ -196,6 +196,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -521,6 +522,28 @@ class PwnAgentService:
         if change.item["status"] in TERMINAL_STATES:
             raise PwnAgentRunTerminal(RUN_TERMINAL_DETAIL)
         return change.events
+
+    async def log_rejected_action(self, run_id: str, *, detail: str) -> PwnAgentChange:
+        """Record one rejected orchestrator action in the hunt event log (D5).
+
+        Emits a ``progress`` client event (role ``orchestrator``) whose
+        payload is ``{"detail": detail}`` -- the orchestrator passes the
+        literal ``orchestrator_rejected: <action>: <reason>`` line. The
+        mirror is best-effort like every :meth:`_emit_hunt_event` call: on
+        an already terminal run hunt accepts no client event, so nothing is
+        recorded and the returned ``events`` is empty instead of raising.
+
+        Args:
+            run_id: The run whose event log receives the rejection.
+            detail: The exact detail line to store.
+
+        Returns:
+            The detail line plus whatever event (if any) was mirrored.
+        """
+        events = await self._emit_hunt_event(
+            run_id, role="orchestrator", event_type="progress", payload={"detail": detail}
+        )
+        return PwnAgentChange(item={"run_id": run_id, "detail": detail}, events=events)
 
     # -- turns ------------------------------------------------------------
 
@@ -981,6 +1004,47 @@ class PwnAgentService:
             rows = list(result.scalars().all())
         messages = [_message_item(row) for row in rows]
         next_after_id = messages[-1]["id"] if messages else after_id
+        return PwnAgentChange(item={"messages": messages, "next_after_id": next_after_id})
+
+    async def list_recent_messages(
+        self,
+        run_id: str | None = None,
+        *,
+        limit: int = 20,
+        exclude_kinds: Collection[str] = (),
+    ) -> PwnAgentChange:
+        """The newest ``limit`` messages, oldest of the window first.
+
+        :meth:`list_messages` is a forward cursor (ascending from
+        ``after_id``); a caller that needs the LAST ``limit`` rows -- the
+        orchestrator's digest window -- would have to page the whole chat
+        through it. This read does that window in one ``ORDER BY id DESC``
+        query and reverses it back to ascending order.
+
+        Args:
+            run_id: Restrict to one run; ``None`` reads the whole session.
+            limit: Window size. ``0`` yields an empty window.
+            exclude_kinds: Message kinds left out of the window entirely
+                (the digest excludes ``progress`` lines); the window is
+                filled from the newest row backwards, so excluded rows
+                never crowd out older kept ones.
+
+        Raises:
+            ValueError: ``limit`` is negative.
+        """
+        if limit < 0:
+            raise ValueError("limit must not be negative")
+        async with self._factory() as session:
+            query = select(HuntMessageORM)
+            if run_id is not None:
+                query = query.where(HuntMessageORM.run_id == run_id)
+            if exclude_kinds:
+                query = query.where(HuntMessageORM.kind.notin_(tuple(exclude_kinds)))
+            query = query.order_by(HuntMessageORM.id.desc()).limit(limit)
+            result = await session.execute(query)
+            rows = list(reversed(list(result.scalars().all())))
+        messages = [_message_item(row) for row in rows]
+        next_after_id = messages[-1]["id"] if messages else 0
         return PwnAgentChange(item={"messages": messages, "next_after_id": next_after_id})
 
     # -- participants ---------------------------------------------------------
