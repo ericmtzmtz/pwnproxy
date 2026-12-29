@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.services.crawler.republish import relay_crawler_event
+from pwnproxy.services.hunt.service import HuntRunNotFound, HuntService
 from pwnproxy.services.session.manager import SessionManager
 from pwnproxy.services.session.storage import TokenStorage
 from pwnproxy.shared.db import FlowRecord
@@ -50,6 +51,7 @@ async def _dispose_manager(mgr: SessionManager) -> None:
         mgr.get_scanner_engine(),
         mgr.get_crawler_engine(),
         mgr.get_cartographer_engine(),
+        mgr.get_hunt_engine(),
     ):
         if engine is not None:
             await engine.dispose()
@@ -245,5 +247,51 @@ class TestWorkersFollowTheActiveSession:
                 await store_a.count(task_type="scan", session_name="A"),
                 a_rows_before,
             ) == ([(task_b, "scan", "running")], 1, 1)
+        finally:
+            await _dispose_manager(mgr)
+
+
+class TestHuntFollowsTheActiveSession:
+    """D1/D9, task 1.5: hunt run tracking keeps its own per-session ``hunt.db``,
+    disposed and recreated by ``SessionManager`` exactly like ``cartographer.db``.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_run_created_in_a_is_invisible_from_b_and_a_gets_no_new_row(
+        self, sessions_root, tmp_path
+    ):
+        mgr = await _make_manager(tmp_path)
+        try:
+            await mgr.create("A")
+            await mgr.create("B")
+            await mgr.load("A")
+            startup_engine = mgr.get_hunt_engine()
+            assert startup_engine is not None
+            run_a = (await HuntService(startup_engine).create_run()).item["id"]
+
+            await mgr.load("B")
+            switched_engine = mgr.get_hunt_engine()
+            assert switched_engine is not None
+            assert switched_engine is not startup_engine
+            service_b = HuntService(switched_engine)
+
+            # A's run does not exist from B's point of view.
+            with pytest.raises(HuntRunNotFound):
+                await service_b.get_run(run_a)
+
+            run_b = (await service_b.create_run()).item["id"]
+            listing_b = await service_b.list_runs()
+            assert [run["id"] for run in listing_b.item["runs"]] == [run_b]
+
+            # A's own file, read independently, kept its run and got no new row
+            # from the create_run() issued while B was active.
+            fresh_a_engine = create_async_engine(
+                f"sqlite+aiosqlite:///{sessions_root / 'A' / 'hunt.db'}"
+            )
+            try:
+                listing_a = await HuntService(fresh_a_engine).list_runs()
+                assert [run["id"] for run in listing_a.item["runs"]] == [run_a]
+            finally:
+                await fresh_a_engine.dispose()
         finally:
             await _dispose_manager(mgr)
