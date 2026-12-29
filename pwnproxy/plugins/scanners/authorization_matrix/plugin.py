@@ -35,7 +35,10 @@ from pwnproxy.plugins.core.base import (
     PluginMetadata,
     ScannerPlugin,
 )
+from pwnproxy.plugins.core.config_schema import PluginValidationError
 from pwnproxy.plugins.scanners.authorization_matrix import PLUGIN_NAME, PLUGIN_VERSION, messages_matrix
+from pwnproxy.plugins.scanners.authorization_matrix import messages_stateful
+from pwnproxy.plugins.scanners.authorization_matrix import stateful_ghost_fields, stateful_shadow_routes
 from pwnproxy.plugins.scanners.authorization_matrix.config import PLUGIN_SCHEMA
 from pwnproxy.plugins.scanners.authorization_matrix.identities.store import IdentityStore
 from pwnproxy.plugins.scanners.authorization_matrix.plugin_config import PluginConfiguration
@@ -45,6 +48,13 @@ from pwnproxy.plugins.scanners.authorization_matrix.session import MatrixSession
 from pwnproxy.shared.models import Flow
 
 logger = logging.getLogger(__name__)
+
+#: The two stateful actions (shadow routes / ghost fields): coroutines over the
+#: live session, dispatched by ``run_action`` before the synchronous
+#: identity-management actions of ``plugin_config.PluginConfiguration``. Not
+#: imported from ``config``/``config_stateful``: this is a dispatch-only set
+#: of names, not the schema declaration.
+_STATEFUL_ACTION_NAMES = frozenset({"probe_shadow_routes", "probe_ghost_fields"})
 
 
 class AuthorizationMatrixPlugin(ScannerPlugin):
@@ -129,9 +139,60 @@ PLUGIN_SCHEMA` value object, which the core validates with ``validate_schema`` b
         """Delete an authenticated identity; the anonymous one has no item."""
         self._configuration().collection_delete(collection, item_id)
 
-    def run_action(self, action: str, parameters: dict[str, Any]) -> dict[str, Any]:
-        """Run one declared action; none of them returns a credential."""
+    async def run_action(self, action: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        """Run one declared action; none of them returns a credential.
+
+        The two stateful actions (shadow routes / ghost fields) are coroutines
+        because they replay through the session's replayer; the core awaits
+        whatever ``run_action`` returns (``config_service._resolve``), and the
+        identity actions keep their synchronous seam inside
+        :class:`~pwnproxy.plugins.scanners.authorization_matrix.plugin_config.\
+PluginConfiguration`.
+
+        Raises:
+            PluginValidationError: The action is unknown, or a stateful action
+                ran without an open session or without the core's session
+                window.
+        """
+        if action in _STATEFUL_ACTION_NAMES:
+            return await self._run_stateful(action, parameters)
         return self._configuration().run_action(action, parameters)
+
+    async def _run_stateful(self, action: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        """Run one stateful action over the live session.
+
+        Raises:
+            PluginValidationError: No open session, or the core wired no
+                session window (``PluginContext.session_reader``); in words,
+                ``422``.
+        """
+        session = self._session
+        runner = self._runner
+        reader = getattr(self.context, "session_reader", None) if self.context is not None else None
+        if session is None or runner is None or reader is None or not reader.has_active_session:
+            raise PluginValidationError("session", messages_stateful.stateful_session_required())
+        identities = session.identities.list()
+        if action == "probe_shadow_routes":
+            return await stateful_shadow_routes.probe_shadow_routes(
+                reader,
+                identities,
+                runner.replayer,
+                self.emit_finding,
+                host=str(parameters.get("host") or ""),
+                risk=str(parameters.get("risk") or "all"),
+                max_routes=int(parameters.get("max_routes") or 25),
+                dry_run=bool(parameters.get("dry_run") or False),
+            )
+        return await stateful_ghost_fields.probe_ghost_fields(
+            reader,
+            identities,
+            runner.replayer,
+            self.emit_finding,
+            host=str(parameters.get("host") or ""),
+            field_key=str(parameters.get("field_key") or ""),
+            max_fields=int(parameters.get("max_fields") or 10),
+            dry_run=bool(parameters.get("dry_run", True)),
+        )
 
     def _configuration(self) -> PluginConfiguration:
         """Configuration over the open session, or over this unloaded instance."""
