@@ -49,7 +49,7 @@ class ExportEngine:
             "tool": {
                 "driver": {
                     "name": "pwnproxy",
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                     "informationUri": "",
                 }
             },
@@ -85,7 +85,7 @@ class ExportEngine:
             target_url=self.target_url,
             scanners=self.scanners,
             generated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC"),
-            version="0.1.0",
+            version="0.2.0",
         )
 
     def to_pdf(self, output_path: str | None = None) -> str | None:

@@ -50,7 +50,7 @@ ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 app = FastAPI(
     title="PwnProxy API",
     description="Control plane for pwnproxy - traffic, findings, sessions, interceptor, repeater, intruder, plugins, scan",
-    version="0.1.0",
+    version="0.2.0",
     # ``/docs`` is served by ``transport/rest/docs.py`` (schema embedded, no
     # ``fetch`` to the protected ``/openapi.json``); ``/redoc`` has no equivalent
     # and is disabled so it cannot serve the schema unauthorised.

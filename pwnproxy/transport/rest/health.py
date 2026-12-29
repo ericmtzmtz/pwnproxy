@@ -25,7 +25,7 @@ def _get_version() -> str:
         from importlib.metadata import version
         return version("pwnproxy")
     except Exception:
-        return "0.1.0"
+        return "0.2.0"
 
 
 def _registered_proxy_engine(request: Request):

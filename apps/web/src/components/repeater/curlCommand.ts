@@ -99,11 +99,30 @@ export function toCurlCommand(raw: string): string | null {
     ? target
     : `${scheme}://${headerValue(headers, "host") || "localhost"}${target}`;
 
+  // A copied Accept-Encoding makes the server compress the response, but
+  // curl would print the compressed bytes unreadable. --compressed makes
+  // curl advertise the encodings it can decode and decompress the reply,
+  // so the copied lines are dropped and the flag goes on exactly once.
+  // Exception: when every Accept-Encoding value is only `identity` the
+  // server cannot do more than send the body as-is, so the lines are kept
+  // verbatim and there is no --compressed.
+  const acceptEncodingHeaders = headers.filter(
+    (h) => h.name.toLowerCase() === "accept-encoding",
+  );
+  const useCompressed =
+    acceptEncodingHeaders.length > 0 &&
+    !acceptEncodingHeaders.every((h) =>
+      h.value
+        .split(",")
+        .every((token) => token.trim().toLowerCase() === "identity"),
+    );
+
   let omittedAtHeaders = 0;
+  const compressedFlag = useCompressed ? "--compressed " : "";
   const commandLines: string[] = [
     method === "HEAD"
-      ? `curl --globoff --path-as-is --head ${shellQuote(url)}`
-      : `curl --globoff --path-as-is -X ${shellQuote(method)} ${shellQuote(url)}`,
+      ? `curl --globoff --path-as-is ${compressedFlag}--head ${shellQuote(url)}`
+      : `curl --globoff --path-as-is ${compressedFlag}-X ${shellQuote(method)} ${shellQuote(url)}`,
   ];
   for (const header of headers) {
     const text = header.value === "" ? `${header.name};` : `${header.name}: ${header.value}`;
@@ -117,6 +136,7 @@ export function toCurlCommand(raw: string): string | null {
     // copied stale value would corrupt the replay; the Repeater sending
     // path recalculates it the same way.
     if (hasBody && header.name.toLowerCase() === "content-length") continue;
+    if (useCompressed && header.name.toLowerCase() === "accept-encoding") continue;
     commandLines.push(`  -H ${shellQuote(text)}`);
   }
   if (hasBody) commandLines.push(`  --data-raw ${shellQuote(body)}`);
