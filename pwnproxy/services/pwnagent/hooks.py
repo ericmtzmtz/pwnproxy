@@ -41,7 +41,22 @@ hunt's own design). pwnagent is that registry's one real consumer today
 - **Veto** (:func:`pwnagent_can_abandon`, hunt's own ``can_abandon`` hook):
   an ``awaiting_human`` task with a saved ``agent_state`` is an open
   question to a person -- it must never silently expire just because the
-  run around it went quiet past ``HUNT_STALE_MINUTES``. Unlike
+  run around it went quiet past ``HUNT_STALE_MINUTES``. D17 (verbatim):
+  "``can_abandon(run_id) -> False`` si hay una tarea ``awaiting_human`` con
+  ``agent_state`` en una corrida **de esa sesión**" -- deliberately "a run
+  OF THAT SESSION", not "that run": the veto is SESSION-WIDE, not scoped to
+  the one ``run_id`` hunt's lazy sweep happens to be evaluating. A likely
+  product reading: a human mid-conversation anywhere in the session is
+  still "around", so nothing in that session should quietly vanish out from
+  under them, even a different, genuinely idle run. Since each session owns
+  its OWN ``hunt.db``/engine (one file per session, see
+  :mod:`pwnproxy.services.pwnagent.storage`'s own module docstring and this
+  same lot's task 2.4), "a run of that session" needs no explicit session
+  id or join at all here: it is simply every row this function's own
+  resolved engine can see, with NO ``run_id`` filter in the query below
+  (*run_id* is still part of the hook's call signature -- hunt's own
+  ``CanAbandonHook`` shape requires it -- but this implementation
+  deliberately never filters by it). Unlike
   ``on_close``/``on_abandon`` (passed a live, already-open ``AsyncSession``
   for the enclosing transaction -- confirmed directly at hunt's own call
   sites, :meth:`~pwnproxy.services.hunt.service.HuntService.close_run` and
@@ -59,14 +74,18 @@ hunt's own design). pwnagent is that registry's one real consumer today
   :meth:`pwnproxy.services.session.manager.SessionManager.get_hunt_engine`)
   and closes over it.
 
-Registration itself (task 2.5's own scope stops here)
-------------------------------------------------------
+Registration itself
+--------------------
 
-:func:`register_pwnagent_hooks` only REGISTERS; it is never called from
-anywhere in this module or this lot. The real call belongs in
-``pwnproxy/transport/rest/app.py``'s lifespan startup, wired to
-``session_manager.get_hunt_engine`` -- a later lot's task, deliberately out
-of scope here (this lot never touches ``app.py``).
+:func:`register_pwnagent_hooks` only REGISTERS; the actual call is wired in
+``apps/api/server.py``'s ``start_api_server()``, right next to where that
+same function already does ``app.state.session_manager = session_manager``
+-- the one place a live ``SessionManager`` (whose bound method
+``get_hunt_engine`` this needs) exists at process-startup time. (NOTE: an
+earlier revision of this docstring claimed the call belonged in
+``pwnproxy/transport/rest/app.py``'s lifespan instead -- confirmed stale by
+direct inspection: that module has no lifespan/startup mechanism at all today,
+only a bare ``FastAPI()`` app object with no ``session_manager`` in reach.)
 """
 
 from __future__ import annotations
@@ -193,14 +212,15 @@ async def pwnagent_can_abandon(
             captured once.
 
     Returns:
-        ``False`` (veto the abandonment) iff at least one of *run_id*'s
-        tasks is ``awaiting_human`` with a non-``NULL`` ``agent_state``.
-        ``True`` (never veto) in every other case, INCLUDING when
-        *get_hunt_engine* returns ``None`` (no active session) -- a purely
-        defensive branch: in real operation, a ``running`` hunt run (the
-        only kind the lazy sweep ever considers abandoning) always implies
-        a non-``None`` hunt engine, since both share the one engine the
-        active session points at (D1).
+        ``False`` (veto the abandonment) iff at least one task ANYWHERE in
+        the active session (not only in *run_id* -- see the module
+        docstring's "Veto" section for why) is ``awaiting_human`` with a
+        non-``NULL`` ``agent_state``. ``True`` (never veto) in every other
+        case, INCLUDING when *get_hunt_engine* returns ``None`` (no active
+        session) -- a purely defensive branch: in real operation, a
+        ``running`` hunt run (the only kind the lazy sweep ever considers
+        abandoning) always implies a non-``None`` hunt engine, since both
+        share the one engine the active session points at (D1).
     """
     engine = get_hunt_engine()
     if engine is None:
@@ -211,10 +231,13 @@ async def pwnagent_can_abandon(
         return True
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory() as session:
+        # Deliberately NO ``HuntTaskORM.run_id == run_id`` filter here -- see
+        # this function's own docstring and the module docstring's "Veto"
+        # section: D17 vetoes on a task ``awaiting_human`` in ANY run of the
+        # session this engine belongs to, not only in *run_id* itself.
         blocking_task_id = await session.scalar(
             select(HuntTaskORM.id)
             .where(
-                HuntTaskORM.run_id == run_id,
                 HuntTaskORM.status == TaskStatus.AWAITING_HUMAN.value,
                 HuntTaskORM.agent_state.is_not(None),
             )

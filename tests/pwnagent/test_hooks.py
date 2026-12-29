@@ -153,7 +153,20 @@ class TestPwnagentCanAbandon:
             await engine.dispose()
 
     @pytest.mark.asyncio
-    async def test_a_blocking_task_of_a_different_run_does_not_veto(self, tmp_path):
+    async def test_a_blocking_task_of_a_different_run_in_the_same_session_still_vetoes(self, tmp_path):
+        """D17 (verbatim): the veto looks for a task ``awaiting_human`` "en
+        una corrida de **esa sesión**" (in a run OF THAT SESSION), not only
+        in *run_id* itself -- see ``hooks.py``'s own module docstring "Veto"
+        section for the full textual argument. ``run_a``'s open question
+        must still veto an abandonment check against ``run_b``, because both
+        runs share the ONE engine this test's single ``_make_service`` call
+        hands them (one ``hunt.db``, one session, D1).
+
+        (This test used to assert the OPPOSITE -- ``allowed is True`` under
+        the name ``..._does_not_veto`` -- encoding a per-``run_id`` scoping
+        that a careful re-read of D17's own canonical bullet does not
+        support; see the session notes for this lot.)
+        """
         pwnagent, hunt, engine = await _make_service(tmp_path)
         try:
             run_a = (await hunt.create_run()).item["id"]
@@ -164,9 +177,38 @@ class TestPwnagentCanAbandon:
             await pwnagent.patch_task(task_id, status="in_progress")
             await pwnagent.patch_task(task_id, status="awaiting_human", agent_state={"step": 1})
             allowed = await pwnagent_hooks.pwnagent_can_abandon(run_b, get_hunt_engine=lambda: engine)
-            assert allowed is True
+            assert allowed is False
         finally:
             await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_blocking_task_in_a_different_sessions_engine_does_not_veto(self, tmp_path):
+        """The session-wide veto above is scoped by ENGINE, not by a
+        ``session_id`` column: a task ``awaiting_human`` that lives in a
+        completely different session's own ``hunt.db`` (a second
+        ``_make_service`` call over a sibling directory, so a different
+        ``AsyncEngine``) can never be seen by a query that only ever reads
+        the one engine ``get_hunt_engine`` hands it -- so it can never veto a
+        DIFFERENT session's own abandonment."""
+        session_a_dir = tmp_path / "session_a"
+        session_b_dir = tmp_path / "session_b"
+        session_a_dir.mkdir()
+        session_b_dir.mkdir()
+        pwnagent_a, hunt_a, engine_a = await _make_service(session_a_dir)
+        pwnagent_b, hunt_b, engine_b = await _make_service(session_b_dir)
+        try:
+            run_a = (await hunt_a.create_run()).item["id"]
+            run_b = (await hunt_b.create_run()).item["id"]
+            task_id = (
+                await pwnagent_a.create_task(run_a, title="t", role="checker", created_by="agent:orchestrator")
+            ).item["id"]
+            await pwnagent_a.patch_task(task_id, status="in_progress")
+            await pwnagent_a.patch_task(task_id, status="awaiting_human", agent_state={"step": 1})
+            allowed = await pwnagent_hooks.pwnagent_can_abandon(run_b, get_hunt_engine=lambda: engine_b)
+            assert allowed is True
+        finally:
+            await engine_a.dispose()
+            await engine_b.dispose()
 
 
 class TestOnCloseDiscardsOpenWork:
