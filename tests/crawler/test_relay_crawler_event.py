@@ -230,11 +230,18 @@ class TestStartWiring:
         keywords = sorted({kw.arg for call in calls for kw in call.keywords if kw.arg})
         source = ast.unparse(callback)
 
+        # ``bus`` is the plugin bus the crawled flow must reach (scan while
+        # crawling used to publish only on the HookBus, where no scanner
+        # listens).
         assert (
             len(calls),
             keywords,
             "persist_crawl_flow" in source,
-        ) == (1, ["hook_bus", "scan_gate", "session_manager", "traffic_engine"], False)
+        ) == (
+            1,
+            ["bus", "hook_bus", "scan_gate", "session_manager", "traffic_engine"],
+            False,
+        )
 
     def test_the_relay_is_bound_in_the_start_module(self):
         import importlib
