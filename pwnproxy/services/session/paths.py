@@ -14,7 +14,7 @@ they resolved, so an intentionally long path stays in its extended form.
 
 from __future__ import annotations
 
-import os
+import ntpath
 from pathlib import Path
 
 #: Windows extended-length path prefix that ``Path.resolve()`` may return.
@@ -34,7 +34,8 @@ def comparable_path(path: Path) -> Path:
 
     ``\\\\?\\UNC\\server\\share\\...`` becomes ``\\\\server\\share\\...`` and
     ``\\\\?\\C:\\...`` becomes ``C:\\...``; the result is normalized with
-    :func:`os.path.normpath`. A path without the prefix is returned unchanged.
+    :func:`ntpath.normpath`, which reads Windows separators on any platform. A
+    path without the prefix is returned unchanged.
 
     Args:
         path: Path to compare (normally the result of ``Path.resolve()``).
@@ -54,4 +55,4 @@ def comparable_path(path: Path) -> Path:
             return path
     else:
         return path
-    return Path(os.path.normpath(plain))
+    return Path(ntpath.normpath(plain))

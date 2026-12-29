@@ -751,10 +751,11 @@ def removable_copy_path(path: Path, session_dir: Path) -> Path:
         raise BackupError(f"refusing to delete '{path}': it cannot be resolved") from exc
     name = resolved.name
     base = name[: -len(PARTIAL_SUFFIX)] if name.endswith(PARTIAL_SUFFIX) else name
+    comparable = comparable_path(resolved)
     if (
-        comparable_path(resolved).parent != resolved_parent
+        comparable.parent != resolved_parent
         or not is_valid_stamp(base)
-        or not resolved.is_dir()
+        or not comparable.is_dir()
     ):
         raise BackupError(
             f"refusing to delete '{resolved}': a backup copy is a stamped folder directly "

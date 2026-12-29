@@ -179,7 +179,8 @@ def existing_session_path(name: str) -> Path:
         resolved = (root / name).resolve()
     except OSError as exc:
         raise not_found from exc
-    if comparable_path(resolved).parent != resolved_root or not resolved.is_dir():
+    comparable = comparable_path(resolved)
+    if comparable.parent != resolved_root or not comparable.is_dir():
         raise not_found
     return resolved
 
@@ -214,6 +215,6 @@ def removable_session_path(path: Path) -> Path:
         raise ValueError(
             f"Refusing to delete '{resolved}': a session is a direct child of the sessions folder"
         )
-    if not resolved.is_dir():
+    if not comparable.is_dir():
         raise ValueError(f"Refusing to delete '{resolved}': not a session folder")
     return resolved
