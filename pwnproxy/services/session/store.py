@@ -20,6 +20,12 @@ logger = logging.getLogger(__name__)
 
 STALE_TIMEOUT = timedelta(minutes=5)
 
+#: Seconds :meth:`TaskStore.cancel_all` waits for cancelled runners to
+#: finish their cleanup before giving up and marking their records. Long
+#: enough for a well-behaved job's ``finally`` block; bounded so a runner
+#: that ignores cancellation cannot hang a session close forever.
+CANCEL_ALL_WAIT_S = 5.0
+
 # TaskRecord.status → canonical JobState. "pending" is the ORM default and an
 # alias of CREATED (the task has not started). "queued" is what create() writes.
 _TASK_TO_JOBSTATE = {
@@ -103,12 +109,36 @@ class TaskStore:
         shutdown): in-flight coroutines get cancelled and their persisted
         records move to a terminal state, so nothing is left ``running``
         against a database that is about to go away.
+
+        After cancelling, waits up to :data:`CANCEL_ALL_WAIT_S` seconds for
+        the runners to actually finish (their ``finally`` cleanup may still
+        write to the records/engine about to be disposed) -- bounded, so a
+        runner that ignores cancellation cannot hang the close. The calling
+        task itself is never waited on (and never cancelled here): a job
+        that calls ``cancel_all`` from inside its own tracked coroutine
+        must not deadlock or cancel itself mid-sweep. One runner raising
+        during cleanup neither propagates nor stops the others.
         """
+        current = asyncio.current_task()
         runners = list(self._running_tasks.items())
         self._running_tasks.clear()
+        pending: list[asyncio.Task[Any]] = []
         for _task_id, runner in runners:
+            if runner is current:
+                continue
             if not runner.done():
                 runner.cancel()
+            pending.append(runner)
+        if pending:
+            done, _still = await asyncio.wait(pending, timeout=CANCEL_ALL_WAIT_S)
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    logger.warning(
+                        "TaskStore: cancelled task raised during cleanup: %r", exc
+                    )
         if not runners or self._session_factory is None:
             return
         async with self._session_factory() as s:
