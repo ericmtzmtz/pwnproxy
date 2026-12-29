@@ -67,6 +67,7 @@ from pwnproxy.services.hunt.service import (
 )
 from pwnproxy.shared.bus.topics import HUNT_EVENT
 from pwnproxy.shared.db import FlowRecord
+from pwnproxy.shared.findings.storage import FindingStorage
 from pwnproxy.transport.rest.auth import require_scope
 from pwnproxy.transport.rest.cartographer import _resolve_session
 
@@ -261,7 +262,11 @@ def _resolve_hunt_context(request: Request) -> _HuntContext:
     if engine is None:
         raise HTTPException(status_code=503, detail=_NO_ENGINE_DETAIL)
     return _HuntContext(
-        service=HuntService(engine, flow_exists=_flow_exists_for(mgr)),
+        service=HuntService(
+            engine,
+            flow_exists=_flow_exists_for(mgr),
+            finding_cvss_is_set=_finding_cvss_is_set_for(mgr),
+        ),
         session_name=session_name,
     )
 
@@ -290,6 +295,38 @@ def _flow_exists_for(mgr: Any) -> Callable[[int], Awaitable[bool]] | None:
             return found is not None
 
     return _exists
+
+
+def _finding_cvss_is_set_for(mgr: Any) -> Callable[[str], Awaitable[bool | None]] | None:
+    """D20 finding gate: CVSS state of a finding id in THIS session's findings.
+
+    Symmetric to :func:`_flow_exists_for`: returns ``None`` when the session
+    manager exposes no real scanner (findings) engine (route-level tests with
+    a stub manager), so the service enforces only that an outcome finding id
+    IS linked. Otherwise the checker answers ``True`` when the finding
+    exists with ``cvss_score`` already assigned, ``False`` when it exists
+    without one, and ``None`` when no finding has that id — an id that does
+    not parse as an integer finding id resolves to ``None`` too.
+    """
+    get_scanner_engine = getattr(mgr, "get_scanner_engine", None)
+    if not callable(get_scanner_engine):
+        return None
+    scanner_engine = get_scanner_engine()
+    if not isinstance(scanner_engine, AsyncEngine):
+        return None
+    storage = FindingStorage(scanner_engine)
+
+    async def _is_set(finding_id: str) -> bool | None:
+        try:
+            parsed_id = int(finding_id)
+        except (TypeError, ValueError):
+            return None
+        finding = await storage.get(parsed_id)
+        if finding is None:
+            return None
+        return finding.get("cvss_score") is not None
+
+    return _is_set
 
 
 def _scope_of(request: Request) -> str | None:
@@ -623,11 +660,11 @@ async def update_candidate(
 ):
     """Transition a chain candidate (D7).
 
-    ``outcome_finding_id`` is optional even on ``confirmed`` (Q3): the
-    finding may live outside pwnproxy entirely. Confirming is gated (D18):
-    the stored evidence flows must exist in this session and the triage
-    verdict must be ``will_pay``/``gray_area`` — otherwise ``409`` naming
-    the missing piece.
+    Confirming is gated (D18 + D20): the stored evidence flows must exist
+    in this session, the triage verdict must be ``will_pay``/``gray_area``,
+    and the effective ``outcome_finding_id`` (this call's when sent, else
+    the stored one) must reference a finding of this session whose CVSS
+    has already been assigned — otherwise ``409`` naming the missing piece.
     """
     context = _resolve_hunt_context(request)
     try:
