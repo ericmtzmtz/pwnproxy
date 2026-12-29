@@ -39,6 +39,11 @@ SENDERS = frozenset({"replay", "send_clean"})
 ALLOWED: dict[str, str] = {
     "authorization_matrix/cells.py": "point_for_flow",
     "authorization_matrix/replay/refresh.py": "point_for_recipe",
+    # The stateful probes (shadow routes, ghost fields) substitute no credentials of
+    # their own either: this module's own ``point_for_url``/``point_for_write`` both
+    # run the same host check as the matrix's ``point_for_flow`` before building
+    # anything, and re-export that name so this guard sees it named here too.
+    "authorization_matrix/stateful_sender.py": "point_for_flow",
     "hpp/detector.py": "point_for_flow",
     "header_pollution/detector.py": "point_for_flow",
     # The JWT scanner substitutes the token slot of the captured request and nothing
@@ -55,6 +60,7 @@ ALLOWED: dict[str, str] = {
 EXPECTED_CALLS: dict[str, list[str]] = {
     "authorization_matrix/cells.py": ["replay"],
     "authorization_matrix/replay/refresh.py": ["send_clean"],
+    "authorization_matrix/stateful_sender.py": ["replay"],
     "hpp/detector.py": ["replay"],
     "header_pollution/detector.py": ["replay"],
     "jwt/detector.py": ["replay"],
