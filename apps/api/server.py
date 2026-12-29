@@ -101,6 +101,17 @@ async def start_api_server(
     app.state.repeater_engine = repeater_engine
     app.state.intruder_engine = intruder_engine
     app.state.session_manager = session_manager
+    if session_manager is not None:
+        # pwnagent's own D17 lifecycle hooks into hunt's run close/abandonment
+        # (task 2.5): registered once, here, at process-startup scope -- the
+        # one place a live SessionManager (whose bound ``get_hunt_engine``
+        # resolves the ACTIVE session's engine at call time, never a
+        # captured one) is in reach. Guarded because some callers
+        # (architecture/signature-only tests; a hypothetical standalone
+        # invocation) may legitimately omit session_manager.
+        from pwnproxy.services.pwnagent.hooks import register_pwnagent_hooks
+
+        register_pwnagent_hooks(session_manager.get_hunt_engine)
     app.state.plugin_loader = plugin_loader
     app.state.proxy_engine = proxy_engine or (session_manager.get_proxy_engine() if session_manager else None)
     app.state.crawler_process = crawler_process

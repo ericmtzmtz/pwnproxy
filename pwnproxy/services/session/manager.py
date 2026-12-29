@@ -1376,6 +1376,14 @@ class SessionManager:
 
         await HuntStorage(self._hunt_engine).create_table()
 
+        # pwnagent (tasks/messages/turns/participants, task 2.4) is an
+        # additive pass over the SAME hunt.db / same engine -- not a
+        # separate database, so it follows the active session for free
+        # once its tables exist here.
+        from pwnproxy.services.pwnagent.storage import PwnAgentStorage
+
+        await PwnAgentStorage(self._hunt_engine).create_table()
+
         self._engines_path = session_path
 
     async def _write_last_session(self, name: str) -> None:
