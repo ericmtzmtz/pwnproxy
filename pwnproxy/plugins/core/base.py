@@ -59,11 +59,12 @@ from __future__ import annotations
 
 import builtins
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from pwnproxy.plugins.core.chain_support import reflect_chain_failures
 from pwnproxy.plugins.core.config_schema import (  # noqa: F401  (configuration contract, re-exported for plugins)
     SCHEMA_VERSION,
     ActionSpec,
@@ -77,12 +78,79 @@ from pwnproxy.plugins.core.config_schema import (  # noqa: F401  (configuration 
 )
 from pwnproxy.plugins.core.contracts import FlowConsumer
 from pwnproxy.shared.models import Flow
+from pwnproxy.shared.scan.coverage import CoverageAccumulator
 from pwnproxy.shared.scan.finding import Finding  # noqa: F401  (re-exported for plugins)
 
 # Expose datetime in builtins for test modules that reference it without import
 builtins.datetime = datetime
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:  # annotation only; avoids the import at module load
+    from pwnproxy.plugins.core.wire_bridge import PluginWireClient
+
+
+def _take_replayer_requests(replayer: Any) -> int:
+    """Read + reset a replayer's request counter, defensively.
+
+    Only a real ``int`` at or above zero counts: stubs and ``MagicMock``
+    replayers (whose ``take_requests_sent()`` returns a mock, never an int)
+    contribute ``0`` instead of crashing the coverage report.
+
+    Args:
+        replayer: The plugin's replayer (``None`` when not loaded yet).
+
+    Returns:
+        Requests sent since the last read, or ``0`` for anything unusable.
+    """
+    take = getattr(replayer, "take_requests_sent", None)
+    if not callable(take):
+        return 0
+    val = take()
+    return val if type(val) is int and val >= 0 else 0
+
+
+def _take_replayer_failures(replayer: Any) -> tuple[int, str | None]:
+    """Read + reset a replayer's failed-request counter and last error type.
+
+    Defensive like :func:`_take_replayer_requests`: replayers that predate
+    the failure counter (external plugins, stubs, ``MagicMock``) contribute
+    ``(0, None)``. Only a real ``int`` at or above zero and a non-empty
+    ``str`` are accepted.
+
+    Args:
+        replayer: The plugin's replayer (``None`` when not loaded yet).
+
+    Returns:
+        ``(requests_failed, last_failure_type)`` since the last read.
+    """
+    failed = 0
+    take_failed = getattr(replayer, "take_requests_failed", None)
+    if callable(take_failed):
+        val = take_failed()
+        if type(val) is int and val >= 0:
+            failed = val
+    error_type: str | None = None
+    take_type = getattr(replayer, "take_last_failure_type", None)
+    if callable(take_type):
+        val = take_type()
+        if isinstance(val, str) and val:
+            error_type = val
+    return failed, error_type
+
+
+def _take_replayer_answered(replayer: Any) -> int | None:
+    """Read + reset a replayer's answered-request counter, defensively.
+
+    Returns ``None`` when the replayer does not report answered requests
+    (``None``, external plugins, ``MagicMock``), so the accumulator can fall
+    back to ``requests_sent - requests_failed`` for that flow.
+    """
+    take = getattr(replayer, "take_requests_answered", None)
+    if not callable(take):
+        return None
+    val = take()
+    return val if type(val) is int and val >= 0 else None
 
 
 @dataclass
@@ -99,12 +167,24 @@ class PluginMetadata:
     consumes: list[str] = field(default_factory=list)
     produces: list[str] = field(default_factory=list)
     storage: type | None = None
+    #: Whether a **built-in** plugin runs when ``[plugin.activation]`` says
+    #: nothing about it. An installed package is never on by default, whatever
+    #: this field says. Only the catalog reads it (``catalog.enabled_by_default``).
+    enabled_by_default: bool = True
 
 
 @dataclass
 class PluginContext:
     config: dict = field(default_factory=dict)
     hook_bus: Any = None
+    #: Read-only session window (:class:`~pwnproxy.plugins.core.session_reader.SessionReader`)
+    #: wired by the loader when a session manager is available; ``None`` otherwise.
+    session_reader: Any = None
+    #: Raw-wire client (``pwnproxy.shared.wire`` facade) with the active session's
+    #: scope gate and a per-plugin rate limit
+    #: (:class:`~pwnproxy.plugins.core.wire_bridge.PluginWireClient`); ``None``
+    #: when the loader has no session manager to wire it from.
+    wire_client: PluginWireClient | None = None
 
     def update(self, **overrides) -> None:
         self.config = {**self.config, **overrides}
@@ -137,8 +217,34 @@ class PwnPlugin:
     async def on_unload(self) -> None:
         pass
 
+    def emit_finding(self, finding: Finding) -> bool:
+        """Publish ``finding`` on the standard ``finding`` channel.
+
+        Lets an on-demand action (e.g. ``run_action``) persist a finding
+        through the loader's storage consumer (``_consume_findings``) without
+        touching ``scanner_results.db`` or any other store directly.
+
+        Returns:
+            ``True`` when the finding was published, ``False`` when the plugin
+            has no context or the context has no hook bus (nothing published).
+        """
+        context = self.context
+        hook_bus = getattr(context, "hook_bus", None) if context is not None else None
+        if hook_bus is None:
+            return False
+        hook_bus.publish("finding", finding)
+        return True
+
 
 class ScannerPlugin(PwnPlugin, FlowConsumer):
+    """Scanner contract plus the per-scan coverage reporting channel.
+
+    Coverage bookkeeping lives here so every scanner reports the same shape
+    (``ScanCoverage.to_dict()`` in words, never internal keys) and the loader
+    can read + reset it with :meth:`collect_coverage`. See
+    ``openspec/changes/scan-coverage-channel``.
+    """
+
     category: str = "scanner"
     consumes: list[str] = ["flow"]
     produces: list[str] = ["finding"]
@@ -146,6 +252,135 @@ class ScannerPlugin(PwnPlugin, FlowConsumer):
     async def on_flow(self, flow: Flow) -> AsyncGenerator[Finding, None]:
         raise NotImplementedError
         yield  # Make this a generator (never reached but required for type)
+
+    @property
+    def coverage_accumulator(self) -> CoverageAccumulator:
+        """Lazy per-scan coverage accumulator (created on first use).
+
+        Scanner plugins are long-lived singletons; the accumulator survives
+        between flows of one scan and is emptied by :meth:`take_coverage`.
+        """
+        accumulator = getattr(self, "_coverage_accumulator", None)
+        if accumulator is None:
+            name = self.metadata.name if self.metadata else self.__class__.__name__
+            accumulator = CoverageAccumulator(name)
+            self._coverage_accumulator = accumulator
+        return accumulator
+
+    def _accumulate_envelope_coverage(self, points: list) -> None:
+        """Record the truncation state left behind by ``scan_flow``.
+
+        For the point-oriented scanners (xss, ssrf, sqli, command-injection):
+        reads ``self._scanner``'s ``FlowBudgetMixin`` state after the flow's
+        envelope closed — ``_last_truncated_points`` (the cut/skipped point
+        keys) and ``_last_flow_budget.truncated`` (the hard envelope cut at
+        least once → ``capped``). Missing/mock attributes count as nothing
+        truncated; the points themselves always count. The replayer's request
+        counter is read + reset here too (glass-box ``requests_sent``).
+        """
+        scanner = getattr(self, "_scanner", None)
+        truncated_keys = getattr(scanner, "_last_truncated_points", None)
+        if not isinstance(truncated_keys, (set, frozenset, list, tuple)):
+            truncated_keys = ()
+        budget = getattr(scanner, "_last_flow_budget", None)
+        capped = getattr(budget, "truncated", False) is True
+        replayer = getattr(self, "_replayer", None)
+        reqs = _take_replayer_requests(replayer)
+        failed, failure_type = _take_replayer_failures(replayer)
+        answered = _take_replayer_answered(replayer)
+        self.coverage_accumulator.add_flow(
+            len(points), truncated_keys, capped=capped, requests_sent=reqs,
+            requests_failed=failed, requests_answered=answered,
+            last_failure_type=failure_type,
+        )
+        # Glass-box truth: stages that raised during the flow are reported
+        # (failed when every stage failed, ran + error when some completed).
+        reflect_chain_failures(
+            self.coverage_accumulator,
+            getattr(scanner, "_last_stage_failures", None),
+            getattr(scanner, "_last_stages_completed", 0),
+        )
+
+    def _accumulate_chain_coverage(self, points: list) -> None:
+        """Record ``self._scanner.chain``'s truncation state after a whole-flow run.
+
+        For lfi/xxe, whose chain is built once and reset at the start of every
+        ``run``: ``chain.truncated_points`` holds the cut point keys. These
+        scanners have no flow envelope, so ``capped`` stays False. The
+        replayer's request counter is read + reset here too.
+        """
+        scanner = getattr(self, "_scanner", None)
+        chain = getattr(scanner, "chain", None)
+        truncated_keys = getattr(chain, "truncated_points", None)
+        if not isinstance(truncated_keys, (set, frozenset, list, tuple)):
+            truncated_keys = ()
+        replayer = getattr(self, "_replayer", None)
+        reqs = _take_replayer_requests(replayer)
+        failed, failure_type = _take_replayer_failures(replayer)
+        answered = _take_replayer_answered(replayer)
+        self.coverage_accumulator.add_flow(
+            len(points), truncated_keys, capped=False, requests_sent=reqs,
+            requests_failed=failed, requests_answered=answered,
+            last_failure_type=failure_type,
+        )
+        # Glass-box truth from the whole-flow chain (lfi/xxe): same rule as
+        # the envelope family — failed when every stage failed, ran + error
+        # when at least one stage completed.
+        reflect_chain_failures(
+            self.coverage_accumulator,
+            getattr(chain, "stage_failures", None),
+            getattr(chain, "stages_executed", 0),
+        )
+
+    def _record_skip(self, reason: str) -> None:
+        """Mark the scan as skipped for this flow: nothing was injectable.
+
+        Consumes the replayer's request counter first (a skip should not
+        carry requests from earlier work into the next scan's report) and
+        records ``reason`` as the scanner's ``skip_reason``.
+        """
+        replayer = getattr(self, "_replayer", None)
+        _take_replayer_requests(replayer)
+        _take_replayer_failures(replayer)
+        _take_replayer_answered(replayer)
+        self.coverage_accumulator.add_skip(reason)
+
+    def _record_ran(
+        self,
+        *,
+        points_total: int = 0,
+        capped: bool = False,
+        truncated_keys: Iterable[Any] = (),
+    ) -> None:
+        """Mark the scanner as ran even with zero points (flow-level scanners).
+
+        Flow-level scanners (``cors``, ``authorization-matrix``, ...) have no
+        injection points to count but did run; this reports them as ``"ran"``
+        with whatever they sent, instead of vanishing from the coverage.
+        """
+        replayer = getattr(self, "_replayer", None)
+        reqs = _take_replayer_requests(replayer)
+        failed, failure_type = _take_replayer_failures(replayer)
+        answered = _take_replayer_answered(replayer)
+        self.coverage_accumulator.add_ran(
+            points_total=points_total,
+            requests_sent=reqs,
+            requests_failed=failed,
+            requests_answered=answered,
+            last_failure_type=failure_type,
+            capped=capped,
+            truncated_keys=truncated_keys,
+        )
+
+    def take_coverage(self) -> dict | None:
+        """Return this scanner's aggregated coverage and reset the accumulator.
+
+        Returns:
+            The ``ScanCoverage.to_dict()`` accumulated since the last call, or
+            ``None`` when no injection point was tested (the scanner did not
+            run, or the flows had nothing injectable).
+        """
+        return self.coverage_accumulator.take()
 
 
 class HookPlugin(PwnPlugin):

@@ -3,12 +3,17 @@
 import httpx
 
 from pwnproxy.shared.scan.content_types import (
+    MARKUP_MIME_TYPES,
+    SCRIPT_MIME_TYPES,
+    can_render_markup,
     header_value,
     is_decodable_text,
     is_known_binary,
+    is_markup_mime_type,
     is_textual,
     is_textual_mime_type,
     mime_type,
+    response_can_render_markup,
     response_is_textual,
 )
 
@@ -108,3 +113,76 @@ class TestResponseHelpers:
     def test_response_without_headers_sniffs_the_body(self):
         response = httpx.Response(200, content=b"plain text, no header")
         assert response_is_textual(response) is True
+
+
+class TestMarkupMimeType:
+    def test_markup_types(self):
+        assert is_markup_mime_type("text/html") is True
+        assert is_markup_mime_type("text/html; charset=utf-8") is True
+        assert is_markup_mime_type("application/xhtml+xml") is True
+        assert is_markup_mime_type("image/svg+xml") is True
+        assert is_markup_mime_type("application/xml") is True
+        assert is_markup_mime_type("text/xml") is True
+        assert {"text/html", "application/xhtml+xml", "image/svg+xml"} <= MARKUP_MIME_TYPES
+
+    def test_script_types_are_markup(self):
+        assert is_markup_mime_type("application/javascript") is True
+        assert is_markup_mime_type("text/javascript") is True
+        assert SCRIPT_MIME_TYPES  # non-empty contract constant
+
+    def test_non_markup_types(self):
+        assert is_markup_mime_type("text/plain") is False
+        assert is_markup_mime_type("application/json") is False
+        assert is_markup_mime_type("text/css") is False
+        assert is_markup_mime_type("application/pdf") is False
+        assert is_markup_mime_type("application/rss+xml") is False
+        assert is_markup_mime_type(None) is False
+        assert is_markup_mime_type("") is False
+
+
+class TestCanRenderMarkup:
+    def test_declared_markup_types_pass(self):
+        assert can_render_markup("text/html; charset=utf-8", b"<html></html>") is True
+        assert can_render_markup("application/xhtml+xml", b"<html/>") is True
+        assert can_render_markup("image/svg+xml", b"<svg/>") is True
+
+    def test_declared_non_markup_types_win_over_html_body(self):
+        assert can_render_markup("text/plain", b"<!DOCTYPE html><html></html>") is False
+        assert can_render_markup("application/json", b"<html></html>") is False
+        assert can_render_markup("text/css", b"<div></div>") is False
+        assert can_render_markup("application/pdf", b"%PDF-1.4") is False
+
+    def test_missing_header_sniffs_html_bodies(self):
+        assert can_render_markup("", b"  <!DOCTYPE html><html></html>") is True
+        assert can_render_markup(None, "<html></html>") is True
+        assert can_render_markup("", b"<script>alert(1)</script>") is True
+        assert can_render_markup("", b"<div>x</div>") is True
+        assert can_render_markup("", b"<!-- comment -->") is True
+        assert can_render_markup("", b"<svg onload=alert(1)>") is True
+        assert can_render_markup("", b"<section>ok</section>") is True
+
+    def test_missing_header_plain_text_and_none_fail(self):
+        assert can_render_markup("", b"Schema validation error: 'x'") is False
+        assert can_render_markup(None, "plain words") is False
+        assert can_render_markup("", None) is False
+        assert can_render_markup("", b"") is False
+
+    def test_response_without_markup_header_is_not_markup(self):
+        # httpx.Response(text=...) defaults to text/plain.
+        response = httpx.Response(200, text="<html><body>x</body></html>")
+        assert response_can_render_markup(response) is False
+
+    def test_response_with_html_header_can_render_markup(self):
+        response = httpx.Response(
+            200,
+            text="plain words",
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+        assert response_can_render_markup(response) is True
+
+    def test_response_without_header_sniffs_body(self):
+        response = httpx.Response(200, content=b"<html><body>x</body></html>")
+        assert response_can_render_markup(response) is True
+
+    def test_response_none_is_false(self):
+        assert response_can_render_markup(None) is False

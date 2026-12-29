@@ -176,7 +176,13 @@ class TestBlockedMessages:
         } == expected
 
     def test_job_labels_match_the_contract_vocabulary(self):
-        assert TARGET_JOB_LABELS == {"crawl": "Crawl", "bruteforce": "Brute force"}
+        assert TARGET_JOB_LABELS == {
+            "crawl": "Crawl",
+            "bruteforce": "Brute force",
+            "repeater": "Repeater",
+            "intruder": "Intruder",
+            "replay": "Replay",
+        }
 
     def test_unknown_reason_fails_loudly(self):
         with pytest.raises(ValueError, match="Unknown target-policy reason"):

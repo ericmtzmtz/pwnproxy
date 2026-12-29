@@ -7,13 +7,25 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engin
 from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.services.session.models import Base, SessionToken, TokenCandidate
+from pwnproxy.shared.config_dir import config_dir
 
 logger = logging.getLogger(__name__)
 
 
+def default_sessions_db_path() -> Path:
+    """The token DB the no-session process uses (``<config_dir>/sessions.db``).
+
+    The ONE definition of the default: ``TokenStorage()`` and
+    ``repoint(None)`` (the session manager closing the active session goes
+    back to it) both ask here. Derived from :func:`config_dir`, so
+    ``PWNPROXY_CONFIG_DIR`` moves it too.
+    """
+    return config_dir() / "sessions.db"
+
+
 class TokenStorage:
     def __init__(self, db_path: str | None = None):
-        db_path_obj = Path.home() / ".pwnproxy" / "sessions.db" if db_path is None else Path(db_path)
+        db_path_obj = default_sessions_db_path() if db_path is None else Path(db_path)
         db_path_obj.parent.mkdir(parents=True, exist_ok=True)
         db_url = f"sqlite+aiosqlite:///{db_path_obj.absolute()}"
         self.engine: AsyncEngine = create_async_engine(db_url, echo=False)
@@ -110,9 +122,15 @@ class TokenStorage:
             await session.commit()
             return True
 
-    async def repoint(self, db_path: str) -> None:
+    async def repoint(self, db_path: str | None) -> None:
+        """Move the token DB to *db_path*, or back to the default when ``None``.
+
+        ``None`` is the process default (:func:`default_sessions_db_path`): the session
+        manager uses it when the active session is closed and the store goes
+        back to where the no-session startup keeps it.
+        """
         await self.engine.dispose()
-        db_path_obj = Path(db_path)
+        db_path_obj = default_sessions_db_path() if db_path is None else Path(db_path)
         db_path_obj.parent.mkdir(parents=True, exist_ok=True)
         db_url = f"sqlite+aiosqlite:///{db_path_obj.absolute()}"
         self.engine = create_async_engine(db_url, echo=False)

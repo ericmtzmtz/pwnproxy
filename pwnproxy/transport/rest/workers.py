@@ -73,6 +73,17 @@ class WorkersResponse(BaseModel):
     crawler_jobs: list[CrawlerJob] = Field(default_factory=list)
     autoscan: AutoScanStatus = Field(default_factory=AutoScanStatus)
     proxy: ProxyStatus = Field(default_factory=ProxyStatus)
+    #: Cumulative flows that never reached a scanner because its bounded
+    #: ``flow`` queue was full, per scanner (``{scanner: count}``). A scanner
+    #: absent from the map has dropped none since the process started.
+    dropped_flows: dict[str, int] = Field(
+        default_factory=dict,
+        description=(
+            "Cumulative flows dropped before reaching a scanner because its "
+            "queue was full (scanner name -> dropped flow deliveries). A "
+            "scanner not listed has dropped none."
+        ),
+    )
     #: Same verdict (and same sentence) as ``GET /sessions/scope``: the strip
     #: shows the auto-scan as paused with this reason instead of "idle".
     active_scan_allowed: bool = Field(
@@ -148,14 +159,26 @@ def _crawl_policy_status(session_manager) -> tuple[bool, str | None]:
     return False, build_target_blocked_message(code)
 
 
+def _active_task_store(request: Request, session_manager) -> Any:
+    """Task store of the session that is active now.
+
+    ``SessionManager`` replaces ``task_store`` on every session switch; the one
+    captured on ``app.state`` at startup belongs to the session the process
+    booted with and is only a fallback when there is no session manager.
+    """
+    if session_manager is not None:
+        return getattr(session_manager, "task_store", None)
+    return getattr(request.app.state, "task_store", None)
+
+
 @router.get("/workers", response_model=WorkersResponse)
 async def workers_status(request: Request):
     tasks: list[ActiveTask] = []
-    store = getattr(request.app.state, "task_store", None)
     sm = getattr(request.app.state, "session_manager", None)
+    store = _active_task_store(request, sm)
     if store is not None:
         try:
-            session_name = sm.active_name if sm else ""
+            session_name = getattr(sm, "active_name", None) or ""
             rows = await store.list(task_type=None, limit=50, session_name=session_name)
             for t in rows:
                 if t.get("status") in ("running", "queued"):
@@ -202,6 +225,20 @@ async def workers_status(request: Request):
                 capture_enabled=bool(getattr(sm.proxy_config, "capture_enabled", False)),
             )
 
+    dropped_flows: dict[str, int] = {}
+    loader = getattr(request.app.state, "plugin_loader", None)
+    if loader is not None:
+        try:
+            counts_by_scanner = loader.dropped_flows_by_scanner()
+            if isinstance(counts_by_scanner, dict):
+                dropped_flows = {
+                    str(name): int(count)
+                    for name, count in counts_by_scanner.items()
+                    if int(count) > 0
+                }
+        except Exception as exc:
+            logger.warning("workers: dropped flow counters failed: %s", exc)
+
     active_scan_allowed, active_scan_blocked_reason = _active_scan_status(sm)
     crawl_allowed, crawl_blocked_reason = _crawl_policy_status(sm)
 
@@ -210,6 +247,7 @@ async def workers_status(request: Request):
         crawler_jobs=crawler_jobs,
         autoscan=autoscan,
         proxy=proxy,
+        dropped_flows=dropped_flows,
         active_scan_allowed=active_scan_allowed,
         active_scan_blocked_reason=active_scan_blocked_reason,
         crawl_allowed=crawl_allowed,

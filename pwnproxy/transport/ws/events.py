@@ -7,7 +7,13 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
-from pwnproxy.shared.bus.topics import FINDING_STORED, PLUGIN_CONFIG_CHANGED
+from pwnproxy.shared.bus.topics import (
+    CARTOGRAPHER_COMPLETED,
+    CARTOGRAPHER_DISCARDS_CHANGED,
+    FINDING_STORED,
+    HUNT_EVENT,
+    PLUGIN_CONFIG_CHANGED,
+)
 from pwnproxy.transport.rest.auth import authorize_websocket
 
 logger = logging.getLogger(__name__)
@@ -98,6 +104,10 @@ class RoomDispatcher:
         "triage.updated",
         "scan.started",
         "scan.completed",
+        "scan.coverage",
+        CARTOGRAPHER_COMPLETED,
+        CARTOGRAPHER_DISCARDS_CHANGED,
+        HUNT_EVENT,
         "autoscan.started",
         "autoscan.completed",
         "crawl.started",
@@ -123,6 +133,7 @@ class RoomDispatcher:
         "flow_stored": "traffic",
         FINDING_STORED: "findings",
         "triage.updated": "findings",
+        HUNT_EVENT: "hunt",
         "crawler.url": "traffic",
         "comment.created": "traffic",
         "comment.updated": "traffic",
@@ -166,8 +177,16 @@ class RoomDispatcher:
         return session_id, job_id
 
     def _room_for(self, channel: str, session_id: str | None, job_id: str | None) -> str | None:
-        if job_id and channel in ("crawl.started", "crawl.progress", "crawl.completed", "crawl.failed", "crawl.blocked", "bruteforce.started", "bruteforce.progress", "bruteforce.completed", "bruteforce.failed", "scan.started", "scan.completed", "autoscan.started", "autoscan.completed"):
+        if job_id and channel in ("crawl.started", "crawl.progress", "crawl.completed", "crawl.failed", "crawl.blocked", "bruteforce.started", "bruteforce.progress", "bruteforce.completed", "bruteforce.failed", "scan.started", "scan.completed", "scan.coverage", CARTOGRAPHER_COMPLETED, "autoscan.started", "autoscan.completed"):
             return f"job:{job_id}"
+        # Cartographer runs may finish without a task tag (CLI/MCP origins):
+        # fall back to the session room so the UI still hears about them.
+        if channel == CARTOGRAPHER_COMPLETED and not job_id and session_id:
+            return f"session:{session_id}"
+        # Discard changes carry no job at all: they always go to the session
+        # room of the session whose audit log changed (D19, J2b).
+        if channel == CARTOGRAPHER_DISCARDS_CHANGED and session_id:
+            return f"session:{session_id}"
         prefix = self._ROOM_PREFIX.get(channel)
         if prefix and session_id:
             return f"{prefix}:{session_id}"
@@ -327,6 +346,9 @@ async def ws_events(ws: WebSocket):
     finding_queue = hook_bus.register(FINDING_STORED)
     scan_started_queue = hook_bus.register("scan.started")
     scan_completed_queue = hook_bus.register("scan.completed")
+    scan_coverage_queue = hook_bus.register("scan.coverage")
+    cartographer_completed_queue = hook_bus.register(CARTOGRAPHER_COMPLETED)
+    discards_changed_queue = hook_bus.register(CARTOGRAPHER_DISCARDS_CHANGED)
     autoscan_started_queue = hook_bus.register("autoscan.started")
     autoscan_completed_queue = hook_bus.register("autoscan.completed")
     triage_queue = hook_bus.register("triage.updated")
@@ -352,6 +374,9 @@ async def ws_events(ws: WebSocket):
             finding_task = asyncio.create_task(finding_queue.get())
             started_task = asyncio.create_task(scan_started_queue.get())
             completed_task = asyncio.create_task(scan_completed_queue.get())
+            coverage_task = asyncio.create_task(scan_coverage_queue.get())
+            cartographer_completed_task = asyncio.create_task(cartographer_completed_queue.get())
+            discards_changed_task = asyncio.create_task(discards_changed_queue.get())
             autoscan_started_task = asyncio.create_task(autoscan_started_queue.get())
             autoscan_completed_task = asyncio.create_task(autoscan_completed_queue.get())
             triage_task = asyncio.create_task(triage_queue.get())
@@ -368,7 +393,8 @@ async def ws_events(ws: WebSocket):
             config_changed_task = asyncio.create_task(config_changed_queue.get())
 
             done, pending = await asyncio.wait(
-                [flow_task, finding_task, started_task, completed_task,
+                [flow_task, finding_task, started_task, completed_task, coverage_task,
+                 cartographer_completed_task, discards_changed_task,
                  autoscan_started_task, autoscan_completed_task, triage_task,
                  crawler_task, crawl_started_task, crawl_progress_task,
                  crawl_completed_task, crawl_failed_task, crawl_blocked_task,
@@ -406,6 +432,24 @@ async def ws_events(ws: WebSocket):
                     elif task is completed_task:
                         if isinstance(result, dict):
                             payload = json.dumps({"type": "scan.completed", **result}, default=str)
+                    elif task is coverage_task:
+                        # Per-scan truncation report: {task_id, session_id,
+                        # scanners: {name: ScanCoverage.to_dict()}, timestamp}.
+                        if isinstance(result, dict):
+                            payload = json.dumps({"type": "scan.coverage", **result}, default=str)
+                    elif task is cartographer_completed_task:
+                        # One cartographer run finished: {task_id, session_id,
+                        # run_id, summary, timestamp}.
+                        if isinstance(result, dict):
+                            payload = json.dumps({"type": CARTOGRAPHER_COMPLETED, **result}, default=str)
+                    elif task is discards_changed_task:
+                        # A branch discard was created/decided/revoked:
+                        # {session_id, id, status, counts, timestamp}.
+                        if isinstance(result, dict):
+                            payload = json.dumps(
+                                {"type": CARTOGRAPHER_DISCARDS_CHANGED, **result},
+                                default=str,
+                            )
                     elif task is autoscan_started_task:
                         if isinstance(result, dict):
                             payload = json.dumps({"type": "autoscan.started", **result}, default=str)
@@ -470,7 +514,7 @@ async def ws_events(ws: WebSocket):
         pass
 
 
-_VALID_ROOM_PREFIXES = {"session", "traffic", "findings", "job"}
+_VALID_ROOM_PREFIXES = {"session", "traffic", "findings", "job", "hunt"}
 
 def _is_valid_room_id(room_id: str) -> bool:
     if ":" not in room_id:
@@ -497,11 +541,11 @@ async def ws_room(ws: WebSocket, room_id: str):
     if not _is_valid_room_id(room_id):
         await ws.close(code=4404)
         return
-    # Validate session exists for session/traffic/findings rooms using the live
-    # SessionManager instance (not the static disk list), and fail closed.
+    # Validate session exists for session/traffic/findings/hunt rooms using the
+    # live SessionManager instance (not the static disk list), and fail closed.
     if ":" in room_id:
         prefix, sid = room_id.split(":", 1)
-        if prefix in ("session", "traffic", "findings"):
+        if prefix in ("session", "traffic", "findings", "hunt"):
             sm = getattr(ws.app.state, "session_manager", None)
             if sm is None:
                 await ws.close(code=4403)

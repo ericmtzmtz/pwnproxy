@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.shared.db import FlowCommentORM, FlowRecord
+from pwnproxy.transport.rest.flow_filters import build_flow_filters, host_matches
 
 router = APIRouter(prefix="/api/v1", tags=["traffic"])
 
@@ -111,21 +112,56 @@ async def list_flows(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     since_id: int | None = Query(None, ge=0, description="Return only flows with id > since_id"),
+    host: str | None = Query(None, description="Case-insensitive hostname substring (e.g. studio.arc.io)"),
+    path_contains: str | None = Query(None, description="Case-insensitive path/query substring (e.g. /api/sandbox)"),
+    method: str | None = Query(None, description="Exact HTTP method, case-insensitive (e.g. POST)"),
+    status_code: int | None = Query(None, description="Exact response status code (e.g. 401)"),
 ):
     engine = request.app.state.session_manager.get_traffic_engine()
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with factory() as session:
-        if since_id is not None:
+        stmt = select(FlowRecord)
+        filters = build_flow_filters(
+            host=host, path_contains=path_contains, method=method, status_code=status_code
+        )
+        if filters:
+            stmt = stmt.where(*filters)
+        if host and since_id is None:
+            # The SQL ILIKE can still match through the path, so the hostname
+            # is confirmed in Python — but paging must never build a giant
+            # IN (...) (SQLite caps IN at 32,766 parameters and 42M-flow
+            # sessions must not load the table into RAM). Page by cursor
+            # (id < last_id) over bounded batches until offset+limit
+            # hostname-verified survivors are collected.
+            batch_size = max((offset + limit) * 3, 250)
+            survivors: list[FlowRecord] = []
+            last_id: int | None = None
+            while len(survivors) < offset + limit:
+                page = stmt
+                if last_id is not None:
+                    page = page.where(FlowRecord.id < last_id)
+                batch = (
+                    await session.execute(page.order_by(FlowRecord.id.desc()).limit(batch_size))
+                ).scalars().all()
+                if not batch:
+                    break
+                survivors.extend(f for f in batch if host_matches(f.url, host))
+                last_id = batch[-1].id
+                if len(batch) < batch_size:
+                    break
+            flows = survivors[offset : offset + limit]
+        elif since_id is not None:
             result = await session.execute(
-                select(FlowRecord)
-                .where(FlowRecord.id > since_id)
-                .order_by(FlowRecord.id.asc())
+                stmt.where(FlowRecord.id > since_id).order_by(FlowRecord.id.asc())
             )
+            flows = result.scalars().all()
+            if host:
+                flows = [f for f in flows if host_matches(f.url, host)]
         else:
             result = await session.execute(
-                select(FlowRecord).order_by(FlowRecord.id.desc()).limit(limit).offset(offset)
+                stmt.order_by(FlowRecord.id.desc()).limit(limit).offset(offset)
             )
-        flows = result.scalars().all()
+            flows = result.scalars().all()
         if not flows:
             return []
         # Batch comment counts with one grouped query

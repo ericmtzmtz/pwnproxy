@@ -4,7 +4,10 @@ Two rules, both enforced with an AST walk (so imports hidden inside functions,
 ``if TYPE_CHECKING:`` blocks or ``try/except`` are caught too):
 
 1. ``pwnproxy.shared`` must never depend on ``pwnproxy.plugins`` — the direction
-   is ``plugins -> shared`` (see ``docs/plugin-architecture.md``).
+   is ``plugins -> shared`` (see ``docs/plugin-architecture.md``) — nor on
+   ``pwnproxy.services.cartographer``: ``shared/`` is the floor of the stack
+   and the cartographer service (and anything else under ``services/``) sits
+   above it.
 2. Nothing under ``pwnproxy/`` may import ``apps.`` — ``apps/`` is a consumer of
    the core, never a dependency. The two exceptions that exist today are
    declared with their reason, and an obsolete entry fails the test.
@@ -19,6 +22,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SHARED_ROOT = REPO_ROOT / "pwnproxy" / "shared"
 CORE_ROOT = REPO_ROOT / "pwnproxy"
 FORBIDDEN_PREFIX = "pwnproxy.plugins"
+CARTOGRAPHER_PREFIX = "pwnproxy.services.cartographer"
+#: Prefixes ``pwnproxy/shared/`` may never import (rule 1).
+SHARED_FORBIDDEN_PREFIXES: tuple[str, ...] = (FORBIDDEN_PREFIX, CARTOGRAPHER_PREFIX)
 APPS_PREFIX = "apps"
 
 #: ``(relative file, imported module) -> reason`` for the only two places where
@@ -56,31 +62,39 @@ def _resolve_relative(path: Path, level: int, module: str | None) -> str:
     return ".".join([*base, module] if module else base)
 
 
-def _forbidden_imports(path: Path) -> list[tuple[int, str]]:
+def _forbidden_imports(
+    path: Path, prefixes: tuple[str, ...] = SHARED_FORBIDDEN_PREFIXES
+) -> list[tuple[int, str]]:
     """Return ``(lineno, imported_module)`` for every forbidden import in ``path``."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     hits: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == FORBIDDEN_PREFIX or alias.name.startswith(FORBIDDEN_PREFIX + "."):
+                if any(
+                    alias.name == prefix or alias.name.startswith(prefix + ".")
+                    for prefix in prefixes
+                ):
                     hits.append((node.lineno, alias.name))
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
             if node.level:
                 module = _resolve_relative(path, node.level, node.module)
-            if module == FORBIDDEN_PREFIX or module.startswith(FORBIDDEN_PREFIX + "."):
+            if any(
+                module == prefix or module.startswith(prefix + ".")
+                for prefix in prefixes
+            ):
                 hits.append((node.lineno, module))
     return hits
 
 
 def _scan_shared() -> list[str]:
-    """Collect ``archivo:línea`` for every plugin import found under shared/."""
+    """Collect ``file:line`` for every forbidden import found under shared/."""
     violations: list[str] = []
     for path in sorted(SHARED_ROOT.rglob("*.py")):
         for lineno, module in _forbidden_imports(path):
             relative = path.relative_to(REPO_ROOT).as_posix()
-            violations.append(f"{relative}:{lineno} (importa {module})")
+            violations.append(f"{relative}:{lineno} (imports {module})")
     return violations
 
 
@@ -129,11 +143,13 @@ def _scan_core_for_apps(root: Path | None = None) -> list[tuple[str, int, str]]:
 
 
 class TestSharedDoesNotImportPlugins:
-    def test_no_plugin_imports_under_shared(self):
+    def test_no_forbidden_imports_under_shared(self):
         violations = _scan_shared()
         assert violations == [], (
-            "pwnproxy/shared/ no puede importar pwnproxy.plugins "
-            "(la dependencia va de plugins -> shared):\n" + "\n".join(violations)
+            "pwnproxy/shared/ may not import pwnproxy.plugins "
+            "(the dependency runs plugins -> shared) nor "
+            "pwnproxy.services.cartographer (shared/ is the floor, services "
+            "sit above it):\n" + "\n".join(violations)
         )
 
     def test_guard_detects_nested_import(self, tmp_path):
@@ -160,6 +176,44 @@ class TestSharedDoesNotImportPlugins:
             encoding="utf-8",
         )
         assert _forbidden_imports(sample) == []
+
+
+class TestSharedLayeringDetectorUnits:
+    """Synthetic snippets proving the AST detector reports both rule-1 edges."""
+
+    def test_shared_file_importing_cartographer_is_reported(self, tmp_path):
+        sample = tmp_path / "sample.py"
+        sample.write_text(
+            "from pwnproxy.services.cartographer.js_slicer import slice_js_bundle\n"
+            "import pwnproxy.services.cartographer\n",
+            encoding="utf-8",
+        )
+        hits = _forbidden_imports(sample)
+        assert [(lineno, module) for lineno, module in hits] == [
+            (1, "pwnproxy.services.cartographer.js_slicer"),
+            (2, "pwnproxy.services.cartographer"),
+        ]
+
+    def test_shared_file_importing_plugins_still_reported(self, tmp_path):
+        sample = tmp_path / "sample.py"
+        sample.write_text(
+            "from pwnproxy.plugins.core.base import Finding\n",
+            encoding="utf-8",
+        )
+        assert _forbidden_imports(sample) == [(1, "pwnproxy.plugins.core.base")]
+
+    def test_cartographer_file_importing_apps_is_reported(self, tmp_path):
+        package = tmp_path / "pwnproxy" / "services" / "cartographer"
+        package.mkdir(parents=True)
+        (package / "service.py").write_text(
+            "def run():\n"
+            "    from apps.mcp.server import scan_url\n"
+            "    return scan_url\n",
+            encoding="utf-8",
+        )
+        assert _scan_core_for_apps(tmp_path) == [
+            ("pwnproxy/services/cartographer/service.py", 2, "apps.mcp.server")
+        ]
 
 
 class TestCoreDoesNotImportApps:

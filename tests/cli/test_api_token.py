@@ -33,13 +33,14 @@ WEB_UI = f"http://127.0.0.1:{DEFAULT_WEB_PORT}"
 
 @pytest.fixture
 def api_home(tmp_path, monkeypatch):
-    """A config dir of its own, with no ``PWNPROXY_API_TOKEN``.
+    """A config dir of its own, with no env token.
 
     The suite exports the env token for the API tests; this command has to be
-    exercised exactly as on a machine where the variable is not set.
+    exercised exactly as on a machine where the variables are not set.
     """
     monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path))
     monkeypatch.delenv("PWNPROXY_API_TOKEN", raising=False)
+    monkeypatch.delenv("PWNPROXY_MCP_TOKEN", raising=False)
     return tmp_path
 
 

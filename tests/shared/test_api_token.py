@@ -5,6 +5,8 @@ Everything here reads the contract from ``specs/api-auth/spec.md``:
 * 43 characters of ``[A-Za-z0-9_-]``, no newline in the file;
 * created on first server start, never rotated by a second start;
 * ``PWNPROXY_API_TOKEN`` is accepted and never written;
+* ``PWNPROXY_MCP_TOKEN`` is accepted as ``agent`` and never written; a value
+  repeated across scopes keeps ``full`` and warns once per process (no value);
 * a permission failure never raises (the token is already usable);
 * ``0o600`` on POSIX, one-ACE protected DACL on Windows;
 * rotation touches one scope only and keeps the permissions.
@@ -16,6 +18,7 @@ never read or written.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import secrets
@@ -25,6 +28,7 @@ import pytest
 
 from pwnproxy.shared.api_acl import acl_ace_count, file_mode, restrict_to_current_user
 from pwnproxy.shared.api_token import (
+    AGENT_TOKEN_ENV,
     API_TOKEN_FILE,
     MCP_TOKEN_FILE,
     SCOPE_AGENT,
@@ -47,9 +51,10 @@ TOKEN_CHARSET = re.compile(r"^[A-Za-z0-9_-]+$")
 
 @pytest.fixture(autouse=True)
 def isolated_tokens(tmp_path, monkeypatch) -> Path:
-    """Point the token files at an empty directory and drop the env token."""
+    """Point the token files at an empty directory and drop the env tokens."""
     monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path))
     monkeypatch.delenv(TOKEN_ENV, raising=False)
+    monkeypatch.delenv(AGENT_TOKEN_ENV, raising=False)
     return tmp_path
 
 
@@ -155,6 +160,114 @@ class TestEnvironmentToken:
         monkeypatch.setenv(TOKEN_ENV, "   ")
 
         assert load_server_tokens() == {}
+
+
+class TestAgentEnvToken:
+    """``PWNPROXY_MCP_TOKEN``: an ``agent`` token that is never written.
+
+    Contract in ``specs/api-auth/spec.md`` of the change
+    ``backlog-hardening-2026-12``: the server accepts the variable as
+    ``agent`` with source ``"env-agent"``, never writes it, evaluates the
+    ``full`` entries first (a repeated value never lowers ``full`` to
+    ``agent``) and logs the collision once per process, without the value.
+    """
+
+    @pytest.fixture(autouse=True)
+    def reset_duplicate_warning(self, monkeypatch):
+        """The warning is once per process; every case starts unwarned."""
+        import pwnproxy.shared.api_token as api_token_module
+
+        monkeypatch.setattr(api_token_module, "_duplicate_agent_token_warned", False)
+
+    def test_the_env_agent_token_is_accepted_as_agent(self, monkeypatch):
+        monkeypatch.setenv(AGENT_TOKEN_ENV, "from-the-mcp-client")
+
+        assert (
+            scope_for("from-the-mcp-client"),
+            load_server_tokens().get("from-the-mcp-client"),
+            find_token("from-the-mcp-client"),
+        ) == (SCOPE_AGENT, SCOPE_AGENT, (SCOPE_AGENT, "env-agent"))
+
+    def test_the_agent_env_is_never_written_to_disk(self, isolated_tokens, monkeypatch):
+        monkeypatch.setenv(AGENT_TOKEN_ENV, "from-the-mcp-client")
+        ensure_tokens()
+
+        written = {
+            path.name: path.read_text(encoding="utf-8")
+            for path in isolated_tokens.iterdir()
+            if path.is_file()
+        }
+        assert "from-the-mcp-client" not in written.values()
+
+    def test_an_empty_agent_env_is_ignored(self, monkeypatch):
+        monkeypatch.setenv(AGENT_TOKEN_ENV, "   ")
+
+        assert load_server_tokens() == {}
+
+    def test_both_env_tokens_equal_keep_full_and_warn_without_the_value(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setenv(TOKEN_ENV, "shared-value")
+        monkeypatch.setenv(AGENT_TOKEN_ENV, "shared-value")
+
+        found = find_token("shared-value")
+
+        warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+        assert (found, len(warnings), "shared-value" in warnings[0], AGENT_TOKEN_ENV in warnings[0]) == (
+            (SCOPE_FULL, "env"),
+            1,
+            False,
+            True,
+        )
+
+    def test_the_warning_is_emitted_once_per_process(self, monkeypatch, caplog):
+        """``_token_entries()`` runs on every authentication; the warning does not."""
+        monkeypatch.setenv(TOKEN_ENV, "shared-value")
+        monkeypatch.setenv(AGENT_TOKEN_ENV, "shared-value")
+
+        find_token("shared-value")
+        find_token("shared-value")
+
+        warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+
+    def test_repeating_the_api_token_file_keeps_full_and_warns_without_the_value(
+        self, isolated_tokens, monkeypatch, caplog
+    ):
+        write_token(SCOPE_FULL, "disk-value")
+        monkeypatch.setenv(AGENT_TOKEN_ENV, "disk-value")
+
+        found = find_token("disk-value")
+
+        warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+        assert (found, len(warnings), "disk-value" in warnings[0]) == (
+            (SCOPE_FULL, API_TOKEN_FILE),
+            1,
+            False,
+        )
+
+    def test_full_entries_come_first_so_each_source_keeps_its_scope(
+        self, isolated_tokens, monkeypatch
+    ):
+        """Order of ``_token_entries()``: with every source set, each value
+        resolves to its own scope and source — the ``full`` env value keeps
+        ``env`` and is never shadowed by the agent entries behind it."""
+        write_token(SCOPE_FULL, "file-full")
+        write_token(SCOPE_AGENT, "file-agent")
+        monkeypatch.setenv(TOKEN_ENV, "env-full")
+        monkeypatch.setenv(AGENT_TOKEN_ENV, "env-agent")
+
+        assert (
+            find_token("env-full"),
+            find_token("file-full"),
+            find_token("env-agent"),
+            find_token("file-agent"),
+        ) == (
+            (SCOPE_FULL, "env"),
+            (SCOPE_FULL, API_TOKEN_FILE),
+            (SCOPE_AGENT, "env-agent"),
+            (SCOPE_AGENT, MCP_TOKEN_FILE),
+        )
 
 
 class TestLookup:

@@ -16,16 +16,20 @@ signature specific enough to be command output.
 import contextlib
 import importlib.util
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
+from pwnproxy.plugins.core.chain import BudgetChain, DetectionDepth
 from pwnproxy.plugins.scanners.command_injection.payloads import Payload
+from pwnproxy.plugins.scanners.command_injection.scanner import CommandInjectionScanner
 from pwnproxy.plugins.scanners.command_injection.signatures import (
     get_evidence,
     has_command_output,
 )
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.params import InjectionPoint
+from pwnproxy.shared.scan.replayer import RequestReplayer
 from pwnproxy.shared.scan.stages.command_injection_stages import CommandInjectionStage
 
 _GOLDEN_DIR = Path(__file__).resolve().parents[2] / "golden"
@@ -109,6 +113,19 @@ def _flow(response_headers=None, response_body=None) -> Flow:
 
 def _stage(replayer, detector=has_command_output) -> CommandInjectionStage:
     return CommandInjectionStage(replayer, PAYLOADS, detector, get_evidence)
+
+
+@pytest.mark.parametrize(
+    ("depth", "expected_ms"),
+    [("fast", 3000), ("standard", 15000), ("deep", 30000)],
+)
+def test_scanner_builds_budget_chain_tiered_by_depth(depth, expected_ms):
+    """The scanner's chain is a BudgetChain whose ceiling and budget follow the depth."""
+    scanner = CommandInjectionScanner(MagicMock(spec=RequestReplayer), depth=depth, evasion="none")
+    chain = scanner._chain
+    assert isinstance(chain, BudgetChain)
+    assert chain._max_depth == DetectionDepth(depth)
+    assert chain._budget_ms == expected_ms
 
 
 class TestStageBaseline:

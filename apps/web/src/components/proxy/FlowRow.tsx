@@ -1,6 +1,6 @@
 import { useState } from "preact/hooks";
 import { FlowDetail } from "./FlowDetail";
-import { formatTimeOnly } from "@/utils/formatTimestamp";
+import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import type { FlowRecord } from "@/api/traffic/types";
 
 interface FlowRequestData {
@@ -13,8 +13,8 @@ interface FlowRequestData {
 function buildRawRequest(data: FlowRequestData): string {
   const lines: string[] = [];
   const urlObj = new URL(data.url);
-  const path = urlObj.pathname + urlObj.search;
-  lines.push(`${data.method} ${path} HTTP/1.1`);
+  // Absolute-form target: keeps the scheme so the Repeater does not fall back to http.
+  lines.push(`${data.method} ${data.url} HTTP/1.1`);
   lines.push(`Host: ${urlObj.host}`);
   
   for (const [key, value] of Object.entries(data.headers)) {
@@ -90,8 +90,8 @@ export function FlowRow({ flow, findingCount, onDeleted }: FlowRowProps) {
         <td class={`px-3 py-2 text-xs font-semibold ${statusColor(flow.status_code)}`}>
           {flow.status_code ?? "—"}
         </td>
-        <td class="px-3 py-2 text-xs text-neutral-500">
-          {formatTimeOnly(flow.timestamp)}
+        <td class="whitespace-nowrap px-3 py-2 text-xs text-neutral-500" title={formatTimestamp(flow.timestamp)}>
+          {formatDateTimeShort(flow.timestamp)}
         </td>
         <td class="px-3 py-2 text-xs">
           <span class="inline-flex items-center gap-1">

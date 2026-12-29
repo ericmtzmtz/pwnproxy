@@ -3,8 +3,8 @@ import { useEffect, useState } from "preact/hooks";
 import { deleteFinding, deleteFindings, triageFeedback } from "@/api/findings/calls";
 import { createTab } from "@/api/repeater/calls";
 import { buildScanTargetQuery } from "@/utils/scanTarget";
-import type { Finding } from "@/api/findings/types";
-import { formatTimeOnly, formatTimestamp } from "@/utils/formatTimestamp";
+import type { Finding, ResponseData } from "@/api/findings/types";
+import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 
 interface FindingsTableProps {
   findings: Finding[];
@@ -78,6 +78,43 @@ function TriageCell({ f }: { f: Finding }) {
 function toast(severity: string, message: string) {
   const title = severity === "error" ? "Error" : "Done";
   window.dispatchEvent(new CustomEvent("pwnproxy-toast", { detail: { title, message, severity } }));
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes.toLocaleString("en-US")} bytes`;
+}
+
+/** The response that triggered the finding: status and size on the summary, body on demand. */
+function ResponseBlock({ response }: { response: ResponseData }) {
+  const { status, body, body_truncated, length } = response;
+  if (body === null || body === "") {
+    return (
+      <div class="text-xs text-neutral-400">
+        <span class="font-semibold text-neutral-300">Response:</span>{" "}
+        <span class="font-mono">{status}</span> · <span class="font-mono">{formatBytes(length)}</span> ·{" "}
+        <span class="text-neutral-500">No body</span>
+      </div>
+    );
+  }
+  return (
+    <details class="text-xs text-neutral-400">
+      <summary class="cursor-pointer select-none">
+        <span class="font-semibold text-neutral-300">Response:</span>{" "}
+        <span class="font-mono">{status}</span> · <span class="font-mono">{formatBytes(length)}</span>
+      </summary>
+      <div class="mt-1.5 space-y-1">
+        <pre
+          role="region"
+          aria-label="Response body"
+          tabIndex={0}
+          class="max-h-64 overflow-auto rounded border border-neutral-800 bg-neutral-950 p-2"
+        ><code>{body}</code></pre>
+        {body_truncated && <p class="text-neutral-500">Response body truncated</p>}
+      </div>
+    </details>
+  );
 }
 
 export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
@@ -232,11 +269,13 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                     {f.scanner}
                   </td>
                   <td class="px-3 py-2"><TriageCell f={f} /></td>
-                  <td class="px-3 py-2 text-xs text-neutral-500">
+                  <td class="whitespace-nowrap px-3 py-2 text-xs text-neutral-500">
                     {/* Repeated findings are dated by their latest sighting. */}
-                    {(f.occurrences ?? 1) > 1 && f.last_seen
-                      ? formatTimeOnly(f.last_seen)
-                      : formatTimeOnly(f.timestamp)}
+                    {(f.occurrences ?? 1) > 1 && f.last_seen ? (
+                      <span title={formatTimestamp(f.last_seen)}>{formatDateTimeShort(f.last_seen)}</span>
+                    ) : (
+                      <span title={formatTimestamp(f.timestamp)}>{formatDateTimeShort(f.timestamp)}</span>
+                    )}
                   </td>
                 </tr>
                 {isOpen && (
@@ -260,6 +299,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                             <code class="rounded bg-neutral-800 px-1.5 py-0.5 font-mono text-neutral-200">{f.evidence}</code>
                           </div>
                         )}
+                        {f.response_data && <ResponseBlock response={f.response_data} />}
                         {f.triage_verdict && (
                           <div class="text-xs text-neutral-400">
                             <span class="font-semibold text-neutral-300">Triage:</span>{" "}
@@ -286,7 +326,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                                     .map(([k, v]) => `${k}: ${v}`)
                                     .join("\n");
                                   const body = rd.body ? `\n\n${rd.body}` : "\n\n";
-                                  raw = `${rd.method || "GET"} ${path} HTTP/1.1\n${headers}${body}`;
+                                  raw = `${rd.method || "GET"} ${rd.url} HTTP/1.1\n${headers}${body}`;
                                   tabName = `${rd.method || "GET"} ${path.slice(0, 30)}`;
                                 } else {
                                   const u = new URL(f.url);
@@ -296,7 +336,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                                   if (f.param_location === "header" && f.param_name && f.payload) {
                                     headers = `Host: ${u.host}\n${f.param_name}: ${f.payload}\nAccept: */*`;
                                   }
-                                  raw = `${method} ${path} HTTP/1.1\n${headers}\n\n`;
+                                  raw = `${method} ${f.url} HTTP/1.1\n${headers}\n\n`;
                                   tabName = `${method} ${path.slice(0, 30)}`;
                                 }
                                 const tab = await createTab({ name: tabName, raw_request: raw });

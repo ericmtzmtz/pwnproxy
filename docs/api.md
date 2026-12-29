@@ -65,7 +65,7 @@ The `401`/`503` responses keep the CORS headers, so the Web UI can read the stat
 | Token | Scope |
 |---|---|
 | `api-token`, `PWNPROXY_API_TOKEN` | `full` |
-| `mcp-token` | `agent` |
+| `mcp-token`, `PWNPROXY_MCP_TOKEN` | `agent` |
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/auth/whoami
@@ -73,9 +73,18 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/auth/whoami
 ```
 
 `whoami` is how the MCP and the CLI diagnose "wrong token" without guessing. Routes that need
-`full` reject an `agent` token with the fixed `403` above. Today those routes are the ones that write
-a plugin's declared secret fields and those that run an action declared `requires_scope="full"`
-(see [Plugin configuration](#plugin-configuration)); every other route accepts both scopes.
+`full` reject an `agent` token with the fixed `403` above. Today those routes are:
+
+- those that write a plugin's declared secret fields and those that run an action declared
+  `requires_scope="full"` (see [Plugin configuration](#plugin-configuration));
+- a real raw send through `POST /api/v1/repeater/send` with `wire_mode="raw_http1"` and
+  `dry_run=false` (an `agent` token may only ask for the validated plan, see [Repeater](#repeater));
+- `POST /api/v1/cartographer/run` with an `extension_dir` (see [Cartographer](#cartographer));
+- `POST /api/v1/cartographer/discards/{id}/decision` (confirm or reject a proposed branch discard):
+  an `agent` token can only propose discards and withdraw its own proposals (see
+  [Branch discards](#branch-discards)).
+
+Every other route accepts both scopes.
 
 **The honest limit.** The `agent` scope keeps secrets out of the MCP tools, but it does not contain
 an agent with a shell on the machine: such an agent can read `~/.pwnproxy/api-token` and get `full`.
@@ -86,6 +95,10 @@ To contain an agent, run it on another machine or under another user.
 `PWNPROXY_API_TOKEN` adds a `full` token and wins over `api-token`. The API accepts it **in addition
 to** the files and never writes it to disk. Use it in CI and in containers that have no
 `~/.pwnproxy`.
+
+The MCP **ignores** this variable: it only ever sends an `agent` token (`PWNPROXY_MCP_TOKEN` or
+`<config_dir>/mcp-token`), so a `full` value in its environment never reaches the API (see
+[`mcp.md`](mcp.md)).
 
 ```bash
 PWNPROXY_API_TOKEN=$(cat /run/secrets/pwnproxy) pwnproxy start
@@ -143,11 +156,46 @@ token decides who may call. `curl` ignores CORS, so the token is the boundary.
 
 ## Proxy Lifecycle
 
+The status is state the server publishes, never a guess from probing the port:
+`running` means the worker announced that it is listening and is still alive,
+`starting` means it was launched but has not announced yet, and `last_error`
+carries the sentence of the last failed start or unexpected end (`null` after a
+good start or a requested stop). `GET /proxy/status` returns all of them plus
+the configured `capture_enabled`, `host`, `port`, `ssl_insecure` and `upstream`:
+
+```json
+{
+  "capture_enabled": true,
+  "running": true,
+  "starting": false,
+  "last_error": null,
+  "host": "127.0.0.1",
+  "port": 17170,
+  "ssl_insecure": false,
+  "upstream": null
+}
+```
+
+The worker only announces itself once its listening port already accepts
+connections, so a `200` from start/restart means the proxy really is up. When
+the operating system rejects the bind, start/restart answer `503` with the
+reason in words in `detail` — for example `Port 17170 is already in use on
+127.0.0.1. Close the program that uses it or choose another --proxy-port.`, or
+the equivalent sentence for a forbidden port (permission denied) or a host
+that is not an address of this machine. A stop that wins over a start still in
+flight answers `409` (the detail says the proxy was stopped while it was
+starting) instead of leaving a worker behind. A start (or restart) that fails
+also leaves the sentence in `last_error` for `GET /proxy/status` to show.
+
 #### Start proxy
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/proxy/start
 ```
+
+Starting an already active proxy with the same host, port, `ssl_insecure`,
+`upstream` and database path does not launch a second worker: it only re-sends
+the current scope to the running one.
 
 #### Stop proxy
 
@@ -155,17 +203,75 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/pro
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/proxy/stop
 ```
 
+A stop during a start wins over that start: the start is cancelled right away
+and no worker is left behind.
+
 #### Restart proxy
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/proxy/restart
 ```
 
+Same `409`/`503` contract as start (see above).
+
 #### Get proxy status
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/proxy/status
 ```
+
+## OOB Callback Server
+
+The OOB callback servers (HTTP + DNS) listen on the machine where pwnproxy runs. When a remote target
+must reach them, the advertised address is reconfigured **hot** — `get_callback_url()` reads it on
+every payload, so nothing restarts. Both endpoints work with either token scope (no `require_scope`).
+
+#### Get OOB server status
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/oob/status
+```
+
+```json
+{
+  "http": {
+    "bind_host": "0.0.0.0",
+    "bind_port": 16378,
+    "public_host": "abc123.ngrok-free.app",
+    "public_port": 443,
+    "public_scheme": "https",
+    "is_running": true,
+    "sample_callback_url": "https://abc123.ngrok-free.app:443/sample"
+  },
+  "dns": {
+    "bind_host": "0.0.0.0",
+    "bind_port": 53,
+    "domain": "oob.pwnproxy.local",
+    "is_running": true
+  }
+}
+```
+
+`public_host: null` means the bind address is advertised. A server that was never started (or is
+stopped) reports `is_running: false` and `sample_callback_url: null` — the endpoint itself never
+fails for that reason.
+
+#### Set the public address
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"host": "abc123.ngrok-free.app", "port": 443, "scheme": "https"}' \
+  http://127.0.0.1:17171/api/v1/oob/public-address
+```
+
+Body: `host` (string or null), `port` (int or null), `scheme` (`"http"` default, `"https"` allowed).
+`host: null` clears the public address — the server goes back to advertising its bind address. The
+response is the `http` block of the status above.
+
+Validation is the same `pwnproxy start` applies (`check_public_address`): a pasted URL, a port
+embedded in the host, or a scheme other than http/https is refused with `422` and the exact message
+the CLI prints (including the `--oob-public-*` flags to use instead). With no OOB server running the
+endpoint answers `503` (`"Start pwnproxy and its OOB callback server first"`).
 
 ## Traffic (Flows)
 
@@ -299,8 +405,11 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/plugins
     {"name": "sqli", "source": "builtin", "package": "pwnproxy", "version": "0.3.0",
      "enabled": true, "error": null, "loaded": true, "category": "scanner",
      "description": "", "author": "pwnproxy", "consumes": ["flow"], "produces": ["finding"]},
-    {"name": "authorization-matrix", "source": "installed", "package": "pwnproxy-pro",
-     "version": "2.0.0", "enabled": false, "error": null, "loaded": false,
+    {"name": "cors", "source": "builtin", "package": "pwnproxy", "version": "0.2.0",
+     "enabled": false, "error": null, "loaded": false, "category": "scanner",
+     "description": "...", "author": "pwnproxy", "consumes": ["flow"], "produces": ["finding"]},
+    {"name": "my-plugin", "source": "installed", "package": "pwnproxy-scanner-my-plugin",
+     "version": "0.1.0", "enabled": false, "error": null, "loaded": false,
      "category": "scanner", "description": "...", "author": "...",
      "consumes": ["flow"], "produces": ["finding"]}
   ],
@@ -315,6 +424,15 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/plugins
   `produces`, `loaded`.
 - `enabled` is the effective state (config **and** ability to run). Order is stable:
   built-ins first, then `name`.
+- A built-in can ship off (`PluginMetadata.enabled_by_default = False`): it is listed with
+  `enabled: false` and `error: null` until the user turns it on. An installed package is
+  never on by default, whatever its metadata says. `[plugin.activation]` in
+  `~/.pwnproxy/config.toml` always wins.
+- Names are unique. When a package brings a name that is already taken, the first record
+  keeps it and the copy is listed as `<name>@<package>` (or `.2`, `.3`… when that is taken)
+  with no ability to run and the collision in `error`, e.g. `name collision with builtin
+  'jwt': pwnproxy's own is used and this copy is ignored; uninstall pwnproxy-pro only if you
+  need nothing else from it`.
 - Without a live loader the answer is `{"plugins": [], "error": "<reason>"}`.
 
 #### Toggle plugin (enable/disable)
@@ -327,7 +445,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/plu
 The state is **machine-wide** and persisted in `[plugin.activation]` of
 `~/.pwnproxy/config.toml` before the call returns; it does not depend on the session.
 Codes: `404` the name is not in the catalog; `409` the plugin exists but cannot run
-(broken package or failing `on_load`), with the reason; `500` the config file cannot be
+(broken package, failing `on_load`, or a renamed collision copy such as `jwt@pwnproxy-pro`),
+with the reason and nothing written to `config.toml`; `500` the config file cannot be
 written, in which case the in-memory state is left untouched.
 
 The **body is ignored**: the route flips the current state. There is no `enabled` field to send (a
@@ -563,11 +682,61 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   "http://127.0.0.1:17171/api/v1/scan?url=https%3A%2F%2Fexample.com%2Fpage%3Fid%3D1&scanners=sqli,xss"
 ```
 
+The endpoint takes query params: `url` (required), `scanners` (comma-separated), `detection_depth`,
+`evasion_level`, and the fields of the target request (`method`, `body`, `content_type`, `cookies`,
+`headers` — `headers` is a JSON object whose values are strings).
+
+`detection_depth` and `evasion_level` are validated **before** the task is created:
+
+| Param | Valid values | Default |
+|---|---|---|
+| `detection_depth` | `fast`, `standard`, `deep`, `hunt` | `fast` |
+| `evasion_level` | `none`, `light`, `aggressive` | `none` |
+
+`hunt` is the manual mode: it runs every wave with no time ceiling per flow or point. It is
+accepted by this endpoint and by `pwnproxy scan url`; the proxy's automatic scan keeps to `fast`,
+`standard` and `deep`.
+
+`scanners` never turns a scanner on. A requested scanner that is off does not run and its
+coverage entry is `status: "skipped"` with `skip_reason` naming the `config.toml` line that
+turns it on (`Scanner is off: turn it on in Settings, or set jwt = true under
+[plugin.activation] in config.toml`); the others still run. An unknown name, a broken plugin,
+or a request where **every** named scanner is off fails the task before any request is sent,
+with the message in `error` (e.g. `Scanner 'jwt' is off: ...` or `Scanners 'hpp', 'jwt' are
+off: ...`). Without `scanners` the scan runs every enabled plugin: plugins that are off stay
+silent and an enabled plugin that is broken is reported `failed` in the coverage.
+
+An unknown value answers `400` with the exact list of valid values, and no task is created:
+
+```json
+{"detail": "detection_depth must be one of: fast, standard, deep, hunt"}
+{"detail": "evasion_level must be one of: none, light, aggressive"}
+```
+
 #### Poll scan results
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/scan/<scan_id>
 ```
+
+The response carries the findings and a `coverage` object keyed by scanner. Each entry reports
+`status` (`ran` | `skipped` | `failed`), `points_total`, `points_truncated`, `requests_sent`,
+`requests_failed`, `points` (the truncated points as `{name, location, truncated}`), `capped`,
+`skip_reason` (when the scanner had nothing injectable, or when it was requested but is off) and
+`error` (when it raised, a detection stage failed, or requests got no response; paths are replaced
+by `[path]` and the text is capped at 160 characters). A `ran` entry with a non-empty `error` means
+the scanner ran but could not make one of its checks (e.g. the OOB callback server was not
+running): the scan is incomplete and a missing finding from that scanner proves nothing.
+
+`requests_failed` counts requests that got **no response** (network error, timeout, or a request
+that could not be built). An HTTP answer of any status — including 4xx/5xx — is a response, not a
+failure. When every request of a scanner got no response the entry is `status: "failed"` with an
+`error` such as `None of the 5 requests got a response (last error: ReadTimeout)`; when only some
+failed the scanner stays `ran` with `requests_failed` > 0 and
+`K of N requests got no response (last error: <Type>)`. Only the exception type is reported, never
+its message (which can carry URLs or secrets). A `requests_failed` > 0 means the scan is **not**
+clean: a missing finding proves nothing. Older reports without the field are treated as having
+failed 0.
 
 ## Burp Import (API)
 
@@ -579,6 +748,11 @@ curl -X POST http://127.0.0.1:17171/api/v1/import/burp \
   -H "Content-Type: multipart/form-data" \
   -F "file=@burp-config.json"
 ```
+
+The imported scope is stored through the same `manager.update_scope` write
+point as `PUT /sessions/scope` and then pushed live to the interceptor, the
+proxy (when active) and the crawler (when running) — the import does not
+restart any worker and does not leave the proxy filtering with the old scope.
 
 ## Sessions
 
@@ -601,6 +775,96 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/sessions/1
 ```bash
 curl -X DELETE -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/sessions/1
 ```
+
+#### Create, load, save, rename and delete a session
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/sessions/manage \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action": "rename", "name": "old-name", "new_name": "new-name"}'
+curl -X POST http://127.0.0.1:17171/api/v1/sessions/manage \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"action": "delete", "name": "old-name"}'
+```
+
+Actions: `create`, `load`, `save`, `rename` (with `new_name`) and `delete`. Renaming or
+deleting the session the proxy has **open** is handled entirely by the server: it stops the
+proxy worker subprocess (it holds its own connection to the session's `traffic.db`), closes
+the databases, moves or removes the folder, repoints every engine and brings the proxy back
+up **on the same port** — on the new folder after a rename, without a database after a
+delete (like the startup without a session), and only when it was running before; a restart
+that fails is logged, never turned into an error. The crawler follows the session. The
+map, the traffic history, the discards and the tasks of the session survive the rename —
+the rows keep their stored name and the reads never filter by it.
+
+Status codes for `rename` and `delete` of the open session:
+
+* `200` — done;
+* `400` — an invalid name (the validation sentence) or `Session '<name>' not found`;
+* `409` — refused, **nothing was cancelled and nothing was lost**:
+  * a task of the session is still running — **or an active crawl is in flight** (its job row
+    lives in the session's `crawler.db`) — the sentence says so and names the fix
+    ("Wait for it to finish or cancel it first"); the crawl is never cut off;
+  * the move was refused because **another process has the session folder open** (the running
+    proxy, its crawler, an open handle): the sentence says so, **nothing was deleted** and —
+    for `delete` — the final backup copy already exists; the session stays whole and active;
+  * for `delete`, the final backup copy failed — the session stays whole and usable.
+
+Deleting the open session leaves the server where the startup **without** a session leaves it:
+the databases go back to the process defaults, there is no task store, and every read answers
+like that state (`GET /flows` → `200 []`, `GET /tasks` → `503`, the cartographer reads → `409`)
+— never `500`, and the deleted folder is not recreated.
+
+#### Get scope
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/sessions/scope
+```
+
+```json
+{
+  "in_scope": ["*.example.com"],
+  "out_of_scope": ["ads.example.com"],
+  "enabled": true,
+  "active_scan_allowed": true,
+  "active_scan_blocked_reason": null
+}
+```
+
+`active_scan_allowed` (bool) says whether automatically captured traffic is delivered to the
+active scanners: the scope must be **on** with at least one include rule. The server owns the
+rule — clients never recompute it. `active_scan_blocked_reason` carries the sentence to display
+when it is blocked, and `null` when it is allowed:
+
+```json
+{
+  "active_scan_allowed": false,
+  "active_scan_blocked_reason": "Scope is off: active scanners only run on in-scope traffic. Turn the scope on."
+}
+```
+
+The other blocked sentence is `"Scope has no include rules: add at least one target to scan."`
+`GET /api/v1/workers` publishes the same verdict and the same sentence (see
+[Target-policy state and events](#target-policy-state-and-events)). Capture and history are not
+affected by either: with the scope off, traffic keeps being captured, stored and shown.
+
+#### Update scope
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"in_scope": ["*.example.com"], "out_of_scope": ["ads.example.com"], "enabled": true}' \
+  http://127.0.0.1:17171/api/v1/sessions/scope
+```
+
+After the session manager stores the new scope, one server-side function
+(`push_scope` in `transport/rest/session.py`) pushes that same scope to every
+live component: the interceptor, the proxy subprocess when it is `active`
+(running or still starting) over its stdin control channel, and the crawler
+worker when it is `running`. No worker is restarted for a scope change. The
+same push runs after `POST /api/v1/import/burp`, so an imported Burp scope
+reaches the proxy and the crawler the same way (see [Burp Import (API)](#burp-import-api)).
 
 ## Interceptor
 
@@ -629,6 +893,64 @@ curl -X POST http://127.0.0.1:17171/api/v1/repeater/send \
   }'
 ```
 
+By default (`wire_mode="standard"`) the request travels the httpx path with the
+stale `Content-Length` dropped and recomputed — identical to the pre-change
+contract. The endpoint also accepts these **additive** fields (change
+`raw-wire-transport`); nothing changes unless you send them:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `wire_mode` | `"standard"` | `"raw_http1"` sends the exact bytes over a dedicated socket (`RawHttp1Client`, no httpx/h11). |
+| `url` | `null` | Absolute target for `raw_http1`; when absent the target comes from the absolute-form request line or the `Host` header. |
+| `keep_content_length` | `false` | `standard` only: the declared `Content-Length` travels as written (httpx/h11 still enforce body coherence — use `raw_http1` for a deliberately mismatched length). |
+| `pause_offset` | `null` | `raw_http1`: byte offset to flush before holding the rest (CL.0 canary). |
+| `pause_ms` | `0` | `raw_http1`: hold window in milliseconds while the body is withheld. |
+| `detect_early_response` | `false` | `raw_http1`: mark `early_response_detected` when the server answers before the withheld body arrives. |
+| `abort_on_early_response` | `true` | `raw_http1`: close our socket immediately on an early response — zero orphan bytes. |
+| `follow_up_raw_request` | `null` | `raw_http1`: a second request sent over the SAME socket (keep-alive pair). |
+| `dry_run` | `false` | Validate the byte plan AND the session scope gate WITHOUT sending anything (out-of-scope targets answer `409`, no socket). |
+
+Raw mode errors, all before any socket opens:
+
+- `400` — malformed request line, unresolvable target (no absolute form, no `Host`), or malformed `url`/follow-up.
+- `403` — real raw sending requires a `full`-scope token; with an `agent`-scope token only `dry_run=true` is allowed (it returns the validated plan).
+- `409` — target outside the session scope: structured `detail` in the same format as `/crawler/start` (`reason: "out_of_scope"`, display-ready `message`, offending `urls`). The gate validates `dry_run=true` plans too (design D7) — still without opening a socket.
+
+```bash
+# Raw probe with a mismatched Content-Length and a dry run first:
+curl -X POST http://127.0.0.1:17171/api/v1/repeater/send \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "raw_request": "POST / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 99\r\n\r\nabc",
+    "wire_mode": "raw_http1",
+    "dry_run": true
+  }'
+```
+
+The `dry_run` answer carries the validated plan (`target_url`, `byte_length`,
+`pause_offset`, `pause_ms`, `detect_early_response`, `abort_on_early_response`,
+`has_follow_up`, `redacted_preview`) and sends zero requests. A real raw send
+answers with the server's real reaction (`status_code`, `headers`, `body_preview`,
+`ttfb_ms`, `total_ms`, `early_response_detected`, `timed_out_stage`, `protocol`,
+`bytes_written`, plus `follow_up`/`connection_reused` for a pair). Everything
+that leaves the process — API payload and persisted task evidence — passes
+through `redact_wire()`: `Cookie`, `Set-Cookie`, `Authorization` and
+`Proxy-Authorization` values arrive as `[redacted]` (auth schemes stay visible).
+
+#### Replay a captured flow
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/repeater/replay-flow \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "flow_id": 42 }'
+```
+
+Additive flag `keep_content_length` (default `false`): with the default the
+captured `Content-Length` is dropped so httpx recomputes it; with `true` the
+captured value travels as written.
+
 ## Intruder
 
 #### Run fuzzing attack
@@ -647,9 +969,36 @@ curl -X POST http://127.0.0.1:17171/api/v1/intruder/run \
 
 Supported modes: `sniper` (default), `cluster_bomb`.
 
+### Scope requirement for Repeater, replay and Intruder
+
+| Route | Token | Requirement |
+|---|---|---|
+| `POST /repeater/replay-flow` | any, `full` included | scope on, at least one include rule, final URL in scope |
+| `POST /intruder/run`, `POST /tasks` with `type="intruder"` | any, `full` included | same, on the request with its markers at their base values |
+| `POST /repeater/send`, both wire modes | anything but `full` | same, on the resolved URL |
+| `POST /repeater/send` | `full` | none in the default mode; `raw_http1` keeps its own check |
+
+A refusal happens before a task or tab is created, the wordlist is read or anything is sent:
+`409` (`scope_off`, `scope_no_rules`) or `422` (`out_of_scope`, with the URL in `urls`). `detail` is the
+same `{reason, message, urls}` object the crawler returns, and the same `crawl.blocked` event is published.
+
+Intruder also checks every rendered request against the live scope right before sending it, because a
+payload can change the host. A blocked payload never reaches the network; it is listed with
+`status_code: 0` and `error: "Blocked: target outside the session scope"`, and the others continue.
+
 ## Scanners
 
-#### Trigger scanner on a captured flow
+Both trigger routes run the scanners **on the live plugin loader**, each in a tracked background
+task: the response returns immediately and the flow never travels through the shared flow queue,
+so only the requested scanners run. Running them bypasses a full queue, and a per-plugin lock keeps
+an explicit trigger from overlapping with the plugin's consumer or another trigger.
+
+A scan trigger's target must satisfy the target gate before anything launches: the scope must be
+on with at least one include rule and the flow URL must be in scope, otherwise the route answers
+`409` with the structured `{"reason", "message", "urls"}` detail (same shape as the crawler gate;
+`message` is server-owned text).
+
+#### Trigger scanners on a captured flow
 
 ```bash
 curl -X POST http://127.0.0.1:17171/api/v1/scanners/trigger \
@@ -660,6 +1009,43 @@ curl -X POST http://127.0.0.1:17171/api/v1/scanners/trigger \
     "scanners": ["sqli", "xss"]
   }'
 ```
+
+- `scanners` names the scanners to run. Matching is exact first, then case-insensitive and with
+  `_` read as `-`; duplicates run a plugin once. An **empty or absent list** runs every enabled
+  healthy scanner in the catalog.
+- Off and broken plugins do not run: they appear in `skipped` with the reason, and when at least
+  one scanner still runs the response is `200`:
+
+```json
+{
+  "status": "triggered",
+  "flow_id": 42,
+  "scanners": ["sqli", "xss"],
+  "skipped": {"lfi": "Scanner is off: turn it on in Settings, or set lfi = true under [plugin.activation] in config.toml"}
+}
+```
+
+- Errors: `400` for an unknown scanner name (`Unknown scanner(s): [...]. Available: [...]`), `404`
+  for a missing flow, `409` when no requested scanner can run (all off/broken, detail is the
+  reason) or when the target gate rejects the flow, `503` when the plugin loader is unavailable.
+
+#### Trigger scanners on an inline flow
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/scanners/trigger-flow \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "f1",
+    "method": "GET",
+    "url": "https://target.com/search?q=1",
+    "request_headers": {"Host": "target.com"}
+  }'
+```
+
+There is no scanner list: every enabled healthy scanner runs. The response keeps
+`"status": "scanning"` plus the same `scanners` and `skipped` fields as above; the target gate and
+the `409`/`503` refusals apply here too.
 
 ## WebSocket Events
 
@@ -734,6 +1120,573 @@ curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/cra
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/discovered
 ```
 
+## Cartographer
+
+The cartographer maps the hidden application surface of the active session from captured traffic
+and JS bundles: endpoints mentioned in the JS that no response has confirmed (`shadow`), routes every useful response
+denied (`blocked`), routes seen answering in the captured traffic (`observed`), ghost fields, lazy
+chunks and source maps, WebSocket routes and trust boundaries. All three routes need an active
+session and the session's `cartographer.db`.
+
+#### Start a run
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{}' http://127.0.0.1:17171/api/v1/cartographer/run
+# 202
+# {"task_id": "9f2c1a4e", "status": "queued"}
+```
+
+The body is optional; every knob is opt-in:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `fetch_static_assets` | `false` | Also fetch the target's JS assets over HTTPS. Off by default: the run reads only captured traffic |
+| `use_llm` | `false` | Annotate the top slices with the LLM. Degrades gracefully (`llm_status`: `skipped`, `ok`, `degraded`) |
+| `max_llm_slices` | `40` | Most slices the LLM pass may annotate (`1`–`200`) |
+| `max_static_requests` | `35` | Cap of static asset fetches (`1`–`100`) |
+| `extension_dir` | `null` | Local extension directory to scan |
+
+A `202` creates a `cartographer` task; progress and the run summary are read from
+`GET /api/v1/tasks/{task_id}`. Refusals happen before any task row is created, in this order:
+
+| Code | When | `detail` |
+|---|---|---|
+| `403` | `extension_dir` sent with a token that is not `full` | `This token does not grant access to this resource` |
+| `409` | no active session | `No active session — select or create a session first` |
+| `503` | the session has no cartographer or traffic engine | `Cartographer storage engine not available` |
+| `422` | `extension_dir` is empty or fails directory validation | the reason (`extension_dir must not be empty`, or the validation error) |
+| `409` | `fetch_static_assets` with the target gate closed (scope off or no include rules) | structured: `reason` (`scope_off` or `scope_no_rules`), display-ready `message`, `urls` |
+| `409` | a cartographer run is already queued or running in this session | `A cartographer run is already active in this session` |
+
+#### Read the map
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:17171/api/v1/cartographer/map?section=endpoints&risk=high&limit=50"
+```
+
+| Param | Default | Meaning |
+|---|---|---|
+| `section` | `all` | `all`, `summary`, `endpoints`, `ghost_fields`, `chunks`, `websockets` or `boundaries` |
+| `risk` | — | `high`, `medium` or `low`; filters the matching sections |
+| `kind` | — | `shadow` (mentioned in the JS; no response has confirmed it — a mention whose traffic only answered `404` is still `shadow`), `blocked` (denied every useful response) or `observed` (seen answering in the captured traffic); anything else answers `400`. Filters the endpoint rows; `kind_counts` counts what the same request would return WITHOUT `kind` |
+| `host` | — | Matches the row's `host` or any of its `candidate_hosts` |
+| `category` | — | One of the eight view categories (below) for the endpoint section; an explicit `category` wins over `include_hidden` |
+| `include_hidden` | `false` | Include the endpoint rows of the hidden categories |
+| `include_discarded` | `false` | Also return the rows and ghost fields covered by an active branch discard (marked `discarded`) |
+| `limit` | `100` | Rows per list section (`1`–`1000`) |
+| `offset` | `0` | Rows to skip before the page |
+| `run_id` | — | Read one specific run instead of the merged view |
+| `tested` | — | `true`/`false`: filter the endpoint rows by the session's probe record (see [The tested signal](#the-tested-signal) below); any other value answers `422` |
+
+Before any run (or for an unknown `run_id`) the answer is `200` with `has_run: false`,
+`run_id: null`, `summary: null`, empty lists and `category_counts`/`kind_counts` all zeros — an
+empty map is a valid state, never an error. An unknown `category` answers `400`:
+
+```json
+{"detail": "category must be one of: in_scope, related, unknown, third_party, static, noise, out_of_scope, unconfirmed"}
+```
+
+An unknown `kind` (including the empty string) answers `400`:
+
+```json
+{"detail": "kind must be one of: shadow, blocked, observed"}
+```
+
+Without `run_id` the list sections fuse every run of the session (latest non-empty value wins,
+collections are unioned); when more than one run contributes, the envelope adds `merged_run_ids`
+(oldest first) and `summary` describes the latest run.
+
+Example (`section=endpoints`, two of the five rows shown; captured from a real
+response over synthetic traffic). `summary` is only filled with `section=all` or
+`section=summary`; a single-section read returns it as `null`:
+
+```json
+{
+  "has_run": true,
+  "run_id": "ead8eb8b81374a8b83231f86911678b7",
+  "summary": null,
+  "endpoints": [
+    {
+      "kind": "shadow", "method": "GET", "host": "app.example.com",
+      "path_template": "/api/admin/panel", "operation_key": "",
+      "source_asset": "https://app.example.com/static/app.js", "risk": "medium",
+      "body_keys": [], "query_keys": [], "required_gates": [],
+      "sink_tags": ["admin_mutation"], "observed_statuses": [], "hit_count": 0,
+      "slice_snippet": "fetch(\"https://app.example.com/api/admin/panel\", {method: \"GET\"});\n",
+      "semantic_notes": "", "category": "in_scope", "host_source": "literal",
+      "evidence": "none", "in_js": true,
+      "candidate_hosts": ["app.example.com"], "can_target": true,
+      "access_varies": false, "discarded": false, "tested": null
+    },
+    {
+      "kind": "observed", "method": "GET", "host": "app.example.com",
+      "path_template": "/api/me", "operation_key": "",
+      "source_asset": "", "risk": "medium",
+      "body_keys": [], "query_keys": [], "required_gates": [],
+      "sink_tags": [], "observed_statuses": [200, 401], "hit_count": 2,
+      "slice_snippet": "", "semantic_notes": "", "category": "in_scope",
+      "host_source": "",
+      "evidence": "confirmed", "in_js": false,
+      "candidate_hosts": ["app.example.com"], "can_target": true,
+      "access_varies": true, "discarded": false,
+      "tested": {"tools": ["scan", "repeater"], "count": 4, "last_status": 200, "last_at": "2026-12-28T10:00:00+00:00"}
+    }
+  ],
+  "ghost_fields": [],
+  "chunks": [],
+  "websockets": [],
+  "boundaries": [],
+  "category_counts": {
+    "in_scope": 5, "related": 0, "unknown": 0,
+    "third_party": 0, "static": 1, "noise": 0, "out_of_scope": 0,
+    "unconfirmed": 1
+  },
+  "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
+  "discarded_count": 0,
+  "discarded_new_count": 0,
+  "discarded_ghost_fields_count": null,
+  "tested_count": 1,
+  "tested_since": "2026-12-27T09:00:00+00:00",
+  "tested_truncated": false
+}
+```
+
+- `summary` (with `section=all` or `section=summary`) carries `run_id`, `session_id`, `status`,
+  `llm_status`, `llm_note`, `started_at`, `finished_at` and the counters `bundles_scanned`,
+  `bundles_from_cache`, `bundles_truncated`,
+  `static_assets_fetched`, `slices_total`, `shadow_endpoints_count`, `blocked_endpoints_count`,
+  `observed_endpoints_count`, `unconfirmed_endpoints_count`, `unsent_ghost_fields_count`,
+  `blind_write_fields_count`, `lazy_chunks_hidden_count`,
+  `websockets_count`, `high_risk_boundaries_count`, `traffic_rows_dropped` and `rules_version`.
+  `observed_endpoints_count`, `unconfirmed_endpoints_count` and `traffic_rows_dropped` are
+  `null` on a run recorded by an older version (an old run keeps its day's data until it is
+  re-run); clients show nothing for a `null` counter, never a zero.
+  `traffic_rows_dropped` counts the traffic rows the run's budget cut (the run keeps 10,000).
+- Endpoint `kind`: `shadow` (mentioned in the JS and no response has confirmed it — a mention
+  whose traffic only answered `404` is still `shadow`; base risk `medium`), `blocked` (a `401` or
+  `403` was seen and nothing came back below `400`; base risk `high`) or `observed` (seen
+  answering in the captured traffic — the live surface; base risk `low`, or `medium` when
+  `access_varies`). The base risk is what the deterministic rule sets before any LLM upgrade.
+  Rows also carry `evidence` (`confirmed`, `generic_block` = one shared block page answers many
+  routes and says nothing about this one, `not_found`, `inconclusive`, `none`: what the observed
+  statuses prove about the route), `access_varies` (`true` when some requests got in and others
+  were denied) and `in_js` (a script bundle mentions the route).
+  `category` is one of the eight view categories; `third_party`, `static`, `noise`,
+  `out_of_scope` and `unconfirmed` are hidden from the endpoint section by default and only
+  counted. `unconfirmed` is view-only: a visible-category row nobody confirmed that no script
+  mentions leaves as `unconfirmed` with `risk = "low"` (its stored category and risk are
+  untouched); routes the JS mentions are never hidden this way.
+  `category_counts` always carries all eight category counts of the endpoint section; `kind_counts`
+  carries the per-kind counts (`shadow`, `blocked`, `observed`) of the SAME request without `kind`
+  (before pagination; it does not
+  change when `kind` is set or cleared). When a run exists and the read does not include the
+  endpoints section both are `null`.
+- `candidate_hosts` lists every host the row could belong to (inferred-host duplicates of one
+  endpoint collapse into one row). `can_target` is computed by the server from the final `host`:
+  it is `false` when the host is empty, malformed or carries a `{param}` placeholder. It is view
+  metadata, not an authorization — the scope gate still decides whether a request goes out.
+- `ghost_fields` rows carry `direction` (`unsent_entity_field` or `blind_write_field`),
+  `entity_family`, `write_method`/`write_host`/`write_path_template`,
+  `read_host`/`read_path_template`, `field_key`, `operation_key`, `inferred_value_type`,
+  `classification`, `sample_write_flow_id` and `sample_read_flow_id` (the flow ids accepted by
+  `replay_flow`). A write endpoint without a read counterpart produces no ghost fields.
+- `chunks` rows carry `chunk_url`, `from_asset`, `chunk_label`, `priority_score`,
+  `loaded_in_traffic`, `fetched`, `truncated_in_traffic` and `sourcemap_status`
+  (`none`, `inline` or `remote`).
+- `websockets` rows carry `scheme`, `url_template`, `source_asset`, `inband_actions`, `auth_mode`
+  and `slice_snippet`.
+- `boundaries` rows carry `boundary_type` (`postmessage`, `chrome_runtime_on_message`,
+  `shared_worker`, `ipc_bridge`, `custom_event_bridge`), `source_asset`, `offset`, `callback_name`,
+  `callback_resolved_hops`, `war_exposed`, `checks_origin`, `forwards_to_ipc`,
+  `nullable_strict_equality_risk`, `risk`, `slice_snippet`, `semantic_notes`.
+- **Branch discards.** An `active` discard (see [Branch discards](#branch-discards)) hides the rows
+  and ghost fields it covers from `/map` by default. The envelope adds `discarded_count` (rows of the
+  endpoint section that pass the filters and the discard hides; the same with or without
+  `include_discarded`, and `null` when the read does not include endpoints), `discarded_new_count`
+  (`null` when `discarded_count` is, and also `null` when newness is unknown: an explicit `run_id`,
+  or a `decided_run_id` that is not among the runs read) and `discarded_ghost_fields_count` (`null`
+  unless the ghost fields section is read). `category_counts` keeps counting every row, discarded
+  included. Endpoint and ghost-field rows carry `discarded` (`true` when the default view hides
+  them) and nothing else: `/map` rows do not carry `node` or `discard`. No client recomputes any
+  of this: the server places the rows once and publishes the flags and the counts.
+- **The tested signal.** Every endpoint row carries `tested`: `null` when no answered probe of the
+  session matched it, otherwise `{tools, count, last_status, last_at}` — what the session's
+  scan/repeater/intruder sends proved about that exact route (`tools` in that order, `count` sums
+  their answered sends, `last_status`/`last_at` belong to the most recent one). Probes never change
+  `evidence` or `kind`: those come from captured traffic. A row seen in the traffic joins an
+  annotation by its exact key (host, path, operation, method); a JS-only row is matched through the
+  same matcher as everything else, so ALL view rows compete (hiding or discarding a branch never
+  changes what another row counts as tested). A probe that answered `404` still marks its OWN
+  host's row (`last_status: 404` says the send was answered); what proves nothing is a `404` on a
+  FOREIGN host. The filter `tested=true|false` works like any other filter (`tested=false`
+  is the list of what still lacks a probe; an invalid value answers `422`) while the
+  envelope's `tested_count` stays the request WITHOUT the filter (before pagination,
+  hidden/discarded categories respected). The envelope adds `tested_since` (when the
+  session started recording probes) and `tested_truncated` (`true` when the per-session
+  cap dropped new probes): all three are `null` when there is NO run at all or the read
+  includes no endpoints section (a `section` projecting something else), and they travel
+  even with an explicit `run_id` — what was tested belongs to the session, not to a
+  single run. A session database without the probe tables (it never recorded a probe)
+  publishes `null` rows and a zero count — never an error. The pairing runs once per
+  cached view and its version, so a new probe shows up on the very next read; reads
+  write nothing. Probes are written about two seconds after they are answered; a scan
+  task writes its own before it reads `completed`, so a client that reloads the map
+  when the scan ends already sees them.
+
+#### Read the tree
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:17171/api/v1/cartographer/tree?limit=50"
+```
+
+`GET /api/v1/cartographer/tree` returns ONE level of the endpoint map per call — category, then
+host, then path segments — over the same view and filters as `/map` (merge, inferred-host
+grouping, `can_target`), so with the same filters the sum of the root's `endpoint_count` over its
+`children` equals the total rows of `/map?section=endpoints`.
+
+| Param | Default | Meaning |
+|---|---|---|
+| `node` | — | Opaque id taken from a previous response; absent reads the root. Clients neither build nor interpret it |
+| `category` | — | One of the eight view categories (same rule as `/map`: an explicit `category` wins over `include_hidden`) |
+| `include_hidden` | `false` | Include the endpoint rows of the hidden categories |
+| `include_discarded` | `false` | Also return the rows covered by an active branch discard (marked `discarded`) |
+| `full` | `false` | Return complete endpoint rows (the `/map` row shape, plus `discard` and `node`) instead of compact rows; snippets are resolved only for the returned page. The default keeps the compact shape |
+| `risk` | — | `high`, `medium` or `low` |
+| `kind` | — | `shadow` (mentioned in the JS; no response has confirmed it), `blocked` (denied every useful response) or `observed` (seen answering in the captured traffic); anything else answers `400`. Filters the rows of the level; the envelope's `kind_counts` is the whole request without `kind` |
+| `host` | — | Matches the row's `host` or any of its `candidate_hosts` |
+| `limit` | `100` | Rows per list (`1`–`1000`) |
+| `offset` | `0` | Rows to skip before the page |
+| `run_id` | — | Read one specific run instead of the merged view |
+| `tested` | — | `true`/`false`: filter the rows by the session's probe record (same contract as `/map`, see [The tested signal](#the-tested-signal)); any other value answers `422` |
+
+`limit` and `offset` paginate `children` and `endpoints` separately, with the same pair of values;
+`total_children` and `total_endpoints` are the totals before pagination. A node carries `id`,
+`level` (`category`, `host` or `path`), `label`, `llm_label`, `category`, `host`, `path_prefix`,
+`endpoint_count`, `not_found_only_count`, `kind_counts` (`shadow`, `blocked`, `observed`),
+`tested_count`, `risk_counts`
+(`high`, `medium`, `low`) and `expandable`. `expandable: false` means the node has no child nodes,
+not that it is empty: every node has at least one row, read by opening it (`endpoints`).
+
+`llm_label` is the cached LLM name of the branch — a short one-line label of at most 60
+characters, control characters stripped — next to the syntactic `label`, which it never replaces.
+It is `null` (and absent from the Web map) until an LLM run labels the branch: with `use_llm=true`,
+after the run is saved, the configured provider labels each host's branches from the redacted
+route prefixes, at most 40 provider calls per run; confirmed discards are never sent. Reading the
+tree never calls the provider.
+`not_found_only_count` counts the rows whose `evidence` is `not_found` (only `404`/`410` answered):
+those rows sort at the end of `endpoints`; the ones a script mentions stay visible, the rest leave
+as `unconfirmed` (hidden by default, counted). Every compact row carries `evidence`, `in_js` and
+`access_varies` (`true` when some requests got in and others were denied). Opening a
+hidden-category node needs no
+`include_hidden` — the node itself is the explicit request — and the other filters still apply.
+`category_counts` is the same eight-counter map as in `/map` (it respects `host`, `risk` and
+`kind` and ignores `category` and `include_hidden`). The envelope's `kind_counts` is likewise the
+WHOLE request without `kind` (global even with `node`; each child carries its own `kind_counts`).
+
+The envelope also carries `trail`: the ordered node ids from the category down to the opened node,
+itself included — exactly the ids `children` returns when the tree is opened level by level with the
+same filters (compressed branches included); `[]` at the root. On `connections`, each `entities`
+write/read side and each `shared_id_keys[].outside` route carries the same `trail` of the deepest
+node holding that route under the request filters, or `null` when the route is not in the view
+(hidden category, discarded, or dropped by a filter).
+
+An `active` branch discard hides the rows it covers; `include_discarded=true` returns them marked
+`discarded`, and a node covered by an active discard opens without asking for it. A child whose
+rows are ALL discarded does not appear in `children` without `include_discarded`. The envelope adds
+`discarded_count` (rows of the node the discard hides, the same with or without
+`include_discarded`) and `discarded_new_count` (`null` when unknown). Every node carries `discard`
+(`{id, status, reason, node}` of the closest live discard that covers the node whole, else `null`;
+`null` on categories and on the root). Every row of `endpoints` carries `discarded`, `discard` (as
+on the nodes, according to the host where it is shown) and `node`: the id of the branch that would
+discard that single row, with its full canonical path (`null` on the rows owned by the opened node,
+where the node itself is the discard target, and on rows without a path, whose branch would be the
+whole host). A node whose rows are all hidden by discards answers `200` with empty lists and its
+`discarded_count`, never `404`.
+
+The published `tested` signal works exactly as in `/map` ([The tested
+signal](#the-tested-signal)): every row carries `tested` (`null` or the probe record) and each
+node carries its own `tested_count`; the `tested_since`/`tested_truncated` pair lives on the
+envelope only, and the envelope describes the WHOLE request — a read with `node` still counts
+the entire session, like `kind_counts`. A node's `tested_count` is the same request WITHOUT the
+`tested` filter (respecting kind/category/host/hidden/discarded/placement): under `tested=false`
+a wholly probed branch vanishes from `children` yet keeps counting in its mother — never in a
+surviving sibling. The `tested` filter is applied BEFORE the shape is decided — the node and tree
+are built over the ALREADY filtered rows, so with `tested=false` a wholly tested branch disappears
+from `children` and opening its `node` answers `404` like any empty branch. The trio is `null`
+only when there is NO run at all (or the explicit `run_id` does not exist) — `/tree` always reads
+endpoints — and it is present even with an explicit `run_id`.
+
+`connections` is filled only on `host` and `path` nodes, only from persisted evidence. Each list
+is capped at 20 items and its pre-cap total travels in `connections.totals`:
+
+- `source_assets` — `{asset, loaded_from, endpoint_count}`: JS assets that expose rows of the
+  node; `loaded_from` is the chunk's `from_asset` (`null` when unknown).
+- `entities` — ghost fields whose write or read side falls in the node:
+  `{entity_family, field_key, direction, write: {method, host, path_template, trail}, read: {host, path_template, trail}}`.
+- `shared_id_keys` — identifier key NAMES (never values; the last dotted part ends in `_id`, `Id`,
+  `ID` or `uuid`) present inside the node and in 1 to 5 routes outside it:
+  `{key, inside_count, outside: [{host, path_template, trail}]}`. A key present in more than 5 routes
+  outside is treated as generic and omitted.
+
+| Code | When | `detail` |
+|---|---|---|
+| `400` | `category` is not one of the eight values | `category must be one of: in_scope, related, unknown, third_party, static, noise, out_of_scope, unconfirmed` |
+| `400` | `kind` is not one of `shadow`/`blocked`/`observed` (the empty string included) | `kind must be one of: shadow, blocked, observed` |
+| `400` | `node` is malformed | `node must be a tree node id`, `node category is unknown` or `node path prefix is invalid` |
+| `404` | well-formed `node` with no rows under these filters, hidden or discarded included (a node whose rows exist but are all hidden by discards is `200` with empty lists and its `discarded_count`) | `node not found` |
+| `422` | `tested` is neither `true` nor `false` | FastAPI's query-validation detail |
+| `409` | no active session | `No active session — select or create a session first` |
+| `503` | the session has no cartographer storage engine | `Cartographer storage engine not available` |
+
+Without runs (or for an unknown `run_id`) the answer is `200` with `has_run: false`, `node: null`,
+`trail: []`, empty lists and every `category_counts`/`kind_counts` counter at zero.
+
+Root call, captured from a real response over synthetic traffic (one child shown):
+
+```json
+{
+  "has_run": true,
+  "run_id": "ead8eb8b81374a8b83231f86911678b7",
+  "category_counts": {
+    "in_scope": 5, "related": 0, "unknown": 0,
+    "third_party": 0, "static": 1, "noise": 0, "out_of_scope": 0,
+    "unconfirmed": 1
+  },
+  "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
+  "node": null,
+  "children": [
+    {
+      "id": "in_scope", "level": "category", "label": "in_scope", "llm_label": null,
+      "category": "in_scope", "host": "", "path_prefix": "",
+      "endpoint_count": 5, "not_found_only_count": 0,
+      "tested_count": 0,
+      "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
+      "risk_counts": {"high": 1, "medium": 2, "low": 2},
+      "expandable": true,
+      "discard": null
+    }
+  ],
+  "total_children": 1,
+  "endpoints": [],
+  "total_endpoints": 0,
+  "connections": {
+    "source_assets": [], "entities": [], "shared_id_keys": [],
+    "totals": {"source_assets": 0, "entities": 0, "shared_id_keys": 0}
+  },
+  "trail": [],
+  "discarded_count": 0,
+  "discarded_new_count": 0,
+  "tested_count": 0,
+  "tested_since": null,
+  "tested_truncated": false
+}
+```
+
+Opening the `/api` path node (`node=in_scope%7Capp.example.com%7C%2Fapi`): three compact rows —
+one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `/api/user` branch
+(its two rows materialize as a child, not as rows here) and the node's connections:
+
+```json
+{
+  "has_run": true,
+  "run_id": "ead8eb8b81374a8b83231f86911678b7",
+  "category_counts": {
+    "in_scope": 5, "related": 0, "unknown": 0,
+    "third_party": 0, "static": 1, "noise": 0, "out_of_scope": 0,
+    "unconfirmed": 1
+  },
+  "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
+  "node": {
+    "id": "in_scope|app.example.com|/api", "level": "path", "label": "/api",
+    "llm_label": "api surface",
+    "category": "in_scope", "host": "app.example.com", "path_prefix": "/api",
+    "endpoint_count": 5, "not_found_only_count": 0,
+    "tested_count": 0,
+    "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
+    "risk_counts": {"high": 1, "medium": 2, "low": 2},
+    "expandable": true,
+    "discard": null
+  },
+  "children": [
+    {
+      "id": "in_scope|app.example.com|/api/user", "level": "path", "label": "/api/user",
+      "llm_label": null,
+      "category": "in_scope", "host": "app.example.com", "path_prefix": "/api/user",
+      "endpoint_count": 2, "not_found_only_count": 0,
+      "tested_count": 0,
+      "kind_counts": {"shadow": 0, "blocked": 0, "observed": 2},
+      "risk_counts": {"high": 0, "medium": 0, "low": 2},
+      "expandable": false,
+      "discard": null
+    }
+  ],
+  "total_children": 1,
+  "endpoints": [
+    {
+      "kind": "blocked", "risk": "high", "category": "in_scope",
+      "evidence": "confirmed", "in_js": false, "access_varies": false,
+      "method": "GET", "host": "app.example.com",
+      "path_template": "/api/secret", "operation_key": "",
+      "observed_statuses": [403], "hit_count": 1, "can_target": true,
+      "source_asset": "",
+      "candidate_hosts": ["app.example.com"],
+      "discarded": false, "discard": null,
+      "node": "in_scope|app.example.com|/api/secret",
+      "tested": null
+    },
+    {
+      "kind": "shadow", "risk": "medium", "category": "in_scope",
+      "evidence": "none", "in_js": true, "access_varies": false,
+      "method": "GET", "host": "app.example.com",
+      "path_template": "/api/admin/panel", "operation_key": "",
+      "observed_statuses": [], "hit_count": 0, "can_target": true,
+      "source_asset": "https://app.example.com/static/app.js",
+      "candidate_hosts": ["app.example.com"],
+      "discarded": false, "discard": null,
+      "node": "in_scope|app.example.com|/api/admin/panel",
+      "tested": null
+    },
+    {
+      "kind": "observed", "risk": "medium", "category": "in_scope",
+      "evidence": "confirmed", "in_js": false, "access_varies": true,
+      "method": "GET", "host": "app.example.com",
+      "path_template": "/api/me", "operation_key": "",
+      "observed_statuses": [200, 401], "hit_count": 2, "can_target": true,
+      "source_asset": "",
+      "candidate_hosts": ["app.example.com"],
+      "discarded": false, "discard": null,
+      "node": "in_scope|app.example.com|/api/me",
+      "tested": null
+    }
+  ],
+  "total_endpoints": 3,
+  "connections": {
+    "source_assets": [
+      {"asset": "https://app.example.com/static/app.js", "loaded_from": null, "endpoint_count": 1}
+    ],
+    "entities": [
+      {
+        "entity_family": "user", "field_key": "institutionAdmin", "direction": "unsent_entity_field",
+        "write": {"method": "POST", "host": "app.example.com", "path_template": "/api/user", "trail": ["in_scope", "in_scope|app.example.com", "in_scope|app.example.com|/api", "in_scope|app.example.com|/api/user"]},
+        "read": {"host": "app.example.com", "path_template": "/api/user", "trail": ["in_scope", "in_scope|app.example.com", "in_scope|app.example.com|/api", "in_scope|app.example.com|/api/user"]}
+      }
+    ],
+    "shared_id_keys": [],
+    "totals": {"source_assets": 1, "entities": 1, "shared_id_keys": 0}
+  },
+  "trail": ["in_scope", "in_scope|app.example.com", "in_scope|app.example.com|/api"],
+  "discarded_count": 0,
+  "discarded_new_count": 0,
+  "tested_count": 0,
+  "tested_since": null,
+  "tested_truncated": false
+}
+```
+
+#### Branch discards
+
+A branch discard hides a part of the map that adds no value (third-party SDKs, static content,
+telemetry, framework internals, dead routes, routes already tested). It is **keyed by host + path
+prefix**, never by category (the category of a row can change between runs):
+
+- `path_prefix` `""` is the whole host; the prefix is stored as given and never recanonicalized.
+- **The branch is host + path prefix: it covers its rows in EVERY category, not only the category
+  in the node id (a host node means the whole host).** A request names the branch with the opaque
+  tree `node` and the server derives the key from it. A category node (`400`) and the whole hostless
+  node (`400`) cannot be discarded; a prefix under the hostless node can.
+- An `active` discard hides its rows from `/map`, `/tree`, the CLI and the plugin session reader; a
+  `proposed` one hides nothing.
+
+| Route | Who | Answer |
+|---|---|---|
+| `GET /api/v1/cartographer/discards?status=&limit=&offset=` | both scopes | `{reasons: [{key, label, requires_detail}], counts, total, items}` |
+| `POST /api/v1/cartographer/discards` `{node, reason, detail?}` | both: `agent` creates `proposed`, `full` creates `active` | `201` with the item |
+| `POST /api/v1/cartographer/discards/{id}/decision` `{decision: "confirm"\|"reject"}` | `full` only | `200` with the item |
+| `POST /api/v1/cartographer/discards/{id}/revoke` | `full`: any live row; `agent`: its own `proposed` | `200` with the item |
+
+Statuses: `proposed` (waiting for a person), `active` (hides), `rejected` and `revoked` (closed;
+never live again). No row is ever deleted: the table is the audit.
+
+| Action | `agent` | `full` |
+|---|---|---|
+| create | stays `proposed` | stays `active` |
+| confirm or reject a proposal | `403` | yes |
+| revoke | only its own `proposed` (`403` otherwise) | any live row |
+| propose again a key a person rejected or revoked | `409` | yes (created `active`) |
+
+Reasons, published in `reasons`: `third_party_service`, `static_content`, `telemetry`,
+`framework_internal`, `dead_route`, `already_tested`, `out_of_program`, `other` (`other` requires
+`detail`). `detail` is cleaned when stored (non-printable characters out, whitespace collapsed) and
+capped at 500 characters.
+
+Item (identical in all four answers):
+
+```json
+{
+  "id": 7,
+  "host": "app.acme.example",
+  "path_prefix": "/static",
+  "node": "in_scope|app.acme.example|/static",
+  "reason": "static_content",
+  "reason_label": "Static content",
+  "detail": "",
+  "status": "proposed",
+  "created_by": "agent",
+  "created_at": "2026-12-27T00:00:00+00:00",
+  "decided_by": null,
+  "decided_at": null,
+  "rows_at_decision": null,
+  "endpoint_count": 42,
+  "shared_count": 5,
+  "risk_counts": {"high": 1, "medium": 41, "low": 0},
+  "new_since_count": null,
+  "can_confirm": true,
+  "can_reject": true,
+  "can_revoke": true
+}
+```
+
+- `endpoint_count` = rows of the branch the discard hides today (or would hide on confirm, counting
+  the other actives); `risk_counts` splits those rows; `shared_count` = rows of the branch that stay
+  visible because another host is still free; `rows_at_decision` = `endpoint_count` when decided.
+- `node` = id of the branch in the category with the most rows today (`null` when no row covers the
+  branch today).
+- `new_since_count` = rows of `endpoint_count` whose first run is after `decided_run_id`; `null`
+  in the other statuses and also `null` in `active` when it cannot be known (the run of the
+  decision is not among the runs read). A run recorded by an older version did not store the
+  `observed` endpoint rows: when a branch was discarded under such a run, the first run
+  after the update brings every one of those rows back at once, and `new_since_count` (likewise
+  `discarded_new_count`) counts them as new — they are new in the MAP, not new on the site.
+- `can_confirm`, `can_reject` and `can_revoke` come from the same rule the routes enforce, and they
+  depend on the token the question is asked WITH: a `full` token gets `true` on the decision flags
+  (and `can_revoke` on any live row); an `agent` token never gets `can_confirm`/`can_reject` and
+  only `can_revoke` on its own `proposed` rows. An unknown or missing scope fails closed like
+  `agent`.
+- `GET` without `status` returns every row (`proposed`, then `active`, then closed; newest first
+  inside each group). `limit` `1`–`1000` (default `200`). `counts` is the four-status tally of the
+  whole session (`status` not applied) and `total` counts the rows that pass `status`, before
+  pagination. An unknown `status` answers `400` with the valid values.
+
+Errors, in this order: body (`422`) → session and engine (`409`/`503`, as `/map`) → token scope
+(`403`) → `node` (`400`) → branch without rows (`404`) → conflicts (`409`). A `409` carries
+`detail = {reason, message, discard_id}`; `message` is display-ready and is shown verbatim:
+
+| `reason` | When | `discard_id` |
+|---|---|---|
+| `already_live` | the key already has a live discard | the live one |
+| `covered_by_active` | an active ancestor already covers the key | the most specific |
+| `decided_by_user` | an agent proposes a key a person rejected or revoked | that decision |
+| `too_many_proposed`, `too_many_live` | caps of 100 pending proposals and 500 live discards | `null` |
+| `not_proposed` | deciding a row that is not `proposed` | the same id |
+| `not_live` | revoking a row that is already closed | the same id |
+
+Every committed mutation publishes `cartographer.discards_changed` on the bus,
+`{session_id, id, status, counts, timestamp}` (no host, no path), relayed by `/ws/events` for the
+Web UI to refresh the map.
+
 ## Directory bruteforce
 
 Same target policy as the crawler: `POST /api/v1/bruteforce/start` answers `409` (gate closed) or `422`
@@ -742,13 +1695,35 @@ Same target policy as the crawler: `POST /api/v1/bruteforce/start` answers `409`
 
 ## Target-policy state and events
 
-`GET /api/v1/workers` publishes the global verdict so clients can disable «Start» up front:
+`GET /api/v1/workers` publishes the global verdicts so clients can disable «Start» up front:
 
 ```json
-{"crawl_allowed": false, "crawl_blocked_reason": "The scope is off. Turn the scope on and add at least one target."}
+{
+  "active_scan_allowed": false,
+  "active_scan_blocked_reason": "Scope is off: active scanners only run on in-scope traffic. Turn the scope on.",
+  "crawl_allowed": false,
+  "crawl_blocked_reason": "The scope is off. Turn the scope on and add at least one target."
+}
 ```
 
-Per-URL verdicts stay per-request (the start endpoints list the offending URLs in the `422`).
+`active_scan_allowed` / `active_scan_blocked_reason` are the auto-scan verdict — the same pair
+(and the same sentences) as `GET /api/v1/sessions/scope`: the strip shows the auto-scan as paused
+with that reason instead of "idle". `crawl_allowed` / `crawl_blocked_reason` gate the crawler and
+the bruteforce. Per-URL verdicts stay per-request (the start endpoints list the offending URLs in the `422`).
+
+`GET /api/v1/workers` also publishes `dropped_flows`, the cumulative flows that never reached a
+scanner because its bounded BEST_EFFORT `flow` queue (64 slots) was full:
+
+```json
+{
+  "dropped_flows": {"sqli": 120, "xss": 4}
+}
+```
+
+The map is `{scanner: dropped_count}` and only lists scanners that dropped at least one flow since
+the process started. The count is per scanner, so it is kept across toggling the plugin off and on.
+The queue warning in the log is logged periodically (every 50 drops) and names the scanner:
+`QoS BEST_EFFORT queue full for subscriber <scanner> on topic flow: dropped N events ...`.
 
 Every refusal — API-side before the job exists, worker-side on re-verification, or a running job stopped
 because a live `scope.updated` closed the gate — publishes `crawl.blocked` on `/ws/events`:
@@ -760,6 +1735,256 @@ because a live `scope.updated` closed the gate — publishes `crawl.blocked` on 
 A job stopped mid-run by the policy ends terminal `failed` with the policy sentence as its error (never a
 generic "cancelled"), and no extra `crawl.failed` follows it.
 
+## Hunt run tracking
+
+Thirteen routes under `/api/v1/hunt` let an **external agent client** (an orchestrator driving its
+own `discovery`/`checker`/`scorer`/`chain_builder`/`impact`/`reporter` stages — the Hunt Agents MCP
+tools are one such client, but anything can be) log its own work against the active session as a
+**hunt run**, independent of pwnproxy's own scan/crawl jobs. Storage is the session's `hunt.db`,
+created once alongside the session (same lifecycle as `cartographer.db`); every route needs an
+active session (`409` with none) and the engine (`503` if somehow missing).
+
+Error order is the same as the sibling cartographer-discards routes: body `422` → session/engine
+`409`/`503` → scope `403` → not-found `404` → conflict `409`. A malformed body always loses first,
+even against a missing session or the wrong token scope.
+
+### Runs
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/hunt/runs \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"model_policy": {"name": "claude"}, "host_request_budget": 500}'
+```
+
+```json
+{
+  "id": "a1b2c3d4",
+  "status": "running",
+  "started_at": "2026-12-29T10:00:00+00:00",
+  "ended_at": null,
+  "model_policy": {"name": "claude"},
+  "host_request_budget": 500,
+  "summary": null,
+  "last_event_id": null
+}
+```
+
+An empty body (`{}`) is legal: `model_policy` defaults to `{}`, `host_request_budget` to `null`
+(no declared ceiling — see [Budget](#budget-declared-not-enforced) below).
+
+- `GET /runs?status=&limit=&offset=` — newest first, envelope `{runs, total}`. `limit` is `1..500`
+  (default `50`), `offset` `>= 0`. `status` is a **plain equality filter, not vocabulary-checked**:
+  an unrecognized value just answers an empty page, never `400`/`422`.
+- `GET /runs/{run_id}` — `404` if the run is not in the active session (including a run that
+  belongs to a *different* session — a session switch never leaks another session's runs).
+- `POST /runs/{run_id}/close` — body `{"status": "completed" | "failed" | "stopped_on_proof",
+  "summary"?: "<= 4 KB"}`. `summary` is written here and **only** here. Cancels the run's pending
+  approval, if any, in the same transaction. `409` if the run is already terminal.
+
+### Status machine
+
+```
+running ──┬──> awaiting_approval ──┬──> running (decision applied, either way)
+          │                        ├──> completed / failed / stopped_on_proof
+          ├──> completed / failed / stopped_on_proof
+          └──> abandoned  (only from running — see the stale sweep below)
+```
+
+`completed`/`failed`/`stopped_on_proof`/`abandoned` are **terminal**: any further write on a
+terminal run is `409`. A run past `HUNT_STALE_MINUTES` (60) with no activity — the newest of
+`started_at`, its last event, its last approval request or its last approval decision — is
+abandoned **lazily**: the sweep runs as a side effect of the next read of that session's runs, not
+on a timer, so a run can sit stale for longer than 60 minutes if nobody reads it, and is
+immediately abandoned on the next `GET /runs`/`GET /runs/{run_id}` after that. The resulting
+`run_abandoned` client-visible event is published like any other (see
+[Live events](#live-events-hunt-event) below) even though the request that triggered the sweep was
+a plain read.
+
+### Client events
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/hunt/runs/$RUN_ID/events \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"role": "checker", "event_type": "progress", "target_host": "api.target.test", "request_count": 3}'
+```
+
+```json
+{
+  "id": 7,
+  "run_id": "a1b2c3d4",
+  "ts": "2026-12-29T10:05:00+00:00",
+  "role": "checker",
+  "event_type": "progress",
+  "target_host": "api.target.test",
+  "payload": null,
+  "model_used": null,
+  "request_count": 3
+}
+```
+
+An event is a **pure append-only log entry — it never transitions the run's status**, no matter
+its `event_type` (even `stopped_on_proof`, which is also a *run* status reachable only through
+`POST .../close`). `role` and `event_type` are each a fixed vocabulary; anything outside them is
+`422` from FastAPI's own shape validation, no extra code involved:
+
+| `role` | `event_type` |
+|---|---|
+| `orchestrator`, `discovery`, `checker`, `scorer`, `chain_builder`, `impact`, `reporter` | `started`, `progress`, `budget_spent`, `finding_candidate`, `discarded`, `stopped_on_proof`, `error` |
+
+`role: "system"` and the event types the server reserves for its own announcements
+(`awaiting_approval`, `approval_decided`, `chain_proposed`, `chain_updated`, `run_closed`,
+`run_abandoned`) are **not** in those vocabularies — a client posting one is `422`, same mechanism.
+`payload` is a free-form object (`<= 8 KB`); `request_count > 0` **requires** `target_host` (`422`
+otherwise) and only feeds the [declared budget](#budget-declared-not-enforced) — pwnproxy never
+measures or enforces it against real traffic. `409` if the run is already terminal.
+
+```bash
+curl "http://127.0.0.1:17171/api/v1/hunt/events?after_id=0&limit=100" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+`GET /events?after_id=&run_id=&limit=` is the **session-wide** event cursor — deliberately the
+only events-listing route, so a client following several runs at once still only needs one
+monotonic cursor (ids are ascending across every run of the session). `after_id` defaults to `0`,
+`limit` is `1..500` (default `100`). `run_id` optionally narrows to one run (`404` if it is not in
+the active session). This route also carries every server-reserved event type above, so it is the
+only way to learn `run_abandoned`, `chain_proposed`, `approval_decided`, etc.
+
+### Chain candidates
+
+Propose and track an IDOR/BOLA chain-building hypothesis: a write endpoint that returns an
+identifier and a read endpoint suspected of accepting the same one unchecked.
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/hunt/runs/$RUN_ID/candidates \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{
+    "shared_key": "urlId",
+    "write_endpoint": {"method": "POST", "host": "a.test", "route_template": "/orders"},
+    "read_endpoint": {"method": "GET", "host": "a.test", "route_template": "/orders/{id}"},
+    "hypothesis": "shared_id_key across tenants"
+  }'
+```
+
+```json
+{
+  "id": 1,
+  "run_id": "a1b2c3d4",
+  "created_at": "2026-12-29T10:06:00+00:00",
+  "updated_at": "2026-12-29T10:06:00+00:00",
+  "status": "proposed",
+  "shared_key": "urlId",
+  "write_endpoint": {"method": "POST", "host": "a.test", "route_template": "/orders"},
+  "read_endpoint": {"method": "GET", "host": "a.test", "route_template": "/orders/{id}"},
+  "hypothesis": "shared_id_key across tenants",
+  "evidence_flow_ids": [],
+  "outcome_finding_id": null
+}
+```
+
+`evidence_flow_ids` (pwnproxy's own captured flow ids) defaults to `[]` and is never validated
+against anything real. `GET /runs/{run_id}/candidates?status=` lists them (envelope
+`{candidates}`; `status` is the same unchecked plain filter as `GET /runs`).
+`PATCH /runs/{run_id}/candidates/{candidate_id}` transitions one — body `{"status": "...",
+"outcome_finding_id"?: "..."}`:
+
+| Current | Legal next |
+|---|---|
+| `proposed` | `testing`, `rejected` |
+| `testing` | `confirmed`, `rejected` |
+| `confirmed`, `rejected` | *(none — terminal)* |
+
+Any other move — `proposed` straight to `confirmed`, repeating the current status, or leaving
+`confirmed`/`rejected` — is `409`. `outcome_finding_id` is optional even on `confirmed`: the
+finding may live entirely outside pwnproxy. `404` if the run or the candidate id is unknown; `409`
+if the run itself is already terminal.
+
+### Approvals — "quien pide no decide"
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/hunt/runs/$RUN_ID/approvals \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"action": {"method": "DELETE", "host": "a.test", "route_template": "/accounts/{id}", "reason": "destructive action needs sign-off"}}'
+```
+
+Any token scope may **request** an approval — only **deciding** one is restricted. The run moves to
+`status: "awaiting_approval"` and a second pending request on the same run is `409` (one at a
+time). `GET /runs/{run_id}/approvals` lists them (envelope `{approvals}`); each row is
+`{id, run_id, action, status, requested_at, decided_at, decided_by, decision_reason}`, `status` one
+of `pending`, `approved`, `rejected`, `cancelled` (`cancelled` only when the run closes or is
+abandoned while still pending).
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/hunt/approvals/$APPROVAL_ID/decision \
+  -H "Authorization: Bearer $FULL_TOKEN" -H "Content-Type: application/json" \
+  -d '{"decision": "approved", "decision_reason": "scoped to the one account"}'
+```
+
+`POST /approvals/{approval_id}/decision` needs the **`full`** token scope
+(`Depends(require_scope("full"))`) — an `agent` token (the MCP server's own) gets the fixed `403`
+of [Status codes](#status-codes), which never names the missing scope. The run returns to
+`running` either way: approving and rejecting are both just a decision, never a veto that keeps the
+run paused. There is no MCP tool for this route by design — a client that requested an approval
+polls `GET .../approvals` or the session-wide `GET /events` (for the `approval_decided` event) to
+learn the outcome; there is no push for a client with no socket.
+
+### Budget (declared, not enforced)
+
+```bash
+curl http://127.0.0.1:17171/api/v1/hunt/runs/$RUN_ID/budget -H "Authorization: Bearer $TOKEN"
+```
+
+```json
+{
+  "run_id": "a1b2c3d4",
+  "budget": 500,
+  "hosts": [{"host": "api.target.test", "spent": 3, "over_budget": false}],
+  "total_spent": 3
+}
+```
+
+Built **only** from the `request_count`/`target_host` a client's own `POST .../events` calls
+declared — pwnproxy never measures or enforces this against real traffic (it is a client-honesty
+signal, not a rate limit). `host_request_budget` on the run (`null` = no declared ceiling) is what
+`over_budget` compares each host's `spent` against.
+
+### Field size caps
+
+Enforced by a dependency that re-parses the raw body before any other check runs, so a body over
+the cap is `422` even before a missing-session `409` or a wrong-scope `403`:
+
+| Field | Cap |
+|---|---|
+| `payload` (client event) | 8 KB |
+| `model_policy`, `summary` | 4 KB |
+| `hypothesis`, `action` (approval request) | 2 KB |
+| `decision_reason` | 1 KB |
+| `shared_key` | 256 B |
+| `write_endpoint`, `read_endpoint` | 512 B |
+| `model_used` | 128 B |
+| `target_host` | 253 B (DNS name ceiling) |
+
+### Live events: `hunt.event`
+
+Every mutating route publishes each `hunt_events` row its call produced on the bus channel
+`hunt.event` (`QoS: CRITICAL`) — including any `run_abandoned` row the lazy stale sweep produced as
+a side effect of an otherwise unrelated read. A failing bus is logged and the already-committed
+request still answers normally; the event is never lost, only its live delivery — `GET
+/events?after_id=` always has it.
+
+The room is `hunt:{session_id}`, over the generic `ws://127.0.0.1:17171/ws/rooms/{room_id}`
+endpoint documented in [WebSocket Events](#websocket-events). Envelope:
+
+```json
+{"type": "hunt.event", "session_id": "demo", "job_id": null, "data": {"session_id": "demo", "id": 7, "run_id": "a1b2c3d4", "ts": "...", "role": "checker", "event_type": "progress", "...": "..."}}
+```
+
+`data` is the exact `hunt_events` row (see [Client events](#client-events) above) plus
+`session_id`; its `id` (never `event_id`) is what a client's gap detection keys on. There is **no
+redelivery**: a client that suspects it missed a message (a reconnect, a gap in consecutive `id`s)
+recovers by polling `GET /events?after_id=<last id it saw>` — the same cursor it would use with no
+socket at all.
+
 ## Health
 
 ```bash
@@ -767,6 +1992,16 @@ curl http://127.0.0.1:17171/api/v1/health
 ```
 
 The only route that needs no token. The dev scripts and the Docker entrypoint probe it.
+
+`checks.proxy` is read from the registered proxy engine's own published state
+(`running` / `starting`), never by opening a test connection to the proxy
+port. Because the route is public it only ever says one of three things, with
+the configured `port` alongside: `{"status": "ok", "message": "Proxy is
+accepting connections"}`, `{"status": "down", "message": "Proxy is starting"}`
+or `{"status": "down", "message": "Proxy is not running"}` (the last one also
+when no engine is registered). The failure reason is never exposed here; it
+lives only in `last_error` on `GET /api/v1/proxy/status`. Any `down` proxy
+check makes the overall `status` `degraded`.
 
 ## Not covered by the token
 

@@ -35,6 +35,8 @@ export interface TriggerRequest {
 export interface TriggerResponse {
   status: string;
   flow_id: number;
+  scanners: string[];
+  skipped: Record<string, string>;
 }
 
 export interface FlowTriggerRequest {
@@ -51,4 +53,6 @@ export interface FlowTriggerRequest {
 export interface FlowTriggerResponse {
   status: string;
   flow_id: string;
+  scanners: string[];
+  skipped: Record<string, string>;
 }

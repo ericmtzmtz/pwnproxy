@@ -53,9 +53,7 @@ async def _count(engine) -> int:
 
 
 async def _drain(addon: StorageAddon) -> None:
-    tasks = list(addon._background_tasks)
-    if tasks:
-        await asyncio.gather(*tasks)
+    await addon.wait_until_idle()
 
 
 class TestStorageAddonScope:

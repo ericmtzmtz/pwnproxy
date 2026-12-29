@@ -14,6 +14,8 @@ from pwnproxy.plugins.core.loader import (
     PluginNotFoundError,
     PluginUnavailableError,
 )
+from pwnproxy.shared.scan.evasion import EvasionLevel
+from pwnproxy.shared.scan.stage import MANUAL_SCAN_DEPTHS
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +55,7 @@ class ScanPollResponse(BaseModel):
     url: str | None = None
     findings_count: int = 0
     findings: list[dict[str, Any]] = Field(default_factory=list)
+    coverage: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
 
 
@@ -173,11 +176,38 @@ async def launch_scan(
     body: str = "",
     content_type: str = "",
 ):
+    """Launch a scan task against ``url``.
+
+    ``detection_depth`` is validated against :data:`MANUAL_SCAN_DEPTHS`
+    (``fast``, ``standard``, ``deep``, ``hunt``) and ``evasion_level``
+    (:class:`EvasionLevel`) **before** the task is created: an unknown value
+    answers ``400`` with the exact list of valid values instead of launching a
+    task that would fail later inside the runner. ``hunt`` is the manual mode
+    without a time ceiling (every wave runs, no per-flow/per-point budget).
+    ``headers`` must be a JSON object whose values are strings (JSON keys
+    always are): valid JSON that is not an object answers ``400`` with
+    ``"headers must be a valid JSON object"``, and a non-string value answers
+    ``400`` with ``"each headers value must be a string"`` — both before
+    creating the task. Omitted parameters keep their defaults (``fast`` and
+    ``none``).
+    """
     mgr = getattr(request.app.state, "session_manager", None)
-    store = mgr.task_store if mgr and mgr.task_store else getattr(request.app.state, "task_store", None)
+    store = mgr.task_store if mgr is not None else getattr(request.app.state, "task_store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="Task store not available")
     session_name = mgr.active_name if mgr else ""
+
+    if detection_depth not in MANUAL_SCAN_DEPTHS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"detection_depth must be one of: {', '.join(MANUAL_SCAN_DEPTHS)}",
+        )
+    valid_levels = [level.value for level in EvasionLevel]
+    if evasion_level not in valid_levels:
+        raise HTTPException(
+            status_code=400,
+            detail=f"evasion_level must be one of: {', '.join(valid_levels)}",
+        )
 
     config = {
         "url": url,
@@ -195,11 +225,15 @@ async def launch_scan(
     if cookies:
         config["cookies"] = cookies
     if headers:
-        import json
         try:
-            config["headers"] = json.loads(headers)
+            parsed_headers = json.loads(headers)
         except json.JSONDecodeError:
             raise HTTPException(status_code=400, detail="headers must be a valid JSON object") from None
+        if not isinstance(parsed_headers, dict):
+            raise HTTPException(status_code=400, detail="headers must be a valid JSON object")
+        if not all(isinstance(value, str) for value in parsed_headers.values()):
+            raise HTTPException(status_code=400, detail="each headers value must be a string")
+        config["headers"] = parsed_headers
     task_id = await store.create("scan", config, session_name=session_name)
 
     from pwnproxy.transport.rest.tasks import _launch_task_runner
@@ -230,6 +264,7 @@ async def poll_scan(scan_id: str, request: Request):
         "url": task["config"].get("url", ""),
         "findings_count": len(task["result"].get("findings", [])) if task["result"] else 0,
         "findings": task["result"].get("findings", []) if task["result"] else [],
+        "coverage": (task.get("result") or {}).get("coverage") or {},
         "error": task["error"],
     }
 
@@ -258,7 +293,11 @@ async def export_scan(scan_id: str, request: Request, format: str = "json"):
         )
         findings.append(f)
 
-    engine = ExportEngine(findings, target_url=(task.get("config") or {}).get("url", ""))
+    engine = ExportEngine(
+        findings,
+        target_url=(task.get("config") or {}).get("url", ""),
+        coverage=(task.get("result") or {}).get("coverage"),
+    )
 
     content_type_map = {"json": "application/json", "sarif": "application/json", "html": "text/html", "pdf": "application/pdf"}
     from fastapi.responses import Response
@@ -291,12 +330,11 @@ async def import_burp(request: Request, body: BurpImportRequest):
 
     manager = getattr(request.app.state, "session_manager", None)
     if manager:
-        manager.scope.in_scope = in_scope
-        manager.scope.out_of_scope = out_scope
-        manager.scope.enabled = True
-        manager.mark_unsaved()
-        from pwnproxy.transport.rest.session import _restart_crawler_for_scope
-        await _restart_crawler_for_scope(request)
+        await manager.update_scope(
+            {"in_scope": in_scope, "out_of_scope": out_scope, "enabled": True}
+        )
+        from pwnproxy.transport.rest.session import push_scope
+        await push_scope(request)
 
     return {
         "status": "ok",

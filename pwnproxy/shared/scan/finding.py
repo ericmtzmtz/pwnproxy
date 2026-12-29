@@ -35,6 +35,14 @@ class Finding:
         evidence: Human-readable string describing what was observed (e.g., "Response length diff: ...").
         timestamp: UTC datetime when the finding was detected.
         extra: Optional dictionary for scanner-specific metadata.
+        request_data: Optional serialized request that produced the finding
+            (``method``, absolute ``url``, ``headers``, ``body``); see
+            ``shared.scan.replayer._serialize_request``.
+        response_data: Optional bounded serialization of the HTTP response that
+            evidenced the finding (``status``, ``headers``, ``body``,
+            ``body_truncated``, ``length``); ``None`` for findings confirmed
+            without an HTTP response (OOB callbacks). See
+            ``shared.scan.replayer.serialize_response``.
     """
     scanner: str
     url: str
@@ -49,3 +57,4 @@ class Finding:
     timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
     extra: dict = field(default_factory=dict)
     request_data: dict | None = None
+    response_data: dict | None = None

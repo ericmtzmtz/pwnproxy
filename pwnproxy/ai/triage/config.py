@@ -6,6 +6,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from pwnproxy.shared.config_dir import CONFIG_FILE_NAME
+from pwnproxy.shared.config_dir import config_dir as shared_config_dir
+
 DEFAULT_WEIGHTS: dict[str, float] = {
     "no_evidence": -0.45,
     "tentative_confidence": -0.20,
@@ -49,8 +52,8 @@ class TriageConfig(BaseModel):
 
 
 def load_triage_config(config_dir: Path | None = None) -> TriageConfig:
-    config_dir = config_dir or (Path.home() / ".pwnproxy")
-    config_path = config_dir / "config.toml"
+    config_dir = config_dir or shared_config_dir()
+    config_path = config_dir / CONFIG_FILE_NAME
     data: dict = {}
     if config_path.exists():
         try:

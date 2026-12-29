@@ -1,5 +1,4 @@
 import asyncio
-from pathlib import Path
 
 import typer
 from rich.console import Console
@@ -8,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
-from pwnproxy.shared.findings.storage import FindingORM
+from pwnproxy.shared.findings.storage import FindingORM, default_scanner_db_path
 
 console = Console()
 
@@ -17,7 +16,7 @@ _HELP_SCANNER_LIMIT = 10
 
 
 def _get_engine():
-    db_path = Path.home() / ".pwnproxy" / "scanner_results.db"
+    db_path = default_scanner_db_path()
     return create_async_engine(f"sqlite+aiosqlite:///{db_path.absolute()}", echo=False)
 
 

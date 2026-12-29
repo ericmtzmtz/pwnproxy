@@ -19,12 +19,13 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from pwnproxy.ai.llm.errors import (
+    LLMOutputTruncated,
     LLMRateLimited,
     LLMSchemaError,
     LLMTimeout,
     LLMUnavailable,
 )
-from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse
+from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse, response_hit_cap
 from pwnproxy.ai.llm.usage import UsageLedger
 
 logger = logging.getLogger(__name__)
@@ -257,8 +258,19 @@ class UnifiedLLMClient:
         *,
         workflow: str = "",
         operation: str = "",
+        agent: str = "",
         schema_retry: int = 0,
     ) -> LLMResponse:
+        """Run *request* through the provider chain and return the first answer.
+
+        ``workflow``, ``operation`` and ``agent`` (the role key that is
+        spending the call) only label the usage ledger rows: every attempt is
+        recorded with them, including the failed and the rate-limited ones.
+
+        Raises:
+            LLMTimeout: when the last provider tried ran out of time.
+            LLMUnavailable: when it failed, or when none is configured.
+        """
         last_error: Exception | None = None
         fallback_from: str = ""
         for name in self._chain:
@@ -267,14 +279,16 @@ class UnifiedLLMClient:
                 continue
             circuit = self.circuit.circuit_state(name)
             try:
-                resp = await self._try_provider(provider, name, request, workflow, operation, schema_retry, circuit)
+                resp = await self._try_provider(
+                    provider, name, request, workflow, operation, agent, schema_retry, circuit
+                )
                 self.circuit.record_success(name)
                 if self._ledger is not None:
                     await self._ledger.record_ok(
                         resp, self._summary(request),
                         workflow=workflow, operation=operation,
                         fallback_from=fallback_from, circuit_state=circuit,
-                        schema_retry=schema_retry,
+                        schema_retry=schema_retry, agent=agent,
                     )
                 return resp
             except (LLMTimeout, LLMUnavailable) as e:
@@ -289,7 +303,7 @@ class UnifiedLLMClient:
                         fallback_from=fallback_from,
                         fallback_to=self._next_candidate(name),
                         circuit_state=circuit,
-                        schema_retry=schema_retry,
+                        schema_retry=schema_retry, agent=agent,
                     )
                 fallback_from = name
         if last_error is not None:
@@ -298,7 +312,7 @@ class UnifiedLLMClient:
 
     async def _try_provider(
         self, provider, name: str, request: LLMRequest, workflow: str, operation: str,
-        schema_retry: int, circuit_state: str,
+        agent: str, schema_retry: int, circuit_state: str,
     ) -> LLMResponse:
         """Call one provider, retrying on transient rate-limit (429/5xx) with backoff."""
         attempt = 0
@@ -318,6 +332,7 @@ class UnifiedLLMClient:
                         workflow=workflow, operation=operation,
                         fallback_from="", fallback_to=name,
                         circuit_state=circuit_state, schema_retry=schema_retry,
+                        agent=agent,
                     )
                 await asyncio.sleep(wait)
 
@@ -329,7 +344,14 @@ class UnifiedLLMClient:
         workflow: str = "",
         operation: str = "",
     ) -> tuple[T, "LLMResponse"]:
-        first = request.model_copy(update={"json_mode": True})
+        # ``tools`` and ``json_mode`` are mutually exclusive by contract (see
+        # ``LLMRequest._reject_json_mode_with_tools``); ``model_copy`` does
+        # NOT re-run validators, so a caller that reuses a tool-calling
+        # request here would otherwise silently reach a provider with BOTH
+        # set. Forcing json_mode for structured generation always wins:
+        # strip any inherited ``tools`` rather than let that combination
+        # through.
+        first = request.model_copy(update={"json_mode": True, "tools": None})
         schema_block = _schema_prompt(schema)
         # System messages appended: the concrete output schema first, then the
         # generic JSON-only instruction. Both are idempotent guards — the native
@@ -347,6 +369,16 @@ class UnifiedLLMClient:
         parsed = self._validate(resp.text, schema)
         if parsed is not None:
             return parsed, resp
+        if response_hit_cap(resp, first.max_tokens):
+            # A capped answer can never grow into valid JSON: raising HERE
+            # saves the schema-retry round trip (zero wasted tokens for this
+            # call). Consumers skip the unit of work instead of retrying.
+            raise LLMOutputTruncated(
+                message=(
+                    f"output hit the token cap ({resp.output_tokens}/{first.max_tokens} "
+                    f"tokens, finish_reason={resp.finish_reason or 'unknown'})"
+                )
+            )
 
         feedback = LLMSchemaError("invalid JSON/schema", raw_text=resp.text)
         # The retry re-sends the full message list (original context + injected
@@ -374,6 +406,13 @@ class UnifiedLLMClient:
         parsed2 = self._validate(resp2.text, schema)
         if parsed2 is not None:
             return parsed2, resp2
+        if response_hit_cap(resp2, first.max_tokens):
+            raise LLMOutputTruncated(
+                message=(
+                    f"retry output hit the token cap ({resp2.output_tokens}/{first.max_tokens} "
+                    f"tokens, finish_reason={resp2.finish_reason or 'unknown'})"
+                )
+            )
         raise LLMSchemaError(
             f"structured generation failed schema validation after retry: {parsed2 is None and parsed is None}",
             raw_text=resp2.text,

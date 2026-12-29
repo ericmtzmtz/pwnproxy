@@ -134,8 +134,12 @@ class PluginContext:
 | `depth` | str | `fast` \| `standard` \| `deep` | `fast` | all scanners |
 | `evasion_level` | str | `none` \| `light` \| `aggressive` | `none` | all scanners |
 | `aggressive_status` | bool | — | `False` | SQLi |
-| `callback_host` | str | — | `127.0.0.1` | SSRF / OOB |
-| `callback_port` | int | — | `DEFAULT_CALLBACK_PORT` (`17173`) | SSRF / OOB |
+
+- The OOB callback address is **not** a plugin config key: it is process-wide and
+  configured once at startup, via `pwnproxy start --oob-public-host <host>
+  --oob-public-port <port> --oob-public-scheme <http|https>`. Scanners build every
+  payload URL from the callback server's `get_callback_url(token)`; when no public
+  address is configured the URL keeps the historical bind-address form.
 
 - The `scanners` allow-list is **not** a plugin concern: the caller decides which plugin
   classes to load. A plugin never filters itself out.
@@ -211,7 +215,10 @@ keeps working). Every scanner MUST emit fully populated `Finding` objects:
 
 **Technique vocabulary (recommended):** `error-based`, `boolean-blind`, `time-based`,
 `oob`, `reflected`, `stored`, `dom-based`, `path-traversal`, `command-injection`,
-`code-injection`, `template-injection`.
+`code-injection`, `template-injection`, `parameter-pollution`, `header-pollution`,
+`web-cache-poisoning`, `bola`, `bfla`. The CORS scanner names its four techniques
+`cors-origin-reflected`, `cors-null-origin`, `cors-trusted-suffix` and
+`cors-untrusted-domain`.
 
 **Evidence** MUST be a human-readable string with concrete values, e.g.
 `"Response length diff: TRUE=246, FALSE=158 (diff=88)"`.
@@ -412,6 +419,69 @@ generic scope body). It **can** write every non-secret setting: that is the spli
 reason a setting that must not be changed by an agent is a secret or moves behind an action. The
 bound of the scope is in §3.2 and has not changed: an agent with a shell on the same machine reads
 `~/.pwnproxy/api-token` and gets `full`.
+
+#### 3.4.5 A dedicated CLI façade is not a fourth channel
+
+A plugin whose configuration an operator thinks about by name may get a façade of its own — today
+`pwnproxy identity` (`apps/terminal/cli/identity.py`) over the `identities` collection and the two
+actions of `authorization-matrix`. It is **not** a new consumption channel: same REST routes, same
+`full` token, same rules enforced by the plugin, same refusals printed verbatim. The façade exists
+for ergonomics — repeatable options, one option per field, a read-fuse-write where the contract has
+no "append to an array" verb — and it decides nothing: it reuses `plugin_config`'s client and
+timeout, sends only the keys the operator named, and exits on the CLI's 0/1/2 (no code of its own).
+Do not put a business rule in one of these: a rule that lives in a client is a rule the other
+clients do not have.
+
+### 3.5 Raw wire transport bridge (`PluginContext.wire_client`)
+
+`PluginContext.wire_client` is a `PluginWireClient`
+(`pwnproxy/plugins/core/wire_bridge.py`), injected by the loader when a session
+manager is wired (never `None` in a live session; `None` in test/legacy paths).
+It is the **only** sanctioned way for a plugin to reach the raw-wire transport:
+plugins never import `pwnproxy.shared.wire` internals directly.
+
+**Public surface (stable for consumers, including `pwnproxy-pro` /
+`pro-http-desync`):**
+
+| Method | Quota | What it does |
+|---|---|---|
+| `send_single(target, request)` | 1 | One raw request on its own dedicated socket (`RawHttp1Client`). |
+| `send_pair(target, first, second, pause_ms=0)` | 2 | Keep-alive pair over ONE dedicated socket (`RawWirePairResult`). |
+| `send_h2(target, headers, data)` | 1 | One raw HTTP/2 probe on its own connection/stream (`RawH2Client`). |
+| `check_framing(target, *, path)` | 2 | Benign framing-acceptance comparison (`FramingComparisonResult`). |
+
+Plus the read-only attribute `sent_count` (requests that passed both gates and
+left; rejected ones never count). Data contracts (`RawWireTarget`,
+`RawWireRequest`, `RawWireResponse`, …) come from the `pwnproxy.shared.wire`
+facade and are public; the underlying clients are reached only through the
+bridge.
+
+**The two gates, in order, before any socket opens:**
+
+1. **Scope** — the active session's target scope (read live on every call).
+   Out of scope raises `ScopeViolationError` and consumes **no** rate quota.
+2. **Rate limit** — per-plugin sliding window (`max_requests` per
+   `window_seconds`, default 20 req/s, set when the loader builds the client).
+   A burst beyond it raises `WireRateLimitError` naming the limit and the
+   plugin — never a silent drop.
+
+**What is NOT here:** desync scoring, severity, dedup and the hunt policy. The
+bridge is transport + gates; all scoring/desync logic lives in the private
+`pwnproxy-pro` (change `raw-wire-transport`, design D9). The `shared/` layer
+never imports `plugins/` (architecture guard unchanged).
+
+### 3.6 Session reader (`SessionReader.list_endpoints`)
+
+Plugins that hunt the cartographer's map read it through
+`SessionReader.list_endpoints` (`pwnproxy/plugins/core/session_reader.py`).
+Its `include_observed` flag (default `false`) drops the normal `observed`
+rows — routes that simply answer in the captured traffic — in the STORE before
+the page is cut, so a plugin scan never drowns in them; an explicit
+`kind="observed"` asks those rows back. Both filters run before paging on
+purpose: filtering after the fetch would leave thousands of normal routes ahead
+of the leads. `kind`, `host`, `risk`, `category`, `include_hidden` and
+`include_discarded` pass through to the same view the REST `/map` endpoint
+serves.
 
 ---
 
@@ -685,15 +755,18 @@ Discovery lives in **one** place: `pwnproxy/plugins/core/catalog.py`
 
 The catalog has two sources:
 
-1. **Drop-in** — a package under `pwnproxy/plugins/scanners/<name>/plugin.py` (the six
-   built-ins: `command-injection`, `lfi`, `sqli`, `ssrf`, `xss`, `xxe`). `source` is
-   `"builtin"` and `package` is `pwnproxy`.
+1. **Drop-in** — a package under `pwnproxy/plugins/scanners/<name>/plugin.py` (the eleven
+   built-ins: `authorization-matrix`, `command-injection`, `cors`, `header-pollution`, `hpp`,
+   `jwt`, `lfi`, `sqli`, `ssrf`, `xss`, `xxe`). `source` is
+   `"builtin"` and `package` is `pwnproxy`. `authorization-matrix`, `cors`, `header-pollution`,
+   `hpp` and `jwt` ship with `enabled_by_default=False`: they are discovered and listed
+   (`enabled: false` in `GET /api/v1/plugins`) but never loaded until the operator turns them on.
 2. **Installed package** — any distribution that declares an entry point in the
    `pwnproxy.plugins` group:
 
    ```toml
    [project.entry-points."pwnproxy.plugins"]
-   authorization-matrix = "pwnproxy_pro.matrix:AuthorizationMatrixPlugin"
+   my-plugin = "my_package.plugin:MyPlugin"
    ```
 
    The value resolves to a `PwnPlugin` subclass (instantiated without arguments) or to
@@ -712,18 +785,58 @@ The catalog has two sources:
 ```toml
 [plugin.activation]
 sqli = false
-authorization-matrix = true
+cors = true
 ```
 
-Absent name ⇒ built-in enabled, installed **disabled**. It is not part of
-`modules.json` and does not change when the user switches session: there is one loader
-per process. Enabling/disabling is `POST /api/v1/plugins/{name}/toggle`, which persists
-first and only then applies the change in memory.
+**The one activation rule** lives in `pwnproxy/plugins/core/catalog.py`
+(`enabled_by_default(record)` and `record_enabled(record, activation)`):
+
+- A built-in runs unless its own metadata declares `enabled_by_default=False`. A plugin of
+  the factory can therefore ship turned off (it sends attack traffic); the user turns it on
+  in Settings or with `[plugin.activation]`. `PluginMetadata.enabled_by_default` is the
+  **last** field of the dataclass (metadatas are built by position in places).
+- An installed package is **never** on by default, whatever its metadata says.
+- `[plugin.activation]` always wins: `true` turns it on, `false` turns it off.
+- A built-in whose metadata could not be read (import failed) counts as on, so its failure
+  is visible instead of silently off.
+
+The published name of a built-in is the one in its metadata; with no metadata (import
+failure) it is the folder name with `_` changed to `-`. Requesting a scanner by name
+accepts `_` for `-` for any scanner (exact name first, then the dashed form).
+
+The table is not part of `modules.json` and does not change when the user switches session:
+there is one loader per process. Enabling/disabling is
+`POST /api/v1/plugins/{name}/toggle`, which persists first and only then applies the change
+in memory.
+
+**Requesting a scanner that is off.** Asking for a scanner by name never turns it on.
+`build_scan_loader` resolves requested names in alphabetical order: an unknown name raises
+`Unknown scanner: …`; a broken plugin raises `Scanner '…' failed to load: …` whether it is
+on or off; a scanner that is off does not run and is reported in the coverage as
+`status="skipped"` with `skip_reason = Scanner is off: turn it on in Settings, or set
+<name> = true under [plugin.activation] in config.toml` (zero requests sent). When every
+requested scanner is off, the scan fails with a `ValueError` naming them (task `failed`,
+CLI exit code 2, no request sent). The `name = true` fragment comes from
+`config.activation_line`, which quotes names that are not bare TOML keys. An implicit scan
+(no scanners named) stays silent about the scanners that are off.
+
+**Name collisions.** The first record with a name keeps it (built-ins come first, then the
+installed packages in their stable order). Every later copy stays in the catalog with a
+unique name — `<name>@<package>`, or `<name>@<package>.2`, `.3`… when that is taken — no
+`factory`, and the collision in `error` (e.g. `name collision with builtin 'jwt': pwnproxy's
+own is used and this copy is ignored; uninstall <package> only if you need nothing else
+from it`, or `name collision with 'x' from package 'a': that one is used and this copy is
+ignored; uninstall b only if you need nothing else from it`). It is not turned on by
+accident (its activation is looked up by its own name), enabling it answers `409` and writes
+nothing to `config.toml`, and a copy that was already broken keeps its own error.
 
 **Normative rules**
 
 - Adding a scanner MUST NOT require editing a hardcoded registry; there is none left
   (`tests/architecture/test_scanner_registries.py` fails if one comes back).
+- Whether a plugin runs when the table says nothing MUST be decided only by
+  `catalog.record_enabled` (`tests/architecture/test_activation_rule.py` fails if
+  `activation.get(` appears anywhere else in `pwnproxy/` or `apps/`).
 - Both load paths MUST agree, and both MUST forward the resolved scan config (depth,
   evasion, callback port) into `load_builtin(plugin, config=...)`.
 - A broken plugin (import, instantiation or `on_load` failure) MUST be recorded in the
@@ -732,8 +845,13 @@ first and only then applies the change in memory.
 - A record that failed `on_load()` keeps its **factory** for the configuration API (§3.4) and
   still MUST NOT be loaded: every load path refuses a record whose `error` is set, whatever it
   carries. A record whose instantiation failed keeps no factory at all.
-- A name collision is resolved in favour of the built-in; the installed one stays in the
-  catalog with `error` and never loads.
+- A name collision is resolved in favour of the first record; the copy is renamed as above,
+  stays in the catalog with `error` and never loads.
+- `loader.disabled_names()` lists the plugins that are **off** (by the activation rule or a
+  runtime pause), broken or not; a plugin that is on and broken is not in that list, so a
+  one-shot scan reports it as `failed` in the coverage instead of dropping it.
+- One-shot scans run a plugin only when it is not in `disabled_plugins` **and**
+  `record_enabled` says yes against the `config.toml` read at that moment.
 
 ---
 
@@ -900,7 +1018,8 @@ path the REST routes, the MCP tools and the CLI take — and not by reaching int
 - Defining an accessor/helper nobody calls (delete it or wire it).
 - Constructing `PluginContext(config=...)` in an integration test.
 - Adding a scanner to a hardcoded registry instead of relying on discovery (C14).
-- Reading `config.toml` activation from anywhere but `plugins/core/config.py`.
+- Deciding whether a plugin runs (the activation default) outside
+  `catalog.record_enabled`; `plugins/core/config.py` only reads and writes the table.
 - Creating an API endpoint without the engine behind it (see C13).
 - Leaving warn-only placeholder methods as "compatibility".
 
@@ -911,12 +1030,13 @@ path the REST routes, the MCP tools and the CLI take — and not by reaching int
 ```
 pwnproxy/plugins/core/          plugin framework
   base.py                       PwnPlugin, ScannerPlugin, PluginMetadata, PluginContext (+ re-export Finding)
-  catalog.py                    discover_plugins (built-ins + entry points), PluginRecord, build_scan_loader, scan_config
-  config.py                     config.toml: [plugin] legacy block + [plugin.activation] (plugin_enabled, set_plugin_enabled, atomic write)
+  catalog.py                    discover_plugins (built-ins + entry points), PluginRecord, enabled_by_default/record_enabled (the one activation rule), build_scan_loader, scan_config
+  config.py                     config.toml: [plugin] legacy block + [plugin.activation] (activation_line, set_plugin_enabled, atomic write)
   config_schema.py              configuration vocabulary: FieldSpec, CollectionSpec, ActionSpec, PluginConfigSchema, validate_schema, render_values, PluginValidationError
   config_service.py             PluginConfigService (schema, settings, collections, actions) + the error → HTTP status table in its docstring
   contracts.py                  consumer mixins (Flow/Finding/Surface/Evidence)
   loader.py                     UniversalPluginLoader, PluginLoader (refresh_catalog, toggle, run_scan)
+  wire_bridge.py                PluginWireClient, WireRateLimitError (scope gate + per-plugin rate limit over shared/wire)
   chain.py                      DetectionChain, BudgetChain, chain_from_depth (+ re-exports from shared/scan/stage.py)
   discovery.py / watchdog.py    PyPI discovery / hot-reload
 

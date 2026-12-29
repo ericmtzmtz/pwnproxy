@@ -2,11 +2,11 @@ import asyncio
 import contextlib
 import logging
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from pwnproxy.services.session.store import TaskStore
-from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
 from pwnproxy.shared.schemas import (
     TaskCreateRequest,
     TaskCreateResponse,
@@ -15,9 +15,28 @@ from pwnproxy.shared.schemas import (
     TaskStatusResponse,
     TaskSummary,
 )
+from pwnproxy.transport.rest.crawler import TargetBlockedDetail
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["tasks"])
+
+#: OpenAPI declaration of the scope-gate refusal an ``intruder`` task gets.
+_SCOPE_GATE_RESPONSES: dict[int | str, dict[str, Any]] = {
+    409: {
+        "model": TargetBlockedDetail,
+        "description": (
+            "Session scope gate closed for an `intruder` task (scope off or no "
+            "include rules): `detail` is a TargetBlockedDetail."
+        ),
+    },
+    422: {
+        "model": TargetBlockedDetail,
+        "description": (
+            "Template target URL of an `intruder` task out of scope: `detail` "
+            "is a TargetBlockedDetail (`reason` out_of_scope)."
+        ),
+    },
+}
 
 
 def _get_store(request: Request) -> TaskStore:
@@ -25,18 +44,53 @@ def _get_store(request: Request) -> TaskStore:
 
 
 def get_task_store(request: Request) -> TaskStore:
-    """Get the session-scoped task store, falling back to app.state."""
+    """Get the session-scoped task store.
+
+    The session manager is the ONLY authority when it is mounted: it replaces
+    ``task_store`` on every session switch, and the one captured on
+    ``app.state`` at startup belongs to the session the process booted with —
+    after a rename/delete of the active session it would point at a closed
+    engine and its folder. So with a manager the answer is its store (or
+    ``503`` when there is none); the ``app.state`` fallback only serves a
+    process without a session manager.
+    """
     mgr = getattr(request.app.state, "session_manager", None)
-    if mgr and mgr.task_store:
-        return mgr.task_store
-    store: TaskStore | None = getattr(request.app.state, "task_store", None)
+    if mgr is not None:
+        store: TaskStore | None = mgr.task_store
+        if store is None:
+            raise HTTPException(status_code=503, detail="Task store not available")
+        return store
+    store = getattr(request.app.state, "task_store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="Task store not available")
     return store
 
 
-@router.post("/tasks", response_model=TaskCreateResponse, status_code=201)
+@router.post(
+    "/tasks",
+    response_model=TaskCreateResponse,
+    status_code=201,
+    responses=_SCOPE_GATE_RESPONSES,
+)
 async def create_task(request: Request, body: TaskCreateRequest):
+    """Create a task row and launch its runner.
+
+    An ``intruder`` task passes the same strict scope gate as
+    ``POST /intruder/run`` (same shared function, same ``409``/``422``
+    verdict) before the row exists; other types keep their behaviour.
+    """
+    if body.type == "intruder":
+        from pwnproxy.services.intruder.generator import (
+            WordlistPathError,
+            resolve_wordlist_path,
+        )
+        from pwnproxy.transport.rest.intruder import enforce_intruder_scope
+
+        enforce_intruder_scope(request, str(body.config.get("raw_request", "")))
+        try:
+            resolve_wordlist_path(str(body.config.get("wordlist_path", "")))
+        except WordlistPathError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     store = _get_store(request)
     session_mgr = getattr(request.app.state, "session_manager", None)
     session_name = session_mgr.active_name if session_mgr else ""
@@ -61,6 +115,8 @@ async def _launch_task_runner(
             await _run_scan(config, task_id, store, request)
         elif task_type == "intruder":
             await _run_intruder(config, task_id, store, request)
+        elif task_type == "cartographer":
+            await _run_cartographer(config, task_id, store, request)
         else:
             await store.update(task_id, status="failed", error=f"Unknown task type: {task_type}")
     except asyncio.CancelledError:
@@ -72,6 +128,7 @@ async def _launch_task_runner(
 
 async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Request) -> None:
     from pwnproxy.plugins.core.catalog import build_scan_loader, scan_config
+    from pwnproxy.services.cartographer.route_tests import flush_pending_route_tests
     from pwnproxy.services.findings.engine import ExportEngine
     from pwnproxy.services.scan.runner import scan_target
 
@@ -91,10 +148,10 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
     detection_depth = config.get("detection_depth", "fast")
     evasion_level = config.get("evasion_level", "none")
 
-    # The OOB listener lives in this API process; its port was fixed at start
-    # (``pwnproxy start --callback-port``) and stored on app.state.
-    callback_port = getattr(request.app.state, "callback_port", DEFAULT_CALLBACK_PORT)
-    scanner_cfg = scan_config(detection_depth, evasion_level, callback_port)
+    # The OOB callback address lives in the process-global HTTPCallbackServer
+    # (``pwnproxy start --oob-public-host`` and friends); the stages ask it for
+    # their URLs, so the scan config carries no callback values.
+    scanner_cfg = scan_config(detection_depth, evasion_level)
     loader = await build_scan_loader(scanners, disabled_plugins=disabled, config=scanner_cfg)
 
     await store.update(task_id, status="running", total=1)
@@ -120,12 +177,34 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
     if scan_session:
         with contextlib.suppress(Exception):
             loader._current_scan_session = scan_session
+    # The scan_log rows land in the same database the TUI reads: the live
+    # scanner engine of the session that is active NOW (the session manager
+    # repoints it on a switch), else the engine the API captured at startup,
+    # else the ScanLogStore default (PWNPROXY_CONFIG_DIR / ~/.pwnproxy).
+    scanner_engine: Any = None
+    sm_engine = getattr(request.app.state, "session_manager", None)
+    get_scanner_engine = getattr(sm_engine, "get_scanner_engine", None)
+    if callable(get_scanner_engine):
+        scanner_engine = get_scanner_engine()
+    if scanner_engine is None:
+        scanner_engine = getattr(request.app.state, "scanner_engine", None)
+    log_db_path = None
+    if scanner_engine is not None:
+        try:
+            log_db_path = scanner_engine.url.database
+        except Exception:
+            log_db_path = None
+    # Per-scanner coverage, filled in place by scan_target (read + reset of
+    # the loaders' accumulators happens exactly once per scan).
+    coverage: dict[str, dict] = {}
     try:
         findings = await scan_target(
             loader, url, 60,
             extra_headers=extra_headers or None,
             method=method,
             body=body,
+            coverage_out=coverage,
+            db_path=log_db_path,
         )
     finally:
         try:
@@ -159,11 +238,15 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
         logger.warning("Could not persist findings to session: %s", e)
 
     result_data = ExportEngine(findings).to_dicts() if findings else []
+    # A scan must not read completed before its own probes are stored:
+    # clients reload the map on the terminal event. The flush never raises —
+    # a database that refuses a write keeps its annotations for the next one.
+    await flush_pending_route_tests()
     await store.update(
         task_id,
         status="completed" if not any(f.get("severity") == "error" for f in result_data) else "failed",
         progress=1,
-        result={"findings": result_data, "count": len(result_data)},
+        result={"findings": result_data, "count": len(result_data), "coverage": coverage},
     )
     hook_bus = request.app.state.hook_bus
     if hook_bus:
@@ -180,6 +263,15 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
 
         mgr = getattr(request.app.state, "session_manager", None)
         session_name = config.get("session_name") or (mgr.active_name if mgr else "")
+        # Coverage travels right before the terminal event: same task/session
+        # tags so RoomDispatcher routes it to ``job:<task_id>`` (and falls
+        # back to the session room through ``session_id``).
+        hook_bus.publish("scan.coverage", {
+            "task_id": task_id,
+            "session_id": session_name,
+            "scanners": coverage,
+            "timestamp": datetime.now(UTC).isoformat(),
+        })
         hook_bus.publish("scan.completed", {
             "task_id": task_id,
             "findings_count": len(result_data) if result_data else 0,
@@ -190,14 +282,29 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
 
 
 async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: Request) -> None:
-    from pathlib import Path
-
     from pwnproxy.services.intruder.generator import (
         ClusterBombGenerator,
         SniperGenerator,
+        WordlistPathError,
         read_wordlist,
+        resolve_wordlist_path,
     )
     from pwnproxy.services.intruder.parser import parse_markers
+    from pwnproxy.services.session.manager import ScopeConfig
+
+    def _target_allowed(url: str) -> bool:
+        """Live-scope verdict for one rendered payload URL, read at send time.
+
+        The session manager and its scope are re-read on every payload, so
+        turning the scope off, editing it or switching sessions mid-attack
+        blocks whatever is still pending. Without a manager carrying a real
+        ``ScopeConfig`` nothing is allowed.
+        """
+        sm = getattr(request.app.state, "session_manager", None)
+        scope = getattr(sm, "scope", None) if sm is not None else None
+        if not isinstance(scope, ScopeConfig):
+            return False
+        return scope.target_blocked_reason(url) is None
 
     engine = getattr(request.app.state, "intruder_engine", None)
     if engine is None:
@@ -210,7 +317,17 @@ async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: R
     concurrency = config.get("concurrency", 10)
 
     template, markers = parse_markers(raw_request)
-    wordlist = [w async for w in read_wordlist(str(Path(wordlist_path)))]
+    try:
+        resolved_wordlist = resolve_wordlist_path(wordlist_path)
+    except WordlistPathError as exc:
+        await store.update(task_id, status="failed", error=str(exc))
+        return
+    if not resolved_wordlist.is_file():
+        await store.update(
+            task_id, status="failed", error=f"Wordlist not found: {wordlist_path}"
+        )
+        return
+    wordlist = [w async for w in read_wordlist(str(resolved_wordlist))]
     if mode == "cluster_bomb":
         wordlists = [wordlist] * len(markers)
         gen = ClusterBombGenerator(template, markers, wordlists)
@@ -222,7 +339,11 @@ async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: R
     await store.update(task_id, status="running", total=total)
 
     results: list[dict] = []
-    async for result in engine.execute(gen, total):
+    # The marked request (with its §markers§) is the route identity of the
+    # whole attack: the engine records ONE route-test annotation from it.
+    async for result in engine.execute(
+        gen, total, marked_request=raw_request, target_allowed=_target_allowed
+    ):
         results.append({
             "request_id": result.request_id,
             "payload": result.payload,
@@ -237,6 +358,106 @@ async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: R
         await store.update(task_id, progress=len(results))
 
     await store.update(task_id, status="completed", progress=total, result={"results": results})
+
+
+async def _run_cartographer(config: dict, task_id: str, store: TaskStore, request: Request) -> None:
+    """Run one JS-application-cartographer pass over the session's traffic.
+
+    Progress is reported through the same ``TaskStore.update`` path as the
+    other task types; cooperative cancellation polls the task row so a
+    ``DELETE /api/v1/tasks/{id}`` (which also drops the row) stops the run
+    between bundles instead of only relying on the asyncio task cancel.
+    """
+    from pwnproxy.services.cartographer.service import (
+        CartographerRunConfig,
+        CartographerService,
+    )
+    from pwnproxy.services.cartographer.storage import CartographerStorage
+
+    mgr = getattr(request.app.state, "session_manager", None)
+    traffic_engine = None
+    if mgr is not None:
+        traffic_engine = mgr.get_traffic_engine()
+    if traffic_engine is None:
+        traffic_engine = getattr(request.app.state, "traffic_engine", None)
+    if traffic_engine is None:
+        await store.update(task_id, status="failed", error="Traffic engine not available")
+        return
+
+    cartographer_engine = None
+    if mgr is not None:
+        cartographer_engine = mgr.get_cartographer_engine()
+    if cartographer_engine is None:
+        cartographer_engine = getattr(request.app.state, "cartographer_engine", None)
+    if cartographer_engine is None:
+        await store.update(task_id, status="failed", error="Cartographer engine not available")
+        return
+
+    scope = mgr.scope if mgr is not None else None
+    session_id = (mgr.active_name if mgr is not None else None) or config.get("session_name") or "default"
+    session_path = mgr.active_path if mgr is not None else None
+    llm_client = getattr(request.app.state, "llm_client", None)
+    hook_bus = getattr(request.app.state, "hook_bus", None)
+
+    run_config = CartographerRunConfig(
+        fetch_static_assets=bool(config.get("fetch_static_assets", False)),
+        use_llm=bool(config.get("use_llm", False)),
+        max_llm_slices=int(config.get("max_llm_slices", 40)),
+        max_static_requests=int(config.get("max_static_requests", 35)),
+        extension_dir=config.get("extension_dir"),
+    )
+
+    service = CartographerService(
+        traffic_engine,
+        CartographerStorage(cartographer_engine),
+        session_id,
+        session_path=session_path,
+        scope=scope,
+        llm_client=llm_client,
+        hook_bus=hook_bus,
+    )
+
+    async def _report_progress(progress: int, total: int, phase: str) -> None:
+        await store.update(task_id, status="running", progress=progress, total=total)
+
+    # Cooperative cancellation: the asyncio-level cancel (``store.cancel``)
+    # interrupts at the next await, but a DELETE that drops the row leaves no
+    # task to cancel — this poller notices the missing/cancelled row and the
+    # service raises ``CancelledError`` at its next bundle checkpoint.
+    cancel_flag = {"value": False}
+
+    async def _poll_cancellation() -> None:
+        while not cancel_flag["value"]:
+            await asyncio.sleep(0.5)
+            try:
+                record = await store.get(task_id)
+            except Exception:
+                return
+            if record is None or record.get("status") in ("cancelled", "failed"):
+                cancel_flag["value"] = True
+                return
+
+    poller = asyncio.create_task(_poll_cancellation())
+    try:
+        await store.update(task_id, status="running", total=100)
+        summary = await service.run(
+            run_config,
+            task_id=task_id,
+            progress_cb=_report_progress,
+            is_cancelled=lambda: cancel_flag["value"],
+        )
+    finally:
+        poller.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await poller
+
+    await store.update(
+        task_id,
+        status="completed",
+        progress=100,
+        total=100,
+        result=summary.to_dict(),
+    )
 
 
 @router.get("/tasks", response_model=TaskListResponse)

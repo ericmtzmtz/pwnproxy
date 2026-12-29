@@ -29,6 +29,11 @@ FLOW_TOPICS = ("proxy.flow", "proxy.done")
 #: Bridge topic announcing that a flow reached ``traffic.db`` (never gated).
 FLOW_STORED_TOPIC = "proxy.flow_stored"
 
+#: Largest request body handed to the automatic scan. Above it the flow is
+#: still stored and announced, but no plugin sees it: a 1 MB form field would
+#: otherwise make the scanners replay ~91 MB against the target.
+AUTO_SCAN_MAX_REQUEST_BODY = 64 * 1024
+
 
 def _tag_session(data: Any, session_name: str | None) -> None:
     """Tag a dict payload with the active session for the WS rooms (in place).
@@ -68,7 +73,9 @@ def relay_worker_event(
         An out-of-scope or scope-off flow is dropped **before** both publishes,
         so no plugin (core or installed) sees it and the auto-scan tracker does
         not count it. The flow itself is already in ``traffic.db`` and on
-        ``flow_stored`` by then.
+        ``flow_stored`` by then. A flow whose request body exceeds
+        ``AUTO_SCAN_MAX_REQUEST_BODY`` gets the same drop (with an ``info``
+        log), so the scanners never replay oversized forms.
     """
     if topic in FLOW_TOPICS:
         flow = Flow.from_dict(data)
@@ -79,6 +86,16 @@ def relay_worker_event(
                 "auto-scan blocked for %s (%s)",
                 flow.url,
                 flow_filter.active_scan_blocked_reason(),
+            )
+            return
+        request_body = flow.request_body
+        if request_body and len(request_body) > AUTO_SCAN_MAX_REQUEST_BODY:
+            logger.info(
+                "auto-scan skipped for %s: request body of %d bytes exceeds "
+                "the %d-byte limit",
+                flow.url,
+                len(request_body),
+                AUTO_SCAN_MAX_REQUEST_BODY,
             )
             return
         channel = topic.split(".", 1)[1]

@@ -13,7 +13,11 @@ from pydantic import BaseModel, Field
 from pwnproxy.ai.llm.client import LLMClient
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest
 from pwnproxy.ai.reports import analyzer
-from pwnproxy.ai.reports.redact import redact_request_data, redact_secrets
+from pwnproxy.ai.reports.redact import (
+    redact_request_data,
+    redact_response_data,
+    redact_secrets,
+)
 from pwnproxy.ai.reports.render import render_html, render_markdown, render_pdf
 
 logger = logging.getLogger(__name__)
@@ -200,6 +204,8 @@ class ReportGenerator:
         for group, narrative in zip(groups, narratives, strict=False):
             request_data = group.get("request_data")
             request_data_red = redact_request_data(request_data)
+            response_data = group.get("response_data")
+            response_data_red = redact_response_data(response_data)
             sections.append({
                 "url": group.get("url"),
                 "method": group.get("method"),
@@ -215,6 +221,9 @@ class ReportGenerator:
                 "evidence": redact_secrets(group.get("evidence") or "")[:4000],
                 "request_data_json": (
                     json.dumps(request_data_red, indent=2, default=str)[:4000] if request_data_red else ""
+                ),
+                "response_data_json": (
+                    json.dumps(response_data_red, indent=2, default=str)[:4000] if response_data_red else ""
                 ),
                 "narrative": narrative,
             })

@@ -9,19 +9,23 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
-from rich.prompt import Prompt
 
 from apps.api.server import start_api_server
+from apps.terminal.cli.session_prompt import _interactive_session_prompt
 from pwnproxy.services.crawler.process import CrawlerProcess
+from pwnproxy.services.crawler.republish import relay_crawler_event
 from pwnproxy.services.proxy.proxy_process import ProxyProcess
 from pwnproxy.services.proxy.relay import relay_worker_event
 from pwnproxy.shared.api_token import SCOPE_FULL, TOKEN_ENV, read_token, token_path
 from pwnproxy.shared.bus.transports.inprocess import InProcessBus
+from pwnproxy.shared.config_dir import config_dir
 from pwnproxy.shared.db import create_engine as create_traffic_engine
 from pwnproxy.shared.db import init_db
 from pwnproxy.shared.flow_filter import FlowFilter
 from pwnproxy.shared.hooks import HookBus
+from pwnproxy.shared.http_server import check_public_address
 from pwnproxy.shared.ports import DEFAULT_API_PORT, DEFAULT_CALLBACK_PORT, DEFAULT_PROXY_PORT, DEFAULT_WEB_PORT
 
 logger = logging.getLogger(__name__)
@@ -109,87 +113,6 @@ def startup_panel_lines(
     return lines
 
 
-def _plugin_configs(callback_port: int) -> dict[str, dict]:
-    """Per-plugin config handed to the scanners ``PluginLoader`` auto-discovers.
-
-    The SSRF plugin builds its OOB payloads from ``callback_port``, so it has to
-    be the same port the callback server in ``start`` listens on. Without this
-    the scanner probed a hardcoded port and every blind SSRF stayed silent.
-    """
-    return {"ssrf": {"callback_port": callback_port}}
-
-
-async def _interactive_session_prompt(session_manager) -> str | None:
-    sessions = session_manager.list()
-    has_sessions = len(sessions) > 0
-
-    if has_sessions:
-        choices = "1"
-        prompt_text = "[1] Resume last session"
-        last = await session_manager._read_last_session()
-        if last and any(s["name"] == last for s in sessions):
-            prompt_text += f" [dim]({last})[/]"
-        options = "[1] Resume  [2] Browse all sessions  [3] New session  [q] Quit"
-
-        if len(sessions) >= 2:
-            choices += "23"
-        else:
-            options = "[1] Browse all sessions  [2] New session  [q] Quit"
-            choices = "12"
-
-        console.print(Panel(prompt_text, title="[bold]Session[/]"))
-        answer = Prompt.ask(options, choices=list(choices) + ["q"], default="1")
-
-        if answer == "q":
-            return "__quit__"
-        if answer == "3" or (answer == "2" and len(sessions) < 2):
-            name = Prompt.ask("Session name")
-            if name.strip():
-                try:
-                    await session_manager.create(name.strip())
-                    return None
-                except ValueError:
-                    console.print(f"[red]Session '{name}' already exists[/]")
-                    return await _interactive_session_prompt(session_manager)
-            return await _interactive_session_prompt(session_manager)
-        if answer == "2" and len(sessions) >= 2:
-            console.print("\n[bold]Available sessions:[/]")
-            for i, s in enumerate(sessions, 1):
-                modified = (s.get("last_modified") or "")[:19]
-                console.print(f"  {i}. {s['name']} [dim]({modified})[/]")
-            num = Prompt.ask(
-                "Enter number to load, [n] New session, [q] Quit",
-                choices=[str(i) for i in range(1, len(sessions) + 1)] + ["n", "q"],
-            )
-            if num == "q":
-                return "__quit__"
-            if num == "n":
-                name = Prompt.ask("Session name")
-                if name.strip():
-                    try:
-                        await session_manager.create(name.strip())
-                        return None
-                    except ValueError:
-                        console.print(f"[red]Session '{name}' already exists[/]")
-                        return await _interactive_session_prompt(session_manager)
-                return await _interactive_session_prompt(session_manager)
-            idx = int(num) - 1
-            return sessions[idx]["name"]
-        if last and any(s["name"] == last for s in sessions):
-            return last
-        return sessions[0]["name"]
-    else:
-        console.print(Panel("[yellow]No sessions found. Create one to get started.[/]", title="[bold]Session[/]"))
-        answer = Prompt.ask("[1] Create a new session  [q] Quit", choices=["1", "q"], default="1")
-        if answer == "q":
-            return "__quit__"
-        name = Prompt.ask("Session name")
-        if name.strip():
-            await session_manager.create(name.strip())
-            return None
-        return await _interactive_session_prompt(session_manager)
-
-
 def start(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind address for both proxy and API"),
     proxy_port: int = typer.Option(DEFAULT_PROXY_PORT, "--proxy-port", help="Proxy listen port"),
@@ -200,15 +123,55 @@ def start(
     session: str = typer.Option(None, "--session", help="Load an existing session on boot"),
     session_name: str = typer.Option(None, "--session-name", help="Create and activate a new session on boot"),
     no_restore_session: bool = typer.Option(False, "--no-restore-session", help="Start with empty state, do not restore last session"),
+    resume_last: bool = typer.Option(False, "--resume-last", help="Restore the last used session without asking (used by dev scripts after 'session pick'); falls back to 'default' when none is recorded"),
     callback_port: int = typer.Option(DEFAULT_CALLBACK_PORT, "--callback-port", help="Port for SSRF callback server"),
+    oob_public_host: str = typer.Option(None, "--oob-public-host", help="Host name only, without http:// (e.g. an ngrok domain), advertised in OOB callback URLs; a pasted full URL is rejected at startup naming the flags to use. Unset: the bind host is advertised, and a warning prints if that looks unreachable from a real remote target."),
+    oob_public_port: int | None = typer.Option(None, "--oob-public-port", min=1, max=65535, help="Public port advertised in OOB callback URLs. Omit for tunnels with an implied port (e.g. ngrok https)."),
+    oob_public_scheme: str = typer.Option("http", "--oob-public-scheme", help="Scheme advertised in OOB callback URLs (http|https)."),
 ):
+    # Fail fast on flag combinations that contradict each other: --resume-last
+    # already decides which session to use, so mixing it with the explicit
+    # session selectors or with --no-restore-session is always a mistake.
+    conflicts = [
+        name for name, value in (
+            ("--session", session),
+            ("--session-name", session_name),
+            ("--no-restore-session", no_restore_session),
+        ) if value
+    ]
+    if resume_last and conflicts:
+        console.print(f"[bold red]ERROR:[/] --resume-last cannot be combined with {', '.join(conflicts)}.")
+        raise typer.Exit(2)
+
+    # Reject an advertised OOB address that cannot form a callback URL before
+    # any engine, port or folder is touched: a pasted tunnel URL used to be
+    # embedded verbatim in every payload (http://https://...), a silent
+    # false negative. escape() keeps bracketed values out of Rich markup.
+    try:
+        check_public_address(oob_public_host, oob_public_scheme)
+    except ValueError as exc:
+        console.print(f"[bold red]ERROR:[/] {escape(str(exc))}")
+        raise typer.Exit(2) from exc
+
+    # Validate the explicit session flags before any engine, port or folder is
+    # touched: a bad name used to surface as a traceback from inside the run.
+    from pwnproxy.services.session.names import existing_session_path, validate_session_name
+    try:
+        if session_name is not None:
+            validate_session_name(session_name)
+        elif session is not None:
+            existing_session_path(session)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/]")
+        raise typer.Exit(1) from exc
+
     async def _run():
         # Reconfigure logging based on mode
         for h in logging.root.handlers[:]:
-            logging.root.removeChild(h)
+            logging.root.removeHandler(h)
 
         if tui:
-            log_file = Path.home() / ".pwnproxy" / "proxy.log"
+            log_file = config_dir() / "proxy.log"
             log_file.parent.mkdir(parents=True, exist_ok=True)
             logging.basicConfig(
                 filename=str(log_file),
@@ -232,26 +195,26 @@ def start(
 
         def _on_crawler_event(topic: str, data: dict) -> None:
             """Forward crawler events: persist crawler.flow to traffic.db,
-            forward everything else to hook_bus for WS delivery."""
-            try:
-                # Tag session for room filtering (additive, writer owns session)
-                if isinstance(data, dict) and "session_id" not in data:
-                    sid = session_manager.active_name
-                    if sid:
-                        data["session_id"] = sid
-                if topic == "crawler.flow" and isinstance(data, dict):
-                    # Persist the crawled flow to traffic.db (2nd writer pattern).
-                    from pwnproxy.services.crawler.republish import persist_crawl_flow
-                    # ``scan_gate`` is the auto-scan rule (scope on + in scope):
-                    # the crawl keeps storing, only the scan delivery is gated.
-                    asyncio.create_task(
-                        persist_crawl_flow(traffic_engine, hook_bus, data, scan_gate=flow_filter)
-                    )
-                else:
-                    # bruteforce.started|progress|completed|failed are also forwarded here
-                    hook_bus.publish(topic, data)
-            except Exception:
-                logger.debug("could not publish crawler event", exc_info=True)
+            forward everything else to hook_bus for WS delivery.
+
+            ``relay_crawler_event`` asks the session manager for the live
+            traffic engine and the active session, so a crawl that keeps running
+            across a session switch writes to the session active now, not to the
+            one the process started with. ``scan_gate`` is the auto-scan rule
+            (scope on + in scope): the crawl keeps storing, only the scan
+            delivery is gated. ``bus`` is the ``InProcessBus`` the scanner
+            plugins consume: the crawled flow goes there exactly like the
+            proxy's, which is what makes «scan while crawling» reach them.
+            """
+            relay_crawler_event(
+                topic,
+                data,
+                hook_bus=hook_bus,
+                bus=bus,
+                session_manager=session_manager,
+                traffic_engine=traffic_engine,
+                scan_gate=flow_filter,
+            )
 
         crawler.set_event_callback(_on_crawler_event)
 
@@ -343,8 +306,20 @@ def start(
         session_manager.set_module_providers(interceptor_controller=interceptor_controller)
 
         # ── Session operations ──
+        async def _use_default_session() -> None:
+            # Read the sessions root from the manager module at call time: a
+            # local copy of the path would drift from SESSIONS_ROOT.
+            from pwnproxy.services.session import manager as session_manager_module
+
+            session_manager._active_name = session_manager_module.DEFAULT_SESSION_NAME
+            session_manager._active_path = (
+                session_manager_module.SESSIONS_ROOT / session_manager_module.DEFAULT_SESSION_NAME
+            )
+            await session_manager._point_engines(session_manager._active_path)
+
         prompted = False
-        if not session and not session_name and not no_restore_session and not tui:
+        chosen: str | None = None
+        if not session and not session_name and not no_restore_session and not resume_last and not tui:
             chosen = await _interactive_session_prompt(session_manager)
             if chosen == "__quit__":
                 console.print("[yellow]Exiting.[/]")
@@ -355,18 +330,50 @@ def start(
 
         if not prompted:
             if no_restore_session:
-                session_manager._active_name = "default"
-                session_manager._active_path = Path.home() / ".pwnproxy" / "sessions" / "default"
-                await session_manager._point_engines(session_manager._active_path)
+                await _use_default_session()
+            elif resume_last:
+                await session_manager.start()
+                if session_manager.active_name is None:
+                    logger.info("No previous session to restore; starting with 'default'.")
+                    await _use_default_session()
             else:
                 await session_manager.start()
-        if session_name:
-            await session_manager.create(session_name)
-        elif session:
-            await session_manager.load(session)
+        try:
+            if session_name:
+                await session_manager.create(session_name)
+            elif session:
+                await session_manager.load(session)
 
-        if prompted and chosen and chosen != "__quit__":
-            await session_manager.load(chosen)
+            if prompted and chosen and chosen != "__quit__":
+                await session_manager.load(chosen)
+        except ValueError as exc:
+            # Session names are validated before the run starts; this is the
+            # race (the folder changed meanwhile) and answer: a sentence, not a
+            # traceback.
+            console.print(f"[red]{exc}[/]")
+            raise typer.Exit(1) from exc
+
+        if session_manager.active_name is None:
+            from pwnproxy.services.session.backup import no_sessions_notice
+
+            notice = no_sessions_notice()
+            if notice:
+                console.print(f"[yellow]{notice}[/]")
+
+        # Sessions left in ~/.pwnproxy while PWNPROXY_CONFIG_DIR points
+        # elsewhere: stderr so a JSON consumer never sees it, and after the
+        # restore notice (the two can both be true and say different things).
+        from pwnproxy.services.session.legacy_notice import legacy_sessions_notice
+
+        moved_notice = legacy_sessions_notice()
+        if moved_notice:
+            Console(stderr=True).print(f"[yellow]{moved_notice}[/]")
+
+        # Auto-save starts on every path, even with no session yet: the
+        # interactive picker never calls session_manager.start(), and a session
+        # created or loaded later from the Web UI must auto-save too. The loop
+        # does nothing while there is no active session.
+        session_manager.start_auto_save()
 
         traffic_engine = session_manager.get_traffic_engine()
         scanner_engine = session_manager.get_scanner_engine()
@@ -379,6 +386,18 @@ def start(
         from pwnproxy.services.repeater.engine import RepeaterEngine
         intruder_engine = IntruderEngine()
         repeater_engine = RepeaterEngine()
+
+        # Route-test recording (the cartographer's "tested" signal): the
+        # destination is ONE per process and the entry point owns it — the
+        # provider reads the session's cartographer database from the
+        # manager on every write, so it follows session switches. Removed
+        # with a final flush at shutdown.
+        from pwnproxy.services.cartographer.route_tests import (
+            install_route_tests_sink,
+            shutdown_route_tests,
+        )
+
+        install_route_tests_sink(session_manager.get_cartographer_engine)
 
         if upstream:
             valid_schemes = ("http://", "https://", "socks5://")
@@ -400,17 +419,26 @@ def start(
         autoscan = AutoScanTracker(hook_bus=hook_bus)
         autoscan.start()
         plugin_loader.autoscan = autoscan
-        # Give the auto-discovered scanners the real callback port (see
-        # _plugin_configs) — the plugin payloads must match the listener below.
-        plugin_loader.plugin_configs = _plugin_configs(callback_port)
 
         # Start the OOB callback server on the configured port so SSRF/OOB
         # scanners probe the real callback listener instead of a hardcoded port.
+        # The public address advertised in the payload URLs is a separate,
+        # explicit setting (--oob-public-host/--oob-public-port/--oob-public-
+        # scheme): the bind host is not necessarily reachable by a remote target.
         try:
             import pwnproxy.shared.http_server as _http_mod
-            _http_mod._server = _http_mod.HTTPCallbackServer(host="127.0.0.1", port=callback_port)
+            _http_mod._server = _http_mod.HTTPCallbackServer(
+                host="127.0.0.1",
+                port=callback_port,
+                public_host=oob_public_host,
+                public_port=oob_public_port,
+                public_scheme=oob_public_scheme,
+            )
             cb = await _http_mod.get_server()
             await cb.start()
+            warning = cb.looks_unreachable()
+            if warning:
+                console.print(f"[yellow]{warning}[/]")
             logger.info("OOB callback server started on 127.0.0.1:%s", callback_port)
         except Exception as _e:
             logger.warning("Could not start OOB callback server on port %s: %s", callback_port, _e)
@@ -434,7 +462,6 @@ def start(
             host=host,
             port=api_port,
             proxy_port=proxy_port,
-            callback_port=callback_port,
         )
 
         # Ensure crawler is running for the initial session (idempotent if already started via callback).
@@ -515,6 +542,9 @@ def start(
         await plugin_loader.shutdown()
         await session_consumer.stop()
         await session_manager.stop()
+        # Final route-test flush: the destination leaves with nothing
+        # pending (the session engines are still open at this point).
+        await shutdown_route_tests()
         api_task.cancel()
         if dashboard_task:
             dashboard_task.cancel()

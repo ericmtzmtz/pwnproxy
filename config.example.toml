@@ -48,7 +48,10 @@ enrich_fp_threshold = 0.85
 # plugin loader per process.
 #
 #   name absent + built-in   -> enabled  (an install that never touched this
-#                                         file keeps scanning as before)
+#                                         file keeps scanning as before),
+#                                         except authorization-matrix, cors, hpp,
+#                                         header-pollution and jwt, which ship
+#                                         disabled
 #   name absent + installed  -> disabled (a `pip install` must not start
 #                                         scanning a client's traffic on its own)
 #
@@ -57,3 +60,48 @@ enrich_fp_threshold = 0.85
 # [plugin.activation]
 # sqli = false
 # authorization-matrix = true
+# cors = true
+# hpp = true
+# header-pollution = true
+# jwt = true
+#
+# Settings of the scanners that publish them live in
+# <config dir>/plugin-settings/<name>.json and are normally written through
+# PATCH /api/v1/plugins/{name}/settings. authorization-matrix keeps its
+# identities in <config dir>/identities.db instead (credentials are
+# write-only there).
+
+# Automatic copies of sessions and of this file (config.toml).
+#
+# Copies live in a folder of their own, OUTSIDE ~/.pwnproxy (default:
+# ~/.pwnproxy-backup, next to it), so deleting or losing the working folder
+# does not take the copies with it. A path inside, equal to, or above the
+# configuration or sessions folder is refused.
+#
+#   enabled           false stops the automatic copies (open, switch, interval,
+#                     close, and the config.toml copy). Manual
+#                     (`pwnproxy session backup`) and delete copies always run.
+#   interval_minutes  every how often the active session is copied while it
+#                     changed, from 5 to 1440 (default 30).
+#   path              folder for the copies; ~ is expanded. PWNPROXY_BACKUP_DIR
+#                     wins over this value.
+# [backup]
+# enabled = true
+# interval_minutes = 30
+# path = "~/pwnproxy-backups"
+
+# LLM providers: the [ai] section of config.toml (see pwnproxy/ai/llm/config.py).
+# Each provider lives in its own sub-section ([ai.ollama], [ai.openai],
+# [ai.anthropic]) with model / base_url / reasoning_effort keys.
+#
+# input_price_per_mtok / output_price_per_mtok: what the configured model
+# costs, in USD per million tokens. They price a call (LLMResponse.cost_usd,
+# and the cost_usd column of the ai_usage ledger) ONLY when the provider
+# reports no cost of its own — OpenRouter's usage.cost always wins, an
+# Ollama call is always 0.0 — and only when the requested model is the one
+# configured above. Set BOTH keys or NEITHER: a single one is a config
+# error, as are negative, infinite or NaN values. Left unset, the cost of a
+# call is simply unknown (NULL), never read as free.
+# [ai.openai]
+# input_price_per_mtok = 0.15
+# output_price_per_mtok = 0.60

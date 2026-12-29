@@ -57,6 +57,7 @@ EXPECTED_FINDING_EVENT = {
     "timestamp": "2026-01-02 03:04:05",
     "extra": {},
     "request_data": None,
+    "response_data": None,
     "occurrences": 1,
     "triage_score": None,
     "triage_verdict": None,

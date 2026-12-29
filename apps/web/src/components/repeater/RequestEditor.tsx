@@ -1,4 +1,5 @@
 import { useMemo, useRef } from "preact/hooks";
+import { copyCurlToClipboard } from "./copyCurlToClipboard";
 
 interface RequestEditorProps {
   value: string;
@@ -109,8 +110,8 @@ export function RequestEditor({ value, onChange, onSend, sending, disabled }: Re
             Clear
           </button>
           <button
-            onClick={() => onChange(copyAsCurl(value))}
-            title="Copy as cURL"
+            onClick={() => void copyCurlToClipboard(value)}
+            title="Copy as cURL (bash)"
             class="rounded px-1.5 py-0.5 text-[10px] text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
           >
             cURL
@@ -141,24 +142,4 @@ export function RequestEditor({ value, onChange, onSend, sending, disabled }: Re
       </div>
     </div>
   );
-}
-
-function copyAsCurl(raw: string): string {
-  // Best-effort raw_request -> curl command. Not perfect, but useful.
-  const lines = raw.split("\n");
-  if (!lines[0]) return raw;
-  const [method, path] = lines[0].split(" ");
-  const headers: string[] = [];
-  const bodyLines: string[] = [];
-  let inBody = false;
-  for (const l of lines.slice(1)) {
-    if (!inBody && l === "") { inBody = true; continue; }
-    if (!inBody && l.includes(":")) headers.push(l);
-    else if (inBody) bodyLines.push(l);
-  }
-  const url = path?.startsWith("http") ? path : `http://__HOST__${path ?? ""}`;
-  const parts = [`curl -X ${method ?? "GET"} '${url}'`];
-  for (const h of headers) parts.push(`  -H '${h.replace(/'/g, "\\'")}'`);
-  if (bodyLines.length) parts.push(`  -d '${bodyLines.join("\\n").replace(/'/g, "\\'")}'`);
-  return parts.join(" \\\n");
 }

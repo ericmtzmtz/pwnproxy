@@ -30,5 +30,58 @@ async def test_engine_send_with_mock():
         assert response.status_code == 200
         assert await response.json() == {"ok": True}
         mock_client.request.assert_called_once()
+        assert mock_client.request.call_args.kwargs["url"] == "http://example.com/api"
 
     await engine.close()
+
+
+def _mock_engine():
+    from pwnproxy.services.repeater.engine import RepeaterEngine
+
+    engine = RepeaterEngine()
+    client = AsyncMock()
+    response = AsyncMock()
+    response.status_code = 200
+    client.request.return_value = response
+    return engine, client
+
+
+@pytest.mark.asyncio
+async def test_engine_honors_absolute_form_target():
+    """A tab formatted as `GET https://host/p` must not fall back to http."""
+    engine, client = _mock_engine()
+    with patch.object(engine, "_get_client", AsyncMock(return_value=client)):
+        await engine.send({
+            "method": "GET",
+            "path": "https://wolt.com/en/discovery",
+            "headers": {"Host": "wolt.com"},
+            "body": "",
+        })
+    assert client.request.call_args.kwargs["url"] == "https://wolt.com/en/discovery"
+
+
+@pytest.mark.asyncio
+async def test_engine_prefers_parsed_url_over_path():
+    engine, client = _mock_engine()
+    with patch.object(engine, "_get_client", AsyncMock(return_value=client)):
+        await engine.send({
+            "method": "GET",
+            "url": "https://wolt.com/x",
+            "path": "/ignored",
+            "headers": {"Host": "wolt.com"},
+            "body": "",
+        })
+    assert client.request.call_args.kwargs["url"] == "https://wolt.com/x"
+
+
+@pytest.mark.asyncio
+async def test_engine_x_forwarded_proto_still_sets_scheme():
+    engine, client = _mock_engine()
+    with patch.object(engine, "_get_client", AsyncMock(return_value=client)):
+        await engine.send({
+            "method": "GET",
+            "path": "/en/discovery",
+            "headers": {"Host": "wolt.com", "X-Forwarded-Proto": "https"},
+            "body": "",
+        })
+    assert client.request.call_args.kwargs["url"] == "https://wolt.com/en/discovery"

@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 
 from pwnproxy.shared.canary import get_registry
+from pwnproxy.shared.http_server import get_server
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.baseline import fetch_response_baseline
 from pwnproxy.shared.scan.content_types import (
@@ -35,7 +36,7 @@ from pwnproxy.shared.scan.content_types import (
 )
 from pwnproxy.shared.scan.finding import Finding
 from pwnproxy.shared.scan.params import InjectionPoint
-from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request
+from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request, serialize_response
 from pwnproxy.shared.scan.stage import DetectionDepth, DetectionStage, StageResult
 
 logger = logging.getLogger(__name__)
@@ -166,6 +167,7 @@ class _TextEvidenceLfiStage(DetectionStage):
                         evidence=(evidence or "")[:500],
                         extra={"os": os_type},
                         request_data=_serialize_request(req),
+                        response_data=serialize_response(resp),
                     ))
                     confirmed.add(_point_key(point))
                     break
@@ -194,7 +196,21 @@ class PHPWrapperStage(_TextEvidenceLfiStage):
 
 
 class LfiOOBStage(DetectionStage):
-    """Out-of-Band LFI detection via callback canary."""
+    """Out-of-Band LFI detection via callback canary.
+
+    LIMITATION (openspec ``oob-public-address``, "Out of scope"): appending
+    ``?OOB=<url>`` to a path-traversal payload does NOT, by itself, make the
+    target's OS or application open an outbound connection — there is no
+    log-poisoning or URL-fetching wrapper involved. Pointing the payloads at
+    the real callback server URL keeps this stage consistent with the other
+    OOB stages, but does NOT make the technique sound: a confirmed finding
+    still requires something on the target side to actually fetch the URL.
+    Do not report this stage as a working LFI-OOB channel on its own.
+
+    Fail-closed when the callback server is not running: no payloads are
+    sent, no finding is emitted, and the skip is visible in
+    ``StageResult.errors``.
+    """
 
     order = 2
     min_depth = DetectionDepth.DEEP
@@ -208,6 +224,18 @@ class LfiOOBStage(DetectionStage):
         findings: list[Finding] = []
         confirmed: set[tuple] = set()
 
+        server = await get_server()
+        if not server.is_running:
+            logger.debug("LfiOOBStage: callback server not running, fail-closed")
+            return StageResult(
+                findings=findings,
+                confirmed_points=confirmed,
+                errors=[
+                    "OOB callback server not running — "
+                    "LFI OOB confirmation skipped"
+                ],
+            )
+
         registry = get_registry()
 
         for point in injection_points:
@@ -216,7 +244,10 @@ class LfiOOBStage(DetectionStage):
             # Use canary to trigger OOB callback
             scan_id = f"lfi-oob-{flow.id}-{point.name}"
             canary = registry.create(scan_id)
-            callback_url = f"http://oob.pwnproxy/{canary.token}"
+            # Real callback URL (the server decides bind vs advertised public
+            # address); see the class docstring for the technique limitation
+            # this does NOT fix.
+            callback_url = server.get_callback_url(canary.token)
 
             # Payloads that send OOB data
             payloads = [
@@ -250,6 +281,7 @@ class LfiOOBStage(DetectionStage):
                     evidence=f"OOB callback received from {hit.callback_ip}",
                     extra={"oob_token": canary.token},
                     request_data=_serialize_request(req),
+                    response_data=None,  # OOB callback finding: no HTTP response evidences it
                 ))
                 confirmed.add(_point_key(point))
 

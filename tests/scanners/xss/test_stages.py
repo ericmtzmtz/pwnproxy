@@ -22,6 +22,7 @@ from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.stages.xss_stages import (
     ContextAwareStage,
     ReflectedStage,
+    StoredStage,
     _default_canary,
 )
 
@@ -49,16 +50,43 @@ class FakeXssReplayer:
         self.calls.append(payload)
         self.sent = payload
         if payload == CANARY:
-            return httpx.Response(200, text=self.probe_body)
+            return httpx.Response(
+                200, text=self.probe_body, headers={"content-type": "text/html; charset=utf-8"}
+            )
         if self.exploitable:
             body = f"<html><body><p>{payload}</p></body></html>"
         else:
             escaped = payload.replace("<", "&lt;").replace(">", "&gt;")
             body = f"<html><body><p>{escaped}</p></body></html>"
-        return httpx.Response(200, text=body)
+        return httpx.Response(
+            200, text=body, headers={"content-type": "text/html; charset=utf-8"}
+        )
 
     def build_payload_request(self, point, payload, evasion_level="none"):
         self.build_calls.append(payload)
+        return httpx.Request("GET", point.url)
+
+
+class ScriptedXssReplayer:
+    """Replayer returning prebuilt probe/payload responses for gate tests."""
+
+    def __init__(self, probe_response, payload_response):
+        self.probe_response = probe_response
+        self.payload_response = payload_response
+        self.clean_response = None
+        self.calls = []
+
+    async def replay(self, point, payload, timeout=5.0, evasion_level="none"):
+        self.calls.append(payload)
+        if payload == CANARY:
+            return self.probe_response
+        return self.payload_response
+
+    async def send_clean(self, point, timeout=5.0):
+        self.calls.append("<clean>")
+        return self.clean_response
+
+    def build_payload_request(self, point, payload, evasion_level="none"):
         return httpx.Request("GET", point.url)
 
 
@@ -217,4 +245,232 @@ class TestContextAwareStageDepthGating:
         assert not _ctx_aware(FakeXssReplayer()).should_run(DetectionDepth.FAST)
         assert not _ctx_aware(FakeXssReplayer()).should_run(DetectionDepth.STANDARD)
         assert _ctx_aware(FakeXssReplayer()).should_run(DetectionDepth.DEEP)
+
+
+# --- Markup gate: responses that cannot render markup never confirm XSS ---
+
+SCHEMA_ERROR_HEADERS = {
+    "content-type": "text/plain; charset=UTF-8",
+    "x-content-type-options": "nosniff",
+}
+HTML_HEADERS = {"content-type": "text/html; charset=utf-8"}
+SCHEMA_ERROR_PROBE = (
+    "Schema validation error: Field 'client/category' validation failed: "
+    f"error.enum.invalid ('{CANARY}, app, backend_service, integration)"
+)
+SCHEMA_ERROR_PAYLOAD = (
+    "Schema validation error: Field 'client/category' validation failed: "
+    "error.enum.invalid (';alert(1)//, app, backend_service, integration)"
+)
+
+
+class TestReflectedStageMarkupGate:
+    def test_text_plain_schema_error_yields_no_findings(self):
+        replayer = ScriptedXssReplayer(
+            httpx.Response(400, text=SCHEMA_ERROR_PROBE, headers=SCHEMA_ERROR_HEADERS),
+            httpx.Response(400, text=SCHEMA_ERROR_PAYLOAD, headers=SCHEMA_ERROR_HEADERS),
+        )
+        stage = ReflectedStage(
+            replayer, ContextAnalyzer, ReflectionContext, get_payloads_for_context,
+            canary_provider=lambda: CANARY,
+        )
+        result = _run(stage, [_point()])
+
+        assert result.findings == []
+        assert result.confirmed_points == set()
+        assert replayer.calls == [CANARY]
+
+    def test_text_plain_payload_response_is_not_exploitable(self):
+        # Probe is HTML so the canary context is resolved, but the payload
+        # response comes back text/plain → no XSS confirmation.
+        payload = "';alert(1)//"
+        replayer = ScriptedXssReplayer(
+            httpx.Response(
+                200, text=f'<script>var x = "{CANARY}";</script>', headers=HTML_HEADERS
+            ),
+            httpx.Response(400, text=SCHEMA_ERROR_PAYLOAD, headers=SCHEMA_ERROR_HEADERS),
+        )
+        stage = ReflectedStage(
+            replayer, ContextAnalyzer, ReflectionContext, get_payloads_for_context,
+            canary_provider=lambda: CANARY,
+        )
+        result = _run(stage, [_point()])
+
+        assert [f.technique for f in result.findings] == ["unescaped-reflection"]
+        assert result.confirmed_points == set()
+        assert replayer.calls[0] == CANARY
+        assert payload in replayer.calls
+
+    def test_text_html_schema_error_not_confirmed_without_script(self):
+        replayer = ScriptedXssReplayer(
+            httpx.Response(400, text=SCHEMA_ERROR_PROBE, headers=HTML_HEADERS),
+            httpx.Response(400, text=SCHEMA_ERROR_PAYLOAD, headers=HTML_HEADERS),
+        )
+        stage = ReflectedStage(
+            replayer, ContextAnalyzer, ReflectionContext, get_payloads_for_context,
+            canary_provider=lambda: CANARY,
+        )
+        result = _run(stage, [_point()])
+
+        assert result.confirmed_points == set()
+        assert [f.technique for f in result.findings] == ["unescaped-reflection"]
+        assert replayer.calls == [CANARY]
+
+    def test_html_script_js_string_breakout_is_confirmed(self):
+        payload = "';alert(1)//"
+        replayer = ScriptedXssReplayer(
+            httpx.Response(
+                200, text=f'<script>var x = "{CANARY}";</script>', headers=HTML_HEADERS
+            ),
+            httpx.Response(
+                200, text=f'<script>var x = "{payload}";</script>', headers=HTML_HEADERS
+            ),
+        )
+        stage = ReflectedStage(
+            replayer, ContextAnalyzer, ReflectionContext, get_payloads_for_context,
+            canary_provider=lambda: CANARY,
+        )
+        result = _run(stage, [_point()])
+
+        assert len(result.findings) == 1
+        finding = result.findings[0]
+        assert (
+            finding.technique,
+            finding.severity,
+            finding.confidence,
+            finding.payload,
+            finding.extra.get("context"),
+        ) == ("reflected-xss", "high", "confirmed", payload, "js_string")
+        assert result.confirmed_points == {("GET", "t.com/page", "q", "query")}
+
+    def test_html_body_script_payload_is_confirmed(self):
+        payload = "<script>alert(1)</script>"
+        replayer = ScriptedXssReplayer(
+            httpx.Response(
+                200,
+                text=f"<html><body><p>{CANARY}</p></body></html>",
+                headers=HTML_HEADERS,
+            ),
+            httpx.Response(
+                200,
+                text=f"<html><body><p>{payload}</p></body></html>",
+                headers=HTML_HEADERS,
+            ),
+        )
+        stage = ReflectedStage(
+            replayer, ContextAnalyzer, ReflectionContext, get_payloads_for_context,
+            canary_provider=lambda: CANARY,
+        )
+        result = _run(stage, [_point()])
+
+        assert len(result.findings) == 1
+        finding = result.findings[0]
+        assert (
+            finding.technique,
+            finding.confidence,
+            finding.payload,
+            finding.extra.get("context"),
+        ) == ("reflected-xss", "confirmed", payload, "html_body")
+        assert result.confirmed_points == {("GET", "t.com/page", "q", "query")}
+
+    def test_javascript_mime_document_confirms_js_string_breakout(self):
+        payload = "';alert(1)//"
+        js_headers = {"content-type": "application/javascript"}
+        replayer = ScriptedXssReplayer(
+            httpx.Response(200, text=f'var x = "{CANARY}";', headers=js_headers),
+            httpx.Response(200, text=f'var x = "{payload}";', headers=js_headers),
+        )
+        stage = ReflectedStage(
+            replayer, ContextAnalyzer, ReflectionContext, get_payloads_for_context,
+            canary_provider=lambda: CANARY,
+        )
+        result = _run(stage, [_point()])
+
+        assert len(result.findings) == 1
+        finding = result.findings[0]
+        assert (
+            finding.technique,
+            finding.confidence,
+            finding.payload,
+            finding.extra.get("context"),
+        ) == ("reflected-xss", "confirmed", payload, "js_string")
+
+
+class TestContextAwareStageMarkupGate:
+    def test_text_plain_schema_error_yields_no_findings(self):
+        replayer = ScriptedXssReplayer(
+            httpx.Response(400, text=SCHEMA_ERROR_PROBE, headers=SCHEMA_ERROR_HEADERS),
+            httpx.Response(400, text=SCHEMA_ERROR_PAYLOAD, headers=SCHEMA_ERROR_HEADERS),
+        )
+        stage = ContextAwareStage(
+            replayer, ContextAnalyzer, ReflectionContext, get_payloads_for_context,
+            canary_provider=lambda: CANARY,
+        )
+        result = _run(stage, [_point()])
+
+        assert result.findings == []
+        assert result.confirmed_points == set()
+        assert replayer.calls == [CANARY]
+
+    def test_text_html_schema_error_not_confirmed(self):
+        replayer = ScriptedXssReplayer(
+            httpx.Response(400, text=SCHEMA_ERROR_PROBE, headers=HTML_HEADERS),
+            httpx.Response(400, text=SCHEMA_ERROR_PAYLOAD, headers=HTML_HEADERS),
+        )
+        stage = ContextAwareStage(
+            replayer, ContextAnalyzer, ReflectionContext, get_payloads_for_context,
+            canary_provider=lambda: CANARY,
+        )
+        result = _run(stage, [_point()])
+
+        assert result.findings == []
+        assert result.confirmed_points == set()
+        assert replayer.calls == [CANARY]
+
+
+class TestStoredStageMarkupGate:
+    def test_text_plain_clean_response_is_ignored(self):
+        payload = "<script>alert(1)</script>"
+        replayer = ScriptedXssReplayer(
+            httpx.Response(200, text="ok", headers=SCHEMA_ERROR_HEADERS),
+            httpx.Response(200, text="still ok", headers=SCHEMA_ERROR_HEADERS),
+        )
+        replayer.clean_response = httpx.Response(
+            200, text=f"echo {payload}", headers=SCHEMA_ERROR_HEADERS
+        )
+        stage = StoredStage(replayer, stored_payloads=[payload])
+        result = _run(stage, [_point()])
+
+        assert result.findings == []
+        assert result.confirmed_points == set()
+
+    def test_text_plain_payload_response_is_ignored(self):
+        payload = "<script>alert(1)</script>"
+        replayer = ScriptedXssReplayer(
+            httpx.Response(200, text="ok", headers=HTML_HEADERS),
+            httpx.Response(200, text=payload, headers=SCHEMA_ERROR_HEADERS),
+        )
+        replayer.clean_response = httpx.Response(
+            200, text=f"<html><body>{payload}</body></html>", headers=HTML_HEADERS
+        )
+        stage = StoredStage(replayer, stored_payloads=[payload])
+        result = _run(stage, [_point()])
+
+        assert result.findings == []
+        assert result.confirmed_points == set()
+
+    def test_html_clean_response_still_confirms(self):
+        payload = "<script>alert(1)</script>"
+        replayer = ScriptedXssReplayer(
+            httpx.Response(200, text="ok", headers=HTML_HEADERS),
+            httpx.Response(200, text="still ok", headers=HTML_HEADERS),
+        )
+        replayer.clean_response = httpx.Response(
+            200, text=f"<html><body>{payload}</body></html>", headers=HTML_HEADERS
+        )
+        stage = StoredStage(replayer, stored_payloads=[payload])
+        result = _run(stage, [_point()])
+
+        assert [f.technique for f in result.findings] == ["stored-xss"]
+        assert result.confirmed_points == {("GET", "t.com/page", "q", "query")}
 

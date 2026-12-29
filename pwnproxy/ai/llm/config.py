@@ -1,19 +1,128 @@
 """LLM settings: [ai] section in ~/.pwnproxy/config.toml + PWNPROXY_AI_* env overrides."""
+import math
 import os
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from pwnproxy.ai.llm.errors import LLMConfigError
+from pwnproxy.shared.config_dir import CONFIG_FILE_NAME
+from pwnproxy.shared.config_dir import config_dir as shared_config_dir
 
 KNOWN_PROVIDERS = ("ollama", "openai", "anthropic")
+
+#: Valid reasoning-effort levels (OpenCode style), accepted lowercased or not.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
+def parse_reasoning_effort(raw: str) -> str:
+    """Normalize one effort value to lowercase; raise LLMConfigError listing valid values."""
+    value = str(raw).strip()
+    if value.lower() not in REASONING_EFFORTS:
+        raise LLMConfigError(
+            f"Invalid reasoning effort '{value}'; expected one of: {', '.join(REASONING_EFFORTS)}"
+        )
+    return value.lower()
+
+
+def split_model_effort(model: str) -> tuple[str, str | None]:
+    """Split ``base#effort`` into (clean model, normalized effort or None).
+
+    ``base`` must be non-empty and must not carry another ``#``; the suffix is
+    validated against REASONING_EFFORTS.
+    """
+    if "#" not in model:
+        return model, None
+    base, _, suffix = model.rpartition("#")
+    if not base:
+        raise LLMConfigError(f"Invalid model '{model}': missing model name before '#'")
+    if "#" in base:
+        raise LLMConfigError(f"Invalid model '{model}': only one '#' effort suffix is allowed")
+    return base, parse_reasoning_effort(suffix)
+
+
+def resolve_model_and_effort(
+    model: str | None, reasoning_effort: str | None
+) -> tuple[str | None, str | None]:
+    """Merge a model string with an explicit effort into (clean model, effort).
+
+    The model may carry an OpenCode-style ``#effort`` suffix; an explicit
+    ``reasoning_effort`` is validated and lowercased. Both forms may agree
+    (case-insensitive); a contradiction raises LLMConfigError.
+    """
+    clean_model, suffix_effort = split_model_effort(model) if model else (model, None)
+    if reasoning_effort is None:
+        return clean_model, suffix_effort
+    explicit = parse_reasoning_effort(reasoning_effort)
+    if suffix_effort is not None and suffix_effort != explicit:
+        raise LLMConfigError(
+            f"Conflicting reasoning effort for model '{clean_model}': "
+            f"model suffix '#{suffix_effort}' vs reasoning_effort '{explicit}'"
+        )
+    return clean_model, explicit
+
+
+def model_with_effort(model: str, reasoning_effort: str | None) -> str:
+    """Cache-key form of a model id: ``base#effort`` when effort is set, else ``base``.
+
+    Changing the effort therefore changes the key, invalidating per-model
+    caches (e.g. the cartographer's semantic slice cache). A model that already
+    carries a ``#`` suffix is returned unchanged.
+    """
+    if reasoning_effort and "#" not in model:
+        return f"{model}#{reasoning_effort}"
+    return model
 
 
 class ProviderSettings(BaseModel):
     model: str | None = None
     api_key: str | None = None
     base_url: str | None = None
+    reasoning_effort: str | None = None
+    #: USD charged per million input tokens for the configured model, used
+    #: to price a call only when the provider reports no cost of its own
+    #: (OpenRouter ``usage.cost`` wins; Ollama is always free). ``None``
+    #: means "unknown price", never free.
+    input_price_per_mtok: float | None = None
+    #: USD charged per million output tokens; see ``input_price_per_mtok``.
+    output_price_per_mtok: float | None = None
+
+    @model_validator(mode="after")
+    def _normalize_reasoning_effort(self) -> "ProviderSettings":
+        """Split a ``#effort`` model suffix into ``reasoning_effort`` and validate both."""
+        self.model, self.reasoning_effort = resolve_model_and_effort(
+            self.model, self.reasoning_effort
+        )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_token_prices(self) -> "ProviderSettings":
+        """Require both per-million-token prices together, finite and >= 0.
+
+        One price on its own would silently price half a call at zero, so
+        it is a config error, as are negative, infinite and NaN values
+        (pydantic lets those floats through by default). Zero is allowed:
+        it is an explicit "this model costs nothing" statement.
+        """
+        in_price = self.input_price_per_mtok
+        out_price = self.output_price_per_mtok
+        if (in_price is None) != (out_price is None):
+            only = "input_price_per_mtok" if in_price is not None else "output_price_per_mtok"
+            raise LLMConfigError(
+                "input_price_per_mtok and output_price_per_mtok must be set "
+                f"together (USD per million tokens); only {only} is set"
+            )
+        for field, value in (
+            ("input_price_per_mtok", in_price),
+            ("output_price_per_mtok", out_price),
+        ):
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise LLMConfigError(
+                    f"{field} must be a finite, non-negative "
+                    f"USD-per-million-tokens price; got {value!r}"
+                )
+        return self
 
 
 class LLMSettings(BaseModel):
@@ -33,8 +142,8 @@ class LLMSettings(BaseModel):
 
 
 def load_llm_config(config_dir: Path | None = None) -> LLMSettings:
-    config_dir = config_dir or (Path.home() / ".pwnproxy")
-    config_path = config_dir / "config.toml"
+    config_dir = config_dir or shared_config_dir()
+    config_path = config_dir / CONFIG_FILE_NAME
     data: dict = {}
     if config_path.exists():
         try:
@@ -56,16 +165,25 @@ def load_llm_config(config_dir: Path | None = None) -> LLMSettings:
             model=(env.get("PWNPROXY_AI_OLLAMA_MODEL") or _section(data, "ollama").get("model") or "llama3.2"),
             base_url=(env.get("PWNPROXY_AI_OLLAMA_BASE_URL") or _section(data, "ollama").get("base_url") or "http://127.0.0.1:11434"),
             api_key=None,
+            reasoning_effort=_section(data, "ollama").get("reasoning_effort"),
+            input_price_per_mtok=_section(data, "ollama").get("input_price_per_mtok"),
+            output_price_per_mtok=_section(data, "ollama").get("output_price_per_mtok"),
         ),
         openai=ProviderSettings(
             model=(_section(data, "openai").get("model") or "gpt-4o-mini"),
             api_key=(env.get("PWNPROXY_AI_OPENAI_API_KEY") or env.get("OPENAI_API_KEY") or _section(data, "openai").get("api_key")),
             base_url=(_section(data, "openai").get("base_url")),
+            reasoning_effort=_section(data, "openai").get("reasoning_effort"),
+            input_price_per_mtok=_section(data, "openai").get("input_price_per_mtok"),
+            output_price_per_mtok=_section(data, "openai").get("output_price_per_mtok"),
         ),
         anthropic=ProviderSettings(
             model=(_section(data, "anthropic").get("model") or "claude-3-5-haiku-latest"),
             api_key=(env.get("PWNPROXY_AI_ANTHROPIC_API_KEY") or env.get("ANTHROPIC_API_KEY") or _section(data, "anthropic").get("api_key")),
             base_url=(_section(data, "anthropic").get("base_url")),
+            reasoning_effort=_section(data, "anthropic").get("reasoning_effort"),
+            input_price_per_mtok=_section(data, "anthropic").get("input_price_per_mtok"),
+            output_price_per_mtok=_section(data, "anthropic").get("output_price_per_mtok"),
         ),
     )
     settings.validate_providers()

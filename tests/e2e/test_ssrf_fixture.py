@@ -64,18 +64,25 @@ class TestScanE2E:
         target = f"{ssrf_server.base_url}/fetch?url=http://127.0.0.1:18080/probe"
 
         async def run():
-            # SSRF now confirms via OOB callback: start the callback server so
-            # the fixture's server-side fetch of the injected URL produces a
-            # canary hit.
+            # SSRF now confirms via OOB callback: the fixture's server-side
+            # fetch of the injected URL produces a canary hit on a callback
+            # server of our own (port 0). Read HTTPCallbackServer from the
+            # module at use time (other tests reload it), and stop the server
+            # and restore the previous module global in this same loop, even
+            # when the scan fails, so no running-but-dead server leaks into
+            # the next test of the process.
             import pwnproxy.shared.http_server as http_mod
-            if not http_mod._server or not http_mod._server.is_running:
-                http_mod._server = http_mod.HTTPCallbackServer(host="127.0.0.1", port=0)
-            server = await http_mod.get_server()
-            if not server.is_running:
+            previous_server = http_mod._server
+            server = http_mod.HTTPCallbackServer(host="127.0.0.1", port=0)
+            http_mod._server = server
+            try:
                 await server.start()
-            loader = PluginLoader()
-            await loader.load_builtin(SSRFScannerPlugin())
-            return await _scan_target(loader, target, timeout=30, method="GET")
+                loader = PluginLoader()
+                await loader.load_builtin(SSRFScannerPlugin())
+                return await _scan_target(loader, target, timeout=30, method="GET")
+            finally:
+                await server.stop()
+                http_mod._server = previous_server
 
         findings = asyncio.run(run())
         assert findings, "SSRF scanner produced no findings against the fixture"

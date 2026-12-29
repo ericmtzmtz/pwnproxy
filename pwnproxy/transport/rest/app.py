@@ -8,12 +8,17 @@ from pwnproxy.shared.observability import gen_correlation_id, set_correlation_id
 from pwnproxy.shared.ports import DEFAULT_WEB_PORT
 from pwnproxy.transport.rest import (
     auth,
+    cartographer,
+    cartographer_discards,
     crawler,
     docs,
     findings,
+    flow_replay,
     health,
+    hunt,
     interceptor,
     intruder,
+    oob,
     plugin_config,
     plugins,
     proxy,
@@ -46,7 +51,7 @@ ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 app = FastAPI(
     title="PwnProxy API",
     description="Control plane for pwnproxy - traffic, findings, sessions, interceptor, repeater, intruder, plugins, scan",
-    version="0.1.0",
+    version="0.2.0",
     # ``/docs`` is served by ``transport/rest/docs.py`` (schema embedded, no
     # ``fetch`` to the protected ``/openapi.json``); ``/redoc`` has no equivalent
     # and is disabled so it cannot serve the schema unauthorised.
@@ -91,6 +96,7 @@ app.include_router(session)
 app.include_router(tokens)
 app.include_router(interceptor)
 app.include_router(repeater)
+app.include_router(flow_replay)
 app.include_router(intruder)
 app.include_router(scanners)
 app.include_router(plugins)
@@ -99,7 +105,11 @@ app.include_router(ws_router)
 app.include_router(tasks)
 app.include_router(reports)
 app.include_router(crawler)
+app.include_router(cartographer)
+app.include_router(cartographer_discards)
+app.include_router(hunt)
 app.include_router(proxy)
+app.include_router(oob)
 app.include_router(health)
 app.include_router(workers)
 app.include_router(auth)

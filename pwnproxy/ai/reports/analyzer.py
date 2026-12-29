@@ -196,6 +196,21 @@ def _finding_context(group: dict) -> str:
             req_block = "\nrequest_data:\n" + json.dumps(request_data)[:2000]
         except Exception:
             pass
+    response_data = group.get("response_data")
+    resp_block = ""
+    if response_data:
+        try:
+            import json
+
+            # Redacted: response headers can carry Set-Cookie credentials and
+            # this block goes to the LLM.
+            from pwnproxy.ai.reports.redact import redact_response_data
+
+            resp_block = "\nresponse_data:\n" + json.dumps(
+                redact_response_data(response_data)
+            )[:2000]
+        except Exception:
+            pass
     return (
         f"url: {group.get('url')}\n"
         f"method: {group.get('method')}\n"
@@ -207,6 +222,7 @@ def _finding_context(group: dict) -> str:
         f"payloads:\n{payloads}"
         f"\nevidence:\n{(group.get('evidence') or '')[:4000]}"
         f"{req_block}"
+        f"{resp_block}"
     )
 
 

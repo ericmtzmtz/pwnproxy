@@ -6,6 +6,9 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from pwnproxy.services.session.backup import BackupFailedError
+from pwnproxy.services.session.manager import SessionBusyError
+
 router = APIRouter(prefix="/api/v1", tags=["sessions"])
 
 logger = logging.getLogger(__name__)
@@ -89,23 +92,36 @@ class ScopeResponse(BaseModel):
     )
 
 
-async def _restart_crawler_for_scope(request: Request) -> None:
-    """Restart the crawler worker so its scope filter reflects the current scope.
-
-    The worker receives a snapshot of the scope at spawn time; after a scope
-    change the snapshot is stale, so restart it (idempotent via CrawlerProcess).
+async def push_scope(request: Request) -> None:
+    """Push the scope already stored on the session manager to every live
+    component (design D9): the interceptor addon, the proxy subprocess (when
+    ``active``, i.e. announced or still starting) and the crawler (when
+    ``running``). Callers run this right after ``manager.update_scope(data)``.
     """
     manager = getattr(request.app.state, "session_manager", None)
-    crawler = getattr(request.app.state, "crawler_process", None)
-    if not manager or not crawler or not manager.has_active_session:
+    if manager is None:
         return
-    try:
-        await crawler.restart(
-            db_path=str(manager.active_path / "crawler.db"),
-            scope_json=json.dumps(manager.scope.to_dict()),
-        )
-    except Exception as exc:
-        logger.warning("Could not restart crawler after scope change: %s", exc)
+    scope_dict = manager.scope.to_dict()
+
+    # Interceptor addon (embedded mode): re-wire if available.
+    intercept = getattr(request.app.state, "interceptor_controller", None)
+    if intercept and hasattr(intercept, "_addon"):
+        intercept._addon.set_scope_filter(lambda url: manager.scope.is_in_scope(url))
+
+    # Proxy: the embedded engine hot-swaps its FlowFilter; the subprocess
+    # worker receives the scope over stdin (also while still starting).
+    proxy = manager.get_proxy_engine()
+    if proxy:
+        flow_filter = getattr(proxy, "flow_filter", None)
+        if flow_filter is not None and hasattr(flow_filter, "set_scope"):
+            flow_filter.set_scope(manager.scope)
+        if getattr(proxy, "active", False) and hasattr(proxy, "send_scope_update"):
+            await proxy.send_scope_update(scope_json=json.dumps(scope_dict))
+
+    # Crawler: live scope.updated over its stdin control channel.
+    crawler = getattr(request.app.state, "crawler_process", None)
+    if crawler and crawler.running:
+        crawler.send_to_worker("scope.updated", scope_dict)
 
 
 def _db_size(session_path: Path, db_name: str) -> int:
@@ -176,14 +192,29 @@ async def manage_session(request: Request, body: SessionManageRequest):
             return {"status": "ok", "message": f"Deleted session '{name}'"}
         elif action == "rename":
             new_name = body.new_name or ""
-            from pwnproxy.services.session.manager import SessionManager
-            await SessionManager.rename(name, new_name)
-            if manager._active_name == name:
-                manager._active_name = new_name
-                manager._active_path = manager._active_path.parent / new_name
+            # The rename of the ACTIVE session happens entirely inside
+            # SessionManager.rename_session: it closes the pools (Windows
+            # cannot move a folder whose databases are open), moves the
+            # folder and repoints every engine. A non-active session is a
+            # folder-level operation; both refuse with a sentence when a task
+            # is running or the filesystem refuses the move — never a 500.
+            await manager.rename_session(name, new_name)
             return {"status": "ok", "message": f"Renamed session '{name}' -> '{new_name}'"}
         else:
             raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
+    except SessionBusyError as e:
+        # A task is still running: the operation would cancel it. The sentence
+        # travels verbatim in the 409 body; nothing was cancelled.
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except BackupFailedError as e:
+        # Deleting makes a final verified copy first; the session stays whole
+        # when that copy fails and the reason travels in the 409 body.
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except OSError as e:
+        # The filesystem refused the move/removal (Windows: an open handle
+        # somewhere). The session is intact and usable; the reason travels in
+        # the 409 body — a refused move is never a 500.
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -212,32 +243,7 @@ async def update_scope(payload: ScopeUpdateRequest, request: Request):
     if "in_scope" in data and "enabled" not in data:
         data["enabled"] = True
     # SessionManager owns the scope write (mutate + save + publish callback).
-    scope_dict = await manager.update_scope(data)
-
-    # ── Push scope filter to running components (transport fan-out) ──
-    # HookBus: dynamic lambda, scope is already updated on SessionManager
-    # Interceptor addon (embedded mode): re-wire if available
-    intercept = getattr(request.app.state, "interceptor_controller", None)
-    if intercept and hasattr(intercept, "_addon"):
-        intercept._addon.set_scope_filter(lambda url: manager.scope.is_in_scope(url))
-
-    # Proxy (subprocess mode): live reload if supported, else restart.
-    # Embedded mode (ProxyEngine): hot-swap the shared FlowFilter.
-    proxy = manager.get_proxy_engine()
-    if proxy:
-        flow_filter = getattr(proxy, "flow_filter", None)
-        if flow_filter is not None and hasattr(flow_filter, "set_scope"):
-            flow_filter.set_scope(manager.scope)
-        if hasattr(proxy, "running") and proxy.running:
-            if hasattr(proxy, "send_scope_update"):
-                await proxy.send_scope_update(scope_json=json.dumps(scope_dict))
-            else:
-                await manager._apply_proxy_config()
-
-    # Crawler (subprocess mode): publish scope.updated via feed bridge
-    # (restart is the fallback if the worker can't handle live updates)
-    crawler = getattr(request.app.state, "crawler_process", None)
-    if crawler and crawler.running:
-        crawler.send_to_worker("scope.updated", scope_dict)
+    await manager.update_scope(data)
+    await push_scope(request)
 
     return {"status": "ok", "message": "Scope updated"}

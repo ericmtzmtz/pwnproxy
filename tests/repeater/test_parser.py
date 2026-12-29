@@ -54,3 +54,21 @@ class TestParseRawRequest:
         raw = "DELETE /item\nHost: x.com\n\n"
         result = parse_raw_request(raw)
         assert result["http_version"] == "HTTP/1.1"
+
+    def test_absolute_form_target_exposes_url(self):
+        raw = "GET https://wolt.com/en/discovery?x=1 HTTP/1.1\r\nHost: wolt.com\r\n\r\n"
+        result = parse_raw_request(raw)
+        assert result["url"] == "https://wolt.com/en/discovery?x=1"
+        assert result["path"] == "/en/discovery?x=1"
+
+    def test_absolute_form_target_without_path(self):
+        raw = "GET https://example.com HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        result = parse_raw_request(raw)
+        assert result["url"] == "https://example.com"
+        assert result["path"] == "/"
+
+    def test_origin_form_has_no_url(self):
+        raw = "GET /api HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        result = parse_raw_request(raw)
+        assert "url" not in result
+        assert result["path"] == "/api"

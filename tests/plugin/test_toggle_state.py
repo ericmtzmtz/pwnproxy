@@ -128,17 +128,21 @@ class Scene:
             # consumers; ``pwnproxy start`` calls ``activate`` for each loaded
             # plugin right after, so the scene does the same.
             assert await self.loader.activate(PLUGIN) is True
-            await self._wait_for_a_new_consumer(before)
+            await self._wait_for_subscriber(before)
         return self
 
-    async def _wait_for_a_new_consumer(self, before: int) -> None:
-        """Wait for the consumer task of the last activation to subscribe.
+    async def _wait_for_subscriber(self, before: int) -> None:
+        """Wait until the activated plugin has its consumer subscribed.
 
-        A cancelled consumer leaves its subscription behind in both transports
-        (the bus has no unsubscribe), so "there is a subscriber" is not enough:
-        the wait is for the count to grow past ``before``.
+        ``InProcessBus`` unregisters a cancelled consumer (a moment after the
+        cancel — see the bus spec of ``backlog-hardening-2026-12``), so the
+        count settles at exactly ``1``; ``HookBus`` (legacy) keeps old queues,
+        so there the wait is for the count to grow past ``before``.
         """
-        await _wait_for(lambda: self._subscribed() > before)
+        if self.inprocess is None:
+            await _wait_for(lambda: self._subscribed() > before)
+        else:
+            await _wait_for(lambda: self._subscribed() == 1)
 
     def _subscribed(self) -> int:
         if self.inprocess is None:
@@ -152,8 +156,15 @@ class Scene:
     async def toggle(self) -> str:
         before = self._subscribed()
         status = await self.loader.toggle(PLUGIN)
-        if status == "enabled":
-            await self._wait_for_a_new_consumer(before)
+        if self.inprocess is None:
+            # Legacy transport: a cancelled consumer keeps its queue, so only
+            # an activation can grow the count.
+            if status == "enabled":
+                await _wait_for(lambda: self._subscribed() > before)
+        else:
+            # The bus unregisters cancelled consumers: the count settles at
+            # 0 while disabled and at 1 while active.
+            await _wait_for(lambda: self._subscribed() == (0 if status == "disabled" else 1))
         return status
 
     async def findings_for(self, identifier: str) -> list[tuple[str, str]]:

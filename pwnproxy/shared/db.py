@@ -8,6 +8,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import func
 
+from pwnproxy.shared.config_dir import config_dir
+
 
 class Base(DeclarativeBase):
     pass
@@ -62,11 +64,21 @@ def ensure_db_dir(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
 
+def default_traffic_db_path() -> Path:
+    """The traffic DB the no-session process writes flows into.
+
+    The ONE definition of ``<config_dir>/traffic.db``: :func:`create_engine`
+    (no explicit path) and the ``pwnproxy history`` CLI both ask here, so
+    ``PWNPROXY_CONFIG_DIR`` moves it with the rest of the data.
+    """
+    return config_dir() / "traffic.db"
+
+
 def create_engine(db_path: str | None = None, session_path: str | None = None) -> AsyncEngine:
     if session_path is not None:
         db_path_obj = Path(session_path) / "traffic.db"
     elif db_path is None:
-        db_path_obj = Path.home() / ".pwnproxy" / "traffic.db"
+        db_path_obj = default_traffic_db_path()
     else:
         db_path_obj = Path(db_path)
     

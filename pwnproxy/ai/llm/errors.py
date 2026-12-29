@@ -38,5 +38,18 @@ class LLMSchemaError(LLMError):
         super().__init__(message)
 
 
+class LLMOutputTruncated(LLMError):
+    """The provider stopped AT the output-token cap (``finish_reason=length``).
+
+    A capped answer can never grow into valid JSON, so schema-retrying it
+    burns tokens for nothing: consumers should SKIP the unit of work, not
+    retry it (e.g. the cartographer negative-caches the slice).
+    """
+
+    def __init__(self, provider: str = "", message: str = ""):
+        self.provider = provider
+        super().__init__(message or f"provider '{provider}' hit the output token cap")
+
+
 class LLMConfigError(LLMError):
     """Invalid or missing configuration (unknown provider, bad settings)."""

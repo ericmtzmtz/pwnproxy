@@ -10,7 +10,7 @@ import pytest
 
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.params import InjectionPoint, is_url_like_param
-from pwnproxy.shared.scan.stages.ssrf_stages import SsrfSimpleStage
+from pwnproxy.shared.scan.stages.ssrf_stages import SsrfOOBStage, SsrfSimpleStage
 
 
 class FakeServer:
@@ -130,6 +130,28 @@ async def test_callback_server_down_fail_closed(mock_reg, mock_server):
     stage = SsrfSimpleStage(FakeReplayer(status=200))
     result = await stage.execute(_flow(), [_point()])
     assert result.findings == []
+    assert result.errors == ["OOB callback server not running — SSRF confirmation skipped"]
+
+
+@pytest.mark.asyncio
+@patch("pwnproxy.shared.scan.stages.ssrf_stages.get_server")
+@patch("pwnproxy.shared.scan.stages.ssrf_stages.get_registry")
+async def test_oob_stage_callback_server_down_fail_closed(mock_reg, mock_server):
+    """SsrfOOBStage must not send a single payload without a running server.
+
+    Regression (oob-public-address): unlike SsrfSimpleStage, SsrfOOBStage used
+    to skip the ``is_running`` check entirely (a comment claimed it checked),
+    so with no callback server running it still injected the OOB URL and the
+    confirmation could never arrive.
+    """
+    mock_server.return_value = FakeServer(running=False)
+    mock_reg.return_value = FakeRegistry(confirmed=True)
+    replayer = FakeReplayer(status=200)
+    stage = SsrfOOBStage(replayer)
+    result = await stage.execute(_flow(), [_point()])
+    assert result.findings == []
+    assert replayer.sent_payloads == []
+    assert result.errors == ["OOB callback server not running — SSRF confirmation skipped"]
 
 
 def test_is_url_like_param():

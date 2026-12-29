@@ -1,13 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { createTab } from "@/api/repeater/calls";
 import { launchScan } from "@/api/scan/calls";
+import type { DetectionDepth } from "@/api/scan/types";
 import { listPlugins } from "@/api/plugins/calls";
 import type { PluginInfo } from "@/api/plugins/types";
+import { getWorkers } from "@/api/workers/calls";
 import { PluginToggle } from "@/components/plugins/PluginToggle";
 import { listTasks, pollTask, cancelTask, deleteTask } from "@/api/task/calls";
-import type { TaskStatus, TaskSummary } from "@/api/task/types";
+import { coverageNeedsAttention, scanCoverage, scanVerdict } from "@/api/task/types";
+import type { ScanVerdictKind, TaskStatus, TaskSummary } from "@/api/task/types";
+import { ScanCoveragePanel } from "@/components/task/TaskPoller";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { wsUrl } from "@/api/client";
+import { readScanTargetFromCurrentLocation } from "@/utils/scanTarget";
 
 const PER_PAGE = 10;
 const POLL_INTERVAL = 2000;
@@ -26,38 +31,86 @@ function badgeClass(scanner: string): string {
   return SCANNER_BADGES[key] ?? SCANNER_BADGES.All;
 }
 
+// History-row verdict colors: only failed/findings/clean keep the old hues;
+// everything else that is not a clean result reads as neutral or yellow.
+const VERDICT_COLORS: Record<ScanVerdictKind, string> = {
+  failed: "text-red-400",
+  findings: "text-orange-400",
+  clean: "text-success-500",
+  incomplete: "text-yellow-400",
+  cancelled: "text-neutral-500",
+  unknown: "text-neutral-500",
+  untested: "text-neutral-500",
+};
+
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "OPTIONS", "DELETE", "HEAD"];
 
-function readScanParams() {
-  if (typeof window === "undefined") {
-    return { url: "", method: "GET", body: "", content_type: "", cookies: "", scanners: "" };
+// The four depths the server accepts for POST /scan (it rejects anything
+// else with a 400). Labels describe budget/depth, not a technique: every
+// scanner runs over the same BudgetChain, so "error-based" would be a lie.
+const DETECTION_DEPTHS: DetectionDepth[] = ["fast", "standard", "deep", "hunt"];
+const DETECTION_DEPTH_LABELS: Record<DetectionDepth, string> = {
+  fast: "Fast — quick pass, shortest budget",
+  standard: "Standard — adds deeper payloads and stages",
+  deep: "Deep — every stage, longest budget",
+  hunt: "Hunt — all stages, no time cap (manual only)",
+};
+
+/**
+ * Parse the "Request headers" textarea into a header map. Accepts either a
+ * JSON object ({"Authorization": "Bearer ..."}) or one `Name: value` pair per
+ * line. Throws Error on anything the server would reject with a 400.
+ */
+export function parseHeadersInput(raw: string): Record<string, string> {
+  const text = raw.trim();
+  if (!text) return {};
+  if (text.startsWith("{")) {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("Headers must be a JSON object or Name: value lines");
+    }
+    const result: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+        result[key] = String(value);
+      } else {
+        throw new Error("Each header value must be a string");
+      }
+    }
+    return result;
   }
-  const p = new URLSearchParams(location.search);
-  const method = (p.get("method") ?? "GET").toUpperCase();
-  return {
-    url: p.get("url") ?? "",
-    method: HTTP_METHODS.includes(method) ? method : "GET",
-    body: p.get("body") ?? "",
-    content_type: p.get("content_type") ?? "",
-    cookies: p.get("cookies") ?? "",
-    // Not validated against a name list: the catalog decides what exists (it
-    // arrives after mount) and the server rejects an unknown name with a clear error.
-    scanners: p.get("scanners") ?? "",
-  };
+  const result: Record<string, string> = {};
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const idx = line.indexOf(":");
+    const name = idx === -1 ? "" : line.slice(0, idx).trim();
+    if (!name) {
+      throw new Error(`Invalid header line: "${line}" (expected Name: value)`);
+    }
+    result[name] = line.slice(idx + 1).trim();
+  }
+  return result;
 }
 
+// The New Scan form prefill lives in utils/scanTarget.ts: `?seed=<id>` payloads
+// travel through sessionStorage (large bodies/cookies no longer hit the dev
+// server's request-header limit) with legacy query params as fallback.
+
 export function ScannersPage() {
-  const init = useRef(readScanParams());
+  const init = useRef(readScanTargetFromCurrentLocation());
   const [targetUrl, setTargetUrl] = useState(init.current.url || "https://httpbin.org/get");
   const [method, setMethod] = useState(init.current.method);
   const [body, setBody] = useState(init.current.body);
   const [contentType, setContentType] = useState(init.current.content_type);
   const [cookies, setCookies] = useState(init.current.cookies);
+  const [headersText, setHeadersText] = useState(init.current.headersText);
   const [selectedScanner, setSelectedScanner] = useState(init.current.scanners);
+  const [detectionDepth, setDetectionDepth] = useState<DetectionDepth>(init.current.detection_depth);
   const [scanning, setScanning] = useState(false);
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [pluginsError, setPluginsError] = useState<string | null>(null);
   const [pluginsLoaded, setPluginsLoaded] = useState(false);
+  const [droppedFlows, setDroppedFlows] = useState<Record<string, number>>({});
   const [history, setHistory] = useState<TaskStatus[]>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [page, setPage] = useState(0);
@@ -75,7 +128,8 @@ export function ScannersPage() {
           detail: {
             title: "Scan completed",
             message: `${(msg as any).findings_count ?? 0} findings`,
-            severity: (msg as any).findings_count > 0 ? "warning" : "success",
+            // The event carries no coverage: 0 findings is not provably clean.
+            severity: (msg as any).findings_count > 0 ? "warning" : "info",
           },
         }));
       }
@@ -104,12 +158,40 @@ export function ScannersPage() {
           clearInterval(timer);
           pollTimers.current.delete(taskId);
           if (task.type === "scan") {
-            const findings = (task.result?.findings as any[]) ?? [];
+            const verdict = scanVerdict(task);
+            let message: string;
+            let severity: string;
+            switch (verdict.kind) {
+              case "failed":
+                message = task.error || "The scan did not finish";
+                severity = "error";
+                break;
+              case "cancelled":
+                message = "";
+                severity = "info";
+                break;
+              case "findings":
+                message = verdict.label;
+                severity = "warning";
+                break;
+              case "incomplete":
+                message = "No vulnerabilities found, but some checks did not run";
+                severity = "warning";
+                break;
+              case "untested":
+                message = "Nothing was tested";
+                severity = "info";
+                break;
+              default:
+                message = "No vulnerabilities found";
+                severity = verdict.kind === "clean" ? "success" : "info";
+                break;
+            }
             window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
               detail: {
                 title: `Scan ${task.status}`,
-                message: findings.length > 0 ? `${findings.length} finding${findings.length > 1 ? "s" : ""}` : "No vulnerabilities found",
-                severity: findings.length > 0 ? "warning" : "success",
+                message,
+                severity,
               },
             }));
           }
@@ -146,6 +228,25 @@ export function ScannersPage() {
     void loadPlugins();
   }, [loadPlugins]);
 
+  // Per-scanner flows its bounded queue dropped (status strip endpoint).
+  useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      try {
+        const workers = await getWorkers();
+        if (alive) setDroppedFlows(workers.dropped_flows ?? {});
+      } catch {
+        /* status unavailable: keep the last counts */
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), POLL_INTERVAL);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
   // A `?scanners=` name that is not an active plugin can no longer be scanned:
   // drop it once the catalog is known (a failed load leaves the URL untouched).
   useEffect(() => {
@@ -173,10 +274,22 @@ export function ScannersPage() {
     e.preventDefault();
     const url = targetUrl.trim();
     if (!url) return;
+    let headers: Record<string, string>;
+    try {
+      headers = parseHeadersInput(headersText);
+    } catch (err: unknown) {
+      window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
+        detail: { title: "Scan error", message: err instanceof Error ? err.message : "Invalid headers", severity: "error" },
+      }));
+      return;
+    }
     setScanning(true);
     try {
-      const opts: { method?: string; body?: string; content_type?: string; cookies?: string } = { method };
+      const opts: { method?: string; body?: string; content_type?: string; cookies?: string; headers?: Record<string, string>; detection_depth?: DetectionDepth } = { method, detection_depth: detectionDepth };
       if (cookies) opts.cookies = cookies;
+      // Auth headers apply to every method (a GET /userinfo without its JWT is
+      // exactly the bare request that hid the OAuth flow in live validation).
+      if (Object.keys(headers).length > 0) opts.headers = headers;
       const bodyCapable = !["GET", "HEAD"].includes(method);
       if (bodyCapable && body) opts.body = body;
       if (bodyCapable && contentType) opts.content_type = contentType;
@@ -184,7 +297,7 @@ export function ScannersPage() {
       const placeholder = {
         id: scan_id, status: "running", type: "scan",
         progress: 0, total: 0,
-        config: { url, scanners: selectedScanner || "All", method },
+        config: { url, scanners: selectedScanner || "All", method, detection_depth: detectionDepth },
         result: null, error: null,
         created_at: new Date().toISOString(), completed_at: null,
       } as TaskStatus;
@@ -239,7 +352,7 @@ export function ScannersPage() {
       <div class="rounded-lg border border-neutral-800 bg-neutral-950 p-4">
         <h3 class="mb-3 text-sm font-semibold text-neutral-200">New Scan</h3>
         <form onSubmit={handleSubmit}>
-          <div class="flex items-end gap-3">
+          <div class="flex flex-wrap items-end gap-3">
             <div class="flex-1">
               <label for="target-url" class="mb-1 block text-xs font-medium text-neutral-400">Target URL</label>
               <input
@@ -273,6 +386,19 @@ export function ScannersPage() {
                 <option value="">All scanners</option>
                 {enabledPlugins.map((p) => (
                   <option key={p.name} value={p.name}>{p.name.toUpperCase()} only</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label for="depth-select" class="mb-1 block text-xs font-medium text-neutral-400">Detection depth</label>
+              <select
+                id="depth-select"
+                value={detectionDepth}
+                onChange={(e) => setDetectionDepth((e.target as HTMLSelectElement).value as DetectionDepth)}
+                class="rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+              >
+                {DETECTION_DEPTHS.map((d) => (
+                  <option key={d} value={d}>{DETECTION_DEPTH_LABELS[d]}</option>
                 ))}
               </select>
             </div>
@@ -318,6 +444,40 @@ export function ScannersPage() {
               </div>
             </div>
           )}
+          <details open={Boolean(init.current.cookies || init.current.headersText)} class="mt-3 rounded-md border border-neutral-800">
+            <summary class="cursor-pointer select-none px-3 py-2 text-xs font-medium text-neutral-300">
+              <span class="inline-flex flex-wrap items-center gap-x-2 gap-y-1 align-middle">
+                Auth &amp; headers
+                {(cookies || headersText.trim()) && (
+                  <span class="rounded-full bg-primary-900/40 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-primary-300">configured</span>
+                )}
+              </span>
+            </summary>
+            <div class="grid gap-3 border-t border-neutral-800 px-3 py-3 sm:grid-cols-2">
+              <div>
+                <label for="scan-cookies" class="mb-1 block text-xs font-medium text-neutral-400">Cookies</label>
+                <input
+                  id="scan-cookies"
+                  type="text"
+                  value={cookies}
+                  onInput={(e) => setCookies((e.target as HTMLInputElement).value)}
+                  placeholder="session=...; csrf=..."
+                  class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                />
+              </div>
+              <div>
+                <label for="scan-headers" class="mb-1 block text-xs font-medium text-neutral-400">Request headers</label>
+                <textarea
+                  id="scan-headers"
+                  value={headersText}
+                  onInput={(e) => setHeadersText((e.target as HTMLTextAreaElement).value)}
+                  rows={3}
+                  placeholder={"Authorization: Bearer ...\nX-CSRF-Token: ..."}
+                  class="w-full resize-y rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                />
+              </div>
+            </div>
+          </details>
         </form>
       </div>
 
@@ -343,7 +503,12 @@ export function ScannersPage() {
         ) : (
           <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             {plugins.map((p) => (
-              <PluginToggle key={p.name} plugin={p} onChanged={loadPlugins} />
+              <PluginToggle
+                key={p.name}
+                plugin={p}
+                onChanged={loadPlugins}
+                droppedFlows={droppedFlows[p.name] ?? 0}
+              />
             ))}
           </div>
         )}
@@ -367,12 +532,18 @@ export function ScannersPage() {
               {paged.map((task) => {
                 const completed = task.status === "completed";
                 const cancelled = task.status === "cancelled";
+                const failed = task.status === "failed";
                 const findings = (task.result?.findings as any[]) ?? [];
                 const isOpen = expandedId === task.id;
                 const ts = new Date(task.created_at);
                 const label = ts.toLocaleString();
                 const cfgUrl = (task.config?.url as string) ?? "";
                 const cfgScanners = (task.config?.scanners as string) || "All";
+                const cfgDepth = (task.config?.detection_depth as string) || "";
+                const coverage = scanCoverage(task.result);
+                const verdict = scanVerdict(task);
+                const defaultCoverageOpen =
+                  findings.length === 0 || coverage.some(coverageNeedsAttention);
                 return (
                   <div class="group rounded-lg border border-neutral-800 bg-neutral-950">
                     <button
@@ -391,7 +562,17 @@ export function ScannersPage() {
                         <span class={`hidden rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider sm:inline ${badgeClass(cfgScanners)}`}>
                           {cfgScanners}
                         </span>
-                        {!completed && !cancelled ? (
+                        {cfgDepth && (
+                          <span
+                            class={`hidden rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider sm:inline ${
+                              cfgDepth === "hunt" ? "bg-violet-900/50 text-violet-300" : "bg-neutral-800 text-neutral-400"
+                            }`}
+                            title={`Detection depth: ${cfgDepth}`}
+                          >
+                            {cfgDepth}
+                          </span>
+                        )}
+                        {!completed && !cancelled && !failed ? (
                           <>
                             <span class="inline-flex items-center gap-1.5 rounded-full bg-blue-900/40 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-blue-400">
                               <span class="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-blue-400" />
@@ -420,8 +601,8 @@ export function ScannersPage() {
                             </button>
                           </>
                         ) : (
-                          <span class={`text-xs ${cancelled ? "text-neutral-500" : findings.length > 0 ? "text-orange-400" : "text-success-500"}`}>
-                            {cancelled ? "Cancelled" : findings.length > 0 ? `${findings.length} finding${findings.length > 1 ? "s" : ""}` : "Clean"}
+                          <span class={`text-xs ${VERDICT_COLORS[verdict.kind]}`}>
+                            {verdict.label}
                           </span>
                         )}
                         <span class="text-xs text-neutral-500">{task.completed_at ? `${Math.round((new Date(task.completed_at).getTime() - new Date(task.created_at).getTime()) / 1000)}s` : "-"}</span>
@@ -436,9 +617,19 @@ export function ScannersPage() {
                     </button>
                     {isOpen && (
                       <div class="border-t border-neutral-800 px-4 py-3">
-                        {findings.length === 0 ? (
-                          <p class="text-xs text-neutral-500">No vulnerabilities found</p>
+                        {task.status === "failed" && task.error ? (
+                          <p class="text-xs text-red-400">{task.error}</p>
+                        ) : findings.length === 0 ? (
+                          <div>
+                            <p class="text-xs text-neutral-500">No vulnerabilities found</p>
+                            {coverage.length > 0 && (
+                              <div class="mt-2">
+                                <ScanCoveragePanel coverage={coverage} defaultOpen={defaultCoverageOpen} />
+                              </div>
+                            )}
+                          </div>
                         ) : (
+                          <>
                           <div class="overflow-x-auto rounded-md border border-neutral-800">
                             <table class="w-full text-xs">
                               <thead>
@@ -480,7 +671,7 @@ export function ScannersPage() {
                                                     .map(([k, v]) => `${k}: ${v}`)
                                                     .join("\n");
                                                   const body = rd.body ? `\n\n${rd.body}` : "\n\n";
-                                                  rawRequest = `${rd.method || "GET"} ${path} HTTP/1.1\n${headers}${body}`;
+                                                  rawRequest = `${rd.method || "GET"} ${rd.url} HTTP/1.1\n${headers}${body}`;
                                                   tabName = `${rd.method || "GET"} ${path.slice(0, 30)}`;
                                                 } else {
                                                   const u = new URL(f.url);
@@ -491,7 +682,7 @@ export function ScannersPage() {
                                                   if (f.param_location === "header" && f.param_name && f.payload) {
                                                     headers = `Host: ${u.host}\n${f.param_name}: ${f.payload}\nAccept: */*`;
                                                   }
-                                                  rawRequest = `${method} ${path} HTTP/1.1\n${headers}\n\n`;
+                                                  rawRequest = `${method} ${f.url} HTTP/1.1\n${headers}\n\n`;
                                                   tabName = `${method} ${path.slice(0, 30)}`;
                                                 }
                                                 const tab = await createTab({ name: tabName, raw_request: rawRequest });
@@ -512,6 +703,12 @@ export function ScannersPage() {
                               </tbody>
                             </table>
                           </div>
+                          {coverage.length > 0 && (
+                            <div class="mt-3">
+                              <ScanCoveragePanel coverage={coverage} defaultOpen={defaultCoverageOpen} />
+                            </div>
+                          )}
+                          </>
                         )}
                       </div>
                     )}

@@ -22,7 +22,7 @@ from pwnproxy.plugins.core.base import PluginMetadata, ScannerPlugin
 from pwnproxy.plugins.core.loader import PluginLoader
 from pwnproxy.services.proxy.addons.hook_relay import HookRelayAddon
 from pwnproxy.services.proxy.addons.storage import StorageAddon
-from pwnproxy.services.proxy.relay import relay_worker_event
+from pwnproxy.services.proxy.relay import AUTO_SCAN_MAX_REQUEST_BODY, relay_worker_event
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.bus.transports.inprocess import InProcessBus
 from pwnproxy.shared.db import Base, FlowRecord
@@ -67,14 +67,17 @@ class CountingDoneScanner(CountingFlowScanner):
     )
 
 
-def _flow_payload(url: str) -> dict:
-    return {
+def _flow_payload(url: str, request_body: str | None = None) -> dict:
+    payload = {
         "id": "f-1",
         "method": "GET",
         "url": url,
         "request_headers": {"host": "localhost:3000"},
         "status_code": 200,
     }
+    if request_body is not None:
+        payload["request_body"] = request_body
+    return payload
 
 
 async def _wait_for(predicate, timeout: float = 2.0) -> None:
@@ -112,10 +115,12 @@ class RelayHarness:
     async def stop(self) -> None:
         await self.loader.shutdown()
 
-    def deliver(self, url: str, *, topic: str = "proxy.flow") -> None:
+    def deliver(
+        self, url: str, *, topic: str = "proxy.flow", request_body: str | None = None
+    ) -> None:
         relay_worker_event(
             topic,
-            _flow_payload(url),
+            _flow_payload(url, request_body=request_body),
             hook_bus=self.hook_bus,
             bus=self.bus,
             flow_filter=self.flow_filter,
@@ -201,6 +206,30 @@ class TestWorkerRelayGate:
             await harness.stop()
 
     @pytest.mark.asyncio
+    async def test_request_body_over_the_limit_reaches_no_plugin(self):
+        """Exactly at the limit the flow is scanned; one byte over, no
+        plugin receives it — but the stored-flow event still flows."""
+        harness = RelayHarness(ScopeConfig(SCOPE_ON))
+        stored = harness.hook_bus.register("flow_stored")
+        await harness.start()
+        try:
+            harness.deliver(
+                IN_SCOPE_URL, request_body="x" * AUTO_SCAN_MAX_REQUEST_BODY
+            )
+            await _wait_for(lambda: len(harness.flow_scanner.seen) == 1)
+
+            harness.deliver(
+                IN_SCOPE_URL, request_body="x" * (AUTO_SCAN_MAX_REQUEST_BODY + 1)
+            )
+            harness.deliver_stored(IN_SCOPE_URL)
+            await asyncio.sleep(0.2)
+
+            assert harness.flow_scanner.seen == [IN_SCOPE_URL]
+            assert stored.get_nowait()["url"] == IN_SCOPE_URL
+        finally:
+            await harness.stop()
+
+    @pytest.mark.asyncio
     async def test_turning_the_scope_on_hot_delivers_the_next_flow(self):
         harness = RelayHarness(ScopeConfig({"enabled": False, "in_scope": []}))
         await harness.start()
@@ -262,6 +291,40 @@ class TestEmbeddedAddonGate:
         assert bus.channels() == ["response", "done", "flow"]
 
     @pytest.mark.asyncio
+    async def test_done_payload_carries_readable_bodies_and_truncated_flags(self):
+        """Regression: bodies used to travel as the text "b'user=ana'"."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            engine = create_async_engine(f"sqlite+aiosqlite:///{Path(tmp) / 'traffic.db'}")
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            bus = RecordingHookBus()
+            addon = StorageAddon(
+                engine,
+                hook_bus=bus,
+                flow_filter=FlowFilter(ScopeConfig(SCOPE_ON)),
+            )
+            try:
+                flow = _mitm_flow(IN_SCOPE_URL)
+                flow.request = http.Request.make(
+                    "POST", IN_SCOPE_URL, content=b"user=ana"
+                )
+                addon.response(flow)
+                await addon.wait_until_idle()
+
+                assert bus.channels() == ["flow_stored", "done"]
+                done = dict(bus.events)["done"]
+                assert (
+                    done["method"],
+                    done["request_body"],
+                    done["request_body_truncated"],
+                    done["response_body"],
+                    done["response_body_truncated"],
+                    done["id"],
+                ) == ("POST", "user=ana", False, "ok", False, "1")
+            finally:
+                await engine.dispose()
+
+    @pytest.mark.asyncio
     async def test_scope_off_stores_the_flow_without_the_done_event(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             engine = create_async_engine(f"sqlite+aiosqlite:///{Path(tmp) / 'traffic.db'}")
@@ -274,7 +337,7 @@ class TestEmbeddedAddonGate:
             )
             try:
                 addon.response(_mitm_flow(NOISE_URL))
-                await asyncio.gather(*list(addon._background_tasks))
+                await addon.wait_until_idle()
 
                 factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
                 async with factory() as session:

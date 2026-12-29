@@ -72,9 +72,10 @@ class FindingCreate(BaseModel):
     """A finding published by an external producer (a plugin, the premium UI).
 
     The ten obligatory fields are exactly the ones ``Finding`` has no default
-    for; ``timestamp``, ``extra`` and ``request_data`` are optional. Unknown
-    fields are rejected (``extra="forbid"``) so a typo cannot slip into the
-    session database as a silently ignored column.
+    for; ``timestamp``, ``extra``, ``request_data`` and ``response_data`` are
+    optional (the finding's triggering request and the bounded response that
+    evidenced it). Unknown fields are rejected (``extra="forbid"``) so a typo
+    cannot slip into the session database as a silently ignored column.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -92,6 +93,7 @@ class FindingCreate(BaseModel):
     timestamp: datetime | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
     request_data: dict[str, Any] | None = None
+    response_data: dict[str, Any] | None = None
 
     @field_validator("method")
     @classmethod
@@ -99,7 +101,7 @@ class FindingCreate(BaseModel):
         """Normalise the HTTP method: ``get`` and ``GET`` are the same finding."""
         return value.upper()
 
-    @field_validator("extra", "request_data")
+    @field_validator("extra", "request_data", "response_data")
     @classmethod
     def _bounded_json(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         """Reject oversized JSON blobs (serialised size, not character count)."""
@@ -208,6 +210,7 @@ async def create_finding(payload: FindingCreate, request: Request):
         timestamp=payload.timestamp or datetime.now(UTC),
         extra=dict(payload.extra or {}),
         request_data=payload.request_data,
+        response_data=payload.response_data,
     )
 
     storage = FindingStorage(session_manager.get_scanner_engine())

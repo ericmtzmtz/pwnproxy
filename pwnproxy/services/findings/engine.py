@@ -23,10 +23,20 @@ def _get_env() -> Environment:
 
 
 class ExportEngine:
-    def __init__(self, findings: list[Finding], target_url: str = "", scanners: list[str] | None = None):
+    def __init__(
+        self,
+        findings: list[Finding],
+        target_url: str = "",
+        scanners: list[str] | None = None,
+        coverage: dict | None = None,
+    ):
         self.findings = findings
         self.target_url = target_url
         self.scanners = scanners or list({f.scanner for f in findings})
+        #: Per-scan coverage (``{scanner: ScanCoverage.to_dict()}``); only the
+        #: SARIF export embeds it (``runs[0].properties.coverage``), JSON/HTML/
+        #: PDF keep their exact previous shape. See scan-coverage-channel.
+        self.coverage = coverage
 
     def to_dicts(self) -> list[dict]:
         return [_finding_to_dict(f) for f in self.findings]
@@ -35,32 +45,35 @@ class ExportEngine:
         return json.dumps(self.to_dicts(), indent=indent, default=str)
 
     def to_sarif(self, indent: int = 2) -> str:
+        run: dict = {
+            "tool": {
+                "driver": {
+                    "name": "pwnproxy",
+                    "version": "0.2.0",
+                    "informationUri": "",
+                }
+            },
+            "results": [
+                {
+                    "ruleId": f"{f.scanner}/{f.technique}",
+                    "level": {"critical": "error", "high": "error", "medium": "warning", "low": "note"}.get(
+                        f.severity.lower(), "none"
+                    ),
+                    "message": {"text": f"{f.technique} via {f.param_name}"},
+                    "locations": [{"physicalLocation": {"artifactLocation": {"uri": f.url}}}],
+                    "properties": {"payload": f.payload, "evidence": f.evidence},
+                }
+                for f in self.findings
+            ],
+        }
+        # Coverage is optional SARIF metadata: without it the document is
+        # byte-identical to the pre-coverage shape (no ``properties`` key).
+        if self.coverage:
+            run["properties"] = {"coverage": self.coverage}
         sarif = {
             "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/Schemata/sarif-schema-2.1.0.json",
             "version": "2.1.0",
-            "runs": [
-                {
-                    "tool": {
-                        "driver": {
-                            "name": "pwnproxy",
-                            "version": "0.1.0",
-                            "informationUri": "",
-                        }
-                    },
-                    "results": [
-                        {
-                            "ruleId": f"{f.scanner}/{f.technique}",
-                            "level": {"critical": "error", "high": "error", "medium": "warning", "low": "note"}.get(
-                                f.severity.lower(), "none"
-                            ),
-                            "message": {"text": f"{f.technique} via {f.param_name}"},
-                            "locations": [{"physicalLocation": {"artifactLocation": {"uri": f.url}}}],
-                            "properties": {"payload": f.payload, "evidence": f.evidence},
-                        }
-                        for f in self.findings
-                    ],
-                }
-            ],
+            "runs": [run],
         }
         return json.dumps(sarif, indent=indent, default=str)
 
@@ -72,7 +85,7 @@ class ExportEngine:
             target_url=self.target_url,
             scanners=self.scanners,
             generated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC"),
-            version="0.1.0",
+            version="0.2.0",
         )
 
     def to_pdf(self, output_path: str | None = None) -> str | None:
@@ -127,4 +140,5 @@ def _finding_to_dict(f: Finding) -> dict:
         "evidence": f.evidence,
         "timestamp": f.timestamp.isoformat() if hasattr(f.timestamp, "isoformat") else f.timestamp,
         "request_data": getattr(f, "request_data", None),
+        "response_data": getattr(f, "response_data", None),
     }
