@@ -1181,8 +1181,9 @@ async def test_tool_output_truncates_at_4096_bytes_without_splitting(make_env):
 @pytest.mark.asyncio
 async def test_oldest_tool_results_are_pruned_in_the_saved_copy_only(make_env):
     env = await make_env()
+    # Filler is "a", not "x": an 8+ x-run is a possible_decoy marker.
     registry = _registry(
-        env.recorder, contents={"search_flows": "x" * 4096, "get_flow": "y" * 4096}
+        env.recorder, contents={"search_flows": "a" * 4096, "get_flow": "y" * 4096}
     )
     responses = []
     for step in range(11):
@@ -1201,7 +1202,7 @@ async def test_oldest_tool_results_are_pruned_in_the_saved_copy_only(make_env):
 
     # In memory the model still saw the full oldest answer...
     first_sent = _tool_messages(fake.calls[-1].messages)["s0a"]
-    assert first_sent.content == '<tool_output tool="search_flows">\n' + "x" * 4096 + "\n</tool_output>"
+    assert first_sent.content == '<tool_output tool="search_flows">\n' + "a" * 4096 + "\n</tool_output>"
 
     # ...while the saved copy replaced it with a pruned <tool_output> block
     # whose JSON carries {tool, args, preview} of the INNER content.
@@ -1219,7 +1220,7 @@ async def test_oldest_tool_results_are_pruned_in_the_saved_copy_only(make_env):
     assert preview == {
         "tool": "search_flows",
         "args": {"host": "example.com"},
-        "preview": "x" * 200,
+        "preview": "a" * 200,
     }
 
 
@@ -1420,7 +1421,8 @@ async def test_tool_exception_text_is_wrapped_sanitized_and_truncated(make_env):
             "repeater_send": _handler(
                 env.recorder,
                 "repeater_send",
-                exc=RuntimeError("Authorization: Bearer SECRETTOKEN " + "x" * 5000),
+                # "a" filler, not "x": an 8+ x-run is a possible_decoy marker.
+                exc=RuntimeError("Authorization: Bearer SECRETTOKEN " + "a" * 5000),
             )
         },
     )

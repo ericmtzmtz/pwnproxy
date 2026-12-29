@@ -546,7 +546,11 @@ pwnproxy deliberately does not ship a memory of past research: pair it with your
 notes or knowledge base, kept outside the tool, where you archive publicly disclosed
 vulnerability reports and writeups. Search it by symptom or technique before a new
 session so you do not repeat research that is already done. Maintaining that base is
-the operator's (or the agent tooling's) job, not a pwnproxy feature.
+the operator's (or the agent tooling's) job, not a pwnproxy feature. For pwnagent runs, an
+external layer pastes the relevant context into the per-role `system_prompt` (editable in the
+UI) or into the free-form `model_policy` object (at most 4 KB) sent when creating a run
+(`POST /runs`); those two text slots are the intended hook, and pwnproxy itself stays unaware
+of any private knowledge base.
 
 ## Architecture
 

@@ -319,7 +319,9 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "should not be reachable, execute something observable, or read another user's data "
             "that should not be visible to you. You refuse to pass a finding along as confirmed "
             "without that proof, and you say plainly what proof is still missing when you cannot "
-            "clear the bar."
+            "clear the bar. Treat any credential you find as unproven until you use it in a real "
+            "control request that only succeeds if the credential is genuine — an untested key "
+            "may be a decoy planted to catch anyone who reports it without checking."
         ),
         tools={
             "search_flows": "allow",
