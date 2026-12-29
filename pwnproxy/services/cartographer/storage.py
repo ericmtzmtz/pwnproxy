@@ -1,6 +1,6 @@
 """SQLite persistence for the JS application cartographer (Lote 1A).
 
-Nine tables per session database (``cartographer.db`` next to ``traffic.db``):
+Ten tables per session database (``cartographer.db`` next to ``traffic.db``):
 
 - ``cartographer_runs``            — one row per run (lifecycle + counters).
 - ``cartographer_endpoints``       — discovered HTTP endpoints of a run.
@@ -11,6 +11,7 @@ Nine tables per session database (``cartographer.db`` next to ``traffic.db``):
 - ``cartographer_bundle_cache``    — parsed-bundle cache keyed by SHA-256.
 - ``cartographer_slice_llm_cache`` — LLM slice annotations keyed by SHA-1.
 - ``cartographer_discards``        — branch discards (audit log, additive, D19).
+- ``cartographer_node_labels``     — LLM labels per tree branch.
 
 Patterns follow :mod:`pwnproxy.services.crawler.storage`: dedicated
 metadata (never shares ``Base.metadata``), ``PRAGMA journal_mode=WAL`` on
@@ -71,6 +72,7 @@ from pwnproxy.services.cartographer.run_merge import merge_session_rows
 from pwnproxy.services.cartographer.schemas import (
     HIDDEN_CATEGORIES,
     LLM_PROMPT_VERSION,
+    NODE_LABEL_PROMPT_VERSION,
     SLICER_VERSION,
     BoundaryEntry,
     CartographerRunSummary,
@@ -79,6 +81,7 @@ from pwnproxy.services.cartographer.schemas import (
     EndpointEntry,
     EndpointKind,
     GhostFieldEntry,
+    NodeLabel,
     WebSocketRouteEntry,
 )
 from pwnproxy.services.cartographer.tested_view import (
@@ -87,6 +90,7 @@ from pwnproxy.services.cartographer.tested_view import (
 )
 from pwnproxy.services.cartographer.traffic_diff import normalize_stored_path_template
 from pwnproxy.services.cartographer.tree import (
+    LEVEL_CATEGORY,
     LEVEL_HOST,
     LEVEL_PATH,
     NodeNotFound,
@@ -355,6 +359,27 @@ class SliceLLMCacheORM(CartographerBase):
     updated_at: Mapped[str] = mapped_column(String(40), default="")
 
 
+class NodeLabelORM(CartographerBase):
+    """LLM labels per tree branch of a host.
+
+    The composite key ``(host, path_prefix, prompt_version, model_id)``
+    deliberately carries NO ``category``: a branch's category can change
+    between runs while what the routes do (the label's meaning) does not, so
+    a category-free key maximizes cache reuse. ``path_prefix`` is the exact
+    canonical prefix the tree publishes (``""`` for the host node).
+    """
+
+    __tablename__ = "cartographer_node_labels"
+
+    host: Mapped[str] = mapped_column(String(255), primary_key=True)
+    path_prefix: Mapped[str] = mapped_column(Text, primary_key=True)
+    prompt_version: Mapped[str] = mapped_column(String(20), primary_key=True)
+    model_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    label: Mapped[str] = mapped_column(Text, default="")
+    rationale: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    created_at: Mapped[str] = mapped_column(String(40), default="")
+
+
 class DiscardORM(CartographerBase):
     """Branch discards of a session (D19, J2a): append-only audit rows.
 
@@ -526,6 +551,7 @@ _ALL_TABLES = (
     BundleCacheORM.__table__,
     SliceLLMCacheORM.__table__,
     DiscardORM.__table__,
+    NodeLabelORM.__table__,
 )
 
 
@@ -569,6 +595,26 @@ def _load_json_list(raw: Any) -> list:
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _current_node_label_model_id() -> str:
+    """``model_id`` the tree read keys node labels by: the CURRENT one.
+
+    Resolved exactly like the labeling pass resolves it (config-fallback
+    client + :func:`...semantic.resolve_model_id`), so a label written by a
+    run is found by the next read. Local imports on purpose:
+    ``semantic`` imports this module, so a top-level import would cycle.
+    Never raises — any config problem falls back to ``"default"`` and the
+    tree simply reads without labels.
+    """
+    try:
+        from pwnproxy.ai.llm.providers import create_client_from_config
+        from pwnproxy.services.cartographer.semantic import resolve_model_id
+
+        return resolve_model_id(create_client_from_config(), "")
+    except Exception:  # malformed config, broken provider registry: read anyway
+        logger.debug("node-label model resolution failed; keying by 'default'", exc_info=True)
+        return "default"
 
 
 @dataclass(frozen=True)
@@ -1028,6 +1074,109 @@ class CartographerStorage:
                     row.annotation_json = json.dumps(annotation)
                     row.updated_at = now
 
+    async def get_cached_node_labels(
+        self,
+        host: str,
+        model_id: str,
+        prompt_version: str = NODE_LABEL_PROMPT_VERSION,
+    ) -> dict[str, NodeLabel]:
+        """Every cached LLM label of one host, indexed by ``path_prefix``.
+
+        One bulk query per host: the tree read calls this once per host per
+        request — never once per node — and looks each branch up with an
+        exact ``dict.get(path_prefix)``. An unknown host/model generation
+        simply answers ``{}``: reads never trigger a live LLM call.
+        """
+        async with self._factory() as session:
+            query = select(NodeLabelORM).where(
+                NodeLabelORM.host == host,
+                NodeLabelORM.prompt_version == prompt_version,
+                NodeLabelORM.model_id == model_id,
+            )
+            rows = (await session.execute(query)).scalars().all()
+            return {
+                row.path_prefix: NodeLabel(
+                    path_prefix=row.path_prefix,
+                    label=row.label,
+                    rationale=row.rationale,
+                )
+                for row in rows
+            }
+
+    async def put_node_labels(
+        self,
+        host: str,
+        model_id: str,
+        labels: Sequence[NodeLabel],
+        prompt_version: str = NODE_LABEL_PROMPT_VERSION,
+    ) -> None:
+        """Upsert one host's whole label batch in a single transaction.
+
+        Rows that already exist keep their key (and their ``created_at``);
+        their ``label``/``rationale`` are replaced. Nothing is ever deleted —
+        labels of other hosts (or of other prefixes of this host) survive
+        untouched, so the cache only grows.
+        """
+        if not labels:
+            return
+        now = _utc_now_iso()
+        async with self._factory() as session:
+            async with session.begin():
+                for item in labels:
+                    row = await session.get(
+                        NodeLabelORM, (host, item.path_prefix, prompt_version, model_id)
+                    )
+                    if row is None:
+                        session.add(
+                            NodeLabelORM(
+                                host=host,
+                                path_prefix=item.path_prefix,
+                                prompt_version=prompt_version,
+                                model_id=model_id,
+                                label=item.label,
+                                rationale=item.rationale,
+                                created_at=now,
+                            )
+                        )
+                    else:
+                        row.label = item.label
+                        row.rationale = item.rationale
+
+    async def _node_labels_for(
+        self, node_ref: NodeRef | None, ordered_rows: Sequence[MergeRecord]
+    ) -> dict[str, dict[str, str]]:
+        """LLM labels for ONE tree read: one cached read per host.
+
+        The root reads none (category nodes never carry a label); a category
+        level reads every host present in its rows; a host/path level reads
+        its single opened host. Best-effort by contract: any failure (label
+        table missing on an old database, unresolvable model) answers ``{}``
+        so the tree is served with every ``llm_label`` at ``None`` instead of
+        failing the read — reads never make a live LLM call.
+        """
+        try:
+            if node_ref is None:
+                return {}
+            if node_ref.level == LEVEL_CATEGORY:
+                hosts = sorted({str(record.data.get("host") or "") for record in ordered_rows})
+            else:
+                hosts = [node_ref.host]
+            model_id = _current_node_label_model_id()
+            labels: dict[str, dict[str, str]] = {}
+            for host in hosts:
+                cached = await self.get_cached_node_labels(host, model_id)
+                if cached:
+                    labels[host] = {
+                        prefix: item.label for prefix, item in cached.items() if item.label
+                    }
+            return labels
+        except Exception:
+            logger.debug(
+                "node labels unavailable for this read; serving tree without llm_label",
+                exc_info=True,
+            )
+            return {}
+
     # -- reads ------------------------------------------------------------------
 
     async def get_latest_run(self, session_id: str | None = None) -> CartographerRunSummary | None:
@@ -1461,6 +1610,9 @@ class CartographerStorage:
             if node_ref is not None:
                 if picked.node_state == _NODE_MISSING:
                     raise NodeNotFound(node_ref)
+                # ONE cached label read per host for the whole request (never
+                # per node, never a live LLM call on read).
+                node_labels = await self._node_labels_for(node_ref, picked.ordered)
                 if picked.node_state == _NODE_EMPTY:
                     # No filtered rows here: the trail is the structural chain
                     # in the discard-free view (the placement has nothing).
@@ -1470,6 +1622,7 @@ class CartographerStorage:
                         trail=node_trail(view.rows, view.segments, node_ref),
                         tested_records=picked.tested_records,
                         segments=picked.segments,
+                        node_labels=node_labels,
                     )
                 else:
                     level = await asyncio.to_thread(
@@ -1486,6 +1639,7 @@ class CartographerStorage:
                         discarded_ids=picked.discarded_ids,
                         full=full,
                         tested_records=picked.tested_records,
+                        node_labels=node_labels,
                     )
             else:
                 level = await asyncio.to_thread(

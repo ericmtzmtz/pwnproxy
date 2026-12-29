@@ -302,6 +302,10 @@ export interface CartographerTreeNode {
   /** Server level: `category` | `host` | `path`. */
   level: string;
   label: string;
+  /** Short one-line LLM name of the branch, next to `label` which it never
+   *  replaces. `null` until an LLM run labels the branch; optional so older
+   *  payloads and fixtures stay valid. */
+  llm_label?: string | null;
   category: string;
   host: string;
   path_prefix: string;
