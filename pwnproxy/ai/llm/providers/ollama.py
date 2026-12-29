@@ -5,8 +5,46 @@ import httpx
 
 from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.errors import LLMUnavailable
-from pwnproxy.ai.llm.models import LLMRequest, LLMResponse
-from pwnproxy.ai.llm.providers.base import Provider
+from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse, LLMToolCall
+from pwnproxy.ai.llm.providers.base import Provider, function_tool_specs
+
+
+def _render_message(m: LLMMessage) -> dict:
+    """Render one ``LLMMessage`` in Ollama's wire shape.
+
+    Ollama's tool-result message has no call-id field at all — its own
+    ``message.tool_calls`` never carries one either (see
+    ``_parse_tool_calls``). A result is addressed by ``tool_name`` instead,
+    so a ``"tool"`` message carries ``tool_name`` from ``LLMMessage.name``,
+    never ``tool_call_id``.
+    """
+    rendered: dict = {"role": m.role, "content": m.content}
+    if m.role == "tool" and m.name:
+        rendered["tool_name"] = m.name
+    return rendered
+
+
+def _parse_tool_calls(raw_calls: list | None) -> list[LLMToolCall]:
+    """Normalize Ollama's ``message.tool_calls`` into ``LLMToolCall``.
+
+    Unlike OpenAI, ``function.arguments`` already arrives as a parsed JSON
+    object (never a string to decode) — but Ollama assigns no call id at all;
+    each entry is just ``{"function": {name, arguments}}``. An id is
+    synthesized from the call's position in the response (``call_0``,
+    ``call_1``, ...) purely so every ``LLMToolCall`` has a non-empty ``id``;
+    it carries no meaning from the provider, and a caller that needs to
+    address a specific result back to Ollama MUST use ``name``/``tool_name``
+    (see ``_render_message``), never this synthesized id.
+    """
+    calls: list[LLMToolCall] = []
+    for i, call in enumerate(raw_calls or []):
+        if not isinstance(call, dict):
+            continue
+        function = call.get("function") or {}
+        raw_arguments = function.get("arguments")
+        arguments = raw_arguments if isinstance(raw_arguments, dict) else {}
+        calls.append(LLMToolCall(id=f"call_{i}", name=function.get("name", ""), arguments=arguments))
+    return calls
 
 
 class OllamaProvider(Provider):
@@ -39,17 +77,25 @@ class OllamaProvider(Provider):
         request_model, _ = resolve_model_and_effort(request.model, None)
         payload: dict = {
             "model": request_model or self.model,
-            "messages": [{"role": m.role, "content": m.content} for m in request.messages],
+            "messages": [_render_message(m) for m in request.messages],
             "stream": False,
             "options": {"temperature": request.temperature},
         }
         if request.json_mode:
             payload["format"] = "json"
+        if request.tools:
+            payload["tools"] = function_tool_specs(request.tools)
         data = await self._post(http, f"{self.base_url}/api/chat", {}, payload)
         message = data.get("message") or {}
         content = message.get("content")
         if content is None:
             raise LLMUnavailable(self.name, "ollama response missing message.content")
+        tool_calls = _parse_tool_calls(message.get("tool_calls"))
+        # Ollama reports no distinct "tool_calls" done_reason — it says
+        # "stop" even on a response whose message carries tool_calls — so
+        # normalize it here to the same signal the other providers give
+        # natively (OpenAI) or after normalization (Anthropic's "tool_use").
+        finish_reason = "tool_calls" if tool_calls else str(data.get("done_reason") or "")
         return LLMResponse(
             text=content,
             provider=self.name,
@@ -57,5 +103,6 @@ class OllamaProvider(Provider):
             input_tokens=int(data.get("prompt_eval_count") or 0),
             output_tokens=int(data.get("eval_count") or 0),
             latency_ms=getattr(self, "last_latency_ms", 0),
-            finish_reason=str(data.get("done_reason") or ""),
+            finish_reason=finish_reason,
+            tool_calls=tool_calls,
         )
