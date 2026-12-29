@@ -405,8 +405,11 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/plugins
     {"name": "sqli", "source": "builtin", "package": "pwnproxy", "version": "0.3.0",
      "enabled": true, "error": null, "loaded": true, "category": "scanner",
      "description": "", "author": "pwnproxy", "consumes": ["flow"], "produces": ["finding"]},
-    {"name": "authorization-matrix", "source": "installed", "package": "pwnproxy-pro",
-     "version": "2.0.0", "enabled": false, "error": null, "loaded": false,
+    {"name": "cors", "source": "builtin", "package": "pwnproxy", "version": "0.2.0",
+     "enabled": false, "error": null, "loaded": false, "category": "scanner",
+     "description": "...", "author": "pwnproxy", "consumes": ["flow"], "produces": ["finding"]},
+    {"name": "my-plugin", "source": "installed", "package": "pwnproxy-scanner-my-plugin",
+     "version": "0.1.0", "enabled": false, "error": null, "loaded": false,
      "category": "scanner", "description": "...", "author": "...",
      "consumes": ["flow"], "produces": ["finding"]}
   ],

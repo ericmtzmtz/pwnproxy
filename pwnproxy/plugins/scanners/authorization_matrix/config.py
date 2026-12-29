@@ -43,6 +43,7 @@ from pwnproxy.plugins.core.base import (
     PluginConfigSchema,
 )
 from pwnproxy.plugins.scanners.authorization_matrix import ENVIRONMENTS, PLUGIN_NAME
+from pwnproxy.plugins.scanners.authorization_matrix.config_stateful import STATEFUL_ACTIONS
 from pwnproxy.plugins.scanners.authorization_matrix.identities.models import (
     ANONYMOUS_LABEL,
     MAX_AUTHENTICATED,
@@ -171,9 +172,9 @@ COLLECTIONS: tuple[CollectionSpec, ...] = (
     ),
 )
 
-#: Actions: what an agent may run without touching a secret, and what only a full
-#: token may run. None of them returns a credential.
-ACTIONS: tuple[ActionSpec, ...] = (
+#: Identity-management actions: what an agent may run without touching a secret,
+#: and what only a full token may run. None of them returns a credential.
+_IDENTITY_ACTIONS: tuple[ActionSpec, ...] = (
     ActionSpec(
         name="validate_identities", requires_scope="agent",
         help=(
@@ -202,6 +203,13 @@ ACTIONS: tuple[ActionSpec, ...] = (
         ),
     ),
 )
+
+#: Actions: the two identity-management ones plus the two stateful probes
+#: (:mod:`pwnproxy.plugins.scanners.authorization_matrix.config_stateful`). Published
+#: in this order; the stateful ones are dispatched in ``plugin.py``, not in
+#: ``plugin_config.py``, because they need the plugin instance's replayer and
+#: session reader.
+ACTIONS: tuple[ActionSpec, ...] = _IDENTITY_ACTIONS + STATEFUL_ACTIONS
 
 #: The whole declaration, published verbatim by ``GET .../schema``.
 PLUGIN_SCHEMA = PluginConfigSchema(
