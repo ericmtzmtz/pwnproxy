@@ -34,10 +34,10 @@ from pwnproxy.shared.models import Flow
 
 BUILTIN_SCANNERS = {"command-injection", "lfi", "sqli", "ssrf", "xss", "xxe"}
 
-#: Every built-in the catalog discovers: ``cors``, ``hpp``, ``header-pollution``
-#: and ``jwt`` ship disabled by default, so they are catalogued and listed but
-#: not loaded.
-BUILTIN_NAMES = BUILTIN_SCANNERS | {"cors", "header-pollution", "hpp", "jwt"}
+#: Every built-in the catalog discovers: ``authorization-matrix``, ``cors``,
+#: ``hpp``, ``header-pollution`` and ``jwt`` ship disabled by default, so they
+#: are catalogued and listed but not loaded.
+BUILTIN_NAMES = BUILTIN_SCANNERS | {"authorization-matrix", "cors", "header-pollution", "hpp", "jwt"}
 
 #: A working installed scanner that records what the loader asked it to do.
 COUNTER_SOURCE = '''
@@ -197,9 +197,10 @@ class TestCatalogDrivesDiscovery:
 
         assert set(loader.list_plugins()) == BUILTIN_SCANNERS - {"sqli"}
         assert loader.plugin_enabled("sqli") is False
-        # ``cors``, ``hpp``, ``header-pollution`` and ``jwt`` ship off by default, so
-        # they join the configured-off ones (catalog order).
-        assert loader.disabled_names() == ["cors", "header-pollution", "hpp", "jwt", "sqli"]
+        # ``authorization-matrix``, ``cors``, ``hpp``, ``header-pollution`` and
+        # ``jwt`` ship off by default, so they join the configured-off ones
+        # (catalog order).
+        assert loader.disabled_names() == ["authorization-matrix", "cors", "header-pollution", "hpp", "jwt", "sqli"]
         await loader.shutdown()
 
 
@@ -399,7 +400,7 @@ class TestBrokenPluginKeepsOnlyWhatItsFailureAllows:
         ) == (
             False,
             sorted(BUILTIN_SCANNERS),
-            ["cors", "header-pollution", "hpp", "jwt"],
+            ["authorization-matrix", "cors", "header-pollution", "hpp", "jwt"],
             False,
             sorted(BUILTIN_SCANNERS),
             None,

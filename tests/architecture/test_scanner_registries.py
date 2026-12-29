@@ -37,6 +37,7 @@ SCANNER_NAMES = frozenset(
         "header-pollution",
         "jwt",
         "cors",
+        "authorization-matrix",
     }
 )
 

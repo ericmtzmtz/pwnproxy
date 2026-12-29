@@ -39,7 +39,7 @@ LOADS = []
 
 class FakeScanner(ScannerPlugin):
     metadata = PluginMetadata(
-        name="authorization-matrix", version="2.0.0", author="fixture",
+        name="example-scanner", version="2.0.0", author="fixture",
         consumes=["flow"], produces=["finding"],
     )
 
