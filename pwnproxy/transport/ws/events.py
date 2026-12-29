@@ -13,6 +13,10 @@ from pwnproxy.shared.bus.topics import (
     FINDING_STORED,
     HUNT_EVENT,
     PLUGIN_CONFIG_CHANGED,
+    PWN_AGENT_BOARD,
+    PWN_AGENT_MESSAGE,
+    PWN_AGENT_PRESENCE,
+    PWN_AGENT_TURN,
 )
 from pwnproxy.transport.rest.auth import authorize_websocket
 
@@ -108,6 +112,10 @@ class RoomDispatcher:
         CARTOGRAPHER_COMPLETED,
         CARTOGRAPHER_DISCARDS_CHANGED,
         HUNT_EVENT,
+        PWN_AGENT_MESSAGE,
+        PWN_AGENT_BOARD,
+        PWN_AGENT_TURN,
+        PWN_AGENT_PRESENCE,
         "autoscan.started",
         "autoscan.completed",
         "crawl.started",
@@ -134,6 +142,10 @@ class RoomDispatcher:
         FINDING_STORED: "findings",
         "triage.updated": "findings",
         HUNT_EVENT: "hunt",
+        PWN_AGENT_MESSAGE: "hunt",
+        PWN_AGENT_BOARD: "hunt",
+        PWN_AGENT_TURN: "hunt",
+        PWN_AGENT_PRESENCE: "hunt",
         "crawler.url": "traffic",
         "comment.created": "traffic",
         "comment.updated": "traffic",

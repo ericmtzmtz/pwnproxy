@@ -393,7 +393,7 @@ class TestCors:
             options["allow_credentials"],
             options["allow_headers"],
             options["allow_methods"],
-        ) == (False, False, ["Authorization", "Content-Type", "X-Correlation-ID"], [
+        ) == (False, False, ["Authorization", "Content-Type", "X-Correlation-ID", "X-PwnAgent-Participant"], [
             "GET",
             "POST",
             "PUT",

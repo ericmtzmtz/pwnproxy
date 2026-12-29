@@ -92,6 +92,17 @@ PLUGIN_CONFIG_CHANGED = "plugin.config_changed"
 #: ``session:`` one (D5).
 HUNT_EVENT = "hunt.event"
 
+#: pwnagent's own board/chat/turn channels (D14): the REST layer and the
+#: worker publish the committed item plus ``session_id`` here so the Web UI
+#: hears about it on the session's ``hunt:<session>`` room, without having
+#: to re-read. The chat topic is CRITICAL (a human message must never be
+#: dropped); board/turn are IMPORTANT (coalesce by key under pressure) and
+#: presence is BEST_EFFORT telemetry by design.
+PWN_AGENT_MESSAGE = "pwnagent.message"
+PWN_AGENT_BOARD = "pwnagent.board"
+PWN_AGENT_TURN = "pwnagent.turn"
+PWN_AGENT_PRESENCE = "pwnagent.presence"
+
 
 # ── QoS classification ─────────────────────────────────────────────
 # Every topic MUST have a QoS class. New topics added without one
@@ -120,6 +131,11 @@ TOPIC_QOS: dict[str, QoSClass] = {
     # see qos.py), so IMPORTANT would drop it outright on a full queue instead
     # of coalescing; CRITICAL retries in-memory and never fails the producer.
     HUNT_EVENT:            QoSClass.CRITICAL,
+    # pwnagent (D14): chat never discarded; board/turn coalesce by key.
+    PWN_AGENT_MESSAGE:     QoSClass.CRITICAL,
+    PWN_AGENT_BOARD:       QoSClass.IMPORTANT,
+    PWN_AGENT_TURN:        QoSClass.IMPORTANT,
+    PWN_AGENT_PRESENCE:    QoSClass.BEST_EFFORT,
     AUTOSCAN_STARTED:      QoSClass.IMPORTANT,
     AUTOSCAN_COMPLETED:    QoSClass.IMPORTANT,
     FINDING_STORED:        QoSClass.CRITICAL,
