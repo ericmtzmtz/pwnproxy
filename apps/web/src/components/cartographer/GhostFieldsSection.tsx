@@ -58,7 +58,7 @@ export function GhostFieldsSection({ entries }: { entries: GhostFieldEntry[] }) 
     <DataTable headers={["Risk", "Field", "Direction", "Write target", "Paired read", "Actions"]}>
       {entries.map((entry, index) => {
         const rowKey = `${entry.entity_family}:${entry.field_key}:${index}`;
-        // Server flag (D19): hidden by an active discard whose write side
+        // Server flag: hidden by an active discard whose write side
         // covers this branch; listed only when `Show discarded` is on.
         const discarded = entry.discarded === true;
         return (

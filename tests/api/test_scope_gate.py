@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import http.server
 import importlib
+import itertools
 import threading
 import time
 from datetime import datetime
@@ -35,6 +36,7 @@ from pwnproxy.services.session.target_policy import (
     TARGET_SCOPE_OFF,
     build_target_blocked_message,
 )
+from pwnproxy.shared.config_dir import config_dir
 from pwnproxy.shared.db import Base as CoreBase
 from pwnproxy.shared.db import FlowRecord
 from pwnproxy.shared.hooks import HookBus
@@ -131,8 +133,13 @@ def intruder_scene(api_client):
         yield client, store, mgr
 
 
+_WORDLIST_COUNTER = itertools.count(1)
+
+
 def _wordlist(tmp_path: Path, words: list[str]) -> str:
-    path = tmp_path / "words.txt"
+    root = config_dir() / "wordlists"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{tmp_path.name}-{next(_WORDLIST_COUNTER)}.txt"
     path.write_text("\n".join(words))
     return str(path)
 
@@ -736,7 +743,8 @@ class TestIntruderPerPayload:
         async def run() -> tuple[list, list]:
             with _CountingServer() as server:
                 port = server.server_address[1]
-                wl = tmp_path / "words.txt"
+                wl = config_dir() / "wordlists" / f"{tmp_path.name}.txt"
+                wl.parent.mkdir(parents=True, exist_ok=True)
                 wl.write_text("one\ntwo")
                 engine = create_task_engine(str(tmp_path / "tasksdb"))
                 await init_task_db(engine)
