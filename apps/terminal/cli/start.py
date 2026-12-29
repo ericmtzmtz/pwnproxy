@@ -202,12 +202,15 @@ def start(
             across a session switch writes to the session active now, not to the
             one the process started with. ``scan_gate`` is the auto-scan rule
             (scope on + in scope): the crawl keeps storing, only the scan
-            delivery is gated.
+            delivery is gated. ``bus`` is the ``InProcessBus`` the scanner
+            plugins consume: the crawled flow goes there exactly like the
+            proxy's, which is what makes «scan while crawling» reach them.
             """
             relay_crawler_event(
                 topic,
                 data,
                 hook_bus=hook_bus,
+                bus=bus,
                 session_manager=session_manager,
                 traffic_engine=traffic_engine,
                 scan_gate=flow_filter,
