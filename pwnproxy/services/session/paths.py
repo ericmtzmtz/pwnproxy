@@ -34,8 +34,15 @@ def comparable_path(path: Path) -> Path:
 
     ``\\\\?\\UNC\\server\\share\\...`` becomes ``\\\\server\\share\\...`` and
     ``\\\\?\\C:\\...`` becomes ``C:\\...``; the result is normalized with
-    :func:`ntpath.normpath`, which reads Windows separators on any platform. A
-    path without the prefix is returned unchanged.
+    :func:`ntpath.normpath`, which reads Windows separators on any platform.
+    ``ntpath.normpath`` still returns a string joined with ``\\``, and
+    rebuilding a :class:`~pathlib.Path` from it uses whichever path flavour
+    the *host* OS has (``WindowsPath`` understands ``\\`` fine, but
+    ``PosixPath`` -- the flavour used on the Linux CI runner -- does not treat
+    ``\\`` as a separator at all and folds the whole string into one odd
+    component). The backslashes are replaced with ``/`` before rebuilding the
+    ``Path`` so the result splits into the same components on every host OS.
+    A path without the prefix is returned unchanged.
 
     Args:
         path: Path to compare (normally the result of ``Path.resolve()``).
@@ -55,4 +62,4 @@ def comparable_path(path: Path) -> Path:
             return path
     else:
         return path
-    return Path(ntpath.normpath(plain))
+    return Path(ntpath.normpath(plain).replace("\\", "/"))
