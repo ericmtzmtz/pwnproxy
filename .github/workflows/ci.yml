@@ -50,7 +50,7 @@ jobs:
           fetch-depth: 0
       - name: Python changes
         id: python
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           # Closed by exclusion (fails towards running): any file that is not
           # documentation and not Web UI triggers the suite.
@@ -63,7 +63,7 @@ jobs:
               - '!apps/web/**'
       - name: Web changes
         id: web
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@v4
         with:
           # Default quantifier ('some'): either pattern triggers.
           filters: |
@@ -161,7 +161,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
