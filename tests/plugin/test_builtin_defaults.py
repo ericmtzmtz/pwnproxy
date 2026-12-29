@@ -16,8 +16,13 @@ from pwnproxy.plugins.core.config_schema import validate_schema, validate_values
 
 
 def _defaults(schema) -> dict:
-    """The factory settings of ``schema`` as the write path would receive them."""
-    return {spec.key: spec.default for spec in schema.settings}
+    """The factory settings of ``schema`` as the write path would receive them.
+
+    A ``read_only`` setting is published but has no write: the core refuses any
+    value for it (``SchemaViolation(key, "read-only field")``), so its default
+    is not one of the values a write of the factory settings carries.
+    """
+    return {spec.key: spec.default for spec in schema.settings if not spec.read_only}
 
 
 def test_every_builtin_default_passes_its_own_schema():
