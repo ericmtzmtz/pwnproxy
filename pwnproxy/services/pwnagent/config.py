@@ -13,6 +13,12 @@ three specialist loops at once); a value outside that range is invalid and
 falls back to the default (3) with an error logged, exactly like any other
 invalid value.
 
+``redis_url`` (D16) is the one string key: any string is valid, including
+the empty string (the default, meaning "no Redis -- use the in-process
+seams"); a non-string value is invalid and falls back to ``""`` like any
+other bad value. The URL is validated only as "is a string" here -- whether
+Redis answers is the seams' fail-open runtime concern, not config's.
+
 No environment overrides: unlike ``[triage]``/``[ai]`` there is no
 ``PWNPROXY_PWNAGENT_*`` variable -- the file is the whole surface. The file
 is re-read on every call (same as the triage loader), so editing it takes
@@ -53,6 +59,9 @@ class PwnAgentConfig:
         turn_timeout_s: Wall-clock cap for one turn, in seconds.
         max_parallel_tasks: Specialist loops one turn may run at once
             (1..3).
+        redis_url: Optional Redis URL for the D16 seams (``TurnLock`` /
+            ``Presence``). ``""`` (the default) means no Redis: the seams
+            use their in-process implementations.
     """
 
     max_steps: int = 12
@@ -62,6 +71,7 @@ class PwnAgentConfig:
     max_turns_without_human: int = 20
     turn_timeout_s: float = 900.0
     max_parallel_tasks: int = 3
+    redis_url: str = ""
 
 
 def _section(config_dir: Path) -> dict[str, Any]:
@@ -136,6 +146,16 @@ def _float_value(key: str, raw: Any, default: float) -> float:
     return value
 
 
+def _str_value(key: str, raw: Any, default: str) -> str:
+    """Any string as-is (including ``""``), or *default* when ``raw`` is not a string."""
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        _invalid(key, raw, default)
+        return default
+    return raw
+
+
 def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
     """Load ``[pwnagent]`` from ``config.toml``, key by key.
 
@@ -146,8 +166,9 @@ def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
 
     Returns:
         The validated configuration. Every invalid value (text, boolean,
-        zero, negative, ``NaN``, infinite, or ``max_parallel_tasks`` outside
-        1..3) is replaced by its default and logged at ERROR naming the key;
+        zero, negative, ``NaN``, infinite, ``max_parallel_tasks`` outside
+        1..3, or a non-string ``redis_url``) is replaced by its default and
+        logged at ERROR naming the key;
         valid sibling keys are respected. A missing file/section yields the
         pure defaults; a broken file yields the pure defaults plus one error.
     """
@@ -188,4 +209,5 @@ def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
             minimum=1,
             maximum=3,
         ),
+        redis_url=_str_value("redis_url", section.get("redis_url"), defaults.redis_url),
     )
