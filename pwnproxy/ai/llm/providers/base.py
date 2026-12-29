@@ -7,7 +7,28 @@ import httpx
 
 from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.errors import LLMRateLimited, LLMTimeout, LLMUnavailable
-from pwnproxy.ai.llm.models import LLMRequest, LLMResponse
+from pwnproxy.ai.llm.models import LLMRequest, LLMResponse, LLMToolSpec
+
+
+def function_tool_specs(tools: list[LLMToolSpec]) -> list[dict]:
+    """Render tool specs in the function-calling wire shape OpenAI and Ollama share.
+
+    Both backends expect the same ``{"type": "function", "function": {name,
+    description, parameters}}`` envelope. Anthropic's is flat instead
+    (``{name, description, input_schema}``) and renders its own in
+    ``anthropic.py`` rather than reusing this helper.
+    """
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description,
+                "parameters": t.parameters,
+            },
+        }
+        for t in tools
+    ]
 
 
 class Provider(ABC):
