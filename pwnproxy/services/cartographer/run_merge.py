@@ -1,4 +1,4 @@
-"""Cross-run fusion of the endpoint rows of ONE session (D20).
+"""Cross-run fusion of the endpoint rows of ONE session.
 
 WHY: the newest run re-read ALL the traffic, so what IT says about traffic
 wins; from older runs only what their JS mentioned still matters. Fusing
@@ -13,7 +13,7 @@ or list is ever mutated. It also works with the rows of a single run.
 
 The pipeline, in order:
 
-1. the D9 legacy suppression on notes and LLM uplifts of non-current runs
+1. the legacy suppression on notes and LLM uplifts of non-current runs
    (:func:`merge._drop_legacy_llm_when_any_current`), looking at each row AS
    STORED — before any status or kind is stripped;
 2. the rows of the newest run N fold among themselves by key with today's
@@ -41,7 +41,7 @@ The pipeline, in order:
    one when the destination lacks it. What reaches a mention of N, or a key N
    does not carry, folds with today's policies for every field;
 8. then ``in_js`` is true if anything reached the row, ``evidence`` is the
-   settled strongest value, ``kind`` comes from the D20 table and risk = max
+   settled strongest value, ``kind`` comes from the table and risk = max
    between the ``base_risk`` of that kind and the LLM uplifts of the rows
    forming it (an uplift exists when a stored risk exceeds the ``base_risk``
    of ITS OWN kind and statuses);
@@ -184,7 +184,7 @@ def _part_in_js(part: _Part) -> bool:
 def _stored_boost(record: MergeRecord) -> str | None:
     """The LLM uplift of a row AS STORED: risk above its own kind's base risk.
 
-    Computed AFTER the D9 suppression and BEFORE any stripping, so a legacy
+    Computed AFTER the suppression and BEFORE any stripping, so a legacy
     row whose notes were cleared contributes no uplift while a current-rules
     row keeps the one the LLM wrote.
     """
