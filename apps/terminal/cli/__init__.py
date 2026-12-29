@@ -5,6 +5,7 @@ from apps.terminal.cli.cartographer import app as cartographer_app
 from apps.terminal.cli.config import app as config_app
 from apps.terminal.cli.findings import findings
 from apps.terminal.cli.history import app as history_app
+from apps.terminal.cli.identity import identity_app
 from apps.terminal.cli.import_cmd import app as import_app
 from apps.terminal.cli.oob import app as oob_app
 from apps.terminal.cli.plugin import app as plugin_app
@@ -26,6 +27,11 @@ app.add_typer(history_app, name="history", help="Query proxy traffic history")
 app.add_typer(session_app, name="session", help="Manage proxy sessions (save/load state)")
 app.add_typer(tokens_app, name="tokens", help="Manage extracted tokens (JWT, cookies, CSRF)")
 app.add_typer(plugin_app, name="plugin", help="Manage pwnproxy plugins")
+app.add_typer(
+    identity_app,
+    name="identity",
+    help="Register test identities for the authorization matrix",
+)
 app.add_typer(scan_app, name="scan", help="Run standalone security scans")
 app.add_typer(
     cartographer_app,
