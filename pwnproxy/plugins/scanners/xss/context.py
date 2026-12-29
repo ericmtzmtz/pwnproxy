@@ -99,7 +99,7 @@ class ContextAnalyzer:
     def _check_html_comment(self, body: str, canary: str, pos: int) -> ReflectionContext | None:
         before = body[max(0, pos - 100):pos]
         after = body[pos + len(canary):pos + len(canary) + 100]
-        if re.search(r'<!--\s*$', before) and re.search(r'^\s*-->', after):
+        if re.search(r'<!--\s*$', before) and re.search(r'^\s*--!?>', after):
             return ReflectionContext.HTML_COMMENT
         if '<!--' in before and '-->' not in before:
             last_comment = before.rfind('<!--')

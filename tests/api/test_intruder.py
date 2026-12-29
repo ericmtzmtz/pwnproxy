@@ -15,6 +15,7 @@ from starlette.requests import Request as StarletteRequest
 from pwnproxy.services.intruder.engine import IntruderEngine
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.services.session.store import TaskStore
+from pwnproxy.shared.config_dir import config_dir
 from pwnproxy.shared.db import Base as CoreBase
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.shared.task_model import create_task_engine, init_task_db
@@ -41,7 +42,9 @@ def test_app(api_client):
         task_store = TaskStore(task_engine)
         asyncio.run(task_store.init())
 
-        wordlist = str(Path(tmp) / "words.txt")
+        wordlist_root = config_dir() / "wordlists"
+        wordlist_root.mkdir(parents=True, exist_ok=True)
+        wordlist = str(wordlist_root / "words.txt")
         Path(wordlist).write_text("admin\nroot\ntest")
 
         session_mgr = MagicMock()
@@ -251,7 +254,9 @@ class TestIntruderResultRawRequest:
 
     @pytest.mark.asyncio
     async def test_results_carry_the_request_sent_for_each_payload(self, tmp_path):
-        wordlist = tmp_path / "words.txt"
+        wordlist_root = config_dir() / "wordlists"
+        wordlist_root.mkdir(parents=True, exist_ok=True)
+        wordlist = wordlist_root / f"{tmp_path.name}.txt"
         wordlist.write_text("alice\nbob")
 
         engine = create_task_engine(str(tmp_path / "tasks.db"))
@@ -348,3 +353,216 @@ class TestIntruderResultRawRequest:
         }
 
         assert IntruderResultItem(**legacy).raw_request == ""
+
+
+class TestIntruderWordlistContainment:
+    """Wordlists are confined to ``config_dir()/wordlists`` (no host file read).
+
+    Every path used here is synthetic (``tmp_path`` or the session's isolated
+    ``PWNPROXY_CONFIG_DIR``), never a real file of the machine's OS user.
+    """
+
+    @staticmethod
+    def _raw() -> str:
+        return (
+            "GET /?u=§x§ HTTP/1.1\r\n"
+            "Host: 127.0.0.1:9\r\n"
+            "X-Forwarded-Proto: http\r\n"
+            "\r\n"
+        )
+
+    def test_run_rejects_absolute_wordlist_outside_root(self, test_app, tmp_path):
+        client, _wl = test_app
+        secret = tmp_path / "secret.txt"
+        secret.write_text("topsecret-first-line\n")
+        r = client.post("/api/v1/intruder/run", json={
+            "raw_request": self._raw(),
+            "mode": "sniper",
+            "wordlist_path": str(secret),
+            "concurrency": 1,
+        })
+        assert (
+            r.status_code,
+            r.json(),
+            "topsecret-first-line" in r.text,
+        ) == (
+            400,
+            {"detail": f"Wordlist path must stay inside the wordlists folder: {secret}"},
+            False,
+        )
+
+    def test_run_rejects_relative_traversal_wordlist(self, test_app):
+        client, _wl = test_app
+        outside = config_dir() / "outside-wordlist.txt"
+        outside.write_text("hidden-outside-line\n")
+        r = client.post("/api/v1/intruder/run", json={
+            "raw_request": self._raw(),
+            "mode": "sniper",
+            "wordlist_path": "../outside-wordlist.txt",
+            "concurrency": 1,
+        })
+        assert (
+            r.status_code,
+            r.json(),
+            "hidden-outside-line" in r.text,
+        ) == (
+            400,
+            {"detail": "Wordlist path must stay inside the wordlists folder: ../outside-wordlist.txt"},
+            False,
+        )
+
+    def test_run_accepts_relative_name_inside_root(self, test_app):
+        client, _wl = test_app
+        root = config_dir() / "wordlists"
+        root.mkdir(parents=True, exist_ok=True)
+        name = "relative-inside.txt"
+        (root / name).write_text("one\ntwo\n")
+        r = client.post("/api/v1/intruder/run", json={
+            "raw_request": self._raw(),
+            "mode": "sniper",
+            "wordlist_path": name,
+            "concurrency": 1,
+        })
+        data = r.json()
+        assert (r.status_code, data["total"], data["status"], bool(data["task_id"])) == (
+            200, 2, "running", True,
+        )
+        client.post(f"/api/v1/tasks/{data['task_id']}/cancel")
+
+    def test_run_accepts_absolute_path_inside_root(self, test_app):
+        client, wl = test_app
+        r = client.post("/api/v1/intruder/run", json={
+            "raw_request": self._raw(),
+            "mode": "sniper",
+            "wordlist_path": wl,
+            "concurrency": 1,
+        })
+        data = r.json()
+        assert (r.status_code, data["total"], data["status"], bool(data["task_id"])) == (
+            200, 3, "running", True,
+        )
+        client.post(f"/api/v1/tasks/{data['task_id']}/cancel")
+
+    def test_tasks_route_rejects_wordlist_outside_root(self, test_app, tmp_path):
+        client, _wl = test_app
+        secret = tmp_path / "tasks-secret.txt"
+        secret.write_text("tasks-secret-line\n")
+        r = client.post("/api/v1/tasks", json={
+            "type": "intruder",
+            "config": {
+                "raw_request": self._raw(),
+                "mode": "sniper",
+                "wordlist_path": str(secret),
+                "concurrency": 1,
+            },
+        })
+        assert (
+            r.status_code,
+            r.json(),
+            "tasks-secret-line" in r.text,
+        ) == (
+            400,
+            {"detail": f"Wordlist path must stay inside the wordlists folder: {secret}"},
+            False,
+        )
+
+    def test_runner_refuses_wordlist_outside_root(self, tmp_path):
+        """The background runner re-validates: a forged task config cannot read."""
+        async def run() -> dict:
+            secret = tmp_path / "runner-secret.txt"
+            secret.write_text("runner-secret-line\n")
+            engine = create_task_engine(str(tmp_path / "tasks.db"))
+            await init_task_db(engine)
+            store = TaskStore(engine)
+            await store.init()
+            config = {
+                "raw_request": self._raw(),
+                "mode": "sniper",
+                "wordlist_path": str(secret),
+                "concurrency": 1,
+            }
+            task_id = await store.create("intruder", config, session_name="default")
+            intruder_engine = IntruderEngine(concurrency=1)
+            request = StarletteRequest(
+                {"type": "http", "app": SimpleNamespace(state=SimpleNamespace(
+                    intruder_engine=intruder_engine, session_manager=None))}
+            )
+            try:
+                await _run_intruder(config, task_id, store, request)
+            finally:
+                await intruder_engine.close()
+                await engine.dispose()
+            return await store.get(task_id)
+
+        task = asyncio.run(run())
+        assert (task["status"], task["error"], task["result"]) == (
+            "failed",
+            f"Wordlist path must stay inside the wordlists folder: {tmp_path / 'runner-secret.txt'}",
+            None,
+        )
+
+    def test_list_default_only_shows_root(self, test_app, tmp_path):
+        client, _wl = test_app
+        root = config_dir() / "wordlists"
+        root.mkdir(parents=True, exist_ok=True)
+        inside = root / "containment-listed.txt"
+        inside.write_text("a\nb\nc\n")
+        outside_dir = tmp_path / "list-secret-dir"
+        outside_dir.mkdir()
+        (outside_dir / "outside.txt").write_text("x\n")
+        r = client.get("/api/v1/intruder/wordlists")
+        entries = r.json()
+        entry = {
+            "name": "containment-listed.txt",
+            "path": str(inside.resolve()),
+            "size_bytes": inside.stat().st_size,
+            "line_count": 3,
+        }
+        assert (
+            r.status_code,
+            entry in entries,
+            any(e["name"] == "outside.txt" for e in entries),
+        ) == (200, True, False)
+
+    def test_list_rejects_dir_outside_root(self, test_app, tmp_path):
+        client, _wl = test_app
+        outside_dir = tmp_path / "list-secret-dir"
+        outside_dir.mkdir()
+        (outside_dir / "outside.txt").write_text("x\n")
+        r = client.get("/api/v1/intruder/wordlists", params={"dir": str(outside_dir)})
+        assert (
+            r.status_code,
+            r.json(),
+            "outside.txt" in r.text,
+        ) == (
+            400,
+            {"detail": f"Wordlist directory must stay inside the wordlists folder: {outside_dir}"},
+            False,
+        )
+
+    def test_list_rejects_relative_traversal_dir(self, test_app, tmp_path):
+        client, _wl = test_app
+        r = client.get("/api/v1/intruder/wordlists", params={"dir": "../sessions"})
+        assert (r.status_code, r.json()) == (
+            400,
+            {"detail": "Wordlist directory must stay inside the wordlists folder: ../sessions"},
+        )
+
+    def test_list_accepts_subdirectory_inside_root(self, test_app):
+        client, _wl = test_app
+        sub = config_dir() / "wordlists" / "nested"
+        sub.mkdir(parents=True, exist_ok=True)
+        (sub / "nested.txt").write_text("n\n")
+        r = client.get("/api/v1/intruder/wordlists", params={"dir": "nested"})
+        assert (
+            r.status_code,
+            r.json(),
+        ) == (
+            200,
+            [{
+                "name": "nested.txt",
+                "path": str((sub / "nested.txt").resolve()),
+                "size_bytes": (sub / "nested.txt").stat().st_size,
+                "line_count": 1,
+            }],
+        )
