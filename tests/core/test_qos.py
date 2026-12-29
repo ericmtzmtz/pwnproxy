@@ -137,6 +137,21 @@ class TestQoSClassifiedQueue:
         j1_item = next(d for t, d in items if d.get("job_id") == "j1")
         assert j1_item["fetched"] == 15
 
+    def test_drop_callback_counts_every_drop_and_warning_names_label(self, caplog):
+        seen: list[int] = []
+        q = QoSClassifiedQueue(
+            QoSClass.BEST_EFFORT, maxsize=1, label="sqli", on_drop=seen.append
+        )
+        with caplog.at_level("WARNING", logger="pwnproxy.shared.bus.qos"):
+            assert [q.put_nowait("flow", {"n": n}) for n in range(3)] == [True, False, False]
+
+        assert (q.dropped, seen) == (2, [1, 1])
+        # The periodic warning logs on drop #1 and #51; the first one names the scanner.
+        assert [r.getMessage() for r in caplog.records] == [
+            "QoS BEST_EFFORT queue full for subscriber sqli on topic flow: "
+            "dropped 1 events (qsize=1/1)"
+        ]
+
 
 # ── TcpBridge QoS integration ───────────────────────────────────────
 

@@ -26,6 +26,7 @@ from pwnproxy.plugins.core.config import (
     load_activation,
     set_plugin_enabled,
 )
+from pwnproxy.shared.bus.transports.inprocess import InProcessBus
 from pwnproxy.shared.findings.events import publish_stored_finding
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.shared.models import Flow
@@ -192,6 +193,11 @@ class UniversalPluginLoader:
         # cleared) by ``collect_coverage`` like the failure registry; a failure
         # for the same name wins over the skip.
         self._plugin_skips: dict[str, str] = {}
+        # Cumulative flows dropped before reaching each scanner because its
+        # ``flow`` consumer queue was full (``{plugin_name: count}``). Kept on
+        # the loader, not the queue, so it survives deactivate/activate and
+        # queue replacement. Published by ``GET /workers``.
+        self._dropped_flows: dict[str, int] = {}
 
     def record_plugin_failure(self, name: str, error: str) -> None:
         """Register why a scanner could not run in this scan.
@@ -369,6 +375,19 @@ class UniversalPluginLoader:
                 type(e).__name__,
             )
 
+    def _record_flow_drops(self, name: str, count: int) -> None:
+        """Add ``count`` flows dropped from ``name``'s consumer queue."""
+        if count > 0:
+            self._dropped_flows[name] = self._dropped_flows.get(name, 0) + count
+
+    def dropped_flows_by_scanner(self) -> dict[str, int]:
+        """Cumulative flows dropped before reaching each scanner.
+
+        Only scanners that lost at least one flow are present. The counter is
+        per scanner, not per queue, so it survives a toggle off/on.
+        """
+        return dict(self._dropped_flows)
+
     async def _run_consumer(
         self, 
         plugin: PwnPlugin, 
@@ -381,19 +400,34 @@ class UniversalPluginLoader:
         loop moves on to the next message (both the bus and the HookBus path).
         If subscribing itself is broken, the consumer logs once and returns
         instead of retrying in a tight loop.
+
+        Flow consumers label their queue with the scanner name and count drops
+        on it, so a full queue names the scanner in the warning and
+        ``GET /workers`` shows the lost flows per scanner.
         """
+        plugin_name = _plugin_name(plugin)
+        on_drop = None
+        if consume_type == "flow":
+            def _on_flow_drop(count: int, name: str = plugin_name) -> None:
+                self._record_flow_drops(name, count)
+
+            on_drop = _on_flow_drop
         # New branch: use InProcessBus if available
         if self.bus is not None:
             try:
-                async for envelope in self.bus.subscribe(channel_name):
+                if isinstance(self.bus, InProcessBus):
+                    stream = self.bus.subscribe(channel_name, label=plugin_name, on_drop=on_drop)
+                else:
+                    stream = self.bus.subscribe(channel_name)
+                async for envelope in stream:
                     await self._consume_one(plugin, consume_type, channel_name, envelope.data)
             except asyncio.CancelledError:
-                logger.debug("Consumer cancelled for %s on %s", _plugin_name(plugin), channel_name)
+                logger.debug("Consumer cancelled for %s on %s", plugin_name, channel_name)
                 raise
             except Exception as e:
                 logger.error(
                     "Consumer %s on %s could not subscribe: %s",
-                    _plugin_name(plugin),
+                    plugin_name,
                     channel_name,
                     type(e).__name__,
                 )
@@ -401,13 +435,16 @@ class UniversalPluginLoader:
             # Legacy: use HookBus
             try:
                 queue = self.hook_bus.register(channel_name)
+                set_drop_metrics = getattr(queue, "set_drop_metrics", None)
+                if callable(set_drop_metrics):
+                    set_drop_metrics(plugin_name, on_drop)
 
                 while True:
                     try:
                         # Wait for data with a timeout to allow graceful shutdown
                         data = await asyncio.wait_for(queue.get(), timeout=self._timeout)
                     except asyncio.CancelledError:
-                        logger.debug("Consumer cancelled for %s on %s", _plugin_name(plugin), channel_name)
+                        logger.debug("Consumer cancelled for %s on %s", plugin_name, channel_name)
                         raise
                     except TimeoutError:
                         # Timeout indicates no data; loop again to check for cancellation
@@ -415,12 +452,12 @@ class UniversalPluginLoader:
                     await self._consume_one(plugin, consume_type, channel_name, data)
 
             except asyncio.CancelledError:
-                logger.debug("Consumer cancelled for %s on %s", _plugin_name(plugin), channel_name)
+                logger.debug("Consumer cancelled for %s on %s", plugin_name, channel_name)
                 raise
             except Exception as e:
                 logger.error(
                     "Failed to start consumer %s on %s: %s",
-                    _plugin_name(plugin),
+                    plugin_name,
                     channel_name,
                     type(e).__name__,
                 )

@@ -1708,6 +1708,20 @@ Same target policy as the crawler: `POST /api/v1/bruteforce/start` answers `409`
 with that reason instead of "idle". `crawl_allowed` / `crawl_blocked_reason` gate the crawler and
 the bruteforce. Per-URL verdicts stay per-request (the start endpoints list the offending URLs in the `422`).
 
+`GET /api/v1/workers` also publishes `dropped_flows`, the cumulative flows that never reached a
+scanner because its bounded BEST_EFFORT `flow` queue (64 slots) was full:
+
+```json
+{
+  "dropped_flows": {"sqli": 120, "xss": 4}
+}
+```
+
+The map is `{scanner: dropped_count}` and only lists scanners that dropped at least one flow since
+the process started. The count is per scanner, so it is kept across toggling the plugin off and on.
+The queue warning in the log is logged periodically (every 50 drops) and names the scanner:
+`QoS BEST_EFFORT queue full for subscriber <scanner> on topic flow: dropped N events ...`.
+
 Every refusal — API-side before the job exists, worker-side on re-verification, or a running job stopped
 because a live `scope.updated` closed the gate — publishes `crawl.blocked` on `/ws/events`:
 
