@@ -10,6 +10,25 @@ from pwnproxy.ai.llm.errors import LLMRateLimited, LLMTimeout, LLMUnavailable
 from pwnproxy.ai.llm.models import LLMRequest, LLMResponse, LLMToolSpec
 
 
+def provider_state_matches(
+    state: dict | None, *, provider: str, base_url: str, model: str
+) -> bool:
+    """True when *state* was produced by this exact provider identity.
+
+    A provider's opaque state (reasoning blocks, thinking text) only makes
+    sense to the backend and model that produced it: a fallback chain can
+    swap provider, ``base_url`` or model between turns, and the previous
+    model's reasoning must never be replayed into a different one. All
+    three identity fields must match exactly; a state missing any of them
+    (hand-built, or from an older writer) never matches.
+    """
+    return bool(state) and (
+        state.get("provider") == provider
+        and state.get("base_url") == base_url
+        and state.get("model") == model
+    )
+
+
 def function_tool_specs(tools: list[LLMToolSpec]) -> list[dict]:
     """Render tool specs in the function-calling wire shape OpenAI and Ollama share.
 
@@ -62,10 +81,23 @@ class Provider(ABC):
     async def generate(self, request: LLMRequest, http: httpx.AsyncClient) -> LLMResponse:
         ...
 
-    async def _post(self, http: httpx.AsyncClient, url: str, headers: dict, payload: dict) -> dict:
+    async def _post(
+        self,
+        http: httpx.AsyncClient,
+        url: str,
+        headers: dict,
+        payload: dict,
+        timeout_s: float | None = None,
+    ) -> dict:
+        """POST *payload* as JSON; *timeout_s* overrides ``self.timeout_s`` when set."""
         start = time.monotonic()
         try:
-            resp = await http.post(url, headers=headers, json=payload, timeout=self.timeout_s)
+            resp = await http.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=timeout_s if timeout_s is not None else self.timeout_s,
+            )
             resp.raise_for_status()
             data = resp.json()
         except httpx.TimeoutException as e:

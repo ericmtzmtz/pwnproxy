@@ -1,14 +1,40 @@
-"""Anthropic adapter: messages API (system goes in its own field)."""
+"""Anthropic adapter: messages API (system goes in its own field).
+
+Thinking/reasoning continuity: when a response carries ``thinking`` or
+``redacted_thinking`` blocks, they are kept in ``provider_state`` verbatim
+(with their original position) and replayed on the matching assistant turn
+of the next request — Anthropic's extended-thinking tool use requires the
+signed thinking blocks back unchanged, ahead of the ``tool_use`` blocks
+they produced. The stored blocks are only replayed when the identity
+(provider, ``base_url``, requested model) matches the current call.
+"""
+import copy
 from typing import ClassVar
 
 import httpx
 
 from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse, LLMToolCall
-from pwnproxy.ai.llm.providers.base import Provider
+from pwnproxy.ai.llm.providers.base import Provider, provider_state_matches
 
 
-def _build_messages(messages: list[LLMMessage]) -> list[dict]:
+def _thinking_entries(state: dict | None) -> list[tuple[object, dict]]:
+    """Extract ``(original_index, block)`` pairs from a stored provider state."""
+    if not state:
+        return []
+    raw = state.get("thinking_blocks")
+    if not isinstance(raw, list):
+        return []
+    entries: list[tuple[object, dict]] = []
+    for entry in raw:
+        if isinstance(entry, dict) and isinstance(entry.get("block"), dict):
+            entries.append((entry.get("index"), copy.deepcopy(entry["block"])))
+    return entries
+
+
+def _build_messages(
+    messages: list[LLMMessage], *, provider: str, base_url: str, model: str
+) -> list[dict]:
     """Render messages for Anthropic's Messages API.
 
     ``system`` messages are excluded (the caller folds them into the
@@ -19,6 +45,13 @@ def _build_messages(messages: list[LLMMessage]) -> list[dict]:
     results must land as ONE user turn with one block per call — never as
     several consecutive user turns, which Anthropic would reject. Consecutive
     ``"tool"`` messages are therefore merged into the same rendered turn.
+
+    An ``"assistant"`` message with ``tool_calls`` (or with replayable
+    thinking blocks) renders as a block list: the text block when the turn
+    said something, one ``tool_use`` block per call, and each stored
+    ``thinking``/``redacted_thinking`` block re-inserted at the position it
+    originally occupied — but only when the state's identity matches this
+    call. A plain assistant turn keeps the plain-string rendering.
     """
     rendered: list[dict] = []
     for m in messages:
@@ -36,8 +69,60 @@ def _build_messages(messages: list[LLMMessage]) -> list[dict]:
             else:
                 rendered.append({"role": "user", "content": [block]})
             continue
+        if m.role == "assistant":
+            thinking = (
+                _thinking_entries(m.provider_state)
+                if provider_state_matches(
+                    m.provider_state, provider=provider, base_url=base_url, model=model
+                )
+                else []
+            )
+            if m.tool_calls or thinking:
+                blocks: list[dict] = []
+                if m.content:
+                    blocks.append({"type": "text", "text": m.content})
+                for call in m.tool_calls:
+                    blocks.append({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": copy.deepcopy(call.arguments),
+                    })
+                for index, thinking_block in thinking:
+                    if isinstance(index, int) and not isinstance(index, bool):
+                        position = max(0, min(index, len(blocks)))
+                    else:
+                        position = len(blocks)
+                    blocks.insert(position, thinking_block)
+                rendered.append({"role": m.role, "content": blocks})
+                continue
         rendered.append({"role": m.role, "content": m.content})
     return rendered
+
+
+def _provider_state(
+    content_blocks: list, *, provider: str, base_url: str, model: str
+) -> dict | None:
+    """Build the opaque state to replay from one response's content blocks.
+
+    Keeps every ``thinking`` / ``redacted_thinking`` block untouched, tagged
+    with its original index so ``_build_messages`` can restore its position
+    (``signature`` / ``data`` included — editing either invalidates the
+    block for Anthropic). Returns ``None`` when the response carried none.
+    """
+    entries = [
+        {"index": i, "block": copy.deepcopy(block)}
+        for i, block in enumerate(content_blocks)
+        if isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking")
+    ]
+    if not entries:
+        return None
+    return {
+        "provider": provider,
+        "base_url": base_url,
+        "model": model,
+        "thinking_blocks": entries,
+    }
 
 
 def _parse_tool_calls(content_blocks: list | None) -> list[LLMToolCall]:
@@ -74,12 +159,15 @@ class AnthropicProvider(Provider):
 
     async def generate(self, request: LLMRequest, http: httpx.AsyncClient) -> LLMResponse:
         system_parts = [m.content for m in request.messages if m.role == "system"]
-        messages = _build_messages(request.messages)
         # Anthropic's thinking API is out of scope here: strip any ``#effort``
         # suffix so the wire model is always the clean id.
         request_model, _ = resolve_model_and_effort(request.model, None)
+        payload_model = request_model or self.model
+        messages = _build_messages(
+            request.messages, provider=self.name, base_url=self.base_url, model=payload_model
+        )
         payload: dict = {
-            "model": request_model or self.model,
+            "model": payload_model,
             "messages": messages,
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
@@ -103,6 +191,7 @@ class AnthropicProvider(Provider):
                 "anthropic-version": "2023-06-01",
             },
             payload,
+            timeout_s=request.timeout_s,
         )
         content_blocks = data.get("content") or []
         text = "".join(
@@ -130,4 +219,7 @@ class AnthropicProvider(Provider):
             # ("length" / "tool_calls").
             finish_reason=finish_reason,
             tool_calls=_parse_tool_calls(content_blocks),
+            provider_state=_provider_state(
+                content_blocks, provider=self.name, base_url=self.base_url, model=payload_model
+            ),
         )

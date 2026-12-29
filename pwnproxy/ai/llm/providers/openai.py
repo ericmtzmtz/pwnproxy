@@ -1,4 +1,17 @@
-"""OpenAI adapter: chat completions with native JSON mode."""
+"""OpenAI adapter: chat completions with native JSON mode.
+
+Also serves every OpenAI-compatible backend reached by ``base_url``
+(OpenRouter, DeepSeek, ...). Those backends differ in one way that matters
+for history replay: a request carrying ``tools`` must get the previous
+turns' reasoning back verbatim — DeepSeek rejects it with HTTP 400 when a
+turn's ``reasoning_content`` is missing (even a turn that asked for no
+tool), and OpenRouter requires its ``reasoning_details`` blocks unmodified
+and in order. ``provider_state`` (see ``_provider_state``) carries exactly
+that, tagged with the identity that produced it so a fallback to another
+provider, ``base_url`` or model never replays one model's reasoning into
+another.
+"""
+import copy
 import json
 from typing import ClassVar
 
@@ -6,14 +19,16 @@ import httpx
 
 from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse, LLMToolCall
-from pwnproxy.ai.llm.providers.base import Provider, function_tool_specs
+from pwnproxy.ai.llm.providers.base import Provider, function_tool_specs, provider_state_matches
 
 
 def _is_openrouter(base_url: str) -> bool:
     return "openrouter.ai" in base_url.lower()
 
 
-def _render_message(m: LLMMessage) -> dict:
+def _render_message(
+    m: LLMMessage, *, provider: str, base_url: str, model: str
+) -> dict:
     """Render one ``LLMMessage`` in OpenAI-compatible wire shape.
 
     A ``"tool"`` message carries its ``tool_call_id`` alongside ``content``;
@@ -22,11 +37,66 @@ def _render_message(m: LLMMessage) -> dict:
     deprecated ``function_call``/``function`` role) addresses a result purely
     by ``tool_call_id``, and the official schema has no ``name`` property
     there.
+
+    An ``"assistant"`` message with ``tool_calls`` renders them back in the
+    wire shape the model produced them — ``arguments`` as a JSON string
+    (``json.dumps`` of the normalized dict, so a ``_parse_error`` call
+    replays as valid JSON instead of breaking the payload) and ``content``
+    as ``null`` when the turn said nothing. Its stored reasoning
+    (``reasoning_details`` when present and non-empty, else
+    ``reasoning_content``) is attached only when the state's identity
+    matches this call (see ``provider_state_matches``).
     """
     rendered: dict = {"role": m.role, "content": m.content}
     if m.role == "tool":
         rendered["tool_call_id"] = m.tool_call_id or ""
+    if m.role == "assistant":
+        if m.tool_calls:
+            rendered["content"] = m.content or None
+            rendered["tool_calls"] = [
+                {
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": json.dumps(call.arguments),
+                    },
+                }
+                for call in m.tool_calls
+            ]
+        state = m.provider_state
+        if provider_state_matches(state, provider=provider, base_url=base_url, model=model):
+            assert state is not None  # provider_state_matches implies a dict
+            details = state.get("reasoning_details")
+            if details:
+                rendered["reasoning_details"] = copy.deepcopy(details)
+            elif state.get("reasoning_content") is not None:
+                rendered["reasoning_content"] = copy.deepcopy(state["reasoning_content"])
     return rendered
+
+
+def _provider_state(
+    message: dict, *, provider: str, base_url: str, model: str
+) -> dict | None:
+    """Build the opaque state to replay from one response ``message``.
+
+    Keeps ``reasoning_details`` when it comes back non-empty (OpenRouter's
+    structured blocks, which must return untouched and in order); otherwise
+    ``reasoning_content`` when present (DeepSeek's thinking text, which
+    must return on *every* previous assistant turn of a ``tools`` request).
+    The identity recorded is the provider, this ``base_url`` and the model
+    REQUESTED in the payload — not the ``data["model"]`` the backend
+    reports back, which may carry a dated snapshot suffix. Returns ``None``
+    when there is nothing to replay.
+    """
+    identity = {"provider": provider, "base_url": base_url, "model": model}
+    details = message.get("reasoning_details")
+    if details:
+        return {**identity, "reasoning_details": copy.deepcopy(details)}
+    reasoning_content = message.get("reasoning_content")
+    if reasoning_content is not None:
+        return {**identity, "reasoning_content": copy.deepcopy(reasoning_content)}
+    return None
 
 
 def _parse_tool_calls(raw_calls: list | None) -> list[LLMToolCall]:
@@ -71,10 +141,14 @@ class OpenAIProvider(Provider):
         # level wins over the provider-level ``reasoning_effort`` setting.
         request_model, request_effort = resolve_model_and_effort(request.model, None)
         effort = request_effort if request_effort is not None else self.reasoning_effort
+        payload_model = request_model or self.model
         payload: dict = {
             # The wire model is ALWAYS the clean id — never ``base#effort``.
-            "model": request_model or self.model,
-            "messages": [_render_message(m) for m in request.messages],
+            "model": payload_model,
+            "messages": [
+                _render_message(m, provider=self.name, base_url=self.base_url, model=payload_model)
+                for m in request.messages
+            ],
             "temperature": request.temperature,
             "max_tokens": request.max_tokens,
         }
@@ -94,6 +168,7 @@ class OpenAIProvider(Provider):
             f"{self.base_url}/chat/completions",
             {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {},
             payload,
+            timeout_s=request.timeout_s,
         )
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
@@ -109,4 +184,7 @@ class OpenAIProvider(Provider):
             # no normalization needed, unlike Anthropic/Ollama.
             finish_reason=str(choice.get("finish_reason") or ""),
             tool_calls=_parse_tool_calls(message.get("tool_calls")),
+            provider_state=_provider_state(
+                message, provider=self.name, base_url=self.base_url, model=payload_model
+            ),
         )
