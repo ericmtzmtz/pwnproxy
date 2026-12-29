@@ -523,8 +523,12 @@ class TestActions:
             messages.action_unknown("send_test", ACTION_NAMES),
         )
 
-    def test_the_declared_actions_are_the_two_of_the_schema(self):
+    def test_the_declared_actions_are_the_four_of_the_schema(self):
+        # The two identity actions this file covers, plus the two stateful probes
+        # (dispatched in plugin.py, not here -- see test_plugin_stateful_dispatch.py).
         assert ACTION_NAMES == (
             "validate_identities",
             "identities_import",
+            "probe_shadow_routes",
+            "probe_ghost_fields",
         )
