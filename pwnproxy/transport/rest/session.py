@@ -6,6 +6,9 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from pwnproxy.services.session.backup import BackupFailedError
+from pwnproxy.services.session.manager import SessionBusyError
+
 router = APIRouter(prefix="/api/v1", tags=["sessions"])
 
 logger = logging.getLogger(__name__)
@@ -176,14 +179,29 @@ async def manage_session(request: Request, body: SessionManageRequest):
             return {"status": "ok", "message": f"Deleted session '{name}'"}
         elif action == "rename":
             new_name = body.new_name or ""
-            from pwnproxy.services.session.manager import SessionManager
-            await SessionManager.rename(name, new_name)
-            if manager._active_name == name:
-                manager._active_name = new_name
-                manager._active_path = manager._active_path.parent / new_name
+            # The rename of the ACTIVE session happens entirely inside
+            # SessionManager.rename_session: it closes the pools (Windows
+            # cannot move a folder whose databases are open), moves the
+            # folder and repoints every engine. A non-active session is a
+            # folder-level operation; both refuse with a sentence when a task
+            # is running or the filesystem refuses the move — never a 500.
+            await manager.rename_session(name, new_name)
             return {"status": "ok", "message": f"Renamed session '{name}' -> '{new_name}'"}
         else:
             raise HTTPException(status_code=400, detail=f"Unknown action: {action}")
+    except SessionBusyError as e:
+        # A task is still running: the operation would cancel it. The sentence
+        # travels verbatim in the 409 body; nothing was cancelled.
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except BackupFailedError as e:
+        # Deleting makes a final verified copy first; the session stays whole
+        # when that copy fails and the reason travels in the 409 body.
+        raise HTTPException(status_code=409, detail=str(e)) from e
+    except OSError as e:
+        # The filesystem refused the move/removal (Windows: an open handle
+        # somewhere). The session is intact and usable; the reason travels in
+        # the 409 body — a refused move is never a 500.
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 

@@ -28,7 +28,13 @@ TARGET_SCOPE_NO_RULES = "scope_no_rules"
 TARGET_OUT_OF_SCOPE = "out_of_scope"
 
 #: Display name per job type, used in the rejection sentences.
-TARGET_JOB_LABELS = {"crawl": "Crawl", "bruteforce": "Brute force"}
+TARGET_JOB_LABELS = {
+    "crawl": "Crawl",
+    "bruteforce": "Brute force",
+    "repeater": "Repeater",
+    "intruder": "Intruder",
+    "replay": "Replay",
+}
 
 #: One lowercase sentence per reason code. The job form prefixes it with
 #: ``"<job> not started: "``; the generic form (what ``GET /api/v1/workers``

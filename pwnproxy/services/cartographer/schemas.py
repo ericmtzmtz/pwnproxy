@@ -49,7 +49,18 @@ MAX_SLICES_PER_ASSET = 4
 
 # ── Vocabulary ───────────────────────────────────────────────────────────────
 
-EndpointKind = Literal["shadow", "blocked"]
+#: Type of an endpoint row, in the order of the D20 kind table: ``shadow``
+#: (the JS mentions it and no response confirms it), ``blocked`` (a 401/403
+#: and nothing below 400) and ``observed`` (the rest of what traffic saw).
+EndpointKind = Literal["shadow", "blocked", "observed"]
+
+#: What the captured traffic proves about one method+route (D20), strongest
+#: first. ``confirmed`` means some response other than 404/410/429/502/503/504;
+#: ``generic_block`` a repeated block page — response bodies are its only
+#: source, so only the run rules produce it; the view derives the remaining
+#: values from ``observed_statuses`` (``evidence_from_statuses``).
+EndpointEvidence = Literal["confirmed", "generic_block", "not_found", "inconclusive", "none"]
+
 GhostFieldDirection = Literal["unsent_entity_field", "blind_write_field"]
 RiskLevel = Literal["high", "medium", "low"]
 InferredValueType = Literal["boolean", "number", "string", "array", "object", "null", "unknown"]
@@ -65,14 +76,25 @@ EndpointCategory = Literal[
     "static",
     "noise",
     "out_of_scope",
+    "unconfirmed",
 ]
 
 #: Categories hidden from the default map response (counted in
-#: ``category_counts``, never deleted).
-HIDDEN_CATEGORIES = frozenset({"third_party", "static", "noise", "out_of_scope"})
+#: ``category_counts``, never deleted). ``unconfirmed`` (D20) is view-only: a
+#: visible row nobody confirmed that no script mentions; the classifier never
+#: returns it and it is never persisted.
+HIDDEN_CATEGORIES = frozenset(
+    {"third_party", "static", "noise", "out_of_scope", "unconfirmed"}
+)
 
 #: Categories shown by default.
 VISIBLE_CATEGORIES = frozenset({"in_scope", "related", "unknown"})
+
+
+def is_visible_category(category: Any) -> bool:
+    """Visible unless it is one of the hidden vocabulary categories (D1)."""
+    value = category if isinstance(category, str) and category else "unknown"
+    return value not in HIDDEN_CATEGORIES
 
 #: Which step of the host-resolution chain produced a host.
 HostSource = Literal["literal", "config", "page", "asset", ""]
@@ -212,6 +234,8 @@ class EndpointEntry:
     category: str = "unknown"
     host_source: str = ""
     bundle_offset: int = -1
+    evidence: EndpointEvidence = "none"
+    in_js: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -346,6 +370,14 @@ class CartographerRunSummary:
     #: writes ``CART_RULES_VERSION``. Persisted in the additive column
     #: ``cartographer_runs.rules_version`` (task F2).
     rules_version: str = ""
+    #: D20 run totals, persisted in the additive columns
+    #: ``cartographer_runs.observed_endpoints_count`` /
+    #: ``unconfirmed_endpoints_count`` / ``traffic_rows_dropped``. ``None``
+    #: marks an old-format run (every run written before the new format):
+    #: readers decide the view path by THIS field, never by ``rules_version``.
+    observed_endpoints_count: int | None = None
+    unconfirmed_endpoints_count: int | None = None
+    traffic_rows_dropped: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)

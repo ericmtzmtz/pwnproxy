@@ -115,7 +115,8 @@ Used for: proxy subprocess → main process event forwarding.
 2. mitmproxy (in `proxy_worker.py`) processes the HTTP flow
 3. `BridgeRelay.response(f)` is called — converts mitmproxy flow to pwnproxy `Flow` via `Flow.from_mitmproxy(f)`, then serializes to dict via `flow.to_dict()`
 4. `TcpBridgeServer.publish("proxy.flow", flow_dict)` sends the dict as JSON line over TCP
-4a. `StorageAddon._store_flow()` publishes `flow_stored` and (if auto-scan) `done`
+4a. A single `StorageAddon` writer task stores flows one by one in arrival order (retrying
+    while the database is busy) and then publishes `flow_stored` and (if auto-scan) `done`
     events via `BridgeHookBus`, which wraps `TcpBridgeServer.publish()` with a `proxy.` topic prefix
 4b. `TcpBridgeServer` sends these as JSON lines over the same TCP connection
 5. `TcpBridgeClient._run()` receives the line, parses JSON, calls `self._on_event("proxy.flow", data)`

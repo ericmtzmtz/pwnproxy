@@ -110,7 +110,6 @@ def _make_scanner(name: str, replayer=None, depth: str = "fast"):
     if name == "ssrf":
         return SSRFScanner(
             replayer, depth=depth, evasion="none",
-            callback_host="127.0.0.1", callback_port=18001,
         )
     if name == "sqli":
         return SQLiScanner(MagicMock(), depth=depth)

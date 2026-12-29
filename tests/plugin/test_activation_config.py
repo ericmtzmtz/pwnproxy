@@ -10,14 +10,43 @@ import tomllib
 
 import pytest
 
+from pwnproxy.plugins.core.base import PluginMetadata
+from pwnproxy.plugins.core.catalog import (
+    SOURCE_BUILTIN,
+    SOURCE_INSTALLED,
+    PluginRecord,
+    record_enabled,
+)
 from pwnproxy.plugins.core.config import (
     ActivationConfigError,
     config_path,
     load_activation,
     load_config,
-    plugin_enabled,
     set_plugin_enabled,
 )
+
+
+def _record(
+    name: str,
+    source: str = SOURCE_BUILTIN,
+    *,
+    enabled_by_default: bool = True,
+    with_metadata: bool = True,
+) -> PluginRecord:
+    """A catalog record whose metadata declares ``enabled_by_default``."""
+    metadata = (
+        PluginMetadata(name=name, version="1.0.0", enabled_by_default=enabled_by_default)
+        if with_metadata
+        else None
+    )
+    return PluginRecord(
+        name=name,
+        source=source,
+        package="pwnproxy" if source == SOURCE_BUILTIN else "pwnproxy-example",
+        version="1.0.0",
+        entry_point=f"{name}:Plugin",
+        metadata=metadata,
+    )
 
 
 class TestReader:
@@ -50,8 +79,13 @@ class TestReader:
 
 
 class TestDefaultRule:
+    """The default for a name absent from the table lives in ``catalog.record_enabled``."""
+
     def test_builtin_is_enabled_and_installed_is_disabled_by_default(self):
-        assert (plugin_enabled("sqli", "builtin", {}), plugin_enabled("pro-matrix", "installed", {})) == (
+        assert (
+            record_enabled(_record("sqli", SOURCE_BUILTIN), {}),
+            record_enabled(_record("pro-matrix", SOURCE_INSTALLED), {}),
+        ) == (
             True,
             False,
         )
@@ -59,10 +93,29 @@ class TestDefaultRule:
     def test_the_table_overrides_the_default(self):
         activation = {"sqli": False, "pro-matrix": True}
 
-        assert (plugin_enabled("sqli", "builtin", activation), plugin_enabled("pro-matrix", "installed", activation)) == (
+        assert (
+            record_enabled(_record("sqli", SOURCE_BUILTIN), activation),
+            record_enabled(_record("pro-matrix", SOURCE_INSTALLED), activation),
+        ) == (
             False,
             True,
         )
+
+    def test_a_builtin_that_ships_off_stays_off_until_activated(self):
+        gated = _record("gated", SOURCE_BUILTIN, enabled_by_default=False)
+
+        assert (
+            record_enabled(gated, {}),
+            record_enabled(gated, {"gated": True}),
+        ) == (False, True)
+
+    def test_an_installed_plugin_claiming_on_by_default_stays_off(self):
+        claims_on = _record("example-plugin", SOURCE_INSTALLED, enabled_by_default=True)
+
+        assert record_enabled(claims_on, {}) is False
+
+    def test_a_builtin_without_metadata_counts_as_enabled(self):
+        assert record_enabled(_record("ghost", SOURCE_BUILTIN, with_metadata=False), {}) is True
 
 
 class TestWriter:

@@ -1,6 +1,8 @@
 import asyncio
 from collections.abc import AsyncIterator
 
+from pwnproxy.services.intruder.parser import fuzzes_content_length
+
 
 async def read_wordlist(path: str) -> AsyncIterator[str]:
     """Yield lines from a wordlist file asynchronously."""
@@ -38,6 +40,14 @@ class SniperGenerator:
     def total_requests(self) -> int:
         return len(self._markers) * len(self._wordlist)
 
+    @property
+    def fuzzes_content_length(self) -> bool:
+        """Read-only flag for the engine: does a marker slot sit in the
+        Content-Length header itself? Derived from the template, never from
+        rendered payload values (which would false-positive on numeric lists).
+        """
+        return fuzzes_content_length(self._template)
+
 
 class ClusterBombGenerator:
     """Cluster Bomb mode: N wordlists permuted across N markers."""
@@ -72,3 +82,8 @@ class ClusterBombGenerator:
         if not self._wordlists:
             return 0
         return reduce(mul, (len(w) for w in self._wordlists), 1)
+
+    @property
+    def fuzzes_content_length(self) -> bool:
+        """Read-only flag for the engine; see ``SniperGenerator``."""
+        return fuzzes_content_length(self._template)

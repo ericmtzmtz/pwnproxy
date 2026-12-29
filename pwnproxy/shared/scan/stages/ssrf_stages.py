@@ -8,11 +8,11 @@ SsrfOOBStage: Out-of-Band SSRF detection via callback canary.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 
 from pwnproxy.shared.canary import get_registry
 from pwnproxy.shared.http_server import get_server
 from pwnproxy.shared.models import Flow
-from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
 from pwnproxy.shared.scan.finding import Finding
 from pwnproxy.shared.scan.params import InjectionPoint
 from pwnproxy.shared.scan.replayer import RequestReplayer, _serialize_request, serialize_response
@@ -51,10 +51,8 @@ class SsrfSimpleStage(DetectionStage):
     min_depth = DetectionDepth.FAST
     capability = "ssrf-simple"
 
-    def __init__(self, replayer: RequestReplayer, callback_host: str = "127.0.0.1", callback_port: int = DEFAULT_CALLBACK_PORT, evasion_level: str = "none"):
+    def __init__(self, replayer: RequestReplayer, evasion_level: str = "none"):
         self._replayer = replayer
-        self._callback_host = callback_host
-        self._callback_port = callback_port
         self._evasion = evasion_level
 
     async def execute(self, flow: Flow, injection_points: list[InjectionPoint]) -> StageResult:
@@ -65,7 +63,11 @@ class SsrfSimpleStage(DetectionStage):
         live = await _live_callback(server)
         if live is None:
             logger.debug("SsrfSimpleStage: callback server not running, fail-closed")
-            return StageResult(findings=findings, confirmed_points=confirmed)
+            return StageResult(
+                findings=findings,
+                confirmed_points=confirmed,
+                errors=["OOB callback server not running — SSRF confirmation skipped"],
+            )
 
         registry = get_registry()
 
@@ -75,19 +77,9 @@ class SsrfSimpleStage(DetectionStage):
             canary = registry.create(f"ssrf-simple-{flow.id}-{point.name}")
             callback_url = server.get_callback_url(canary.token)
 
-            from pwnproxy.shared.scan.params import InjectionPoint as IP
-            probe_point = IP(
-                flow_id=point.flow_id,
-                method=point.method,
-                url=point.url,
-                host=point.host,
-                path=point.path,
-                name=point.name,
-                location=point.location,
-                value=callback_url,
-                original_headers=point.original_headers,
-                original_body=point.original_body,
-            )
+            # replace() keeps json_path so a JSON point copied for the probe
+            # still targets the same field.
+            probe_point = replace(point, value=callback_url)
             resp = await self._replayer.replay(probe_point, callback_url, timeout=10.0, evasion_level=self._evasion)
             if resp is None:
                 registry.cleanup_expired()
@@ -141,19 +133,7 @@ class RedirectStage(DetectionStage):
                 break
             # Use a probe that would cause a redirect if the server is fetching URLs
             probe_url = f"http://{point.host}:{point.path}/redirect?target=http://127.0.0.1:9999/"
-            from pwnproxy.shared.scan.params import InjectionPoint as IP
-            probe_point = IP(
-                flow_id=point.flow_id,
-                method=point.method,
-                url=point.url,
-                host=point.host,
-                path=point.path,
-                name=point.name,
-                location=point.location,
-                value=probe_url,
-                original_headers=point.original_headers,
-                original_body=point.original_body,
-            )
+            probe_point = replace(point, value=probe_url)
             resp = await self._replayer.replay(probe_point, probe_url, timeout=10.0, evasion_level=self._evasion)
             if resp is None:
                 continue
@@ -189,20 +169,27 @@ class SsrfOOBStage(DetectionStage):
     min_depth = DetectionDepth.DEEP
     capability = "ssrf-oob"
 
-    def __init__(self, replayer: RequestReplayer, callback_host: str = "127.0.0.1", callback_port: int = DEFAULT_CALLBACK_PORT, evasion_level: str = "none"):
+    def __init__(self, replayer: RequestReplayer, evasion_level: str = "none"):
         self._replayer = replayer
-        self._callback_host = callback_host
-        self._callback_port = callback_port
         self._evasion = evasion_level
 
     async def execute(self, flow: Flow, injection_points: list[InjectionPoint]) -> StageResult:
         findings: list[Finding] = []
         confirmed: set[tuple] = set()
 
-        registry = get_registry()
-        # Ensure callback server is running
+        # Fail closed like SsrfSimpleStage: no running callback server means no
+        # OOB confirmation is possible, so send nothing at all.
         server = await get_server()
+        live = await _live_callback(server)
+        if live is None:
+            logger.debug("SsrfOOBStage: callback server not running, fail-closed")
+            return StageResult(
+                findings=findings,
+                confirmed_points=confirmed,
+                errors=["OOB callback server not running — SSRF confirmation skipped"],
+            )
 
+        registry = get_registry()
         for point in injection_points:
             if self._deadline_exceeded():
                 break
@@ -210,19 +197,7 @@ class SsrfOOBStage(DetectionStage):
             canary = registry.create(scan_id)
             callback_url = server.get_callback_url(canary.token)
             # Inject callback URL as parameter value
-            from pwnproxy.shared.scan.params import InjectionPoint as IP
-            oob_point = IP(
-                flow_id=point.flow_id,
-                method=point.method,
-                url=point.url,
-                host=point.host,
-                path=point.path,
-                name=point.name,
-                location=point.location,
-                value=callback_url,
-                original_headers=point.original_headers,
-                original_body=point.original_body,
-            )
+            oob_point = replace(point, value=callback_url)
             resp = await self._replayer.replay(oob_point, callback_url, timeout=15.0, evasion_level=self._evasion)
             if resp is None:
                 continue

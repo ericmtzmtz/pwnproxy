@@ -166,6 +166,12 @@ jobs:
       - name: Install dependencies
         working-directory: apps/web
         run: npm ci
+      # Pure functions of the map (node --test ships with Node 22; type
+      # stripping is on by default since 22.18, and `node-version: 22`
+      # resolves to the latest 22.x).
+      - name: Map function tests
+        working-directory: apps/web
+        run: npm test
       - name: Typecheck
         working-directory: apps/web
         run: npm run typecheck

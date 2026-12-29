@@ -8,9 +8,9 @@ Foundation: data contracts (:mod:`.schemas`), SQLite persistence
 
 Pipeline: structural slicing (:mod:`.js_slicer`), trust-boundary detection
 (:mod:`.boundary_slicer`), contained local-extension scanning
-(:mod:`.extension_scanner`), the traffic diff with ghost fields
-(:mod:`.traffic_diff`), the opt-in LLM semantic pass (:mod:`.semantic`) and
-the run orchestrator (:mod:`.service`).
+(:mod:`.extension_scanner`), traffic route rows (:mod:`.traffic_routes`), the
+traffic catalog with ghost fields (:mod:`.traffic_diff`), the opt-in LLM
+semantic pass (:mod:`.semantic`) and the run orchestrator (:mod:`.service`).
 """
 
 from pwnproxy.services.cartographer.asset_fetcher import (
@@ -38,6 +38,12 @@ from pwnproxy.services.cartographer.js_slicer import (
     SliceRecord,
     slice_js_bundle,
 )
+from pwnproxy.services.cartographer.route_match import (
+    ConcreteRoute,
+    RoutePattern,
+    match_routes,
+)
+from pwnproxy.services.cartographer.run_merge import MergedRows, merge_session_rows
 from pwnproxy.services.cartographer.schemas import (
     LLM_PROMPT_VERSION,
     SLICER_VERSION,
@@ -61,11 +67,17 @@ from pwnproxy.services.cartographer.storage import CartographerStorage
 from pwnproxy.services.cartographer.traffic_diff import (
     CatalogFlow,
     TrafficCatalog,
-    TrafficDiffResult,
-    compute_traffic_diff,
+    compute_ghost_fields,
     load_traffic_catalog_from_engine,
     load_traffic_catalog_from_sqlite,
     normalize_path_template,
+)
+from pwnproxy.services.cartographer.traffic_routes import (
+    MAX_NAMES_PER_ROW,
+    MAX_TRAFFIC_ROWS,
+    MIN_BLOCK_PAGE_ROUTES,
+    TrafficRoutes,
+    build_traffic_routes,
 )
 
 __all__ = [
@@ -79,11 +91,17 @@ __all__ = [
     "CartographerStorage",
     "CatalogFlow",
     "ChunkManifestEntry",
+    "ConcreteRoute",
     "EndpointEntry",
     "ExtensionScanError",
     "ExtensionScanResult",
     "GhostFieldEntry",
     "LLM_PROMPT_VERSION",
+    "MAX_NAMES_PER_ROW",
+    "MAX_TRAFFIC_ROWS",
+    "MIN_BLOCK_PAGE_ROUTES",
+    "MergedRows",
+    "RoutePattern",
     "SLICER_VERSION",
     "SemanticPassResult",
     "SliceRecord",
@@ -93,15 +111,18 @@ __all__ = [
     "StaticAssetPolicyError",
     "StaticRequestBudgetExceeded",
     "TrafficCatalog",
-    "TrafficDiffResult",
+    "TrafficRoutes",
     "WebSocketRouteEntry",
     "balanced_window",
-    "compute_traffic_diff",
+    "build_traffic_routes",
+    "compute_ghost_fields",
     "enrich_with_llm",
     "extract_manifest_entries",
     "index_bundle",
     "load_traffic_catalog_from_engine",
     "load_traffic_catalog_from_sqlite",
+    "match_routes",
+    "merge_session_rows",
     "normalize_path_template",
     "resolve_callback_hops",
     "scan_extension_dir",

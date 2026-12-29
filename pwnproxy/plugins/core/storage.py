@@ -8,6 +8,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
+from pwnproxy.shared.config_dir import config_dir
+
 
 class Base(DeclarativeBase):
     pass
@@ -44,7 +46,7 @@ class _TestAsyncSession(AsyncSession):
 
 class PluginOutputStorage:
     def __init__(self, db_path: str | None = None):
-        db_path_obj = Path.home() / ".pwnproxy" / "findings.db" if db_path is None else Path(db_path)
+        db_path_obj = config_dir() / "findings.db" if db_path is None else Path(db_path)
         db_path_obj.parent.mkdir(parents=True, exist_ok=True)
         db_url = f"sqlite+aiosqlite:///{db_path_obj.absolute()}"
         self.engine: AsyncEngine = create_async_engine(db_url, echo=False)

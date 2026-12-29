@@ -21,10 +21,11 @@ import math
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from pwnproxy.services.cartographer.route_evidence import is_lead
 from pwnproxy.services.cartographer.schemas import (
-    HIDDEN_CATEGORIES,
     HOST_SOURCE_PRECEDENCE,
     INTEREST_WORDS,
+    is_visible_category,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, breaks the import cycle
@@ -204,6 +205,7 @@ _CATEGORY_RANK: dict[str, int] = {
     "out_of_scope": 4,
     "static": 5,
     "noise": 6,
+    "unconfirmed": 7,
 }
 
 #: Risk rank of D12 (``high`` = 0); an absent/unknown risk sorts after ``low``.
@@ -215,12 +217,6 @@ def category_rank(category: Any) -> int:
     """D12 category rank; absent/blank counts as ``unknown`` (visible)."""
     value = category if isinstance(category, str) and category else "unknown"
     return _CATEGORY_RANK.get(value, _CATEGORY_RANK["unknown"])
-
-
-def is_visible_category(category: Any) -> bool:
-    """Visible unless it is one of the hidden vocabulary categories (D1)."""
-    value = category if isinstance(category, str) and category else "unknown"
-    return value not in HIDDEN_CATEGORIES
 
 
 def row_signals(data: dict[str, Any]) -> frozenset[str]:
@@ -243,23 +239,31 @@ def row_signals(data: dict[str, Any]) -> frozenset[str]:
 
 
 def signal_frequencies(rows: Iterable[dict[str, Any]]) -> dict[str, int]:
-    """Per signal, how many of *rows* carry it.
+    """Per signal, how many VISIBLE LEAD rows carry it (D12 rarity population).
 
-    Callers pass the VISIBLE, already grouped rows: that is the population
-    D12 ranks rarity against (before filtering by host, kind or risk).
+    Callers pass ALL the already grouped rows, visible and hidden alike; this
+    counts only the visible ones that are signal leads (:func:`is_lead`:
+    ``shadow``, ``blocked`` or an access-varying ``observed``). Normal rows
+    use these same frequencies without adding to them: hundreds of normal
+    routes carrying a word must never erase the rarity of the single lead
+    that carries it.
     """
     counts: dict[str, int] = {}
     for data in rows:
+        if not is_visible_category(data.get("category")):
+            continue
+        if not is_lead(data):
+            continue
         for signal in row_signals(data):
             counts[signal] = counts.get(signal, 0) + 1
     return counts
 
 
 def signal_rarity(data: dict[str, Any], frequencies: Mapping[str, int]) -> float:
-    """Fewest visible rows sharing any of the row's signals; none = ``inf``.
+    """Fewest visible LEAD rows sharing any of the row's signals; none = ``inf``.
 
-    A signal missing from *frequencies* (e.g. one only hidden rows carry)
-    counts as 0: no visible row shares it.
+    A signal missing from *frequencies* (e.g. one only hidden or normal rows
+    carry) counts as 0: no lead shares it.
     """
     signals = row_signals(data)
     if not signals:

@@ -110,6 +110,49 @@ def _take_replayer_requests(replayer: Any) -> int:
     return val if type(val) is int and val >= 0 else 0
 
 
+def _take_replayer_failures(replayer: Any) -> tuple[int, str | None]:
+    """Read + reset a replayer's failed-request counter and last error type.
+
+    Defensive like :func:`_take_replayer_requests`: replayers that predate
+    the failure counter (external plugins, stubs, ``MagicMock``) contribute
+    ``(0, None)``. Only a real ``int`` at or above zero and a non-empty
+    ``str`` are accepted.
+
+    Args:
+        replayer: The plugin's replayer (``None`` when not loaded yet).
+
+    Returns:
+        ``(requests_failed, last_failure_type)`` since the last read.
+    """
+    failed = 0
+    take_failed = getattr(replayer, "take_requests_failed", None)
+    if callable(take_failed):
+        val = take_failed()
+        if type(val) is int and val >= 0:
+            failed = val
+    error_type: str | None = None
+    take_type = getattr(replayer, "take_last_failure_type", None)
+    if callable(take_type):
+        val = take_type()
+        if isinstance(val, str) and val:
+            error_type = val
+    return failed, error_type
+
+
+def _take_replayer_answered(replayer: Any) -> int | None:
+    """Read + reset a replayer's answered-request counter, defensively.
+
+    Returns ``None`` when the replayer does not report answered requests
+    (``None``, external plugins, ``MagicMock``), so the accumulator can fall
+    back to ``requests_sent - requests_failed`` for that flow.
+    """
+    take = getattr(replayer, "take_requests_answered", None)
+    if not callable(take):
+        return None
+    val = take()
+    return val if type(val) is int and val >= 0 else None
+
+
 @dataclass
 class PluginMetadata:
     name: str
@@ -124,6 +167,10 @@ class PluginMetadata:
     consumes: list[str] = field(default_factory=list)
     produces: list[str] = field(default_factory=list)
     storage: type | None = None
+    #: Whether a **built-in** plugin runs when ``[plugin.activation]`` says
+    #: nothing about it. An installed package is never on by default, whatever
+    #: this field says. Only the catalog reads it (``catalog.enabled_by_default``).
+    enabled_by_default: bool = True
 
 
 @dataclass
@@ -237,9 +284,14 @@ class ScannerPlugin(PwnPlugin, FlowConsumer):
             truncated_keys = ()
         budget = getattr(scanner, "_last_flow_budget", None)
         capped = getattr(budget, "truncated", False) is True
-        reqs = _take_replayer_requests(getattr(self, "_replayer", None))
+        replayer = getattr(self, "_replayer", None)
+        reqs = _take_replayer_requests(replayer)
+        failed, failure_type = _take_replayer_failures(replayer)
+        answered = _take_replayer_answered(replayer)
         self.coverage_accumulator.add_flow(
             len(points), truncated_keys, capped=capped, requests_sent=reqs,
+            requests_failed=failed, requests_answered=answered,
+            last_failure_type=failure_type,
         )
         # Glass-box truth: stages that raised during the flow are reported
         # (failed when every stage failed, ran + error when some completed).
@@ -262,9 +314,14 @@ class ScannerPlugin(PwnPlugin, FlowConsumer):
         truncated_keys = getattr(chain, "truncated_points", None)
         if not isinstance(truncated_keys, (set, frozenset, list, tuple)):
             truncated_keys = ()
-        reqs = _take_replayer_requests(getattr(self, "_replayer", None))
+        replayer = getattr(self, "_replayer", None)
+        reqs = _take_replayer_requests(replayer)
+        failed, failure_type = _take_replayer_failures(replayer)
+        answered = _take_replayer_answered(replayer)
         self.coverage_accumulator.add_flow(
             len(points), truncated_keys, capped=False, requests_sent=reqs,
+            requests_failed=failed, requests_answered=answered,
+            last_failure_type=failure_type,
         )
         # Glass-box truth from the whole-flow chain (lfi/xxe): same rule as
         # the envelope family — failed when every stage failed, ran + error
@@ -282,7 +339,10 @@ class ScannerPlugin(PwnPlugin, FlowConsumer):
         carry requests from earlier work into the next scan's report) and
         records ``reason`` as the scanner's ``skip_reason``.
         """
-        _take_replayer_requests(getattr(self, "_replayer", None))
+        replayer = getattr(self, "_replayer", None)
+        _take_replayer_requests(replayer)
+        _take_replayer_failures(replayer)
+        _take_replayer_answered(replayer)
         self.coverage_accumulator.add_skip(reason)
 
     def _record_ran(
@@ -298,10 +358,16 @@ class ScannerPlugin(PwnPlugin, FlowConsumer):
         injection points to count but did run; this reports them as ``"ran"``
         with whatever they sent, instead of vanishing from the coverage.
         """
-        reqs = _take_replayer_requests(getattr(self, "_replayer", None))
+        replayer = getattr(self, "_replayer", None)
+        reqs = _take_replayer_requests(replayer)
+        failed, failure_type = _take_replayer_failures(replayer)
+        answered = _take_replayer_answered(replayer)
         self.coverage_accumulator.add_ran(
             points_total=points_total,
             requests_sent=reqs,
+            requests_failed=failed,
+            requests_answered=answered,
+            last_failure_type=failure_type,
             capped=capped,
             truncated_keys=truncated_keys,
         )

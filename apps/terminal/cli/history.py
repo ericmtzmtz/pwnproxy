@@ -1,5 +1,4 @@
 import asyncio
-from pathlib import Path
 
 import typer
 from rich.console import Console
@@ -8,14 +7,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
-from pwnproxy.shared.db import FlowRecord
+from pwnproxy.shared.db import FlowRecord, default_traffic_db_path
 
 console = Console()
 app = typer.Typer(help="Query proxy traffic history")
 
 
 def _get_engine():
-    db_path = Path.home() / ".pwnproxy" / "traffic.db"
+    db_path = default_traffic_db_path()
     return create_async_engine(f"sqlite+aiosqlite:///{db_path.absolute()}", echo=False)
 
 

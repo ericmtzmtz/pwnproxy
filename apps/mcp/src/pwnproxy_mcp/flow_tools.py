@@ -228,6 +228,13 @@ def register_flow_tools(mcp, *, get_client, ok) -> None:
         lets the captured Content-Length travel as written instead of being
         dropped or recomputed (additive flag, default keeps today's
         behaviour). 404 = unknown ``flow_id``.
+
+        Scope rule (no exceptions, every token): the session scope must be
+        ON with at least one include rule covering the FINAL url (after
+        your ``url``/``path`` mutation). Otherwise the API refuses with
+        ``409`` (scope off / no include rules) or ``422`` (out of scope)
+        before creating any task or tab and before the captured cookies or
+        Authorization are sent anywhere.
         """
         return ok(
             await call_replay_flow(

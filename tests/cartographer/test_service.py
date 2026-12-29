@@ -24,17 +24,23 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
+from pwnproxy.ai.llm.models import LLMResponse
 from pwnproxy.services.cartographer.schemas import (
     CART_RULES_VERSION,
     CartographerRunSummary,
     ChunkManifestEntry,
     EndpointEntry,
 )
+from pwnproxy.services.cartographer.semantic import SliceSemanticAnnotation
 from pwnproxy.services.cartographer.service import (
     CartographerRunConfig,
     CartographerService,
 )
-from pwnproxy.services.cartographer.storage import CartographerStorage, RunORM
+from pwnproxy.services.cartographer.storage import (
+    CartographerStorage,
+    DiscardORM,
+    RunORM,
+)
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.bus.topics import CARTOGRAPHER_COMPLETED
 from pwnproxy.shared.db import Base, FlowRecord
@@ -600,12 +606,14 @@ class TestStaticAssetHarvestRegression:
             "/_next/static/chunks/admin-panel.js"
         ]
         # The fetched chunk was sliced: exactly one bundle scanned and its
-        # endpoint reached the map as a shadow route.
+        # endpoint reached the map as a shadow route. The HTML page request
+        # itself is traffic too, so D20 stores it as its own (observed) row.
         assert summary.bundles_scanned == 1
         m = await storage.get_map(section="endpoints")
         by_path = {ep["path_template"]: ep for ep in m["endpoints"]}
-        assert set(by_path) == {"/api/internal/mint-token"}
+        assert set(by_path) == {"/", "/api/internal/mint-token"}
         assert by_path["/api/internal/mint-token"]["kind"] == "shadow"
+        assert by_path["/"]["kind"] == "observed"
 
         await traffic_engine.dispose()
         await cartographer_engine.dispose()
@@ -806,13 +814,16 @@ class TestResolvedSignalPipeline:
             ).scalar_one()
         assert stored_rules == CART_RULES_VERSION == "2.0"
 
-        # Mandatory negative: a 404 of a third party is blocked AND third_party
-        # (not unknown visible); the default view hides it.
+        # Mandatory negative: a 404 of a third party is third_party (not
+        # unknown visible); the default view hides it. D20 stores EVERY
+        # traffic group, so the bundle's own row is stored too, and a 404-only
+        # route is ``observed`` (blocked needs a 401/403 with nothing below
+        # 400) instead of the old diff's blocked.
         full = await storage.get_map(
             run_id=summary.run_id, include_hidden=True, limit=100
         )
         by_path = {row["path_template"]: row for row in full["endpoints"]}
-        assert set(by_path) == {"/api/admin/panel", "/api/missing"}
+        assert set(by_path) == {"/api/admin/panel", "/api/missing", "/assets/app.js"}
         shadow_row = by_path["/api/admin/panel"]
         assert (
             shadow_row["kind"],
@@ -827,13 +838,15 @@ class TestResolvedSignalPipeline:
             if row.run_id == summary.run_id
         }
         assert persisted["/api/admin/panel"].bundle_offset >= 0
-        blocked_row = by_path["/api/missing"]
+        missing_row = by_path["/api/missing"]
         assert (
-            blocked_row["kind"],
-            blocked_row["host"],
-            blocked_row["category"],
-            blocked_row["observed_statuses"],
-        ) == ("blocked", "cdn.globex.test", "third_party", [404])
+            missing_row["kind"],
+            missing_row["host"],
+            missing_row["category"],
+            missing_row["observed_statuses"],
+        ) == ("observed", "cdn.globex.test", "third_party", [404])
+        bundle_row = by_path["/assets/app.js"]
+        assert (bundle_row["kind"], bundle_row["host"]) == ("observed", "cdn.globex.test")
 
         visible = await storage.get_map(run_id=summary.run_id, limit=100)
         assert [row["path_template"] for row in visible["endpoints"]] == [
@@ -1045,8 +1058,175 @@ class TestResolvedSignalPipeline:
             run_id=summary.run_id, include_hidden=True, limit=100
         )
         categories = {row["category"] for row in full["endpoints"]}
-        assert categories == {"unknown"}
+        # D20: every traffic group is stored, so the bundle's own row comes
+        # out ``static`` (hidden by extension). The JS-mentioned route stays
+        # ``unknown`` (visible); the 404-only route no script mentions is
+        # hidden by the view as ``unconfirmed`` (stored category ``unknown``).
+        assert categories == {"unknown", "unconfirmed", "static"}
         assert categories & {"third_party", "related", "out_of_scope"} == set()
 
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+# ── D19 (J2c): service reads discards once for the LLM slice selection ──────
+
+
+class _RecordingSemanticClient:
+    """Semantic client that records the slice text of every provider call."""
+
+    model = "record-model"
+
+    def __init__(self) -> None:
+        self.contents: list[str] = []
+
+    async def generate_structured(self, request, schema):  # noqa: ANN001, ANN201
+        self.contents.append(request.messages[-1].content)
+        annotation = SliceSemanticAnnotation(
+            inferred_gates=[],
+            sink_tags=[],
+            contract_note="annotation from the recording client",
+            risk_upgrade="none",
+        )
+        return annotation, LLMResponse(text="{}", provider="fake", model=self.model)
+
+
+#: Two bundles so each slice owns its asset: the static one has three fetch
+#: anchors (score 6) and the admin one a single anchor (score 2), so with a
+#: budget of 1 the static slice is the one that runs unless it is demoted.
+DISCARD_DEMOTION_STATIC_JS = (
+    'fetch("/api/static/a", {method: "GET"}); '
+    'fetch("/api/static/b", {method: "GET"}); '
+    'fetch("/api/static/c", {method: "GET"});\n'
+)
+DISCARD_DEMOTION_ADMIN_JS = 'fetch("/api/admin/panel", {method: "GET"});\n'
+
+
+async def _seed_discard_demotion_traffic(engine) -> None:
+    await _seed_traffic(
+        engine,
+        [
+            _js_flow("https://app.acme.example/static/app.js", DISCARD_DEMOTION_STATIC_JS),
+            _js_flow("https://app.acme.example/admin/panel.js", DISCARD_DEMOTION_ADMIN_JS),
+        ],
+    )
+
+
+async def _seed_discard(engine, *, status: str) -> None:
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as session:
+        session.add(
+            DiscardORM(
+                host="app.acme.example",
+                path_prefix="/api/static",
+                reason="static_content",
+                status=status,
+                created_by="user" if status == "active" else "agent",
+                created_at="2026-12-27T00:00:00+00:00",
+            )
+        )
+        await session.commit()
+
+
+class TestDiscardedSliceSelection:
+    """service.run reads the discards only with use_llm and demotes their slices."""
+
+    @pytest.mark.asyncio
+    async def test_active_discard_demotes_its_slice_and_load_discards_runs_once(
+        self, tmp_path, monkeypatch
+    ):
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        await _seed_discard_demotion_traffic(traffic_engine)
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        await storage.create_table()
+        await _seed_discard(cartographer_engine, status="active")
+
+        loads = {"count": 0}
+        real_load = CartographerStorage.load_discards
+
+        async def spy_load(self):
+            loads["count"] += 1
+            return await real_load(self)
+
+        monkeypatch.setattr(CartographerStorage, "load_discards", spy_load)
+        client = _RecordingSemanticClient()
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            llm_client=client,
+            scope=_acme_scope(),
+        )
+
+        summary = await service.run(CartographerRunConfig(use_llm=True, max_llm_slices=1))
+
+        assert summary.llm_status == "ok"
+        assert loads["count"] == 1
+        assert len(client.contents) == 1
+        assert "/api/admin/panel" in client.contents[0]
+        assert "/api/static/a" not in client.contents[0]
+        m = await storage.get_map(include_discarded=True, limit=100)
+        by_path = {e["path_template"]: e for e in m["endpoints"]}
+        assert by_path["/api/admin/panel"]["semantic_notes"] == (
+            "annotation from the recording client"
+        )
+        assert by_path["/api/static/a"]["discarded"] is True
+        assert by_path["/api/static/a"]["semantic_notes"] == ""
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_proposed_discard_does_not_demote_its_slice(self, tmp_path):
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        await _seed_discard_demotion_traffic(traffic_engine)
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        await storage.create_table()
+        await _seed_discard(cartographer_engine, status="proposed")
+        client = _RecordingSemanticClient()
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            llm_client=client,
+            scope=_acme_scope(),
+        )
+
+        summary = await service.run(CartographerRunConfig(use_llm=True, max_llm_slices=1))
+
+        assert summary.llm_status == "ok"
+        # Only ACTIVE discards demote: the higher-scored static slice wins.
+        assert len(client.contents) == 1
+        assert "/api/static/a" in client.contents[0]
+        assert "/api/admin/panel" not in client.contents[0]
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_use_llm_false_never_reads_discards(self, tmp_path, monkeypatch):
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        await _seed_discard_demotion_traffic(traffic_engine)
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+
+        async def forbidden_load(self):
+            raise AssertionError("load_discards must not run when use_llm is off")
+
+        monkeypatch.setattr(CartographerStorage, "load_discards", forbidden_load)
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+        )
+
+        summary = await service.run(CartographerRunConfig(use_llm=False))
+
+        assert summary.llm_status == "skipped"
         await traffic_engine.dispose()
         await cartographer_engine.dispose()

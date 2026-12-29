@@ -45,12 +45,20 @@ def format_stage_failure(stage: object, exc: BaseException, max_chars: int = MAX
 def summarize_stage_failures(failures: object, max_chars: int = _SUMMARY_MAX_CHARS) -> str:
     """Join stage-failure entries with ``"; "`` and truncate to ``max_chars``.
 
+    Repeated entries collapse to one, keeping the order of first appearance:
+    the per-point scanners run the chain once per injection point, so a
+    fail-closed stage that self-reports the same note at every point would
+    otherwise fill the public 160-char ``error`` with its own repetition and
+    hide every other failure of the scan. ``chain.stage_failures`` itself is
+    untouched — it still carries one entry per failure.
+
     Non-list input yields an empty string (defensive: callers read attributes
     off mocks/stubs).
     """
     if not isinstance(failures, (list, tuple)):
         return ""
-    text = "; ".join(str(entry) for entry in failures)
+    unique = list(dict.fromkeys(str(entry) for entry in failures))
+    text = "; ".join(unique)
     return text[:max_chars]
 
 

@@ -274,7 +274,7 @@ class TestEmbeddedAddonGate:
             )
             try:
                 addon.response(_mitm_flow(NOISE_URL))
-                await asyncio.gather(*list(addon._background_tasks))
+                await addon.wait_until_idle()
 
                 factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
                 async with factory() as session:

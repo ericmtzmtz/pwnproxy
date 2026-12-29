@@ -102,6 +102,7 @@ strict = [
     # Scope policy: the single rule for what self-generated outbound traffic
     # may touch (scope gate + outgoing-traffic verdicts shared by every layer).
     "pwnproxy/services/session/target_policy.py",
+    "pwnproxy/services/session/scope_match.py",
 ]
 
 [build-system]

@@ -25,7 +25,6 @@ def test_session_list():
         _create_workspace(base, "alpha")
         _create_workspace(base, "beta")
         patches = (
-            patch("apps.terminal.cli.session.SESSIONS_ROOT", base),
             patch("pwnproxy.services.session.manager.SESSIONS_ROOT", base),
         )
         for p in patches:
@@ -44,7 +43,6 @@ def test_session_list_empty():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         base = Path(tmp)
         patches = (
-            patch("apps.terminal.cli.session.SESSIONS_ROOT", base),
             patch("pwnproxy.services.session.manager.SESSIONS_ROOT", base),
         )
         for p in patches:
@@ -62,7 +60,6 @@ def test_session_info_found():
         base = Path(tmp)
         _create_workspace(base, "my-session")
         patches = (
-            patch("apps.terminal.cli.session.SESSIONS_ROOT", base),
             patch("pwnproxy.services.session.manager.SESSIONS_ROOT", base),
         )
         for p in patches:
@@ -80,7 +77,6 @@ def test_session_info_not_found():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         base = Path(tmp)
         patches = (
-            patch("apps.terminal.cli.session.SESSIONS_ROOT", base),
             patch("pwnproxy.services.session.manager.SESSIONS_ROOT", base),
         )
         for p in patches:
@@ -98,7 +94,6 @@ def test_session_delete_found():
         base = Path(tmp)
         _create_workspace(base, "to-delete")
         patches = (
-            patch("apps.terminal.cli.session.SESSIONS_ROOT", base),
             patch("pwnproxy.services.session.manager.SESSIONS_ROOT", base),
         )
         for p in patches:
@@ -116,7 +111,6 @@ def test_session_delete_not_found():
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         base = Path(tmp)
         patches = (
-            patch("apps.terminal.cli.session.SESSIONS_ROOT", base),
             patch("pwnproxy.services.session.manager.SESSIONS_ROOT", base),
         )
         for p in patches:

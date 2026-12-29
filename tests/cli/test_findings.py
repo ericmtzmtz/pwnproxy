@@ -40,9 +40,16 @@ async def _create_and_seed(engine):
 
 
 @pytest.fixture
-def findings_dir(tmp_path):
+def findings_dir(tmp_path, monkeypatch):
+    """A temp config dir for the scanner DB; ``PWNPROXY_CONFIG_DIR`` points there.
+
+    The CLI reads the DB through ``config_dir()`` (the single definition), so
+    the test controls the location with the variable — the mechanism every
+    user can set — instead of patching a home path inside the module.
+    """
     db_dir = tmp_path / ".pwnproxy"
     db_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(db_dir))
     return tmp_path
 
 
@@ -53,11 +60,9 @@ def test_findings_all(findings_dir):
     asyncio.run(_create_and_seed(engine))
     asyncio.run(engine.dispose())
 
-    from unittest.mock import patch
-
     from apps.terminal.cli.findings import _list_findings
-    with patch("apps.terminal.cli.findings.Path.home", return_value=findings_dir):
-        asyncio.run(_list_findings(None, 20))
+
+    asyncio.run(_list_findings(None, 20))
 
 
 def test_findings_filter_sqli(findings_dir):
@@ -67,11 +72,9 @@ def test_findings_filter_sqli(findings_dir):
     asyncio.run(_create_and_seed(engine))
     asyncio.run(engine.dispose())
 
-    from unittest.mock import patch
-
     from apps.terminal.cli.findings import _list_findings
-    with patch("apps.terminal.cli.findings.Path.home", return_value=findings_dir):
-        asyncio.run(_list_findings("sqli", 20))
+
+    asyncio.run(_list_findings("sqli", 20))
 
 
 def test_findings_unknown_scanner_does_not_abort(findings_dir):
@@ -81,8 +84,6 @@ def test_findings_unknown_scanner_does_not_abort(findings_dir):
     scanners, which made every third-party finding unfilterable. An unknown name
     now just finds nothing and points at the scanners the database does have.
     """
-    from unittest.mock import patch
-
     from pwnproxy.plugins.core.base import Finding
     from pwnproxy.shared.findings.storage import FindingStorage
 
@@ -115,8 +116,7 @@ def test_findings_unknown_scanner_does_not_abort(findings_dir):
 
     from apps.terminal.cli import app
 
-    with patch("apps.terminal.cli.findings.Path.home", return_value=findings_dir):
-        result = CliRunner().invoke(app, ["findings", "--scanner", "unknown"])
+    result = CliRunner().invoke(app, ["findings", "--scanner", "unknown"])
 
     assert (
         result.exit_code,
@@ -126,8 +126,6 @@ def test_findings_unknown_scanner_does_not_abort(findings_dir):
 
 
 def test_findings_empty(findings_dir):
-    from unittest.mock import patch
-
     from apps.terminal.cli.findings import _list_findings
-    with patch("apps.terminal.cli.findings.Path.home", return_value=findings_dir):
-        asyncio.run(_list_findings("sqli", 20))
+
+    asyncio.run(_list_findings("sqli", 20))

@@ -192,7 +192,7 @@ async def launch_scan(
     ``none``).
     """
     mgr = getattr(request.app.state, "session_manager", None)
-    store = mgr.task_store if mgr and mgr.task_store else getattr(request.app.state, "task_store", None)
+    store = mgr.task_store if mgr is not None else getattr(request.app.state, "task_store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="Task store not available")
     session_name = mgr.active_name if mgr else ""

@@ -93,13 +93,33 @@ def _resolve(base: str, ref: str) -> str:
     return _clean(urljoin(base, ref))
 
 
+def _safe_resolve(base: str, ref: str) -> str | None:
+    """``_resolve`` that refuses a reference ``urljoin`` cannot parse.
+
+    A weird URL (``https://[zz]/a.js.map``) makes ``urljoin`` raise; such a
+    reference is IGNORED — never the whole bundle: every other piece of the
+    same body still surfaces. Returns ``None`` for the unparsable reference.
+    """
+    try:
+        return _resolve(base, ref)
+    except ValueError:
+        return None
+
+
 def normalize_url_set(urls: Iterable[str]) -> set[str]:
-    """Normalized membership set: cleaned URL plus scheme/host-lowered form."""
+    """Normalized membership set: cleaned URL plus scheme/host-lowered form.
+
+    A URL ``urlsplit`` cannot split stays out of the set instead of raising:
+    one weird URL never takes the run down.
+    """
     normalized: set[str] = set()
     for url in urls:
         if not url:
             continue
-        cleaned = _clean(url)
+        try:
+            cleaned = _clean(url)
+        except ValueError:
+            continue  # unparsable URL: out of the membership set, run goes on
         normalized.add(cleaned)
         parts = urlsplit(cleaned)
         normalized.add(parts._replace(scheme=parts.scheme.lower(), netloc=parts.netloc.lower()).geturl())
@@ -118,13 +138,20 @@ def extract_source_map_refs(text: str, bundle_url: str) -> list[tuple[str, str]]
 
     ``data:`` URIs yield ``("", "inline")`` — they carry the map but are not
     fetch targets; anything else resolves against *bundle_url* as
-    ``(url, "remote")``.
+    ``(url, "remote")``. A reference whose URL cannot be parsed is IGNORED
+    (the rest of the bundle's pieces still surface), never fatal.
     """
     refs: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     for match in SOURCE_MAP_RE.finditer(text):
         ref = match.group(1)
-        pair = ("", "inline") if ref.startswith("data:") else (_resolve(bundle_url, ref), "remote")
+        if ref.startswith("data:"):
+            pair: tuple[str, str] = ("", "inline")
+        else:
+            resolved = _safe_resolve(bundle_url, ref)
+            if resolved is None:
+                continue  # unparsable reference: ignored, the bundle stays
+            pair = (resolved, "remote")
         if pair not in seen:
             seen.add(pair)
             refs.append(pair)
@@ -171,12 +198,23 @@ def _is_valid_chunk_path(url: str) -> bool:
 
 
 def _extract_lazy_chunks(text: str, bundle_url: str) -> list[str]:
-    """Candidate lazy-chunk URLs (deduped, order preserved)."""
+    """Candidate lazy-chunk URLs (deduped, order preserved).
+
+    A reference carrying a URL ``urlsplit`` cannot parse (``https://[zz]/...``)
+    is IGNORED on its own: the remaining candidates of the same bundle still
+    come out, one weird URL never silences the whole body.
+    """
     candidates: list[str] = []
     seen: set[str] = set()
 
     def add(url: str) -> None:
-        if url and _is_valid_chunk_path(url) and url not in seen:
+        if not url or url in seen:
+            return
+        try:
+            valid = _is_valid_chunk_path(url)
+        except ValueError:
+            return  # unparsable candidate brought by a reference: ignored
+        if valid:
             seen.add(url)
             candidates.append(url)
 
@@ -186,22 +224,35 @@ def _extract_lazy_chunks(text: str, bundle_url: str) -> list[str]:
             continue
         prefix = _nearest_literal_before(text, match.start())
         suffix = _nearest_js_literal_after(text, match.end())
-        base = (
-            _webpack_prefix_base(bundle_url, prefix)
-            if prefix
-            else bundle_url.rsplit("/", 1)[0] + "/"
-        )
+        try:
+            base = (
+                _webpack_prefix_base(bundle_url, prefix)
+                if prefix
+                else bundle_url.rsplit("/", 1)[0] + "/"
+            )
+        except ValueError:
+            continue  # the prefix URL cannot be split: this map's chunks go
         for chunk_id, chunk_hash in pairs:
-            add(_clean(base + chunk_id + "." + chunk_hash + suffix))
+            try:
+                candidate = _clean(base + chunk_id + "." + chunk_hash + suffix)
+            except ValueError:
+                break  # base cannot be split: the whole map's chunks go
+            add(candidate)
 
     for match in NEXT_CHUNK_RE.finditer(text):
-        add(_resolve(bundle_url, _sanitize_candidate(match.group(1))))
+        resolved = _safe_resolve(bundle_url, _sanitize_candidate(match.group(1)))
+        if resolved is not None:
+            add(resolved)
 
     for match in DYNAMIC_IMPORT_RE.finditer(text):
-        add(_resolve(bundle_url, _sanitize_candidate(match.group(1))))
+        resolved = _safe_resolve(bundle_url, _sanitize_candidate(match.group(1)))
+        if resolved is not None:
+            add(resolved)
 
     for match in NEW_URL_META_RE.finditer(text):
-        add(_resolve(bundle_url, _sanitize_candidate(match.group(1))))
+        resolved = _safe_resolve(bundle_url, _sanitize_candidate(match.group(1)))
+        if resolved is not None:
+            add(resolved)
 
     return candidates
 

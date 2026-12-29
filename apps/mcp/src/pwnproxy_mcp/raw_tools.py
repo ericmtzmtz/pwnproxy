@@ -13,8 +13,10 @@ gate is the API's, answered verbatim by the shared client helper:
 * ``403`` — an ``agent`` token asking for a real send (no ``dry_run=true``):
   the API's message explains that real sending requires ``full`` scope and
   that ``dry_run=true`` returns the validated plan.
-* ``409`` — the target gate: an out-of-scope target is refused (verbatim
-  ``TargetBlockedDetail``) before any socket opens, ``dry_run`` included.
+* ``409``/``422`` — the target gate: a non-``full`` token (the MCP's
+  ``agent`` always) needs the scope on with an include rule covering the
+  target; a refusal (verbatim ``TargetBlockedDetail``) opens no socket,
+  ``dry_run`` included.
 * ``200`` + ``dry_run=true`` — the validated byte/pause plan, sent for real
   zero times; a real send returns the server's response and timings.
 """
@@ -119,8 +121,10 @@ def register_raw_tools(mcp, *, get_client, ok) -> None:
         - ``dry_run=true`` validates the byte/pause plan against the session
           scope and returns it WITHOUT sending anything — the safe output
           for the ``agent`` scope.
-        - an out-of-scope target answers ``409`` (target gate, ``dry_run``
-          included) and opens no socket.
+        - the target gate applies to every non-``full`` token (``dry_run``
+          included): ``409`` when the scope is off or has no include rules,
+          ``422`` when the target URL is out of scope; either way no socket
+          opens.
 
         ``pause_offset``/``pause_ms`` withhold the body for a window (the
         early-response CL.0 canary); ``detect_early_response`` marks a server

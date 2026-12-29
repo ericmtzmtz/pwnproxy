@@ -2,6 +2,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from apps.terminal.cli.plugin_config import action_app as plugin_action_app
@@ -12,6 +13,7 @@ from pwnproxy.plugins.core.discovery import (
     install_package,
     search_pypi,
 )
+from pwnproxy.shared.config_dir import config_path
 
 app = typer.Typer(help="Manage pwnproxy plugins")
 console = Console()
@@ -64,8 +66,8 @@ def list_plugins():
     distributions, so a package that is installed but declares no entry point is
     visible as such instead of silently missing.
     """
-    from pwnproxy.plugins.core.catalog import discover_plugins
-    from pwnproxy.plugins.core.config import load_activation, plugin_enabled
+    from pwnproxy.plugins.core.catalog import discover_plugins, record_enabled
+    from pwnproxy.plugins.core.config import load_activation
 
     installed = discover_installed()
     catalog = discover_plugins()
@@ -81,10 +83,10 @@ def list_plugins():
         table.add_column("Summary")
         for p in installed:
             table.add_row(
-                p.get("name", ""),
-                p.get("version", ""),
-                p.get("category", ""),
-                p.get("summary", ""),
+                escape(str(p.get("name", ""))),
+                escape(str(p.get("version", ""))),
+                escape(str(p.get("category", ""))),
+                escape(str(p.get("summary", ""))),
             )
         console.print(table)
 
@@ -97,20 +99,22 @@ def list_plugins():
     catalog_table.add_column("Enabled")
     catalog_table.add_column("Error", style="red")
     for record in catalog:
-        enabled = plugin_enabled(record.name, record.source, activation)
+        enabled = record_enabled(record, activation)
+        # Everything from the catalog (names, errors) is untrusted text: escape
+        # it so brackets in a plugin name or error are not read as markup.
         catalog_table.add_row(
-            record.name,
-            record.source,
-            record.package,
-            record.version,
-            "yes" if enabled else ("no" if not record.error else "no (broken)"),
-            record.error or "",
+            escape(record.name),
+            escape(record.source),
+            escape(record.package),
+            escape(record.version),
+            "no (broken)" if record.error else ("yes" if enabled else "no"),
+            escape(record.error or ""),
         )
     console.print(catalog_table)
     console.print(
         "[dim]Enable or disable a plugin with `pwnproxy plugins` in the Web UI "
         "(POST /api/v1/plugins/{name}/toggle); the state lives in "
-        "~/.pwnproxy/config.toml [plugin.activation].[/dim]"
+        f"{config_path()} {escape('[plugin.activation]')}.[/dim]"
     )
 
 

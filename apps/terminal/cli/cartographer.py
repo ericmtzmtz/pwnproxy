@@ -33,13 +33,18 @@ import json
 import re
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import typer
 
 from pwnproxy.services.cartographer.schemas import HIDDEN_CATEGORIES
-from pwnproxy.shared.api_client import auth_error_message, create_sync_api_client
+from pwnproxy.shared.api_client import (
+    InvalidApiBaseError,
+    auth_error_message,
+    create_sync_api_client,
+)
 
 app = typer.Typer(
     help="Map hidden application surface from JS bundles, extensions, and traffic",
@@ -67,8 +72,17 @@ SUMMARY_LABEL_WIDTH = 22
 
 
 def _client() -> httpx.Client:
-    """Build the API client (``full`` token). Tests replace this factory."""
-    return create_sync_api_client(timeout=TIMEOUT)
+    """Build the API client (``full`` token). Tests replace this factory.
+
+    Raises:
+        typer.Exit: ``1`` after printing the reason, when the environment names
+            an invalid API base or port (no traceback).
+    """
+    try:
+        return create_sync_api_client(timeout=TIMEOUT)
+    except InvalidApiBaseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
 
 
 def _detail(response: httpx.Response) -> Any:
@@ -91,6 +105,29 @@ def _no_token_detail() -> str:
     return NO_TOKEN_DETAIL
 
 
+def _safe_text(value: Any) -> str:
+    """Server-controlled text rendered safely for the terminal (D19, J2c).
+
+    Hosts, paths, field keys and ``detail`` are controlled by the audited site
+    or by an agent that read it: an ``ESC[`` could erase or forge what the
+    person deciding reads. Reuses
+    :func:`pwnproxy.services.cartographer.discards.clean_detail` (imported here
+    so a CLI invocation does not load the service, like
+    :func:`_no_token_detail`): control characters, bidi overrides and
+    zero-width characters disappear and every whitespace run collapses into
+    one ASCII space, so a cell can never split its row into two lines.
+
+    Args:
+        value: Any value taken from a server answer (``None`` renders empty).
+
+    Returns:
+        The cleaned single-line text.
+    """
+    from pwnproxy.services.cartographer.discards import clean_detail
+
+    return clean_detail("" if value is None else str(value))
+
+
 def _error_text(response: httpx.Response) -> str:
     """Return the message to show for a failed response.
 
@@ -101,7 +138,8 @@ def _error_text(response: httpx.Response) -> str:
     really the auth one. A target-policy ``409`` carries
     ``{"reason", "message", "urls"}``: its ``message`` is display-ready and is
     printed verbatim. A ``422`` carries ``{"field", "message"}``: both are
-    printed. Anything else keeps the server's ``detail``.
+    printed. Anything else keeps the server's ``detail``. The whole message
+    goes through :func:`_safe_text` before it reaches the terminal.
 
     Args:
         response: Response with a ``4xx``/``5xx`` status.
@@ -116,16 +154,16 @@ def _error_text(response: httpx.Response) -> str:
     if message is not None and not (
         response.status_code == 503 and detail != _no_token_detail()
     ):
-        return message
+        return _safe_text(message)
     if isinstance(detail, dict):
         if detail.get("field") and detail.get("message"):
-            return f"{detail['field']}: {detail['message']}"
+            return _safe_text(f"{detail['field']}: {detail['message']}")
         if detail.get("message"):
-            return str(detail["message"])
-        return json.dumps(detail, default=str)
+            return _safe_text(detail["message"])
+        return _safe_text(json.dumps(detail, default=str))
     if detail:
-        return str(detail)
-    return f"{response.status_code} {response.reason_phrase}: {response.text}".strip()
+        return _safe_text(detail)
+    return _safe_text(f"{response.status_code} {response.reason_phrase}: {response.text}".strip())
 
 
 def _call(client: httpx.Client, method: str, path: str, **kwargs: Any) -> Any:
@@ -138,8 +176,12 @@ def _call(client: httpx.Client, method: str, path: str, **kwargs: Any) -> Any:
     try:
         response = client.request(method, path, **kwargs)
     except httpx.HTTPError as exc:
+        address = str(client.base_url).rstrip("/")
         typer.echo(
-            f"Cannot reach the pwnproxy API ({exc.__class__.__name__}: {exc}) — is it running?",
+            _safe_text(
+                f"Cannot reach the pwnproxy API at {address} "
+                f"({exc.__class__.__name__}: {exc}) — is it running?"
+            ),
             err=True,
         )
         raise typer.Exit(1) from None
@@ -195,13 +237,19 @@ def _short_asset(value: Any, max_len: int = 56) -> str:
 
 
 def _table(headers: list[str], rows: list[list[str]]) -> list[str]:
-    """Render an aligned text table: one header line, then one line per row."""
+    """Render an aligned text table: one header line, then one line per row.
+
+    Every cell goes through :func:`_safe_text` (so ``map`` tables get it too):
+    no cell may carry a terminal control sequence or split its row into two
+    lines. Widths are computed over the cleaned text.
+    """
+    safe_rows = [[_safe_text(cell) for cell in row] for row in rows]
     widths = [
-        max([len(headers[i])] + [len(row[i]) for row in rows])
+        max([len(headers[i])] + [len(row[i]) for row in safe_rows])
         for i in range(len(headers))
     ]
     lines = ["  " + "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)).rstrip()]
-    for row in rows:
+    for row in safe_rows:
         lines.append(
             "  " + "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip()
         )
@@ -233,7 +281,9 @@ def _summary_lines(summary: dict[str, Any]) -> list[str]:
             plain("session_id", "Session:"),
             plain("status", "Status:"),
             plain("llm_status", "LLM:"),
-            plain("llm_note", "LLM note:") if summary.get("llm_note") else None,
+            f"{label('LLM note:')}{_safe_text(summary.get('llm_note'))}"
+            if summary.get("llm_note")
+            else None,
             grouped(
                 [
                     ("bundles_scanned", "scanned"),
@@ -248,6 +298,8 @@ def _summary_lines(summary: dict[str, Any]) -> list[str]:
                 [
                     ("shadow_endpoints_count", "shadow"),
                     ("blocked_endpoints_count", "blocked"),
+                    ("observed_endpoints_count", "observed"),
+                    ("unconfirmed_endpoints_count", "unconfirmed"),
                 ],
                 "Endpoints:",
             ),
@@ -261,6 +313,7 @@ def _summary_lines(summary: dict[str, Any]) -> list[str]:
             plain("lazy_chunks_hidden_count", "Lazy chunks hidden:"),
             plain("websockets_count", "WebSockets:"),
             plain("high_risk_boundaries_count", "High-risk boundaries:"),
+            plain("traffic_rows_dropped", "Routes left out:"),
         )
         if part is not None
     ]
@@ -276,9 +329,39 @@ def _host_cell(entry: dict[str, Any]) -> str:
     return host or "-"
 
 
+def _tested_cell(entry: dict[str, Any]) -> str:
+    """One row's ``tested`` signal in words, or ``""`` when never probed.
+
+    Reads the server's published shape only (``{tools, count, last_status,
+    last_at}``); renders ``tools xN (last status)`` — e.g. ``scan+repeater x7
+    (500)``. A response without the field (older server) reads as untested.
+    """
+    signal = entry.get("tested")
+    if not isinstance(signal, dict):
+        return ""
+    tools = signal.get("tools")
+    tool_text = "+".join(str(tool) for tool in tools) if isinstance(tools, list) else "-"
+    count = signal.get("count")
+    status = signal.get("last_status")
+    return f"{tool_text} x{count} ({status})"
+
+
 def _endpoints_table(entries: list[dict[str, Any]]) -> list[str]:
-    rows = [
-        [
+    headers = ["kind", "risk", "category", "method", "host", "path"]
+    # ``access`` appears only when some row carries it (like ``discarded``):
+    # an older response without the field must not grow a dead column.
+    varies = any(bool(entry.get("access_varies")) for entry in entries)
+    if varies:
+        headers.append("access")
+    marked = any(bool(entry.get("discarded")) for entry in entries)
+    if marked:
+        headers.append("discarded")
+    probed = any(isinstance(entry.get("tested"), dict) for entry in entries)
+    if probed:
+        headers.append("tested")
+    rows = []
+    for entry in entries:
+        row = [
             _cell(entry.get("kind")),
             _cell(entry.get("risk")),
             _cell(entry.get("category")),
@@ -286,9 +369,14 @@ def _endpoints_table(entries: list[dict[str, Any]]) -> list[str]:
             _host_cell(entry),
             _cell(entry.get("path_template")),
         ]
-        for entry in entries
-    ]
-    return _table(["kind", "risk", "category", "method", "host", "path"], rows)
+        if varies:
+            row.append("varies" if entry.get("access_varies") else "")
+        if marked:
+            row.append(_cell(bool(entry.get("discarded"))))
+        if probed:
+            row.append(_tested_cell(entry))
+        rows.append(row)
+    return _table(headers, rows)
 
 
 def _hidden_counts_line(category_counts: Any) -> str | None:
@@ -311,7 +399,83 @@ def _hidden_counts_line(category_counts: Any) -> str | None:
     return f"Hidden endpoints: {total} ({breakdown})"
 
 
+def _positive_count(value: Any) -> int | None:
+    """A positive integer counter from the server, else ``None`` (never a fake zero)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def _discarded_count_lines(data: dict[str, Any]) -> list[str]:
+    """Count lines of the discarded rows and ghost fields (D19, J2c).
+
+    Same rule as :func:`_hidden_counts_line`: a missing counter or ``0``
+    prints nothing. The endpoint line adds ``(N new since the decision)``
+    when the server reported new rows, or ``(new since the decision:
+    unknown)`` when ``discarded_new_count`` is ``null``.
+    """
+    lines: list[str] = []
+    endpoints_count = _positive_count(data.get("discarded_count"))
+    if endpoints_count is not None:
+        line = f"Discarded endpoints: {endpoints_count}"
+        new_value = data.get("discarded_new_count")
+        if new_value is None:
+            line += " (new since the decision: unknown)"
+        elif not isinstance(new_value, bool) and isinstance(new_value, int) and new_value > 0:
+            line += f" ({new_value} new since the decision)"
+        lines.append(line)
+    ghost_count = _positive_count(data.get("discarded_ghost_fields_count"))
+    if ghost_count is not None:
+        lines.append(f"Discarded ghost fields: {ghost_count}")
+    return lines
+
+
+def _tested_since_phrase(raw: Any) -> str:
+    """``(recording since <UTC instant>)`` for a valid ``tested_since``, else ``""``.
+
+    Naive timestamps are read as UTC (the recorder writes them); aware ones
+    are converted. Anything that does not parse yields the empty string —
+    the count line then stays the bare number, never a broken or fake date.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    try:
+        moment = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return ""
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(UTC)
+    return f"(recording since {moment:%Y-%m-%d %H:%M} UTC)"
+
+
+def _tested_lines(data: dict[str, Any]) -> list[str]:
+    """Lines about the session's probe record (published ``tested`` signal).
+
+    Same no-fake-zero rule as :func:`_discarded_count_lines`: the count line
+    prints only for a positive ``tested_count`` — carrying when the recording
+    started when the server published a valid ``tested_since`` — and an
+    incomplete record (rows dropped at the per-session cap) says so in words.
+    A response without the fields (older server) prints nothing.
+    """
+    lines: list[str] = []
+    tested_count = _positive_count(data.get("tested_count"))
+    if tested_count is not None:
+        phrase = _tested_since_phrase(data.get("tested_since"))
+        separator = " " if phrase else ""
+        lines.append(f"Tested endpoints: {tested_count}{separator}{phrase}")
+    if data.get("tested_truncated") is True:
+        lines.append(
+            "Probe record incomplete: new probes were dropped at the "
+            "per-session cap."
+        )
+    return lines
+
+
 def _ghost_fields_table(entries: list[dict[str, Any]]) -> list[str]:
+    headers = ["direction", "risk", "field", "write", "read", "type"]
+    marked = any(bool(entry.get("discarded")) for entry in entries)
+    if marked:
+        headers.append("discarded")
     rows = []
     for entry in entries:
         write = (
@@ -319,19 +483,18 @@ def _ghost_fields_table(entries: list[dict[str, Any]]) -> list[str]:
             f"{entry.get('write_path_template', '')}"
         ).strip()
         read = f"{entry.get('read_host', '')}{entry.get('read_path_template', '')}"
-        rows.append(
-            [
-                _cell(entry.get("direction")),
-                _cell(entry.get("classification")),
-                _cell(entry.get("field_key")),
-                write,
-                read,
-                _cell(entry.get("inferred_value_type")),
-            ]
-        )
-    return _table(
-        ["direction", "risk", "field", "write", "read", "type"], rows
-    )
+        row = [
+            _cell(entry.get("direction")),
+            _cell(entry.get("classification")),
+            _cell(entry.get("field_key")),
+            write,
+            read,
+            _cell(entry.get("inferred_value_type")),
+        ]
+        if marked:
+            row.append(_cell(bool(entry.get("discarded"))))
+        rows.append(row)
+    return _table(headers, rows)
 
 
 def _chunks_table(entries: list[dict[str, Any]]) -> list[str]:
@@ -413,6 +576,8 @@ def _map_lines(data: dict[str, Any]) -> list[str]:
     hidden_line = _hidden_counts_line(data.get("category_counts"))
     if hidden_line:
         lines.append(hidden_line)
+    lines.extend(_discarded_count_lines(data))
+    lines.extend(_tested_lines(data))
     for key, title, render in SECTIONS:
         entries = data.get(key)
         if not entries:
@@ -448,7 +613,8 @@ def _print_run_result(
     if status != "completed":
         error = task.get("error")
         typer.echo(
-            str(error) if error else f"Run {status} without a server message.", err=True
+            _safe_text(error) if error else f"Run {status} without a server message.",
+            err=True,
         )
         raise typer.Exit(1)
     summary = task.get("result")
@@ -540,38 +706,71 @@ def show_map(
         help="What to read: all, summary, endpoints, ghost_fields, chunks, websockets, boundaries",
     ),
     risk: str | None = typer.Option(None, "--risk", help="Filter by risk: high, medium or low"),
+    kind: str | None = typer.Option(
+        None,
+        "--kind",
+        help=(
+            "Filter by kind: shadow (in the JS; no response has confirmed it), "
+            "blocked (denied every useful response) or observed (seen answering in the traffic)"
+        ),
+    ),
     host: str | None = typer.Option(None, "--host", help="Filter entries by host (or a candidate host)"),
     category: str | None = typer.Option(
         None,
         "--category",
         help=(
             "Filter by view category: in_scope, related, unknown, third_party, static, "
-            "noise, out_of_scope (explicit category wins over --include-hidden)"
+            "noise, out_of_scope, unconfirmed (explicit category wins over --include-hidden)"
         ),
     ),
     include_hidden: bool = typer.Option(
         False,
         "--include-hidden",
-        help="Include the hidden categories (third_party, static, noise, out_of_scope)",
+        help=(
+            "Include the hidden categories (third_party, static, noise, out_of_scope, "
+            "unconfirmed: visible routes nobody confirmed)"
+        ),
+    ),
+    include_discarded: bool = typer.Option(
+        False,
+        "--include-discarded",
+        help="Include rows and ghost fields covered by an active branch discard",
     ),
     limit: int = typer.Option(100, "--limit", help="Maximum rows per section"),
     offset: int = typer.Option(0, "--offset", help="Rows to skip before the page"),
     run_id: str | None = typer.Option(None, "--run-id", help="Read one specific run"),
+    tested: str | None = typer.Option(
+        None,
+        "--tested",
+        help=(
+            "Filter rows by the probe record: true (answered probes matched the "
+            "route) or false (the list of what still lacks a probe)"
+        ),
+    ),
     output_format: str = typer.Option("table", "--format", help="Output format: table or json"),
 ) -> None:
     """Print the structured app map recorded for the active session."""
     _check_format(output_format)
+    if tested is not None and tested.lower() not in ("true", "false"):
+        typer.echo("--tested must be true or false", err=True)
+        raise typer.Exit(2)
     params: dict[str, Any] = {"section": section, "limit": limit, "offset": offset}
     if risk:
         params["risk"] = risk
+    if kind:
+        params["kind"] = kind
     if host:
         params["host"] = host
     if category:
         params["category"] = category
     if include_hidden:
         params["include_hidden"] = "true"
+    if include_discarded:
+        params["include_discarded"] = "true"
     if run_id:
         params["run_id"] = run_id
+    if tested is not None:
+        params["tested"] = tested.lower()
     client = _client()
     try:
         data = _call(client, "GET", "/cartographer/map", params=params)
@@ -582,6 +781,264 @@ def show_map(
         return
     for line in _map_lines(data):
         typer.echo(line)
+
+
+# ------------------------------------------------------------------ discards
+
+
+#: The four status labels of the first table line, in published order.
+DISCARD_COUNT_LABELS: tuple[tuple[str, str], ...] = (
+    ("proposed", "Proposed"),
+    ("active", "Active"),
+    ("rejected", "Rejected"),
+    ("revoked", "Revoked"),
+)
+
+#: Risk levels of the ``risk`` column, in display order.
+_RISK_LEVELS: tuple[str, ...] = ("high", "medium", "low")
+
+discards_app = typer.Typer(
+    help="List, confirm, reject and revoke branch discards of the active session",
+    no_args_is_help=True,
+)
+app.add_typer(discards_app, name="discards")
+
+
+def _branch_label(item: dict[str, Any]) -> str:
+    """Readable branch of a discard item: host + path prefix (D19, J2c).
+
+    ``(no host)`` when the host is empty, ``<host> (whole host)`` when the
+    prefix is empty, else ``host/prefix``.
+    """
+    host = _safe_text(item.get("host") or "")
+    prefix = _safe_text(item.get("path_prefix") or "")
+    if not host:
+        return f"(no host){prefix}" if prefix else "(no host)"
+    if not prefix:
+        return f"{host} (whole host)"
+    return f"{host}{prefix}"
+
+
+def _risk_cell(risk_counts: Any) -> str:
+    """Risk cell: only the levels that have rows (``high 1, medium 41``)."""
+    if not isinstance(risk_counts, dict):
+        return "-"
+    parts = [
+        f"{level} {risk_counts[level]}"
+        for level in _RISK_LEVELS
+        if not isinstance(risk_counts.get(level), bool)
+        and isinstance(risk_counts.get(level), int)
+        and risk_counts[level] > 0
+    ]
+    return ", ".join(parts) if parts else "-"
+
+
+def _new_cell(item: dict[str, Any]) -> str:
+    """``new`` column: ``new_since_count`` for an active row, else ``-``/``unknown``."""
+    if item.get("status") != "active":
+        return "-"
+    value = item.get("new_since_count")
+    return "unknown" if value is None else _cell(value)
+
+
+def _discard_lines(
+    data: dict[str, Any],
+    *,
+    status: str | None = None,
+    offset: int = 0,
+) -> list[str]:
+    """The readable projection of one ``GET /cartographer/discards`` answer.
+
+    First line with the four counts of the session, then the table with one
+    row per item and the ``detail`` (when present) whole on its own line under
+    its row. With no rows a single sentence, and with more pages the
+    pagination hint at the end. Every string goes through :func:`_safe_text`.
+    """
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        total = data.get("total")
+        if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+            return [f"No discards on this page ({total} in total)."]
+        if status:
+            return [f"No {_safe_text(status)} discards."]
+        return ["No discards recorded for this session."]
+    pairs = [
+        (item, [
+            _cell(item.get("id")),
+            _cell(item.get("status")),
+            _branch_label(item),
+            _cell(item.get("endpoint_count")),
+            _cell(item.get("shared_count")),
+            _risk_cell(item.get("risk_counts")),
+            _new_cell(item),
+            _cell(item.get("reason_label")),
+            _cell(item.get("created_by")),
+        ])
+        for item in items
+        if isinstance(item, dict)
+    ]
+    lines: list[str] = []
+    counts = data.get("counts")
+    if isinstance(counts, dict):
+        lines.append(
+            "  ".join(f"{label}: {counts.get(key, 0)}" for key, label in DISCARD_COUNT_LABELS)
+        )
+    table = _table(
+        ["id", "status", "branch", "hides", "shared", "risk", "new", "reason", "by"],
+        [row for _, row in pairs],
+    )
+    lines.append(table[0])
+    for index, (item, _) in enumerate(pairs):
+        lines.append(table[index + 1])
+        detail = _safe_text(item.get("detail") or "")
+        if detail:
+            lines.append(f"  detail: {detail}")
+    total = data.get("total")
+    if isinstance(total, int) and not isinstance(total, bool) and offset + len(pairs) < total:
+        lines.append(f"Showing {len(pairs)} of {total} - use --offset to see more")
+    return lines
+
+
+def _discard_success_line(action: str, discard_id: int, item: dict[str, Any]) -> str:
+    """One success line of confirm/reject/revoke for one id."""
+    branch = _branch_label(item)
+    if action == "confirm":
+        line = (
+            f"Confirmed {discard_id}: {branch} - "
+            f"hides {_cell(item.get('endpoint_count', 0))} endpoints"
+        )
+        shared = item.get("shared_count")
+        if not isinstance(shared, bool) and isinstance(shared, int) and shared > 0:
+            line += f" ({shared} more stay visible under another host)"
+        return line
+    if action == "reject":
+        return f"Rejected {discard_id}: {branch}"
+    return f"Revoked {discard_id}: {branch}"
+
+
+def _discard_request(
+    client: httpx.Client,
+    method: str,
+    path: str,
+    **kwargs: Any,
+) -> tuple[str, Any]:
+    """Send one discard action and classify its answer without exiting.
+
+    Returns ``("ok", item)``, ``("this", message)`` when the error belongs to
+    THIS id only (a ``404``, or a ``409`` whose ``detail`` is the conflict
+    object) so the loop goes on, or ``("abort", message)`` when every
+    remaining id would fail the same way (no connection, token, no session,
+    any other status).
+    """
+    try:
+        response = client.request(method, path, **kwargs)
+    except httpx.HTTPError as exc:
+        address = str(client.base_url).rstrip("/")
+        message = (
+            f"Cannot reach the pwnproxy API at {address} "
+            f"({exc.__class__.__name__}: {exc}) — is it running?"
+        )
+        return "abort", _safe_text(message)
+    if response.status_code >= 400:
+        detail = _detail(response)
+        message = _safe_text(_error_text(response))
+        if response.status_code == 404 or (
+            response.status_code == 409 and isinstance(detail, dict)
+        ):
+            return "this", message
+        return "abort", message
+    if response.status_code == 204:
+        return "ok", {}
+    try:
+        return "ok", response.json()
+    except ValueError:
+        return "ok", {}
+
+
+def _apply_discard_action(action: str, discard_ids: list[int]) -> None:
+    """Confirm, reject or revoke the given ids (deduped, in order), one request each."""
+    unique_ids = list(dict.fromkeys(discard_ids))
+    client = _client()
+    failed = False
+    try:
+        for discard_id in unique_ids:
+            if action == "revoke":
+                method, path, kwargs = (
+                    "POST",
+                    f"/cartographer/discards/{discard_id}/revoke",
+                    {},
+                )
+            else:
+                method, path, kwargs = (
+                    "POST",
+                    f"/cartographer/discards/{discard_id}/decision",
+                    {"json": {"decision": action}},
+                )
+            kind, payload = _discard_request(client, method, path, **kwargs)
+            if kind == "ok":
+                item = payload if isinstance(payload, dict) else {}
+                typer.echo(_discard_success_line(action, discard_id, item))
+                continue
+            failed = True
+            typer.echo(f"{discard_id}: {payload}", err=True)
+            if kind == "abort":
+                break
+    finally:
+        client.close()
+    if failed:
+        raise typer.Exit(1)
+
+
+@discards_app.command("list")
+def list_discards(
+    status: str = typer.Option(
+        "",
+        "--status",
+        help="Filter by status: proposed, active, rejected or revoked",
+    ),
+    limit: int = typer.Option(200, "--limit", help="Maximum rows"),
+    offset: int = typer.Option(0, "--offset", help="Rows to skip before the page"),
+    output_format: str = typer.Option("table", "--format", help="Output format: table or json"),
+) -> None:
+    """List the session's branch discards with reasons and today's counts."""
+    _check_format(output_format)
+    params: dict[str, Any] = {"limit": limit, "offset": offset}
+    if status:
+        params["status"] = status
+    client = _client()
+    try:
+        data = _call(client, "GET", "/cartographer/discards", params=params)
+    finally:
+        client.close()
+    if output_format == "json":
+        typer.echo(json.dumps(data, indent=2))
+        return
+    for line in _discard_lines(data, status=status or None, offset=offset):
+        typer.echo(line)
+
+
+@discards_app.command("confirm")
+def confirm_discard(
+    discard_ids: list[int] = typer.Argument(..., metavar="ID..."),
+) -> None:
+    """Confirm proposed discards; they hide from then on."""
+    _apply_discard_action("confirm", discard_ids)
+
+
+@discards_app.command("reject")
+def reject_discard(
+    discard_ids: list[int] = typer.Argument(..., metavar="ID..."),
+) -> None:
+    """Reject proposed discards; they stay visible."""
+    _apply_discard_action("reject", discard_ids)
+
+
+@discards_app.command("revoke")
+def revoke_discard(
+    discard_ids: list[int] = typer.Argument(..., metavar="ID..."),
+) -> None:
+    """Withdraw a live discard."""
+    _apply_discard_action("revoke", discard_ids)
 
 
 __all__ = ["NO_RUN_MESSAGE", "TERMINAL_STATUSES", "TIMEOUT", "app"]

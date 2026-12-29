@@ -100,10 +100,10 @@ WHITELIST: dict[str, str] = {
         "placeholder http://proxy:8080 — ejemplo de un proxy de upstream ajeno, "
         "no el puerto de pwnproxy"
     ),
-    "pwnproxy/shared/scan/stages/sqli_stages.py:423": (
+    "pwnproxy/shared/scan/stages/sqli_stages.py:458": (
         "VARCHAR(8000) — tipo de columna T-SQL, no un puerto"
     ),
-    "pwnproxy/transport/rest/session.py:15": (
+    "pwnproxy/transport/rest/session.py:18": (
         "docstring con un ejemplo de patrón de scope ('http://host:8080/*') "
         "sobre un host ajeno, no el puerto de pwnproxy"
     ),
@@ -279,6 +279,28 @@ class TestDefaultsUseConstants:
             "callback_port": ports.DEFAULT_CALLBACK_PORT,
         }
 
+    def test_cli_start_oob_public_option_defaults(self):
+        """The public OOB address defaults to 'unset' — the server warns instead.
+
+        ``--oob-public-host``/``--oob-public-port`` have no default (the bind
+        host is advertised and ``looks_unreachable`` decides whether to warn);
+        ``--oob-public-scheme`` defaults to ``http``.
+        """
+        from typer.models import OptionInfo
+
+        module = importlib.import_module("apps.terminal.cli.start")
+        parameters = inspect.signature(module.start).parameters
+        defaults = {}
+        for name in ("oob_public_host", "oob_public_port", "oob_public_scheme"):
+            default = parameters[name].default
+            assert isinstance(default, OptionInfo), f"{name} is not a typer.Option"
+            defaults[name] = default.default
+        assert defaults == {
+            "oob_public_host": None,
+            "oob_public_port": None,
+            "oob_public_scheme": "http",
+        }
+
     def test_session_proxy_config_default_port(self):
         from pwnproxy.services.session.manager import ProxyConfig
         from pwnproxy.shared import ports
@@ -331,56 +353,14 @@ class TestSsrfCallbackPortIsCongruent:
             monkeypatch.delenv("PWNPROXY_OOB_PORT", raising=False)
             importlib.reload(module)
 
-    def test_ssrf_plugin_without_config_uses_the_shared_constant(self):
-        import asyncio
-
-        from pwnproxy.plugins.core.base import PluginContext
-        from pwnproxy.plugins.scanners.ssrf.plugin import SSRFScannerPlugin
-        from pwnproxy.shared import ports
-
-        plugin = SSRFScannerPlugin()
-        plugin.context = PluginContext(config={})
-
-        async def _load():
-            await plugin.on_load()
-
-        asyncio.run(_load())
-        assert plugin._scanner._callback_port == ports.DEFAULT_CALLBACK_PORT
-
-    def test_ssrf_stages_default_to_the_shared_constant(self):
-        import asyncio
-
-        from pwnproxy.shared import ports
-        from pwnproxy.shared.scan.replayer import RequestReplayer
-        from pwnproxy.shared.scan.stages.ssrf_stages import SsrfOOBStage, SsrfSimpleStage
-
-        replayer = RequestReplayer()
-        try:
-            assert SsrfSimpleStage(replayer)._callback_port == ports.DEFAULT_CALLBACK_PORT
-            assert SsrfOOBStage(replayer)._callback_port == ports.DEFAULT_CALLBACK_PORT
-        finally:
-            asyncio.run(replayer.close())
-
-    def test_start_hands_the_callback_port_to_the_discovered_ssrf_plugin(self):
-        """``pwnproxy start --callback-port`` must reach the plugin's payloads."""
-        import asyncio
-
-        from apps.terminal.cli.start import _plugin_configs
-        from pwnproxy.plugins.core.loader import PluginLoader
-        from pwnproxy.shared.hooks import HookBus
-
-        async def _discover():
-            loader = PluginLoader(hook_bus=HookBus())
-            # Same wiring `start` performs before plugin_loader.start().
-            loader.plugin_configs = _plugin_configs(19991)
-            await loader.discover_scanners()
-            return loader
-
-        loader = asyncio.run(_discover())
-        assert loader.plugin_configs == {"ssrf": {"callback_port": 19991}}
-        assert loader._plugins["ssrf"]._scanner._callback_port == 19991
-        # Other scanners keep an empty config (nothing else needs runtime values).
-        assert loader._plugins["sqli"].context.config == {}
+    # Removed here (oob-public-address change): the per-plugin
+    # ``callback_host``/``callback_port`` plumbing these tests guarded —
+    # ``SSRFScanner(callback_port=...)``, ``_plugin_configs()`` and
+    # ``PluginLoader.plugin_configs`` — never reached the OOB payloads (both
+    # stages always asked the global server for their URLs), so it was deleted
+    # instead of kept as a second, false control. The bind side stays guarded by
+    # the two tests above; the public side is guarded by
+    # ``test_cli_start_oob_public_option_defaults`` above.
 
 
 

@@ -1001,3 +1001,244 @@ class TestSliceBudget:
         assert HIDDEN_SLICE_TEXT in client.calls[0].messages[-1].content
         assert out_of_range_hidden.semantic_notes == ""
         await engine.dispose()
+
+# ── D19 (J2c): discarded slices go to stage two ──────────────────────────────
+
+
+class TestDiscardedSliceSelection:
+    """A slice whose own endpoints are all discarded is demoted like hidden ones."""
+
+    @pytest.mark.asyncio
+    async def test_slice_of_only_discarded_endpoints_goes_to_stage_two(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        discarded = _endpoint(
+            host="app.acme.example", path_template="/static/chunk-1.js",
+            source_asset="app.acme.example/app.js", bundle_offset=100,
+        )
+        visible = _endpoint(
+            host="app.acme.example", path_template="/api/admin/panel",
+            source_asset="app.acme.example/other.js", bundle_offset=100,
+        )
+        discarded_slice = _slice(
+            text=HIDDEN_SLICE_TEXT, sha1="sha1-discarded", score=99,
+            asset="app.acme.example/app.js",
+        )
+        visible_slice = _slice(
+            text=SLICE_TEXT, sha1="sha1-visible", score=10,
+            asset="app.acme.example/other.js",
+        )
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [discarded_slice, visible_slice],
+            endpoints=[discarded, visible],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=1,
+            llm_client=client,
+            is_discarded=lambda entry: entry.path_template == "/static/chunk-1.js",
+        )
+
+        assert result.llm_status == "ok"
+        assert (result.slices_considered, result.slices_queried) == (1, 1)
+        assert len(client.calls) == 1
+        assert SLICE_TEXT in client.calls[0].messages[-1].content
+        assert discarded.semantic_notes == ""
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_mixed_hidden_and_discarded_endpoints_still_demote(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        asset = "app.acme.example/mixed.js"
+        hidden = _endpoint(
+            host="app.acme.example", path_template="/api/mixed/hidden",
+            source_asset=asset, bundle_offset=100, category="third_party",
+        )
+        discarded = _endpoint(
+            host="app.acme.example", path_template="/api/mixed/discarded",
+            source_asset=asset, bundle_offset=200, category="in_scope",
+        )
+        visible = _endpoint(
+            host="app.acme.example", path_template="/api/admin/panel",
+            source_asset="app.acme.example/other.js", bundle_offset=100,
+        )
+        mixed_slice = _slice(text=HIDDEN_SLICE_TEXT, sha1="sha1-mixed", score=99, asset=asset)
+        visible_slice = _slice(
+            text=SLICE_TEXT, sha1="sha1-visible", score=10,
+            asset="app.acme.example/other.js",
+        )
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [mixed_slice, visible_slice],
+            endpoints=[hidden, discarded, visible],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=1,
+            llm_client=client,
+            is_discarded=lambda entry: entry.path_template == "/api/mixed/discarded",
+        )
+
+        assert result.llm_status == "ok"
+        assert len(client.calls) == 1
+        assert SLICE_TEXT in client.calls[0].messages[-1].content
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_visible_endpoint_keeps_the_slice_in_stage_one(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        asset = "app.acme.example/mixed.js"
+        discarded = _endpoint(
+            host="app.acme.example", path_template="/api/mixed/discarded",
+            source_asset=asset, bundle_offset=100,
+        )
+        visible = _endpoint(
+            host="app.acme.example", path_template="/api/mixed/visible",
+            source_asset=asset, bundle_offset=200,
+        )
+        mixed_slice = _slice(text=HIDDEN_SLICE_TEXT, sha1="sha1-mixed", score=99, asset=asset)
+        other_slice = _slice(
+            text=SLICE_TEXT, sha1="sha1-other", score=10,
+            asset="app.acme.example/other.js",
+        )
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [mixed_slice, other_slice],
+            endpoints=[discarded, visible],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=1,
+            llm_client=client,
+            is_discarded=lambda entry: entry.path_template == "/api/mixed/discarded",
+        )
+
+        assert result.llm_status == "ok"
+        # Not demoted: the higher-scored mixed slice takes the only slot.
+        assert len(client.calls) == 1
+        assert HIDDEN_SLICE_TEXT in client.calls[0].messages[-1].content
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_slice_with_no_owned_endpoint_is_not_demoted_by_the_predicate(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        visible = _endpoint(
+            host="app.acme.example", path_template="/api/admin/panel",
+            source_asset="app.acme.example/other.js", bundle_offset=100,
+        )
+        empty_slice = _slice(
+            text=HIDDEN_SLICE_TEXT, sha1="sha1-empty", score=99,
+            asset="app.acme.example/empty.js",
+        )
+        visible_slice = _slice(
+            text=SLICE_TEXT, sha1="sha1-visible", score=10,
+            asset="app.acme.example/other.js",
+        )
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [empty_slice, visible_slice],
+            endpoints=[visible],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=1,
+            llm_client=client,
+            is_discarded=lambda entry: True,
+        )
+
+        assert result.llm_status == "ok"
+        assert len(client.calls) == 1
+        assert HIDDEN_SLICE_TEXT in client.calls[0].messages[-1].content
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_none_predicate_keeps_the_old_selection(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        endpoint = _endpoint(
+            host="app.acme.example", path_template="/static/chunk-1.js",
+            source_asset="app.acme.example/app.js", bundle_offset=100,
+        )
+        discarded_slice = _slice(
+            text=HIDDEN_SLICE_TEXT, sha1="sha1-discarded", score=99,
+            asset="app.acme.example/app.js",
+        )
+        other_slice = _slice(
+            text=SLICE_TEXT, sha1="sha1-other", score=10,
+            asset="app.acme.example/other.js",
+        )
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [discarded_slice, other_slice],
+            endpoints=[endpoint],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=1,
+            llm_client=client,
+        )
+
+        assert result.llm_status == "ok"
+        assert len(client.calls) == 1
+        assert HIDDEN_SLICE_TEXT in client.calls[0].messages[-1].content
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_cached_annotation_of_a_discarded_slice_is_kept(self, tmp_path):
+        engine, storage = _make_storage(tmp_path)
+        await storage.create_table()
+        cached = SliceSemanticAnnotation(
+            inferred_gates=["operator"],
+            sink_tags=[],
+            contract_note="Kept note from an earlier run",
+            risk_upgrade="none",
+        )
+        await storage.put_cached_slice_annotation(
+            "sha1-discarded", "default", cached.model_dump()
+        )
+        discarded = _endpoint(
+            host="app.acme.example", path_template="/static/chunk-1.js",
+            source_asset="app.acme.example/app.js", bundle_offset=100,
+        )
+        visible = _endpoint(
+            host="app.acme.example", path_template="/api/admin/panel",
+            source_asset="app.acme.example/other.js", bundle_offset=100,
+        )
+        discarded_slice = _slice(
+            text=HIDDEN_SLICE_TEXT, sha1="sha1-discarded", score=99,
+            asset="app.acme.example/app.js",
+        )
+        visible_slice = _slice(
+            text=SLICE_TEXT, sha1="sha1-visible", score=10,
+            asset="app.acme.example/other.js",
+        )
+        client = FakeLLMClient().push(_annotation())
+
+        result = await enrich_with_llm(
+            [discarded_slice, visible_slice],
+            endpoints=[discarded, visible],
+            boundaries=[],
+            storage=storage,
+            use_llm=True,
+            max_llm_slices=2,
+            llm_client=client,
+            is_discarded=lambda entry: entry.path_template == "/static/chunk-1.js",
+        )
+
+        assert result.llm_status == "ok"
+        # Visible slice first (stage one), discarded last (leftover budget);
+        # the cached annotation is applied, only the visible one is queried.
+        assert (result.slices_considered, result.slices_queried, result.slices_from_cache) == (2, 1, 1)
+        assert len(client.calls) == 1
+        assert SLICE_TEXT in client.calls[0].messages[-1].content
+        assert discarded.semantic_notes == "Kept note from an earlier run"
+        await engine.dispose()

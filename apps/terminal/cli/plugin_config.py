@@ -45,7 +45,11 @@ from typing import Any
 import httpx
 import typer
 
-from pwnproxy.shared.api_client import auth_error_message, create_sync_api_client
+from pwnproxy.shared.api_client import (
+    InvalidApiBaseError,
+    auth_error_message,
+    create_sync_api_client,
+)
 
 config_app = typer.Typer(
     help="Read and write the configuration a plugin declares", no_args_is_help=True
@@ -69,8 +73,17 @@ PAIRS_HELP = "KEY=VALUE ... ; KEY=- reads one line from stdin (for secrets)"
 
 
 def _client() -> httpx.Client:
-    """Build the API client (``full`` token). Tests replace this factory."""
-    return create_sync_api_client(timeout=TIMEOUT)
+    """Build the API client (``full`` token). Tests replace this factory.
+
+    Raises:
+        typer.Exit: ``1`` after printing the reason, when the environment names
+            an invalid API base or port (no traceback).
+    """
+    try:
+        return create_sync_api_client(timeout=TIMEOUT)
+    except InvalidApiBaseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
 
 
 def _error_text(response: httpx.Response) -> str:
@@ -137,8 +150,10 @@ def _call(client: httpx.Client, method: str, path: str, **kwargs: Any) -> Any:
     try:
         response = client.request(method, path, **kwargs)
     except httpx.HTTPError as exc:
+        address = str(client.base_url).rstrip("/")
         typer.echo(
-            f"Cannot reach the pwnproxy API ({exc.__class__.__name__}: {exc}) — is it running?",
+            f"Cannot reach the pwnproxy API at {address} "
+            f"({exc.__class__.__name__}: {exc}) — is it running?",
             err=True,
         )
         raise typer.Exit(1) from None

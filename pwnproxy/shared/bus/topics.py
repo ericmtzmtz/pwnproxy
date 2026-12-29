@@ -56,6 +56,12 @@ SCAN_COMPLETED = "scan.completed"
 #: the JSON-safe :class:`CartographerRunSummary.to_dict()`.
 CARTOGRAPHER_COMPLETED = "cartographer.completed"
 
+#: A branch discard of a session was created, decided or revoked (D19, J2b).
+#: Payload: ``{session_id, id, status, counts, timestamp}`` where ``counts``
+#: is the four-status tally of the session. Never carries host, path, reason
+#: or detail: it is only the signal that the Web UI should re-read the list.
+CARTOGRAPHER_DISCARDS_CHANGED = "cartographer.discards_changed"
+
 # Auto-scan (proxy flow path, windowed)
 AUTOSCAN_STARTED = "autoscan.started"
 AUTOSCAN_COMPLETED = "autoscan.completed"
@@ -98,6 +104,9 @@ TOPIC_QOS: dict[str, QoSClass] = {
     SCAN_STARTED:          QoSClass.CRITICAL,
     SCAN_COMPLETED:        QoSClass.CRITICAL,
     CARTOGRAPHER_COMPLETED: QoSClass.CRITICAL,
+    # An audit trail (who proposed/confirmed/rejected/revoked what): losing the
+    # last change before a crash would lose the record of it.
+    CARTOGRAPHER_DISCARDS_CHANGED: QoSClass.CRITICAL,
     AUTOSCAN_STARTED:      QoSClass.IMPORTANT,
     AUTOSCAN_COMPLETED:    QoSClass.IMPORTANT,
     FINDING_STORED:        QoSClass.CRITICAL,

@@ -492,8 +492,8 @@ class TestExtractionRejectionsAndHostSignal:
         from pwnproxy.services.cartographer.traffic_diff import (
             CatalogFlow,
             TrafficCatalog,
-            compute_traffic_diff,
         )
+        from pwnproxy.services.cartographer.traffic_routes import build_traffic_routes
 
         catalog = TrafficCatalog(
             flows=[
@@ -501,17 +501,19 @@ class TestExtractionRejectionsAndHostSignal:
                     flow_id=1,
                     method="GET",
                     host="app.acme.example",
+                    authority="app.acme.example",
                     path="/api/secret",
                     status_code=403,
                     operation_key="",
                 )
             ]
         )
-        diff = compute_traffic_diff(catalog, [])
+        routes = build_traffic_routes(catalog, [])
 
         assert [
             (e.kind, e.host, e.path_template, e.bundle_offset, e.host_source)
-            for e in diff.blocked_endpoints
+            for e in routes.rows
+            if e.kind == "blocked"
         ] == [("blocked", "app.acme.example", "/api/secret", -1, "")]
         # An entry constructed outside the slicer also defaults to -1.
         assert (

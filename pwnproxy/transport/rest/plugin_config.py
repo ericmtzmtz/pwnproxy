@@ -235,9 +235,7 @@ def get_config_service(request: Request) -> PluginConfigService:
     if loader is None:
         raise HTTPException(status_code=503, detail="plugin_loader not available")
     manager = getattr(request.app.state, "session_manager", None)
-    store = getattr(manager, "task_store", None) if manager is not None else None
-    if store is None:
-        store = getattr(request.app.state, "task_store", None)
+    store = getattr(manager, "task_store", None) if manager is not None else getattr(request.app.state, "task_store", None)
     return PluginConfigService(
         loader, task_store=store, hook_bus=getattr(request.app.state, "hook_bus", None)
     )

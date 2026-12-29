@@ -41,7 +41,7 @@ from pwnproxy.services.cartographer.schemas import (
     EndpointEntry,
     GhostFieldEntry,
 )
-from pwnproxy.services.cartographer.storage import CartographerStorage
+from pwnproxy.services.cartographer.storage import CartographerStorage, DiscardORM
 from pwnproxy.shared.bus.topics import FINDING_STORED
 from pwnproxy.shared.db import FlowRecord, init_db
 from pwnproxy.shared.findings.storage import FindingORM, FindingStorage
@@ -110,6 +110,9 @@ SHADOW_ENDPOINT = EndpointEntry(
 BLOCKED_ENDPOINT = EndpointEntry(
     kind="blocked", method="GET", host="api.example.com",
     path_template="/public/health", risk="low", query_keys=["debug"],
+    # D20: a blocked row with no observed status is ``evidence=none`` and is
+    # hidden as ``unconfirmed``; 403 keeps this fixture visible (confirmed).
+    observed_statuses=[403],
 )
 GHOST_FIELD = GhostFieldEntry(
     direction="unsent_entity_field", entity_family="user",
@@ -251,6 +254,34 @@ class TestListEndpoints:
         assert await reader.list_endpoints(limit=1) == [SHADOW_SNAPSHOT]
         # limit=0 is clamped to 1, never an empty page nor an error.
         assert await reader.list_endpoints(limit=0) == [SHADOW_SNAPSHOT]
+
+    @pytest.mark.asyncio
+    async def test_active_discard_hides_rows_and_proposed_does_not(self, map_manager):
+        engine = map_manager._cartographer_engine
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            async with session.begin():
+                row = DiscardORM(
+                    host="app.example.com",
+                    path_prefix="/api/admin",
+                    reason="static_content",
+                    status="proposed",
+                    created_by="agent",
+                    created_at="2026-12-27T00:00:00+00:00",
+                )
+                session.add(row)
+        reader = SessionReader(map_manager)
+        # A proposal hides nothing: the reader keeps returning the row.
+        assert await reader.list_endpoints() == [SHADOW_SNAPSHOT, BLOCKED_SNAPSHOT]
+
+        async with factory() as session:
+            async with session.begin():
+                row = (
+                    await session.execute(select(DiscardORM))
+                ).scalar_one()
+                row.status = "active"
+        # Confirmed by a person: the branch leaves list_endpoints (default).
+        assert await reader.list_endpoints() == [BLOCKED_SNAPSHOT]
 
     @pytest.mark.asyncio
     async def test_host_is_never_derived_from_source_asset(self, tmp_path):
@@ -567,6 +598,9 @@ class TestFilterStarvationRegressions:
             EndpointEntry(
                 kind="blocked", method="GET", host="api.example.com",
                 path_template=f"/public/{index}", risk="high",
+                # D20: a 403 keeps each blocked row visible (confirmed); with
+                # no status they would be hidden as ``unconfirmed``.
+                observed_statuses=[403],
             )
             for index in range(5)
         ]
@@ -877,3 +911,213 @@ class TestCanTargetAttribute:
             ).can_target is True
         finally:
             await engine.dispose()
+
+
+# ---------------------------------------------------------------------------
+# D19 (J2c): discarded rows of the reader
+# ---------------------------------------------------------------------------
+
+
+class TestIncludeDiscarded:
+    """The reader offers discards: default hides, include_discarded marks rows."""
+
+    @pytest_asyncio.fixture
+    async def discarded_manager(self, tmp_path):
+        engine = await _make_cartographer_engine(
+            tmp_path, "cart-discards.db", "run-1",
+            endpoints=[SHADOW_ENDPOINT, BLOCKED_ENDPOINT],
+            ghost_fields=[GHOST_FIELD],
+        )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            async with session.begin():
+                session.add_all(
+                    [
+                        DiscardORM(
+                            host="app.example.com",
+                            path_prefix="/api/admin",
+                            reason="static_content",
+                            status="active",
+                            created_by="user",
+                            created_at="2026-12-27T00:00:00+00:00",
+                        ),
+                        DiscardORM(
+                            host="app.example.com",
+                            path_prefix="/api/users",
+                            reason="already_tested",
+                            status="active",
+                            created_by="user",
+                            created_at="2026-12-27T00:00:01+00:00",
+                        ),
+                        DiscardORM(
+                            host="api.example.com",
+                            path_prefix="/public",
+                            reason="dead_route",
+                            status="proposed",
+                            created_by="agent",
+                            created_at="2026-12-27T00:00:02+00:00",
+                        ),
+                    ]
+                )
+        manager = FakeSessionManager(name="sess-a", cartographer_engine=engine)
+        try:
+            yield manager
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_default_omits_discarded_and_include_marks_them(self, discarded_manager):
+        reader = SessionReader(discarded_manager)
+        # Active discards hide the shadow endpoint and the ghost field; the
+        # proposed discard on api.example.com/public hides nothing.
+        assert await reader.list_endpoints() == [BLOCKED_SNAPSHOT]
+        assert await reader.list_ghost_fields() == []
+
+        with_discarded = await reader.list_endpoints(include_discarded=True)
+        assert with_discarded == [
+            MappedEndpoint(
+                kind="shadow", method="POST", host="app.example.com",
+                path_template="/api/admin/users/{id}", operation_key="adminUserWrite",
+                risk="high", body_keys=("role", "email"), query_keys=("verbose",),
+                required_gates=("isAdmin",), sink_tags=("admin",),
+                category="unknown", host_source="",
+                candidate_hosts=("app.example.com",), discarded=True,
+            ),
+            BLOCKED_SNAPSHOT,
+        ]
+        ghosts = await reader.list_ghost_fields(include_discarded=True)
+        assert ghosts == [
+            MappedGhostField(
+                direction="unsent_entity_field", entity_family="user",
+                write_method="PUT", write_host="app.example.com",
+                write_path_template="/api/users/{id}", read_host="api.example.com",
+                read_path_template="/v2/users/{id}", field_key="approval_state",
+                operation_key="userWrite", inferred_value_type="string",
+                classification="high", sample_write_flow_id=11,
+                sample_read_flow_id=12, discarded=True,
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_proposed_discard_does_not_mark_a_visible_row(self, discarded_manager):
+        """A proposal hides nothing: the covered row stays visible, unmarked."""
+        reader = SessionReader(discarded_manager)
+        endpoints = await reader.list_endpoints(include_discarded=True)
+        blocked = next(e for e in endpoints if e.kind == "blocked")
+        assert (blocked.host, blocked.path_template, blocked.discarded) == (
+            "api.example.com",
+            "/public/health",
+            False,
+        )
+
+    def test_discarded_is_the_last_field_and_defaults_false(self):
+        assert list(MappedEndpoint.__dataclass_fields__)[-1] == "discarded"
+        assert list(MappedGhostField.__dataclass_fields__)[-1] == "discarded"
+        assert MappedEndpoint(
+            kind="shadow", method="GET", host="app.example.com", path_template="/api/a"
+        ).discarded is False
+        assert MappedGhostField(
+            direction="unsent_entity_field", entity_family="user",
+            write_method="PUT", write_host="app.example.com",
+            write_path_template="/api/users/{id}", read_host="api.example.com",
+            read_path_template="/v2/users/{id}", field_key="approval_state",
+        ).discarded is False
+
+
+# ---------------------------------------------------------------------------
+# ``include_observed`` — normal routes never starve the leads
+# ---------------------------------------------------------------------------
+
+
+def _observed_endpoint(index: int) -> EndpointEntry:
+    # A real run stores the settled verdict WITH the row: traffic that
+    # answered 200 is ``confirmed``. Storing ``none`` would make the fused
+    # verdict hide every row — correct behaviour, wrong fixture.
+    return EndpointEntry(
+        kind="observed",
+        method="GET",
+        host=f"h{index % 7}.acme.example",
+        path_template=f"/api/v1/resource/{index}",
+        risk="medium",
+        observed_statuses=[200],
+        hit_count=1,
+        evidence="confirmed",
+    )
+
+
+SHADOW_LEAD = EndpointEntry(
+    kind="shadow",
+    method="POST",
+    host="auth.initech.test",
+    path_template="/api/internal/token",
+    operation_key="issueToken",
+    risk="high",
+    source_asset="https://app.acme.example/main.js",
+    observed_statuses=[],
+    # A mention nobody asked for carries no traffic evidence: it settles to
+    # ``none`` WITH the JS mark, exactly as a real run stores it.
+    evidence="none",
+    in_js=True,
+)
+
+
+class TestIncludeObserved:
+    @pytest_asyncio.fixture
+    async def crowded_manager(self, tmp_path):
+        """1,500 normal routes + ONE lead, far ahead of any page cut."""
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'crowded.db').as_posix()}"
+        )
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        endpoints = [_observed_endpoint(i) for i in range(1_500)]
+        # The lead sits mid-list: if the exclusion ran AFTER a page cut over
+        # the first rows, it would never be reached.
+        endpoints.insert(750, SHADOW_LEAD)
+        await storage.save_run(
+            CartographerRunSummary(
+                run_id="run-1", session_id="sess", status="completed",
+                started_at="2026-12-23T10:00:00+00:00",
+                observed_endpoints_count=1_501,
+            ),
+            endpoints=endpoints,
+        )
+        manager = FakeSessionManager(name="sess", cartographer_engine=engine)
+        try:
+            yield manager
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_default_hides_observed_rows_and_keeps_the_lead(self, crowded_manager):
+        reader = SessionReader(crowded_manager)
+        # Only the lead survives the exclusion: 1,500 normal rows are gone
+        # BEFORE the page cut, so the lead is never starved behind them.
+        endpoints = await reader.list_endpoints(limit=200)
+        assert len(endpoints) == 1
+        lead = endpoints[0]
+        assert (lead.kind, lead.host, lead.path_template, lead.operation_key) == (
+            "shadow",
+            "auth.initech.test",
+            "/api/internal/token",
+            "issueToken",
+        )
+
+    @pytest.mark.asyncio
+    async def test_include_observed_brings_the_normal_routes_back(self, crowded_manager):
+        reader = SessionReader(crowded_manager)
+        endpoints = await reader.list_endpoints(limit=200, include_observed=True)
+        assert len(endpoints) == 200
+        assert any(endpoint.kind == "observed" for endpoint in endpoints)
+
+    @pytest.mark.asyncio
+    async def test_explicit_kind_observed_overrides_the_exclusion(self, crowded_manager):
+        reader = SessionReader(crowded_manager)
+        endpoints = await reader.list_endpoints(kind="observed", limit=50)
+        assert len(endpoints) == 50
+        assert all(endpoint.kind == "observed" for endpoint in endpoints)
+
+    @pytest.mark.asyncio
+    async def test_unknown_kind_still_yields_empty(self, crowded_manager):
+        reader = SessionReader(crowded_manager)
+        assert await reader.list_endpoints(kind="telepathy") == []

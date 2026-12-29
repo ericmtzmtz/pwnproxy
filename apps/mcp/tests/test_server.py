@@ -477,6 +477,9 @@ EXPECTED_TOOLS = frozenset(
         "run_cartographer",
         "get_app_map",
         "get_app_tree",
+        "propose_discard",
+        "list_discards",
+        "withdraw_discard",
         "health_check",
         "raw_send",
     }
@@ -621,6 +624,9 @@ UNIVERSAL_ARGS = {
     "scan_id": "s-1",
     "url": "http://example.test/",
     "raw_request": "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n",
+    "node": "in_scope|app.acme.example|/static",
+    "reason": "static_content",
+    "discard_id": 7,
 }
 
 
@@ -1111,4 +1117,43 @@ def test_hunt_and_coverage_are_documented_in_the_mcp_surface():
     results_doc = recorder.tools["get_scan_results"].__doc__ or ""
     assert "requests_sent" in results_doc
     assert "skip_reason" in results_doc
+
+
+def test_requests_failed_is_documented_and_marked_not_clean_in_the_mcp_surface():
+    """``requests_failed`` > 0 means the scan is NOT clean, and the MCP says so."""
+    from pwnproxy_mcp import server
+    from pwnproxy_mcp.instructions import MCP_INSTRUCTIONS
+
+    recorder = _ToolRecorder()
+    server._register_tools(recorder)
+
+    results_def = next(t for t in server.TOOL_DEFINITIONS if t["name"] == "get_scan_results")
+    assert "requests_failed" in results_def["description"]
+    results_doc = recorder.tools["get_scan_results"].__doc__ or ""
+    assert "requests_failed" in results_doc
+    assert "NOT" in results_doc
+    assert "requests_failed" in MCP_INSTRUCTIONS
+    assert "NOT clean" in MCP_INSTRUCTIONS
+
+
+def test_ran_with_non_empty_error_is_marked_not_clean_in_the_mcp_surface():
+    """``status="ran"`` with a non-empty ``error`` is NOT clean, and the MCP says so.
+
+    A scanner that ran but could not make one of its checks (e.g. the OOB
+    callback server was not up) reports ``ran`` with an ``error``; the
+    instructions, the FastMCP docstring and the JSON-RPC description must all
+    say that a missing finding proves nothing in that case.
+    """
+    from pwnproxy_mcp import server
+    from pwnproxy_mcp.instructions import MCP_INSTRUCTIONS
+
+    recorder = _ToolRecorder()
+    server._register_tools(recorder)
+
+    results_def = next(t for t in server.TOOL_DEFINITIONS if t["name"] == "get_scan_results")
+    assert 'non-empty error is also NOT clean' in results_def["description"]
+    results_doc = recorder.tools["get_scan_results"].__doc__ or ""
+    assert "non-empty ``error`` is NOT clean" in results_doc
+    assert 'status="ran" with a non-empty error -> NOT clean' in MCP_INSTRUCTIONS
+    assert "part of the scanner did not run; read error" in MCP_INSTRUCTIONS
 

@@ -4,8 +4,8 @@ Consumes the single-pass lexer of :mod:`pwnproxy.services.cartographer.js_lexer`
 and turns a bundle into compact, deduplicated, score-ranked windows plus the
 structured facts they carry:
 
-- ``EndpointEntry`` candidates (``kind="shadow"`` until the traffic diff
-  confirms them): literal and template-literal routes normalized to
+- ``EndpointEntry`` candidates (``kind="shadow"``, ``evidence="none"``,
+  ``in_js=False`` — the run's route rows decide the real kind): literal and template-literal routes normalized to
   ``{param}`` placeholders, nearby HTTP method, resolved host (URL literal,
   config map or ``default_host``) with its cache-safe ``host_source``
   (``literal``/``config``/``""``), the anchor's ``bundle_offset``,

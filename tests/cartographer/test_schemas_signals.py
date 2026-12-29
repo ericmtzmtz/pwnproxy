@@ -27,6 +27,7 @@ from pwnproxy.services.cartographer.schemas import (
     CartographerRunSummary,
     EndpointCategory,
     EndpointEntry,
+    EndpointEvidence,
     HostSource,
 )
 from pwnproxy.services.cartographer.storage import RunORM
@@ -137,13 +138,29 @@ class TestVocabulary:
             "static",
             "noise",
             "out_of_scope",
+            "unconfirmed",
         )
         assert set(categories) == VISIBLE_CATEGORIES | HIDDEN_CATEGORIES
         assert VISIBLE_CATEGORIES.isdisjoint(HIDDEN_CATEGORIES)
 
     def test_hidden_and_visible_sets(self):
-        assert {"third_party", "static", "noise", "out_of_scope"} == HIDDEN_CATEGORIES
+        assert {
+            "third_party",
+            "static",
+            "noise",
+            "out_of_scope",
+            "unconfirmed",
+        } == HIDDEN_CATEGORIES
         assert {"in_scope", "related", "unknown"} == VISIBLE_CATEGORIES
+
+    def test_endpoint_evidence_vocabulary(self):
+        assert get_args(EndpointEvidence) == (
+            "confirmed",
+            "generic_block",
+            "not_found",
+            "inconclusive",
+            "none",
+        )
 
     def test_host_source_vocabulary_and_precedence(self):
         assert get_args(HostSource) == ("literal", "config", "page", "asset", "")
@@ -238,6 +255,8 @@ class TestEndpointEntryDefaultsAndRoundTrip:
         assert entry.category == "unknown"
         assert entry.host_source == ""
         assert entry.bundle_offset == -1
+        assert entry.evidence == "none"
+        assert entry.in_js is False
 
     def test_to_dict_and_from_dict_round_trip(self):
         entry = _endpoint()
@@ -248,7 +267,8 @@ class TestEndpointEntryDefaultsAndRoundTrip:
         assert EndpointEntry.from_dict(payload) == entry
 
     def test_from_dict_old_payload_uses_defaults(self):
-        # Shape persisted before the signal-map change: no category/host_source/bundle_offset.
+        # Shape persisted before the signal-map change: no category/host_source/bundle_offset;
+        # a cached bundle load may also lack evidence/in_js (SLICER_VERSION stays).
         old_payload = {
             "kind": "blocked",
             "method": "GET",
@@ -277,6 +297,7 @@ class TestEndpointEntryDefaultsAndRoundTrip:
             hit_count=3,
         )
         assert (entry.category, entry.host_source, entry.bundle_offset) == ("unknown", "", -1)
+        assert (entry.evidence, entry.in_js) == ("none", False)
 
 
 class TestRunSummaryRoundTrip:

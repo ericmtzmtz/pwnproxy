@@ -2,11 +2,11 @@ import asyncio
 import contextlib
 import logging
 from datetime import UTC, datetime
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
 from pwnproxy.services.session.store import TaskStore
-from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
 from pwnproxy.shared.schemas import (
     TaskCreateRequest,
     TaskCreateResponse,
@@ -15,9 +15,28 @@ from pwnproxy.shared.schemas import (
     TaskStatusResponse,
     TaskSummary,
 )
+from pwnproxy.transport.rest.crawler import TargetBlockedDetail
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["tasks"])
+
+#: OpenAPI declaration of the scope-gate refusal an ``intruder`` task gets.
+_SCOPE_GATE_RESPONSES: dict[int | str, dict[str, Any]] = {
+    409: {
+        "model": TargetBlockedDetail,
+        "description": (
+            "Session scope gate closed for an `intruder` task (scope off or no "
+            "include rules): `detail` is a TargetBlockedDetail."
+        ),
+    },
+    422: {
+        "model": TargetBlockedDetail,
+        "description": (
+            "Template target URL of an `intruder` task out of scope: `detail` "
+            "is a TargetBlockedDetail (`reason` out_of_scope)."
+        ),
+    },
+}
 
 
 def _get_store(request: Request) -> TaskStore:
@@ -25,18 +44,45 @@ def _get_store(request: Request) -> TaskStore:
 
 
 def get_task_store(request: Request) -> TaskStore:
-    """Get the session-scoped task store, falling back to app.state."""
+    """Get the session-scoped task store.
+
+    The session manager is the ONLY authority when it is mounted: it replaces
+    ``task_store`` on every session switch, and the one captured on
+    ``app.state`` at startup belongs to the session the process booted with —
+    after a rename/delete of the active session it would point at a closed
+    engine and its folder. So with a manager the answer is its store (or
+    ``503`` when there is none); the ``app.state`` fallback only serves a
+    process without a session manager.
+    """
     mgr = getattr(request.app.state, "session_manager", None)
-    if mgr and mgr.task_store:
-        return mgr.task_store
-    store: TaskStore | None = getattr(request.app.state, "task_store", None)
+    if mgr is not None:
+        store: TaskStore | None = mgr.task_store
+        if store is None:
+            raise HTTPException(status_code=503, detail="Task store not available")
+        return store
+    store = getattr(request.app.state, "task_store", None)
     if store is None:
         raise HTTPException(status_code=503, detail="Task store not available")
     return store
 
 
-@router.post("/tasks", response_model=TaskCreateResponse, status_code=201)
+@router.post(
+    "/tasks",
+    response_model=TaskCreateResponse,
+    status_code=201,
+    responses=_SCOPE_GATE_RESPONSES,
+)
 async def create_task(request: Request, body: TaskCreateRequest):
+    """Create a task row and launch its runner.
+
+    An ``intruder`` task passes the same strict scope gate as
+    ``POST /intruder/run`` (same shared function, same ``409``/``422``
+    verdict) before the row exists; other types keep their behaviour.
+    """
+    if body.type == "intruder":
+        from pwnproxy.transport.rest.intruder import enforce_intruder_scope
+
+        enforce_intruder_scope(request, str(body.config.get("raw_request", "")))
     store = _get_store(request)
     session_mgr = getattr(request.app.state, "session_manager", None)
     session_name = session_mgr.active_name if session_mgr else ""
@@ -74,6 +120,7 @@ async def _launch_task_runner(
 
 async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Request) -> None:
     from pwnproxy.plugins.core.catalog import build_scan_loader, scan_config
+    from pwnproxy.services.cartographer.route_tests import flush_pending_route_tests
     from pwnproxy.services.findings.engine import ExportEngine
     from pwnproxy.services.scan.runner import scan_target
 
@@ -93,10 +140,10 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
     detection_depth = config.get("detection_depth", "fast")
     evasion_level = config.get("evasion_level", "none")
 
-    # The OOB listener lives in this API process; its port was fixed at start
-    # (``pwnproxy start --callback-port``) and stored on app.state.
-    callback_port = getattr(request.app.state, "callback_port", DEFAULT_CALLBACK_PORT)
-    scanner_cfg = scan_config(detection_depth, evasion_level, callback_port)
+    # The OOB callback address lives in the process-global HTTPCallbackServer
+    # (``pwnproxy start --oob-public-host`` and friends); the stages ask it for
+    # their URLs, so the scan config carries no callback values.
+    scanner_cfg = scan_config(detection_depth, evasion_level)
     loader = await build_scan_loader(scanners, disabled_plugins=disabled, config=scanner_cfg)
 
     await store.update(task_id, status="running", total=1)
@@ -123,9 +170,16 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
         with contextlib.suppress(Exception):
             loader._current_scan_session = scan_session
     # The scan_log rows land in the same database the TUI reads: the live
-    # scanner engine when the API has one (session-scoped or the default),
+    # scanner engine of the session that is active NOW (the session manager
+    # repoints it on a switch), else the engine the API captured at startup,
     # else the ScanLogStore default (PWNPROXY_CONFIG_DIR / ~/.pwnproxy).
-    scanner_engine = getattr(request.app.state, "scanner_engine", None)
+    scanner_engine: Any = None
+    sm_engine = getattr(request.app.state, "session_manager", None)
+    get_scanner_engine = getattr(sm_engine, "get_scanner_engine", None)
+    if callable(get_scanner_engine):
+        scanner_engine = get_scanner_engine()
+    if scanner_engine is None:
+        scanner_engine = getattr(request.app.state, "scanner_engine", None)
     log_db_path = None
     if scanner_engine is not None:
         try:
@@ -176,6 +230,10 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
         logger.warning("Could not persist findings to session: %s", e)
 
     result_data = ExportEngine(findings).to_dicts() if findings else []
+    # A scan must not read completed before its own probes are stored:
+    # clients reload the map on the terminal event. The flush never raises —
+    # a database that refuses a write keeps its annotations for the next one.
+    await flush_pending_route_tests()
     await store.update(
         task_id,
         status="completed" if not any(f.get("severity") == "error" for f in result_data) else "failed",
@@ -224,6 +282,21 @@ async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: R
         read_wordlist,
     )
     from pwnproxy.services.intruder.parser import parse_markers
+    from pwnproxy.services.session.manager import ScopeConfig
+
+    def _target_allowed(url: str) -> bool:
+        """Live-scope verdict for one rendered payload URL, read at send time.
+
+        The session manager and its scope are re-read on every payload, so
+        turning the scope off, editing it or switching sessions mid-attack
+        blocks whatever is still pending. Without a manager carrying a real
+        ``ScopeConfig`` nothing is allowed.
+        """
+        sm = getattr(request.app.state, "session_manager", None)
+        scope = getattr(sm, "scope", None) if sm is not None else None
+        if not isinstance(scope, ScopeConfig):
+            return False
+        return scope.target_blocked_reason(url) is None
 
     engine = getattr(request.app.state, "intruder_engine", None)
     if engine is None:
@@ -248,7 +321,11 @@ async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: R
     await store.update(task_id, status="running", total=total)
 
     results: list[dict] = []
-    async for result in engine.execute(gen, total):
+    # The marked request (with its §markers§) is the route identity of the
+    # whole attack: the engine records ONE route-test annotation from it.
+    async for result in engine.execute(
+        gen, total, marked_request=raw_request, target_allowed=_target_allowed
+    ):
         results.append({
             "request_id": result.request_id,
             "payload": result.payload,

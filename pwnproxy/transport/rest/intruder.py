@@ -1,4 +1,5 @@
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -6,10 +7,34 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from pwnproxy.services.intruder.generator import read_wordlist
+from pwnproxy.services.repeater.parser import parse_raw_request, resolve_request_url
+from pwnproxy.shared.config_dir import config_dir
+from pwnproxy.transport.rest.crawler import TargetBlockedDetail, enforce_single_target_policy
 
 router = APIRouter(prefix="/api/v1", tags=["intruder"])
 
 logger = logging.getLogger(__name__)
+
+#: One complete ``§marker§`` (same shape the marker parser matches).
+_MARKER_RE = re.compile(r"§(.*?)§")
+
+#: OpenAPI declaration of the scope-gate refusal for the run route below.
+_SCOPE_GATE_RESPONSES: dict[int | str, dict[str, Any]] = {
+    409: {
+        "model": TargetBlockedDetail,
+        "description": (
+            "Session scope gate closed (scope off or no include rules): "
+            "`detail` is a TargetBlockedDetail with the display-ready message."
+        ),
+    },
+    422: {
+        "model": TargetBlockedDetail,
+        "description": (
+            "Template target URL out of scope: `detail` is a TargetBlockedDetail "
+            "(`reason` out_of_scope, `urls` lists the offending URL)."
+        ),
+    },
+}
 
 
 class IntruderRunRequest(BaseModel):
@@ -58,8 +83,44 @@ class IntruderPollResponse(BaseModel):
     error: str | None = None
 
 
-@router.post("/intruder/run", response_model=IntruderRunResponse)
+def enforce_intruder_scope(request: Request, raw_request: str) -> None:
+    """Refuse an Intruder launch whose template target violates the scope.
+
+    Shared by ``POST /intruder/run`` and ``POST /tasks`` with
+    ``type="intruder"`` so both entries give the same verdict. The template
+    URL is resolved with each marker replaced by its base value (the
+    captured request the operator started from); the per-payload engine
+    gate then judges every rendered URL again at send time. An unparseable
+    template fails closed through the same gate (the empty URL matches no
+    include rule, and a closed global gate still reports ``409``).
+
+    Args:
+        request: FastAPI request (reads the live session scope).
+        raw_request: The marked raw request of the attack.
+
+    Raises:
+        HTTPException: ``409``/``422`` with ``TargetBlockedDetail``.
+    """
+    base_request = _MARKER_RE.sub(r"\1", raw_request)
+    try:
+        parsed = parse_raw_request(base_request)
+        url = resolve_request_url(parsed, default_scheme="https")
+    except ValueError:
+        url = ""
+    enforce_single_target_policy(request, url, "intruder")
+
+
+@router.post(
+    "/intruder/run", response_model=IntruderRunResponse, responses=_SCOPE_GATE_RESPONSES
+)
 async def intruder_run(request: Request, body: IntruderRunRequest):
+    """Start an Intruder attack, after the strict scope gate passes.
+
+    The gate (every token, no exception) runs before the wordlist is read
+    and before the task row exists; its refusal is ``409``/``422`` with
+    ``TargetBlockedDetail``. Each rendered payload is checked again by the
+    engine against the live scope at send time.
+    """
     from pwnproxy.services.intruder.parser import parse_markers
     from pwnproxy.transport.rest.tasks import get_task_store
     store = get_task_store(request)
@@ -70,6 +131,8 @@ async def intruder_run(request: Request, body: IntruderRunRequest):
     template, markers = parse_markers(body.raw_request)
     if not markers:
         raise HTTPException(status_code=400, detail="No §markers§ found in request")
+
+    enforce_intruder_scope(request, body.raw_request)
 
     wordlist_path = Path(body.wordlist_path)
     if not wordlist_path.exists():
@@ -118,7 +181,7 @@ async def poll_attack(attack_id: str, request: Request):
 
 @router.get("/intruder/wordlists", response_model=list[WordlistEntry])
 async def list_wordlists(dir: str = ""):
-    base = Path(dir) if dir else Path.home() / ".pwnproxy" / "wordlists"
+    base = Path(dir) if dir else config_dir() / "wordlists"
     if not base.exists() or not base.is_dir():
         return []
     entries: list[WordlistEntry] = []

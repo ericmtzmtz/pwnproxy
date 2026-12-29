@@ -4,6 +4,7 @@ import time
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from pwnproxy.plugins.core.base import Finding
 from pwnproxy.plugins.core.catalog import build_scan_loader, scan_config
@@ -11,7 +12,7 @@ from pwnproxy.plugins.core.loader import PluginLoader
 from pwnproxy.services.findings.engine import ExportEngine
 from pwnproxy.services.scan.runner import scan_target
 from pwnproxy.shared.ports import DEFAULT_CALLBACK_PORT
-from pwnproxy.shared.scan.coverage import summarize
+from pwnproxy.shared.scan.coverage import summarize, summarize_scanners
 from pwnproxy.shared.scan.stage import MANUAL_SCAN_DEPTHS
 
 logger = logging.getLogger(__name__)
@@ -56,7 +57,10 @@ def url(
         if headers:
             for item in headers:
                 if not item or ":" not in item:
-                    console.print(f"[yellow]Ignoring malformed header (expected \"Name: Value\"):[/yellow] {item}")
+                    console.print(
+                        "[yellow]Ignoring malformed header (expected \"Name: Value\"):[/yellow] "
+                        f"{escape(item)}"
+                    )
                     continue
                 name, _, value = item.partition(":")
                 extra_headers[name.strip()] = value.strip()
@@ -83,7 +87,9 @@ def url(
         if e.exit_code:
             raise
     except Exception as e:
-        console.print(f"[red]Scan failed:[/red] {e}")
+        # ``escape``: the message may name ``[plugin.activation]``, which Rich
+        # would otherwise swallow as markup.
+        console.print(f"[red]Scan failed:[/red] {escape(str(e))}")
         if logger.isEnabledFor(logging.DEBUG):
             logger.exception("Scan error")
         raise typer.Exit(2) from e
@@ -97,9 +103,13 @@ def _resolve_scanner_config(
     """Deprecated alias of :func:`pwnproxy.plugins.core.catalog.scan_config`.
 
     Kept for one release so out-of-tree callers keep working; new code must
-    import ``scan_config`` from the catalog.
+    import ``scan_config`` from the catalog. ``callback_port`` is accepted and
+    **ignored**: the OOB callback address is a process-wide property of the
+    global ``HTTPCallbackServer`` (``pwnproxy start --oob-public-host`` and
+    friends), no longer a per-scan setting (openspec ``oob-public-address``).
+    It is not forwarded to ``scan_config``, which no longer takes it.
     """
-    return scan_config(detection_depth, evasion_level, callback_port)
+    return scan_config(detection_depth, evasion_level)
 
 
 async def _build_scan_loader(
@@ -142,7 +152,7 @@ async def _scan_target(
             coverage_out=coverage,
         )
     except Exception as exc:
-        console.print(f"[red]Request failed:[/red] {exc}")
+        console.print(f"[red]Request failed:[/red] {escape(str(exc))}")
         raise
     elapsed = time.monotonic() - start
     console.print(f"[cyan]Completed in[/cyan] {elapsed:.1f}s — [bold]{len(findings)}[/bold] finding(s)")
@@ -158,18 +168,30 @@ def _print_coverage_note(coverage: dict[str, dict]) -> None:
 
     * Budget truncation: ``Coverage: 3 of 12 point(s) truncated by the scan
       budget`` when at least one point was cut (nothing when none was).
+    * Incomplete scanners: ``Incomplete: <name> (<error>)`` — one line per
+      scanner that ran but could not make one of its checks (``status="ran"``
+      with a non-empty ``error``); a missing finding from it proves nothing.
+      An empty or whitespace-only ``error`` prints nothing.
     * Skipped scanners: ``Skipped: <name> (<skip_reason>)`` — one line per
       scanner that had nothing injectable to test.
-    * Failed scanners: ``Failed: <name> (<error>)`` — one line per scanner
-      that raised during the scan.
+    * Failed scanners: ``Failed: <name> (<error>)`` - one line per scanner
+      that raised during the scan (or whose requests all got no response).
+    * Lost requests: ``Requests: <sent> sent, <failed> failed`` - only when
+      at least one request of the scan got no response; a legacy coverage
+      dict without ``requests_failed`` never prints it.
 
-    A clean run where every scanner ran (or a legacy dict without ``status``)
-    and nothing was truncated prints nothing extra.
+    A clean run where every scanner ran without error (or a legacy dict
+    without ``status``) and nothing was truncated prints nothing extra.
     """
     total, truncated, _capped = summarize(coverage)
     if truncated > 0:
         console.print(
             f"Coverage: {truncated} of {total} point(s) truncated by the scan budget"
+        )
+    summary = summarize_scanners(coverage)
+    if summary.requests_failed > 0:
+        console.print(
+            f"Requests: {summary.requests_sent} sent, {summary.requests_failed} failed"
         )
     for name, entry in coverage.items():
         if not isinstance(entry, dict):
@@ -177,10 +199,14 @@ def _print_coverage_note(coverage: dict[str, dict]) -> None:
         status = entry.get("status") or "ran"
         if status == "skipped":
             reason = entry.get("skip_reason") or "no injectable parameters"
-            console.print(f"Skipped: {name} ({reason})")
+            console.print(f"Skipped: {escape(str(name))} ({escape(str(reason))})")
         elif status == "failed":
             error = entry.get("error") or "unknown error"
-            console.print(f"Failed: {name} ({error})")
+            console.print(f"Failed: {escape(str(name))} ({escape(str(error))})")
+        elif status == "ran":
+            error = entry.get("error")
+            if error and str(error).strip():
+                console.print(f"Incomplete: {escape(str(name))} ({escape(str(error))})")
 
 
 def _print_xss_scope_note(findings: list[Finding]) -> None:

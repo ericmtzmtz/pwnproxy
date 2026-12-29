@@ -101,6 +101,9 @@ class ScanCoverage:
             ``"failed"`` (it raised while running).
         requests_sent: HTTP requests the scanner sent across the scan (both
             payload replays and clean baseline requests).
+        requests_failed: Requests that got no response (network error,
+            timeout, unbuildable request). A scanner whose requests all got
+            no response reports ``status == "failed"``.
         skip_reason: Why the scanner skipped (``status == "skipped"``), else
             ``None``.
         error: Sanitized failure text (``status == "failed"``), or — when the
@@ -116,6 +119,7 @@ class ScanCoverage:
     capped: bool = False
     status: str = "ran"
     requests_sent: int = 0
+    requests_failed: int = 0
     skip_reason: str | None = None
     error: str | None = None
 
@@ -130,6 +134,7 @@ class ScanCoverage:
                 "points_total": 12,
                 "points_truncated": 3,
                 "requests_sent": 40,
+                "requests_failed": 0,
                 "points": [{"name": "id", "location": "query", "truncated": true}],
                 "capped": true,
                 "skip_reason": null,
@@ -142,6 +147,7 @@ class ScanCoverage:
             "points_total": self.points_total,
             "points_truncated": self.points_truncated,
             "requests_sent": self.requests_sent,
+            "requests_failed": self.requests_failed,
             "points": [p.to_dict() for p in self.points],
             "capped": self.capped,
             "skip_reason": self.skip_reason,
@@ -191,12 +197,67 @@ class CoverageAccumulator:
         self.scanner = scanner
         self._points_total = 0
         self._requests_sent = 0
+        self._requests_failed = 0
+        self._requests_answered = 0
+        self._last_failure_type: str | None = None
         self._points: dict[tuple[str, str], PointCoverage] = {}
         self._capped = False
         self._ran = False
         self._skip_reason: str | None = None
         self._error: str | None = None
         self._partial_error: str | None = None
+
+    def _record_requests(
+        self,
+        *,
+        requests_sent: int,
+        requests_failed: int,
+        requests_answered: int | None,
+        last_failure_type: str | None,
+    ) -> tuple[int, int, int]:
+        """Validate and add this flow's request counters.
+
+        Non-integer values (mocks, legacy shapes) contribute nothing; a
+        non-string failure type is ignored. When the replayer does not report
+        answered requests, the flow's answered count defaults to
+        ``sent - failed`` (clamped at zero).
+
+        Returns:
+            ``(sent, failed, answered)`` contributed by this flow, already
+            clamped at zero, for the activity check of :meth:`add_flow`.
+        """
+        sent = requests_sent if type(requests_sent) is int else 0
+        failed = requests_failed if type(requests_failed) is int else 0
+        sent = max(0, sent)
+        failed = max(0, failed)
+        answered = (
+            max(0, requests_answered)
+            if type(requests_answered) is int
+            else max(0, sent - failed)
+        )
+        self._requests_sent += sent
+        self._requests_failed += failed
+        self._requests_answered += answered
+        if isinstance(last_failure_type, str) and last_failure_type:
+            self._last_failure_type = last_failure_type
+        return sent, failed, answered
+
+    def _request_failure_message(self) -> str | None:
+        """Report the requests that got no response, if any.
+
+        Total ``N`` is ``answered + failed`` (unbuildable requests are failed
+        but not sent). Only the last error *type* is included.
+        """
+        failed = self._requests_failed
+        if failed <= 0:
+            return None
+        total = self._requests_answered + failed
+        suffix = ""
+        if self._last_failure_type:
+            suffix = f" (last error: {self._last_failure_type})"
+        if self._requests_answered == 0:
+            return f"None of the {total} requests got a response{suffix}"
+        return f"{failed} of {total} requests got no response{suffix}"
 
     def add_flow(
         self,
@@ -205,6 +266,9 @@ class CoverageAccumulator:
         *,
         capped: bool = False,
         requests_sent: int = 0,
+        requests_failed: int = 0,
+        requests_answered: int | None = None,
+        last_failure_type: str | None = None,
     ) -> None:
         """Record one finished flow.
 
@@ -219,13 +283,24 @@ class CoverageAccumulator:
             requests_sent: HTTP requests the scanner sent during this flow
                 (payload replays + clean baselines). Non-integer values
                 (mocks, legacy shapes) contribute nothing.
+            requests_failed: Requests of this flow that got no response
+                (network error, timeout, unbuildable request).
+            requests_answered: Requests that got an HTTP response; ``None``
+                (legacy replayer) defaults to ``requests_sent -
+                requests_failed``.
+            last_failure_type: Exception type name of the last failed
+                request (never its text).
         """
-        reqs = requests_sent if type(requests_sent) is int else 0
-        if n_points <= 0 and reqs <= 0:
+        sent, failed, _answered = self._record_requests(
+            requests_sent=requests_sent,
+            requests_failed=requests_failed,
+            requests_answered=requests_answered,
+            last_failure_type=last_failure_type,
+        )
+        if n_points <= 0 and sent <= 0 and failed <= 0:
             return  # no real activity: does not mark the scanner as ran
         self._ran = True
         self._points_total += max(0, int(n_points))
-        self._requests_sent += max(0, reqs)
         for key in truncated_keys or ():
             point = PointCoverage.from_point_key(key)
             if point is None:
@@ -243,6 +318,9 @@ class CoverageAccumulator:
         *,
         points_total: int = 0,
         requests_sent: int = 0,
+        requests_failed: int = 0,
+        requests_answered: int | None = None,
+        last_failure_type: str | None = None,
         capped: bool = False,
         truncated_keys: Iterable[object] = (),
     ) -> None:
@@ -255,13 +333,21 @@ class CoverageAccumulator:
         Args:
             points_total: Points tested (usually ``0`` for flow-level scanners).
             requests_sent: HTTP requests sent during the run.
+            requests_failed: Requests that got no response.
+            requests_answered: Requests that got a response (``None``
+                defaults to ``requests_sent - requests_failed``).
+            last_failure_type: Exception type name of the last failed request.
             capped: Whether a budget envelope cut anything (sticky).
             truncated_keys: Point keys cut short by the budget.
         """
-        reqs = requests_sent if type(requests_sent) is int else 0
+        self._record_requests(
+            requests_sent=requests_sent,
+            requests_failed=requests_failed,
+            requests_answered=requests_answered,
+            last_failure_type=last_failure_type,
+        )
         self._ran = True
         self._points_total += max(0, int(points_total))
-        self._requests_sent += max(0, reqs)
         for key in truncated_keys or ():
             point = PointCoverage.from_point_key(key)
             if point is None:
@@ -315,33 +401,32 @@ class CoverageAccumulator:
         Status precedence: ``failed`` > ``ran`` > ``skipped``. A failed report
         keeps the partial points/requests accumulated before the failure; a
         skipped report zeroes them (nothing ran).
+
+        Request failures follow the contract: when *no* request of the scan
+        got a response, the report is ``failed`` (not ``ran``) with an error
+        naming the count and the last error type; when only some failed, the
+        scanner stays ``ran`` with ``requests_failed`` > 0 and the same kind
+        of summary in ``error`` (combined with any stage error within the
+        160-character limit). An explicit :meth:`add_failure` wins.
         """
+        request_error = self._request_failure_message()
         if self._error is not None:
-            coverage = ScanCoverage(
-                scanner=self.scanner,
-                points_total=self._points_total,
-                points_truncated=sum(1 for p in self._points.values() if p.truncated),
-                points=[self._points[identity] for identity in sorted(self._points)],
-                capped=self._capped,
-                status="failed",
-                requests_sent=self._requests_sent,
-                error=self._error,
-            )
+            coverage = self._report("failed", self._error)
             self._reset()
-            return coverage.to_dict()
-        if self._ran:
-            coverage = ScanCoverage(
-                scanner=self.scanner,
-                points_total=self._points_total,
-                points_truncated=sum(1 for p in self._points.values() if p.truncated),
-                points=[self._points[identity] for identity in sorted(self._points)],
-                capped=self._capped,
-                status="ran",
-                requests_sent=self._requests_sent,
-                error=self._partial_error,
-            )
+            return coverage
+        if request_error is not None and self._requests_answered == 0:
+            coverage = self._report("failed", request_error)
             self._reset()
-            return coverage.to_dict()
+            return coverage
+        if self._ran or request_error is not None:
+            if request_error is not None and self._partial_error:
+                combined = f"{request_error}; {self._partial_error}"
+                error = sanitize_coverage_error(combined)
+            else:
+                error = request_error or self._partial_error
+            coverage = self._report("ran", error)
+            self._reset()
+            return coverage
         if self._skip_reason is not None:
             coverage = ScanCoverage(
                 scanner=self.scanner,
@@ -353,10 +438,28 @@ class CoverageAccumulator:
         self._reset()
         return None
 
+    def _report(self, status: str, error: str | None) -> dict:
+        """Build the dict of the accumulated report with ``status``/``error``."""
+        coverage = ScanCoverage(
+            scanner=self.scanner,
+            points_total=self._points_total,
+            points_truncated=sum(1 for p in self._points.values() if p.truncated),
+            points=[self._points[identity] for identity in sorted(self._points)],
+            capped=self._capped,
+            status=status,
+            requests_sent=self._requests_sent,
+            requests_failed=self._requests_failed,
+            error=error,
+        )
+        return coverage.to_dict()
+
     def _reset(self) -> None:
         """Clear every counter and status flag (called by :meth:`take`)."""
         self._points_total = 0
         self._requests_sent = 0
+        self._requests_failed = 0
+        self._requests_answered = 0
+        self._last_failure_type = None
         self._points = {}
         self._capped = False
         self._ran = False
@@ -377,6 +480,8 @@ class CoverageSummary:
         points_total: Injection points tested across all scanners.
         points_truncated: Points cut short by the budget across all scanners.
         requests_sent: HTTP requests sent across all scanners.
+        requests_failed: Requests that got no response across all scanners
+            (a report without the field — legacy — contributes 0).
         capped_any: True when at least one scanner had its flow envelope cut.
     """
 
@@ -386,6 +491,7 @@ class CoverageSummary:
     points_total: int = 0
     points_truncated: int = 0
     requests_sent: int = 0
+    requests_failed: int = 0
     capped_any: bool = False
 
 
@@ -420,6 +526,9 @@ def summarize_scanners(coverage_by_scanner: dict[str, dict]) -> CoverageSummary:
         requests = entry.get("requests_sent", 0)
         if type(requests) is int:
             summary.requests_sent += requests
+        failed = entry.get("requests_failed", 0)
+        if type(failed) is int:
+            summary.requests_failed += failed
         if entry.get("capped") is True:
             summary.capped_any = True
     return summary

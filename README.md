@@ -179,13 +179,49 @@ Findings use three confidence levels — **tentative**, **inferred**, and **conf
 
 Scanners consume captured flows and can also be executed directly in headless mode.
 
+OOB confirmation is fail-closed: a stage whose callback server is not running leaves a short note in
+the scan coverage instead of failing silently. The address carried in OOB payloads is the
+process-wide public address, configured once at startup with `pwnproxy start --oob-public-host <host>
+--oob-public-port <port> --oob-public-scheme <http|https>` — not a per-scanner setting.
+
 Every scan reports per-scanner coverage — `ran`, `skipped` (with `skip_reason`) or `failed` (with a
 sanitized `error`), plus `points_total`, `points_truncated`, `requests_sent` and `capped` — printed
-by `pwnproxy scan url`, returned in `coverage` by the API and carried in the SARIF export.
+by `pwnproxy scan url`, returned in `coverage` by the API and carried in the SARIF export. A `ran`
+entry with a non-empty `error` means the scan is incomplete: the scanner ran but could not make one
+of its checks, so a missing finding proves nothing.
 
 Detection depth is `fast`, `standard`, `deep` or `hunt`; `hunt` is manual-only (accepted by
 `pwnproxy scan url` and `POST /api/v1/scan`, not by the proxy's automatic scan) and runs every
 stage with no time ceiling. See [`docs/cli.md`](docs/cli.md) and [`docs/api.md`](docs/api.md).
+
+#### Pollution scanners (off by default)
+
+`hpp` and `header-pollution` ship disabled. Turn them on in Settings; their settings live in
+`<config dir>/plugin-settings/<name>.json`:
+
+| Setting | `hpp` | `header-pollution` | Meaning |
+|---|---|---|---|
+| `depth` | yes | yes | `fast` (no confirmation), `standard` (confirms each difference), `deep` (runs as `standard`) |
+| `max_requests_per_flow` | yes | yes | requests per flow, 1 to 20 (default 10) |
+| `pollute_headers` | no | yes | headers to duplicate |
+
+#### JWT scanner (off by default)
+
+`jwt` ships disabled. Turn it on in Settings; its settings live in
+`<config dir>/plugin-settings/jwt.json`:
+
+| Setting | Meaning |
+|---|---|
+| `depth` | `fast` (skips the algorithm-confusion search), `standard` (every technique), `deep` (runs as `standard`) |
+| `max_requests_per_flow` | replays per flow, controls and JWKS discovery GETs included, 1 to 40 (default 16) |
+| `weak_secret_check` | check the captured HMAC signature against the embedded weak-secret list before any replay (no request is spent) |
+| `discover_public_key` | search the flow's own origin for an RSA public key (JWKS) to try the algorithm-confusion technique with |
+
+It reports a forged-token acceptance as one of `jwt-unsigned`, `jwt-signature-not-verified`,
+`jwt-weak-hmac-secret` (the server's signature reproduced byte for byte from the embedded
+list, named by entry position only) or `jwt-algorithm-confusion`. It never replays an
+unsafe method (POST/PUT/PATCH/DELETE), and an endpoint that answers even without the
+token is reported as a coverage skip, not a finding — that is a different defect class.
 
 ### Repeater
 
@@ -201,8 +237,10 @@ out-of-scope target answers `409` before any socket opens ([`docs/api.md`](docs/
 ### JS Application Cartographer
 
 Map the hidden application surface of the active session into a persisted map with five sections:
-**endpoints** (`shadow` — in JS, never seen in traffic; `blocked` — observed with every status in
-`401`/`403`/`404`; seven view categories, four of them hidden and counted), **ghost fields**
+**endpoints** (`shadow` — mentioned in the JS and no response has confirmed it; `blocked` — denied
+every useful response;
+`observed` — seen answering in the captured traffic; eight view categories, five of them hidden
+and counted), **ghost fields**
 (`unsent_entity_field` / `blind_write_field` between a paired write and read route), **chunks**,
 **websockets** and **boundaries** (postMessage, extension messaging, workers, IPC bridges and
 custom event bridges, with `checks_origin`, `forwards_to_ipc`, `war_exposed`,
@@ -220,9 +258,17 @@ and how many of its rows only answered `404` (`not_found_only_count`), and host 
 what they connect to from persisted evidence: which JS asset exposes them, which entity they write
 or read, and which identifier key names they share with routes outside the node.
 
-Exposed through the CLI (`pwnproxy cartographer run|map`), REST (`/api/v1/cartographer/run`,
-`/api/v1/cartographer/map`, `/api/v1/cartographer/tree`), MCP (`run_cartographer`, `get_app_map`,
-`get_app_tree`) and the Web UI page.
+Branches that add no value (a third-party SDK, static content, telemetry, routes already tested)
+can be discarded. A discard is **host + path prefix** and covers its rows in every category (a host
+node is the whole host). An `agent` only proposes one, which hides nothing until a person confirms
+it with the `full` token; the map counts what is hidden (`discarded_count`, `discarded_new_count`,
+`discarded_ghost_fields_count`), shows it with `include_discarded`, and an active discard keeps the
+LLM pass from spending its slice budget on the branch.
+
+Exposed through the CLI (`pwnproxy cartographer run|map|discards`), REST
+(`/api/v1/cartographer/run`, `/api/v1/cartographer/map`, `/api/v1/cartographer/tree`,
+`/api/v1/cartographer/discards`), MCP (`run_cartographer`, `get_app_map`, `get_app_tree`,
+`propose_discard`, `list_discards`, `withdraw_discard`) and the Web UI page.
 
 ### Intruder
 
@@ -312,8 +358,8 @@ An Astro + Preact app in `apps/web/`. `dev.ps1`/`dev.sh` start it on `http://127
 the token in the URL fragment (`#token=<token>`). Pages: Dashboard, Proxy, Interceptor, Scanners,
 Repeater, Intruder, Crawler, Directory Bruteforce, Cartographer, Reports, Scope and Settings. The
 scan form has depth and per-scanner coverage, the Repeater the collapsed **Advanced raw** panel,
-the Cartographer page the map tabs (hidden categories off, rows sent to Repeater or a scan) and
-Settings the plugin configuration editor.
+the Cartographer page a route map you open branch by branch and prune (plus one table per section,
+rows sent to Repeater or a scan) and Settings the plugin configuration editor.
 
 ### REST API
 
@@ -418,7 +464,7 @@ escape backslashes, e.g. `C:\\tools\\pwnproxy`):
 The MCP server is a thin integration layer over the pwnproxy platform, covering the proxy
 lifecycle, flows (`search_flows`, `replay_flow`, `raw_send`), findings, sessions, repeater,
 intruder, tasks, plugins, scans, the cartographer (`run_cartographer`, `get_app_map`,
-`get_app_tree`) and `health_check`. It authenticates with `~/.pwnproxy/mcp-token` (scope `agent`), created by the
+`get_app_tree`, `propose_discard`, `list_discards`, `withdraw_discard`) and `health_check`. It authenticates with `~/.pwnproxy/mcp-token` (scope `agent`), created by the
 first `pwnproxy start`; `PWNPROXY_MCP_TOKEN` in the `env` block replaces it (`PWNPROXY_API_TOKEN`,
 scope `full`, is ignored). With the `agent` scope the server refuses (`403`) to write a plugin's
 secret fields, run an action declared `requires_scope="full"`, send a raw request for real
@@ -541,8 +587,11 @@ Example GitHub Actions workflow:
 
 ## Storage
 
-pwnproxy stores its data as local SQLite and JSON files under `~/.pwnproxy` (`PWNPROXY_CONFIG_DIR`
-overrides the directory):
+pwnproxy stores its data as local SQLite and JSON files under `~/.pwnproxy`. Setting
+`PWNPROXY_CONFIG_DIR` moves **all** of it there (sessions, databases, tokens, config, logs,
+wordlists); nothing is moved for you, and if the old folder still holds sessions `pwnproxy start`
+and `pwnproxy session list` tell you — copy the session folders into `<config dir>/sessions/` by
+hand, with pwnproxy closed. The layout:
 
 ```text
 ~/.pwnproxy/
@@ -560,6 +609,64 @@ overrides the directory):
 This keeps testing data isolated and portable.
 
 A complete session is one directory and can be backed up or moved as such.
+
+### Backups
+
+pwnproxy copies sessions and `config.toml` on its own, into a folder **outside** the working
+folder — `~/.pwnproxy-backup` by default, the sibling of `~/.pwnproxy`:
+
+```text
+~/.pwnproxy-backup/
+├── config/<stamp>/config.toml
+└── sessions/<session>/<stamp>/
+    ├── manifest.json          # reason, fingerprint, database quick_check
+    ├── session.json, traffic.db, ...   # the session files as they were
+    └── ...
+```
+
+| Moment | What gets copied |
+|---|---|
+| opening a session | that session |
+| switching sessions | the one left behind |
+| every `[backup] interval_minutes` (default 30) | the active session, if it changed |
+| clean shutdown | the active session, if it changed, and `config.toml` |
+| `config.toml` changed (startup, each check, shutdown) | the config |
+| `pwnproxy session delete` (or the API delete) | the session, one final copy **before** removing it |
+
+- Each copy is verified before it counts: the databases are copied with SQLite's own backup API
+  from a read-only connection and checked with `PRAGMA quick_check`. A copy that fails leaves the
+  session untouched, and the API answers `409` instead of deleting it.
+- Copies are kept for **two newest plus the newest of an earlier day**; the final copy made by a
+  delete is never pruned, so a deleted session can always be restored.
+- **A reused session name never loses the old evidence.** When a session folder is created again
+  with a name that already has copies (a lost `~/.pwnproxy` and a new `default`), the newest
+  previous copy is protected like a delete copy *before* the first copy of the new session: it does
+  not count for retention and is never removed automatically. Each reuse protects one more copy;
+  restoring with the same name continues the same history. If the old copy cannot be protected, no
+  copy of the new session is made and the reason is recorded. `pwnproxy session backups` marks
+  protected copies in words.
+- One copy per session at a time, across processes and threads: an OS lock on the lock file
+  (released by the OS when the process dies; the PID inside is informative only).
+- Copying never blocks opening or switching a session — it runs in a background thread.
+- A restore in progress unpacks into a hidden `.restore-*` folder, never listed as a session; a
+  leftover from a restore that died is removed by the next restore unless still in use.
+- `[backup] enabled = false` in `config.toml` stops only the automatic copies. Manual copies and
+  the delete copy keep working. `[backup] path` or `PWNPROXY_BACKUP_DIR` pick another folder; one
+  inside, equal to, or above `~/.pwnproxy` (or its `sessions/`) is refused.
+- A backup folder that ends up deleted entirely still leaves the working folder intact — the
+  copies are a safety net, not a second live database.
+
+CLI:
+
+```bash
+pwnproxy session backup [name]                 # copy a session now (defaults to the last one)
+pwnproxy session backups [name]                # list copies of one session or of all of them
+pwnproxy session restore <name> [--from <stamp>] [--as <new>]   # bring a copy back
+pwnproxy session delete <name>                 # final copy first, then remove
+pwnproxy session delete <name> --no-backup     # skip the copy (asks for confirmation)
+pwnproxy config backups                        # list copies of config.toml
+pwnproxy config restore [--from <stamp>]       # restore config.toml (restart to apply)
+```
 
 For larger collaborative or infrastructure deployments, the storage layer is designed around SQLAlchemy async abstractions.
 
@@ -637,10 +744,13 @@ See the contribution documentation for architecture and development details.
 - JS application Cartographer (REST, MCP, CLI and Web UI page)
 - Per-scan coverage reporting and the manual `hunt` depth
 - Raw HTTP/1.1 wire mode and `raw_send`; MCP proxy controls, flow search/replay and cartographer tools
+- Cartographer branch discards: the rules and routes, and every consumer (session reader, LLM slice
+  selection, MCP `propose_discard`/`list_discards`/`withdraw_discard`, CLI `pwnproxy cartographer
+  discards`, Web page counters and switch)
 
 ### Next (post-hardening)
 
-- Cartographer: tree view in the Web UI, and branches an agent proposes to discard and a person confirms
+- Cartographer: node map in the Web UI (branches opened one at a time, discarded or confirmed in place)
 - Scanner SSTI with a 4xx/5xx error oracle (`scanner-ssti`, core)
 - HTTP desync scanner in `pwnproxy-pro` on top of the core raw wire transport
 - Marketplace API (curated PyPI index plus git-sourced plugins) and its Web UI

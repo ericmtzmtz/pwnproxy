@@ -49,6 +49,29 @@ def test_sarif_includes_coverage_property():
     }
 
 
+def test_sarif_carries_requests_failed_verbatim():
+    coverage = {
+        "xss": {
+            "scanner": "xss",
+            "status": "ran",
+            "points_total": 1,
+            "points_truncated": 0,
+            "requests_sent": 4,
+            "requests_failed": 2,
+            "points": [],
+            "capped": False,
+            "skip_reason": None,
+            "error": "2 of 4 requests got no response (last error: ReadTimeout)",
+        }
+    }
+    doc = json.loads(ExportEngine([_finding()], coverage=coverage).to_sarif())
+    assert doc["runs"][0]["properties"] == {"coverage": coverage}
+    entry = doc["runs"][0]["properties"]["coverage"]["xss"]
+    assert (entry["requests_failed"], entry["error"]) == (
+        2, "2 of 4 requests got no response (last error: ReadTimeout)"
+    )
+
+
 def test_sarif_without_coverage_is_unchanged():
     doc = json.loads(ExportEngine([_finding()]).to_sarif())
     assert "properties" not in doc["runs"][0]

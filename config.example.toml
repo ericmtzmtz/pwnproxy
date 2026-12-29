@@ -48,7 +48,9 @@ enrich_fp_threshold = 0.85
 # plugin loader per process.
 #
 #   name absent + built-in   -> enabled  (an install that never touched this
-#                                         file keeps scanning as before)
+#                                         file keeps scanning as before),
+#                                         except hpp, header-pollution and jwt,
+#                                         which ship disabled
 #   name absent + installed  -> disabled (a `pip install` must not start
 #                                         scanning a client's traffic on its own)
 #
@@ -57,3 +59,25 @@ enrich_fp_threshold = 0.85
 # [plugin.activation]
 # sqli = false
 # authorization-matrix = true
+# hpp = true
+# header-pollution = true
+# jwt = true
+
+# Automatic copies of sessions and of this file (config.toml).
+#
+# Copies live in a folder of their own, OUTSIDE ~/.pwnproxy (default:
+# ~/.pwnproxy-backup, next to it), so deleting or losing the working folder
+# does not take the copies with it. A path inside, equal to, or above the
+# configuration or sessions folder is refused.
+#
+#   enabled           false stops the automatic copies (open, switch, interval,
+#                     close, and the config.toml copy). Manual
+#                     (`pwnproxy session backup`) and delete copies always run.
+#   interval_minutes  every how often the active session is copied while it
+#                     changed, from 5 to 1440 (default 30).
+#   path              folder for the copies; ~ is expanded. PWNPROXY_BACKUP_DIR
+#                     wins over this value.
+# [backup]
+# enabled = true
+# interval_minutes = 30
+# path = "~/pwnproxy-backups"

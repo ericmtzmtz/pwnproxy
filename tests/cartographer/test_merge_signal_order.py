@@ -45,6 +45,7 @@ from pwnproxy.services.cartographer.merge_sections import (
     endpoint_sort_key,
     is_visible_category,
     row_signals,
+    signal_frequencies,
 )
 from pwnproxy.services.cartographer.schemas import (
     CART_RULES_VERSION,
@@ -86,6 +87,7 @@ def _record(
     *,
     run_ordinal: int = 0,
     rules_version: str = CART_RULES_VERSION,
+    first_run_ordinal: int | None = None,
     **overrides: Any,
 ) -> MergeRecord:
     return MergeRecord(
@@ -93,6 +95,7 @@ def _record(
         row_id=row_id,
         run_ordinal=run_ordinal,
         run_rules_version=rules_version,
+        first_run_ordinal=run_ordinal if first_run_ordinal is None else first_run_ordinal,
     )
 
 
@@ -147,6 +150,52 @@ class TestSignalRarityOrder:
             ["/api/admin/x", "/api/mcp/y"],
             ["/api/mcp/y", "/api/admin/x"],
         )
+
+
+class TestLeadOnlyRarityPopulation:
+    def test_six_hundred_normal_routes_never_steal_the_leads_rarity(self):
+        # One lead carries "token"; 600 normal observed routes carry it too.
+        # The population counts VISIBLE LEADS only, so the lead keeps the
+        # rarity 1 instead of being diluted to 601 (which would drop it below
+        # the sandbox lead and bury it under the herd).
+        lead = _record(1, path_template="/api/token/vault", category="in_scope")
+        sandbox_lead = _record(2, path_template="/api/sandbox/run", category="in_scope")
+        normals = [
+            _record(
+                i + 3,
+                kind="observed",
+                observed_statuses=[200],
+                path_template=f"/api/token/page{i}",
+                category="in_scope",
+            )
+            for i in range(600)
+        ]
+        records = [lead, sandbox_lead, *normals]
+        assert signal_frequencies([record.data for record in records]) == {"token": 1, "sandbox": 1}
+        ordered = merge_endpoints(records)
+        assert len(ordered) == 602
+        assert _paths(ordered)[0] == "/api/token/vault"
+
+    def test_hidden_and_normal_rows_stay_out_of_the_counts(self):
+        records = [
+            _record(1, path_template="/api/token/lead", category="in_scope"),
+            _record(2, kind="observed", observed_statuses=[200], path_template="/api/token/normal"),
+            _record(3, path_template="/api/token/hidden", category="static"),
+        ]
+        # Only the visible lead counts: the normal carrier and the hidden
+        # shadow both stay out of the population.
+        assert signal_frequencies([record.data for record in records]) == {"token": 1}
+
+    def test_callers_pass_every_row_and_stop_filtering(self):
+        # sort_endpoints computes the population itself over ALL rows it gets
+        # (visible leads decide the counts); passing hidden rows changes
+        # nothing because the function filters internally.
+        visible = _record(1, path_template="/api/admin/users", category="in_scope")
+        hidden = _record(2, path_template="/api/admin/hidden", category="third_party")
+        alone = sort_endpoints([visible])
+        together = sort_endpoints([visible, hidden])
+        assert _paths(together)[:1] == _paths(alone)[:1]
+        assert signal_frequencies([visible.data, hidden.data]) == {"admin": 1}
 
 
 class TestCategoryAndObservedOrder:
@@ -458,6 +507,188 @@ class TestLegacyRunsInMergedView:
 
 
 # ── D9 grouping of inferred hosts ────────────────────────────────────────────
+
+
+class TestCandidateOrderD19:
+    def test_host_candidate_beats_hostless_even_if_hostless_is_more_recent(self):
+        records = [
+            _record(1, host="", host_source="", category="unknown", operation_key="listItems"),
+            _record(
+                2,
+                run_ordinal=1,
+                host="app.acme.example",
+                host_source="page",
+                category="unknown",
+                operation_key="listItems",
+            ),
+        ]
+        grouped = group_inferred_hosts(records)
+        assert [
+            (r.data["host"], r.data["category"], r.data["candidate_hosts"])
+            for r in grouped
+        ] == [("app.acme.example", "unknown", ["app.acme.example"])]
+
+    def test_category_breaks_ties_before_targetability(self):
+        records = [
+            _record(
+                1,
+                host="acme.saashost.test",
+                host_source="asset",
+                category="related",
+                operation_key="listItems",
+            ),
+            _record(
+                2,
+                host="www.{param}.acme.example",
+                host_source="page",
+                category="in_scope",
+                operation_key="listItems",
+            ),
+        ]
+        grouped = group_inferred_hosts(records)
+        assert [
+            (r.data["host"], r.data["category"], r.data["candidate_hosts"])
+            for r in grouped
+        ] == [
+            (
+                "www.{param}.acme.example",
+                "in_scope",
+                ["www.{param}.acme.example", "acme.saashost.test"],
+            )
+        ]
+
+    def test_targetable_host_beats_placeholder_at_equal_category(self):
+        records = [
+            _record(
+                1,
+                run_ordinal=0,
+                host="app.acme.example",
+                host_source="page",
+                category="related",
+                operation_key="listItems",
+            ),
+            _record(
+                2,
+                run_ordinal=1,
+                host="api.{param}.acme.example",
+                host_source="page",
+                category="related",
+                operation_key="listItems",
+            ),
+        ]
+        grouped = group_inferred_hosts(records)
+        assert [(r.data["host"], r.data["candidate_hosts"]) for r in grouped] == [
+            ("app.acme.example", ["app.acme.example", "api.{param}.acme.example"])
+        ]
+
+    def test_group_publishes_first_run_ordinal_and_aligned_alternatives(self):
+        records = [
+            _record(
+                1,
+                run_ordinal=1,
+                first_run_ordinal=0,
+                host="acme.saashost.test",
+                host_source="asset",
+                category="related",
+                source_asset="https://acme.saashost.test/app.js",
+                operation_key="listItems",
+            ),
+            _record(
+                2,
+                run_ordinal=5,
+                first_run_ordinal=3,
+                host="app.acme.example",
+                host_source="page",
+                category="in_scope",
+                source_asset="https://app.acme.example/app.js",
+                operation_key="listItems",
+            ),
+        ]
+        grouped = group_inferred_hosts(records)
+        assert len(grouped) == 1
+        record = grouped[0]
+        assert (
+            record.data["host"],
+            record.data["host_source"],
+            record.data["category"],
+            record.run_ordinal,
+            record.first_run_ordinal,
+            record.row_id,
+        ) == ("app.acme.example", "page", "in_scope", 5, 0, 2)
+        assert record.data["candidate_hosts"] == [
+            "app.acme.example",
+            "acme.saashost.test",
+        ]
+        assert record.alternatives == (
+            ("app.acme.example", "page", "in_scope", "https://app.acme.example/app.js"),
+            ("acme.saashost.test", "asset", "related", "https://acme.saashost.test/app.js"),
+        )
+
+    def test_ungrouped_row_publishes_its_aligned_alternative(self):
+        records = [
+            _record(
+                1,
+                host="app.acme.example",
+                host_source="literal",
+                category="in_scope",
+                operation_key="listItems",
+            )
+        ]
+        grouped = group_inferred_hosts(records)
+        assert [
+            (r.data["candidate_hosts"], r.alternatives) for r in grouped
+        ] == [
+            (
+                ["app.acme.example"],
+                (
+                    (
+                        "app.acme.example",
+                        "literal",
+                        "in_scope",
+                        "https://app.acme.example/static/app.js",
+                    ),
+                ),
+            )
+        ]
+
+    def test_merge_section_keeps_first_run_ordinal_and_alternatives(self):
+        record = MergeRecord(
+            data=_endpoint(
+                host="app.acme.example",
+                host_source="literal",
+                category="in_scope",
+                candidate_hosts=["app.acme.example"],
+            ),
+            row_id=1,
+            run_ordinal=5,
+            run_rules_version=CART_RULES_VERSION,
+            first_run_ordinal=2,
+            alternatives=(
+                (
+                    "app.acme.example",
+                    "literal",
+                    "in_scope",
+                    "https://app.acme.example/app.js",
+                ),
+            ),
+        )
+        merged = merge_endpoints([record])
+        assert [
+            (r.run_ordinal, r.first_run_ordinal, r.alternatives) for r in merged
+        ] == [
+            (
+                5,
+                2,
+                (
+                    (
+                        "app.acme.example",
+                        "literal",
+                        "in_scope",
+                        "https://app.acme.example/app.js",
+                    ),
+                ),
+            )
+        ]
 
 
 class TestGroupInferredHosts:

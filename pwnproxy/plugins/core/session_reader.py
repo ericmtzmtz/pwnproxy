@@ -51,6 +51,10 @@ class MappedEndpoint:
     #: default of True keeps consumers built before the field unchanged; the
     #: server always publishes the accurate value. Never an authorization.
     can_target: bool = True
+    #: View-only: True when an active branch discard covers the row. Only
+    #: rows returned by ``list_endpoints(include_discarded=True)`` can be
+    #: marked; never an authorization.
+    discarded: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,10 @@ class MappedGhostField:
     classification: str = "medium"
     sample_write_flow_id: int | None = None
     sample_read_flow_id: int | None = None
+    #: View-only: True when an active branch discard covers the write side.
+    #: Only rows returned by ``list_ghost_fields(include_discarded=True)`` can
+    #: be marked; never an authorization.
+    discarded: bool = False
 
 
 def _url_hostname(url: str) -> str:
@@ -139,63 +147,81 @@ class SessionReader:
         risk: str | None = None,
         category: str | None = None,
         include_hidden: bool = False,
+        include_discarded: bool = False,
+        include_observed: bool = False,
         limit: int = 200,
     ) -> list[MappedEndpoint]:
-        """Mapped endpoints of the latest run (``kind`` filtered in Python).
+        """Mapped endpoints of the latest run (``kind`` filtered in the store).
 
-        ``category`` and ``include_hidden`` pass through to ``get_map``: hidden
-        categories (third-party, static, noise, out-of-scope) stay out of the
-        default answer and come back only when requested explicitly.
+        ``include_observed`` (default false) drops the normal ``observed``
+        rows so plugin scans never drown in them; an explicit
+        ``kind="observed"`` asks for them back. BOTH filters run in the STORE
+        before the page is cut (D20/J3c2): filtering here after the fetch
+        would leave thousands of normal routes ahead of the leads. An unknown
+        ``kind`` yields ``[]``.
+
+        ``category``, ``include_hidden`` and ``include_discarded`` pass through
+        to ``get_map``: hidden categories (third-party, static, noise,
+        out-of-scope, unconfirmed) and rows covered by an active branch discard
+        stay out of the default answer and come back only when requested
+        explicitly.
         """
         engine = self._cartographer_engine() if self.has_active_session else None
         if engine is None:
             return []
         capped_limit = max(1, min(limit, _MAP_LIMIT_MAX))
-        # ``kind`` filters in Python: fetch the full map cap so the SQL page
-        # cannot starve the matching rows, then trim after filtering.
-        fetch_limit = _MAP_LIMIT_MAX if kind is not None else capped_limit
         envelope = await CartographerStorage(engine).get_map(
             section="endpoints",
             risk=risk,
             host=host,
             category=category,
             include_hidden=include_hidden,
-            limit=fetch_limit,
+            include_discarded=include_discarded,
+            kind=kind,
+            exclude_kinds=(
+                None
+                if kind is not None or include_observed
+                else frozenset({"observed"})
+            ),
+            limit=capped_limit,
         )
         if not envelope.get("has_run"):
             return []
-        endpoints: list[MappedEndpoint] = []
-        for row in envelope.get("endpoints", []):
-            if kind is not None and row.get("kind") != kind:
-                continue
-            endpoints.append(
-                MappedEndpoint(
-                    kind=row.get("kind", ""),
-                    method=row.get("method", ""),
-                    host=row.get("host", ""),
-                    path_template=row.get("path_template", ""),
-                    operation_key=row.get("operation_key", ""),
-                    risk=row.get("risk", "medium"),
-                    body_keys=tuple(row.get("body_keys") or ()),
-                    query_keys=tuple(row.get("query_keys") or ()),
-                    required_gates=tuple(row.get("required_gates") or ()),
-                    sink_tags=tuple(row.get("sink_tags") or ()),
-                    category=row.get("category", "unknown"),
-                    host_source=row.get("host_source", ""),
-                    candidate_hosts=tuple(row.get("candidate_hosts") or ()),
-                    can_target=bool(row.get("can_target", bool(row.get("host", "")))),
-                )
+        return [
+            MappedEndpoint(
+                kind=row.get("kind", ""),
+                method=row.get("method", ""),
+                host=row.get("host", ""),
+                path_template=row.get("path_template", ""),
+                operation_key=row.get("operation_key", ""),
+                risk=row.get("risk", "medium"),
+                body_keys=tuple(row.get("body_keys") or ()),
+                query_keys=tuple(row.get("query_keys") or ()),
+                required_gates=tuple(row.get("required_gates") or ()),
+                sink_tags=tuple(row.get("sink_tags") or ()),
+                category=row.get("category", "unknown"),
+                host_source=row.get("host_source", ""),
+                candidate_hosts=tuple(row.get("candidate_hosts") or ()),
+                can_target=bool(row.get("can_target", bool(row.get("host", "")))),
+                discarded=bool(row.get("discarded", False)),
             )
-        return endpoints[:capped_limit]
+            for row in envelope.get("endpoints", [])
+        ]
 
     async def list_ghost_fields(
         self,
         *,
         host: str | None = None,
         risk: str | None = None,
+        include_discarded: bool = False,
         limit: int = 200,
     ) -> list[MappedGhostField]:
-        """Mapped ghost fields of the latest run (write host or read host)."""
+        """Mapped ghost fields of the latest run (write host or read host).
+
+        Ghost fields whose write side falls in an active branch discard stay
+        out of the default answer and come back only when
+        ``include_discarded=True``.
+        """
         engine = self._cartographer_engine() if self.has_active_session else None
         if engine is None:
             return []
@@ -203,6 +229,7 @@ class SessionReader:
             section="ghost_fields",
             risk=risk,
             host=host,
+            include_discarded=include_discarded,
             limit=max(1, min(limit, _MAP_LIMIT_MAX)),
         )
         if not envelope.get("has_run"):
@@ -222,6 +249,7 @@ class SessionReader:
                 classification=row.get("classification", "medium"),
                 sample_write_flow_id=row.get("sample_write_flow_id"),
                 sample_read_flow_id=row.get("sample_read_flow_id"),
+                discarded=bool(row.get("discarded", False)),
             )
             for row in envelope.get("ghost_fields", [])
         ]

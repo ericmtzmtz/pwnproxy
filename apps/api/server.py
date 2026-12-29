@@ -10,7 +10,7 @@ from pwnproxy.ai.llm import create_client_from_config
 from pwnproxy.ai.llm.usage import UsageLedger, default_ledger_engine
 from pwnproxy.shared.api_token import SCOPE_FULL, ensure_tokens
 from pwnproxy.shared.hooks import HookBus
-from pwnproxy.shared.ports import DEFAULT_API_PORT, DEFAULT_CALLBACK_PORT, DEFAULT_PROXY_PORT
+from pwnproxy.shared.ports import DEFAULT_API_PORT, DEFAULT_PROXY_PORT
 from pwnproxy.transport.rest.app import app
 
 logger = logging.getLogger(__name__)
@@ -30,10 +30,13 @@ logging.getLogger("uvicorn.error").addFilter(_SuppressCancelledError())
 
 
 def _create_scanner_engine(session_path: str | None = None) -> AsyncEngine:
-    if session_path:
-        db_path = Path(session_path) / "scanner_results.db"
-    else:
-        db_path = Path.home() / ".pwnproxy" / "scanner_results.db"
+    from pwnproxy.shared.findings.storage import default_scanner_db_path
+
+    db_path = (
+        Path(session_path) / "scanner_results.db"
+        if session_path
+        else default_scanner_db_path()
+    )
     db_url = f"sqlite+aiosqlite:///{db_path.absolute()}"
     return create_async_engine(db_url, echo=False)
 
@@ -44,7 +47,9 @@ def _create_traffic_engine() -> AsyncEngine:
 
 
 def _create_sessions_engine() -> AsyncEngine:
-    db_path = Path.home() / ".pwnproxy" / "sessions.db"
+    from pwnproxy.services.session.storage import default_sessions_db_path
+
+    db_path = default_sessions_db_path()
     db_url = f"sqlite+aiosqlite:///{db_path.absolute()}"
     return create_async_engine(db_url, echo=False)
 
@@ -66,7 +71,6 @@ async def start_api_server(
     host: str = "127.0.0.1",
     port: int = DEFAULT_API_PORT,
     proxy_port: int = DEFAULT_PROXY_PORT,
-    callback_port: int = DEFAULT_CALLBACK_PORT,
 ) -> asyncio.Task:
     """Start the FastAPI/Uvicorn server in a background task.
 
@@ -103,9 +107,6 @@ async def start_api_server(
     app.state.task_store = session_manager.task_store if session_manager else None
     app.state.autoscan_tracker = autoscan_tracker
     app.state.proxy_port = proxy_port
-    # Port the OOB callback listener is bound to in this process; /scan hands it
-    # to the SSRF plugin so its payloads hit the real listener.
-    app.state.callback_port = callback_port
 
     llm_ledger = UsageLedger(default_ledger_engine())
     app.state.llm_client = create_client_from_config(ledger=llm_ledger)

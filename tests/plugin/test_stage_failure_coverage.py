@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 
 from pwnproxy.plugins.core.base import Finding
 from pwnproxy.plugins.core.chain import BudgetChain, DetectionDepth, DetectionStage, StageResult
+from pwnproxy.plugins.core.chain_support import summarize_stage_failures
 from pwnproxy.plugins.scanners.lfi.plugin import LFIScannerPlugin
 from pwnproxy.plugins.scanners.lfi.scanner import LFIScanner
 from pwnproxy.plugins.scanners.sqli.plugin import SQLiScannerPlugin
@@ -26,8 +27,10 @@ from pwnproxy.plugins.scanners.sqli.scanner import SQLiScanner
 from pwnproxy.shared.models import Flow
 
 SQLI_URL = "http://target.local/a?q=1"
+SQLI_URL_3_POINTS = "http://target.local/a?q=1&id=2&p=3"
 LFI_URL = "http://target.local/p?file=/etc/passwd&id=1"
 BOOM_ENTRY = "_BoomStage: RuntimeError: boom"
+OOB_ENTRY = "OOB callback server not running — SQLi OOB confirmation skipped"
 
 
 def _flow(url: str) -> Flow:
@@ -136,6 +139,7 @@ class TestSqliCoverageReflectsStageFailures:
             "points_total": 1,
             "points_truncated": 0,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [],
             "capped": False,
             "skip_reason": None,
@@ -157,6 +161,7 @@ class TestSqliCoverageReflectsStageFailures:
             "points_total": 1,
             "points_truncated": 0,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [],
             "capped": False,
             "skip_reason": None,
@@ -177,10 +182,74 @@ class TestSqliCoverageReflectsStageFailures:
             "points_total": 1,
             "points_truncated": 0,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [],
             "capped": False,
             "skip_reason": None,
             "error": None,
+        }
+
+
+class _RepeatingOobStage(DetectionStage):
+    """Fail-closed stage: self-reports the same OOB note on every execution.
+
+    The real OOB stages do exactly this, and the per-point scanner runs the
+    chain once per injection point, so a scan of an N-parameter URL lands the
+    same entry N times in ``stage_failures``.
+    """
+
+    order = 0
+    min_depth = DetectionDepth.FAST
+
+    async def execute(self, flow, injection_points):
+        return StageResult(
+            findings=[],
+            confirmed_points=set(),
+            errors=[OOB_ENTRY],
+        )
+
+
+class _LateBoomStage(_BoomStage):
+    """``_BoomStage`` that runs after the repeating stage (deterministic order)."""
+
+    order = 1
+
+
+class TestSummarizeStageFailuresDedup:
+    def test_repeated_entries_collapse_to_one_each_in_first_seen_order(self):
+        assert summarize_stage_failures(["a", "b", "a", "c", "b"]) == "a; b; c"
+
+    def test_distinct_entry_survives_in_full_next_to_a_repeated_one(self):
+        long_entry = "_BoomStage: RuntimeError: " + "x" * 80
+        assert summarize_stage_failures([long_entry, "short", long_entry]) == f"{long_entry}; short"
+
+    def test_non_list_input_is_still_an_empty_string(self):
+        assert summarize_stage_failures(MagicMock()) == ""
+
+
+class TestSqliCoverageDedupesRepeatedStageFailures:
+    """3-point URL, chain self-reports the same note at every point + one
+    raising stage: ``error`` carries each text exactly once and the distinct
+    entry is not truncated away by the repetition."""
+
+    def test_repeated_note_and_distinct_failure_each_appear_once(self):
+        plugin = _sqli_plugin(_single_wave_chain(_RepeatingOobStage(), _LateBoomStage()))
+
+        findings = _drain(plugin, _flow(SQLI_URL_3_POINTS))
+        taken = plugin.take_coverage()
+
+        assert findings == 0
+        assert taken == {
+            "scanner": "sqli",
+            "status": "ran",
+            "points_total": 3,
+            "points_truncated": 0,
+            "requests_sent": 0,
+            "requests_failed": 0,
+            "points": [],
+            "capped": False,
+            "skip_reason": None,
+            "error": f"{OOB_ENTRY}; _LateBoomStage: RuntimeError: boom",
         }
 
 
@@ -198,6 +267,7 @@ class TestLfiCoverageReflectsStageFailures:
             "points_total": 2,
             "points_truncated": 0,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [],
             "capped": False,
             "skip_reason": None,
@@ -217,6 +287,7 @@ class TestLfiCoverageReflectsStageFailures:
             "points_total": 2,
             "points_truncated": 0,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [],
             "capped": False,
             "skip_reason": None,

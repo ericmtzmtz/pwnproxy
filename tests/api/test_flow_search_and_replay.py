@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
+from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.services.session.store import TaskStore
 from pwnproxy.shared.db import Base as CoreBase
 from pwnproxy.shared.db import FlowRecord
@@ -66,6 +67,12 @@ def scene(api_client):
         session_mgr = MagicMock()
         session_mgr.active_name = "default"
         session_mgr.task_store = task_store
+        # Replay requires the strict scope gate for every token: enable the
+        # scope with the seeded flows' hosts (and the url-override mirror).
+        session_mgr.scope = ScopeConfig({
+            "enabled": True,
+            "in_scope": ["*.arc.io", "mirror.example.org", "example.com"],
+        })
         session_mgr.get_traffic_engine.return_value = traffic_engine
         app.state.session_manager = session_mgr
 

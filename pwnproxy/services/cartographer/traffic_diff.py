@@ -1,40 +1,48 @@
-"""Traffic-vs-JS diff engine: shadow endpoints, blocked endpoints, ghost fields.
+"""Traffic catalog, PII-safe extraction and ghost-field pairing.
 
 Reads the proxy traffic catalog (``traffic.db`` via SQLAlchemy async engine or
 a read-only ``sqlite3`` connection), extracts ONLY field keys and inferred
-value types from request/response bodies, and compares them against the JS
-endpoint candidates produced by the slicers.
+value types from request/response bodies, and pairs Write routes with Read
+routes of the same entity family to surface the two ghost-field directions.
+The route rows of a run are built by :mod:`traffic_routes` from this catalog
+and the JS mentions; the shadow/blocked diff engine that used to live here is
+gone — every observed group is a row now, with its evidence and kind.
 
 PII-safe by construction (rule D8): scalar values are never extracted or
 returned, request/response headers (including ``Authorization``) are never
-read except for ``Content-Type`` sniffing and the ``Origin``/``Referer`` host
-(the only header data kept is ``host[:port]`` lowercase), cookies are never
-parsed, and any key that looks dynamic or PII-shaped is discarded before it
-can be persisted.
+read except for ``Content-Type`` sniffing, the ``Origin``/``Referer`` host
+(the only header data kept is ``host[:port]`` lowercase), ``Sec-Fetch-Site``
+(a page-requested flag) and the response ``Content-Type`` of a 401/403 HTML
+error page (whose body is reduced to a sha256 fingerprint, never the body
+itself), cookies are never parsed, and any key that looks dynamic or PII-shaped
+is discarded before it can be persisted.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
+import hashlib
+import html as html_lib
 import io
 import json
 import re
 import sqlite3
+import string
 import zlib
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from pwnproxy.services.cartographer.schemas import (
     NON_RPC_SUFFIXES,
-    EndpointEntry,
     GhostFieldEntry,
     InferredValueType,
     RiskLevel,
@@ -92,6 +100,40 @@ _LOW_RISK_KEYS = frozenset({"id", "createdat", "updatedat", "timestamp", "etag"}
 _ENTITY_ALIASES = ({"user", "userinfo"},)
 
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH"})
+
+#: Bytes of a 401/403 HTML body read for the block-page fingerprint (cap).
+MAX_BLOCK_PAGE_BYTES = 262_144
+
+#: Occurrences of ONE URL variant rejected before its search stops (D20): a
+#: rejected occurrence advances the scan ONE character — quadratic on hostile
+#: pages (an 8,000-char route against 256 KB of "/a" costed 3.6 s). Accepted
+#: removals are NOT capped; each variant gets its own budget (the remover is
+#: called once per variant).
+_MAX_URL_REMOVAL_REJECTIONS = 1_000
+
+#: ``Sec-Fetch-Site`` values meaning a page asked for the request (D20).
+_PAGE_REQUESTED_VALUES = frozenset({"same-origin", "same-site", "cross-site"})
+
+#: The ONE marker substituted into block-page text before hashing: every
+#: maximal identifier-shaped strip carrying ANY digit collapses into it whole.
+#: Measured: Cloudflare's base64 hour token (16 chars) escaped grouping and
+#: gave one fingerprint per second (105 routes, 31 fingerprints). Private-use
+#: character: can never collide with page content.
+_SCRUB_VOLATILE = "\ue000"
+
+#: Identifier-shaped characters — letters, digits and the URL/base64
+#: punctuation ``+/=_.-`` (dots make IPs and Akamai references one strip).
+#: Each MAXIMAL run between other characters is one strip; replaced by
+#: FUNCTION (never a lookahead): a hostile 256 KB strip must stay linear, the
+#: HTML is written by the site being probed.
+_VOLATILE_STRIP_RE = re.compile(r"[A-Za-z0-9+/=_.\-]+")
+
+#: A strip collapses only when it carries a digit: text WITHOUT digits is
+#: stable page content and must stay distinguishable.
+_HAS_DIGIT_RE = re.compile(r"[0-9]")
+#: Characters that may not FOLLOW a removed URL/path occurrence (whole token
+#: only: ``/api`` inside ``/apiary`` or ``/api/v1`` is left alone).
+_NOT_FOLLOWING = frozenset(string.ascii_letters + string.digits + "_-/")
 
 
 # ── PII sanitizer ────────────────────────────────────────────────────────────
@@ -383,6 +425,165 @@ def _header_host(headers: Any, name: str) -> str:
     return f"{host}:{port}" if port is not None else host
 
 
+def _normalized_authority(url: str) -> str:
+    """``host[:port]`` lowercase of ``url``, in the persisted-host form.
+
+    Same shape as ``classification.normalize_host(url)`` (which this module
+    must NOT import at load time: ``classification`` imports THIS module, a
+    cycle), computed here with ``urlsplit``: credentials/scheme/path are
+    dropped, ONLY the default port of the scheme is removed, IPv6 comes back
+    without brackets. Contracted divergence: a port that CANNOT BE READ
+    (``https://a.test:abc/x``, ``:99999`` out of range) leaves the HOST ALONE
+    — a weird URL never takes the run down. No cache on purpose: the key would
+    be whole URLs (with their tokens) held in memory long after the session
+    closed, and almost every URL is distinct anyway.
+    """
+    parts = urlsplit(url or "")
+    try:
+        host = parts.hostname or ""
+    except ValueError:
+        return ""  # malformed authority (bad IPv6 brackets): nothing usable
+    try:
+        port: int | None = parts.port
+    except ValueError:
+        port = None  # unreadable port: host alone, never crash the run
+    if not host:
+        return ""
+    if port is not None and _DEFAULT_PORTS.get((parts.scheme or "").lower()) == port:
+        return host
+    return f"{host}:{port}" if port is not None else host
+
+
+def _page_requested(headers: Any) -> bool:
+    """Whether ``Sec-Fetch-Site`` says a page asked for the request (D20).
+
+    Case-insensitive, surrounding whitespace ignored; the values
+    ``same-origin``, ``same-site`` and ``cross-site`` count as page-requested.
+    A person typing or a script send ``none`` (or no header): those are False.
+    """
+    value = _named_header(headers, "Sec-Fetch-Site").strip().lower()
+    return value in _PAGE_REQUESTED_VALUES
+
+
+def _remove_url_occurrences(text: str, needle: str) -> str:
+    """Drop every occurrence of ``needle`` that stands alone as a token.
+
+    An occurrence is removed unless it sits directly behind a ``<`` (with the
+    route ``/h1``, ``</h1>`` is markup, not the requested path) or is directly
+    followed by a letter, digit, ``_``, ``-`` or ``/`` (whole tokens only, so
+    ``/api`` inside ``/apiary`` or ``/api/v1`` survives). After
+    :data:`_MAX_URL_REMOVAL_REJECTIONS` occurrences of ONE variant cannot be
+    removed, that variant stops being searched: rejected candidates advance
+    the scan one character at a time, which is quadratic on hostile pages
+    (D20). What was already removed stays removed, and every call (one
+    per variant) gets its own budget. Linear scan otherwise.
+    """
+    if not needle:
+        return text
+    pieces: list[str] = []
+    cursor = 0
+    search_from = 0
+    rejections = 0
+    while True:
+        index = text.find(needle, search_from)
+        if index == -1:
+            break
+        end = index + len(needle)
+        preceded_by_tag = index > 0 and text[index - 1] == "<"
+        next_char = text[end] if end < len(text) else ""
+        whole_token = not next_char or next_char not in _NOT_FOLLOWING
+        if not preceded_by_tag and whole_token:
+            pieces.append(text[cursor:index])
+            cursor = end
+            search_from = end
+        else:
+            rejections += 1
+            if rejections >= _MAX_URL_REMOVAL_REJECTIONS:
+                break  # give up on this variant; the rest of the page stays
+            search_from = index + 1
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _scrub_volatile_strip(match: re.Match[str]) -> str:
+    """Replace a maximal identifier-shaped strip WHOLE when it has a digit."""
+    run = match.group(0)
+    return _SCRUB_VOLATILE if _HAS_DIGIT_RE.search(run) else run
+
+
+def _scrub_block_page_text(text: str, url: str) -> str:
+    """Reduce a 401/403 HTML body to its stable skeleton (D20 fingerprints).
+
+    Order (contract): HTML-entity unescape and ``\\/`` -> ``/`` (Akamai writes
+    the URL with entities, Cloudflare with ``\\/``); then the requested URL,
+    its path+query (ONLY when there is a query) and its bare path (only when
+    it is not ``/`` — removing ``/`` would eat every slash of the markup and
+    ``/`` vs ``/zz`` pages would fingerprint differently) are removed, each
+    as-is, percent-encoded with ``quote(safe="")`` and ``quote(safe="/")``,
+    longest first; then ONE volatility rule: every maximal run of
+    ``[A-Za-z0-9+/=_.-]`` carrying any digit ``0-9`` is replaced WHOLE by the
+    same private-use marker — dates, UUIDs, hex, numbers, IPs and base64 with
+    no per-class rule and no minimum length (measured: Cloudflare's base64
+    hour token escaped grouping and fingerprinted that page once per
+    second). Everything runs in linear time: the HTML is written by the site
+    being probed and must never hang the run.
+    """
+    with contextlib.suppress(ValueError):
+        # A hostile numeric entity (&# followed by 4,300+ digits) trips
+        # Python's int() limit inside unescape. Keep the RAW text: this HTML
+        # is written by the site being probed and must never crash the run.
+        text = html_lib.unescape(text)
+    scrubbed = text.replace("\\/", "/")
+
+    parts = urlsplit(url or "")
+    query = parts.query
+    path = parts.path
+    bases: list[str] = [url]
+    if query:
+        bases.append(f"{path}?{query}")
+    if path and path != "/":
+        bases.append(path)
+    variants: set[str] = set()
+    for base in bases:
+        if not base:
+            continue
+        variants.add(base)
+        variants.add(quote(base, safe=""))
+        variants.add(quote(base, safe="/"))
+    for variant in sorted(variants, key=len, reverse=True):
+        scrubbed = _remove_url_occurrences(scrubbed, variant)
+
+    scrubbed = _VOLATILE_STRIP_RE.sub(_scrub_volatile_strip, scrubbed)
+    return scrubbed
+
+
+def _block_page_fingerprint(
+    url: str,
+    status_code: int | None,
+    response_headers: Any,
+    response_body: bytes | None,
+) -> str:
+    """sha256 fingerprint of a repeated block page, else ``""`` (D20).
+
+    Only 401/403 responses whose ``Content-Type`` (up to ``;``) is
+    ``text/html`` with a non-empty decompressed body get a fingerprint; the
+    first :data:`MAX_BLOCK_PAGE_BYTES` bytes are read as UTF-8 with
+    ``errors="replace"`` and reduced by :func:`_scrub_block_page_text`. The
+    hash is all that is kept — never the body.
+    """
+    if status_code not in (401, 403):
+        return ""
+    content_type = (_content_type(response_headers) or "").split(";", 1)[0].strip().lower()
+    if content_type != "text/html":
+        return ""
+    data = _decompress(response_body)
+    if not data:
+        return ""
+    sample = data[:MAX_BLOCK_PAGE_BYTES].decode("utf-8", errors="replace")
+    skeleton = _scrub_block_page_text(sample, url or "")
+    return hashlib.sha256(skeleton.encode("utf-8")).hexdigest()
+
+
 def _json_body(raw: bytes | None, content_type: str | None) -> Any | None:
     """Decode a (possibly gzipped) body to JSON when it is JSON.
 
@@ -422,6 +623,14 @@ class CatalogFlow:
     ``origin_host``/``referer_host`` carry ONLY the ``host[:port]`` lowercase
     of the request's ``Origin``/``Referer`` headers (used to resolve the page
     that loaded an asset); cookies and ``Authorization`` are never read.
+
+    D20 run signals (J3b), computed from data already read: ``authority`` is
+    the persisted host form of the request URL (``normalize_host``, default
+    port dropped, IPv6 without brackets — http and https stay together);
+    ``page_requested`` says a page asked for the request (``Sec-Fetch-Site``
+    ``same-origin``/``same-site``/``cross-site``) rather than a person or a
+    script; ``block_page`` is the sha256 fingerprint of a 401/403 HTML error
+    body (never the body itself), used to spot repeated block pages.
     """
 
     flow_id: int
@@ -435,6 +644,9 @@ class CatalogFlow:
     query_keys: list[str] = field(default_factory=list)
     origin_host: str = ""
     referer_host: str = ""
+    authority: str = ""
+    page_requested: bool = False
+    block_page: str = ""
 
 
 @dataclass
@@ -453,9 +665,16 @@ def _build_catalog_flow(
     status_code: int | None,
     response_headers: Any,
     response_body: bytes | None,
-) -> CatalogFlow:
-    parts = urlsplit(url or "")
-    host = (parts.hostname or "").lower()
+) -> CatalogFlow | None:
+    """One catalog row; ``None`` when ``urlsplit`` cannot split ``url`` (bad
+    IPv6 brackets, NFKC-invalid netloc — D20): such a request stays OUT
+    of the catalog and the rest of the load goes on. ONLY the parse is guarded
+    — a real bug anywhere else in here must keep raising."""
+    try:
+        parts = urlsplit(url or "")
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
     path = parts.path or "/"
     request_json = _json_body(request_body, _content_type(request_headers))
     response_json = _json_body(response_body, _content_type(response_headers))
@@ -471,6 +690,9 @@ def _build_catalog_flow(
         query_keys=_query_keys(url),
         origin_host=_header_host(request_headers, "Origin"),
         referer_host=_header_host(request_headers, "Referer"),
+        authority=_normalized_authority(url or ""),
+        page_requested=_page_requested(request_headers),
+        block_page=_block_page_fingerprint(url, status_code, response_headers, response_body),
     )
 
 
@@ -483,18 +705,18 @@ def _catalog_from_rows(rows: Sequence[Any]) -> TrafficCatalog:
     """
     flows: list[CatalogFlow] = []
     for row in rows:
-        flows.append(
-            _build_catalog_flow(
-                row.id,
-                row.method,
-                row.url,
-                row.request_headers,
-                row.request_body,
-                row.status_code,
-                row.response_headers,
-                row.response_body,
-            )
+        flow = _build_catalog_flow(
+            row.id,
+            row.method,
+            row.url,
+            row.request_headers,
+            row.request_body,
+            row.status_code,
+            row.response_headers,
+            row.response_body,
         )
+        if flow is not None:
+            flows.append(flow)  # unparsable URL: out of the catalog, run goes on
     return TrafficCatalog(flows=flows)
 
 
@@ -538,18 +760,18 @@ def load_traffic_catalog_from_sqlite(db_path: str | Path) -> TrafficCatalog:
 
     flows: list[CatalogFlow] = []
     for row in rows:
-        flows.append(
-            _build_catalog_flow(
-                row[0],
-                row[1],
-                row[2],
-                _loads_headers(row[3]),
-                row[4],
-                row[5],
-                _loads_headers(row[6]),
-                row[7],
-            )
+        flow = _build_catalog_flow(
+            row[0],
+            row[1],
+            row[2],
+            _loads_headers(row[3]),
+            row[4],
+            row[5],
+            _loads_headers(row[6]),
+            row[7],
         )
+        if flow is not None:
+            flows.append(flow)  # unparsable URL: out of the catalog, run goes on
     return TrafficCatalog(flows=flows)
 
 
@@ -566,146 +788,7 @@ def _loads_headers(raw: Any) -> Any:
     return parsed if isinstance(parsed, dict) else None
 
 
-# ── diff ─────────────────────────────────────────────────────────────────────
-
-
-@dataclass
-class TrafficDiffResult:
-    """Output of :func:`compute_traffic_diff`."""
-
-    shadow_endpoints: list[EndpointEntry] = field(default_factory=list)
-    blocked_endpoints: list[EndpointEntry] = field(default_factory=list)
-    ghost_fields: list[GhostFieldEntry] = field(default_factory=list)
-
-
-_BLOCKED_STATUSES = frozenset({401, 403, 404})
-
-#: ``host_source`` values inferred after the bundle was sliced (not bundle facts):
-#: their route-level fallback in the diff mirrors the ``host == ""`` one.
-_INFERRED_HOST_SOURCES = frozenset({"page", "asset"})
-
-
-def compute_traffic_diff(
-    catalog: TrafficCatalog,
-    js_endpoints: Sequence[EndpointEntry],
-) -> TrafficDiffResult:
-    """Compare JS endpoint candidates against observed traffic.
-
-    - ``shadow_endpoints``: JS candidates whose
-      ``(host, normalized_path, operation_key)`` key has zero hits in the
-      catalog (host-less candidates — and candidates whose host was inferred,
-      ``host_source`` ``page``/``asset`` — fall back to
-      ``(normalized_path, operation_key)`` when NO host served that route;
-      ``literal``/``config`` stay strict by their own host).
-      ``body_keys``/``query_keys`` are re-sanitized on the way out.
-    - ``blocked_endpoints``: observed groups whose statuses are all in
-      ``{401, 403, 404}`` — ``high`` risk when any ``401/403``, ``medium``
-      when only ``404`` — even when they never appear in ``js_endpoints``.
-    - ``ghost_fields``: Write routes (POST/PUT/PATCH) paired with Read routes
-      (GET) of the same ``(host, entity family)``; fields only ever sent by
-      the reader are ``unsent_entity_field``, fields only ever written are
-      ``blind_write_field``.
-    """
-    groups: dict[tuple[str, str, str], list[CatalogFlow]] = {}
-    for flow in catalog.flows:
-        key = (flow.host, normalize_path_template(flow.path), flow.operation_key)
-        groups.setdefault(key, []).append(flow)
-
-    shadow = _compute_shadow(js_endpoints, groups)
-    blocked = _compute_blocked(groups)
-    ghost_fields = _compute_ghost_fields(catalog)
-
-    return TrafficDiffResult(shadow_endpoints=shadow, blocked_endpoints=blocked, ghost_fields=ghost_fields)
-
-
-def _sanitize_keys(keys: Sequence[str]) -> list[str]:
-    sanitized: list[str] = []
-    for key in keys:
-        cleaned = sanitize_field_key(key)
-        if cleaned is not None and cleaned not in sanitized:
-            sanitized.append(cleaned)
-    return sanitized
-
-
-def _operation_tail(operation_key: str) -> str:
-    """Comparison form of an ``operation_key`` for the shadow lookup ONLY.
-
-    The slicer publishes the full RPC suffix (``sessions.signIn``) while the
-    traffic extractor keeps only the method after the last dot (``signIn``),
-    so the lookup compares the trailing dotted segment of both sides. The
-    normalized path is already part of the key, so two different routes never
-    collide; a GraphQL operation name has no dot and compares unchanged. The
-    published ``operation_key`` of either side is never rewritten.
-    """
-    return operation_key.rsplit(".", 1)[-1]
-
-
-def _compute_shadow(
-    js_endpoints: Sequence[EndpointEntry],
-    groups: dict[tuple[str, str, str], list[CatalogFlow]],
-) -> list[EndpointEntry]:
-    """Candidates with zero hits in the catalog, with the inferred-host fallback.
-
-    The discard by ``(host, normalized_path, operation_key)`` is STRICT for
-    ``host_source`` ``literal``/``config`` (and for a host with no known
-    source). When the host was inferred (``page``/``asset``) and has 0 hits,
-    the same route-level fallback used for ``host == ""`` applies: the API may
-    live on another host than the page that loaded the bundle. Operation keys
-    are compared by their trailing dotted segment (:func:`_operation_tail`).
-    """
-    host_hits: Counter[tuple[str, str, str]] = Counter()
-    route_hits: Counter[tuple[str, str]] = Counter()
-    for (host, path, operation), flows in groups.items():
-        tail = _operation_tail(operation)
-        host_hits[(host, path, tail)] += len(flows)
-        route_hits[(path, tail)] += len(flows)
-
-    shadow: list[EndpointEntry] = []
-    for endpoint in js_endpoints:
-        normalized = normalize_path_template(endpoint.path_template)
-        tail = _operation_tail(endpoint.operation_key)
-        hit_count = host_hits.get((endpoint.host, normalized, tail), 0)
-        if hit_count == 0 and (
-            endpoint.host == "" or endpoint.host_source in _INFERRED_HOST_SOURCES
-        ):
-            hit_count = route_hits.get((normalized, tail), 0)
-        if hit_count > 0:
-            continue
-        shadow.append(
-            replace(
-                endpoint,
-                kind="shadow",
-                body_keys=_sanitize_keys(endpoint.body_keys),
-                query_keys=_sanitize_keys(endpoint.query_keys),
-            )
-        )
-    return shadow
-
-
-def _compute_blocked(
-    groups: dict[tuple[str, str, str], list[CatalogFlow]],
-) -> list[EndpointEntry]:
-    blocked: list[EndpointEntry] = []
-    for (host, normalized, operation_key), flows in groups.items():
-        statuses = {flow.status_code for flow in flows if flow.status_code is not None}
-        if not statuses or not statuses.issubset(_BLOCKED_STATUSES):
-            continue
-        method = Counter(flow.method for flow in flows).most_common(1)[0][0]
-        risk: RiskLevel = "high" if statuses & {401, 403} else "medium"
-        blocked.append(
-            EndpointEntry(
-                kind="blocked",
-                method=method,
-                host=host,
-                path_template=normalized,
-                operation_key=operation_key,
-                risk=risk,
-                observed_statuses=sorted(statuses),
-                hit_count=len(flows),
-            )
-        )
-    blocked.sort(key=lambda entry: (entry.host, entry.path_template, entry.operation_key))
-    return blocked
+# ── ghost fields ──────────────────────────────────────────────────────────────
 
 
 def _merge_schemas(schemas: Sequence[dict[str, InferredValueType]]) -> dict[str, InferredValueType]:
@@ -764,14 +847,15 @@ def _sample_read_flow_id(read_flows: Sequence[CatalogFlow]) -> int:
     return max(flow.flow_id for flow in read_flows)
 
 
-def _compute_ghost_fields(catalog: TrafficCatalog) -> list[GhostFieldEntry]:
+def compute_ghost_fields(catalog: TrafficCatalog) -> list[GhostFieldEntry]:
     """Pair Write routes with Read routes and diff their field keys.
 
     Pairing prefers an exact ``(host, normalized_path)`` match; otherwise it
     falls back to the same host with a final-segment noun alias (``user`` /
     ``userinfo``). A write route without any read counterpart produces no
     ghost fields. Body keys only (query keys are tracked in the catalog but
-    entity fields live in bodies).
+    entity fields live in bodies). The run calls this over the same catalog
+    its route rows come from — same logic as the retired diff engine had.
     """
     write_groups: dict[tuple[str, str], list[CatalogFlow]] = {}
     read_groups: dict[tuple[str, str], list[CatalogFlow]] = {}

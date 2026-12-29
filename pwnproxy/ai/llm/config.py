@@ -6,6 +6,8 @@ from pathlib import Path
 from pydantic import BaseModel, Field, model_validator
 
 from pwnproxy.ai.llm.errors import LLMConfigError
+from pwnproxy.shared.config_dir import CONFIG_FILE_NAME
+from pwnproxy.shared.config_dir import config_dir as shared_config_dir
 
 KNOWN_PROVIDERS = ("ollama", "openai", "anthropic")
 
@@ -104,8 +106,8 @@ class LLMSettings(BaseModel):
 
 
 def load_llm_config(config_dir: Path | None = None) -> LLMSettings:
-    config_dir = config_dir or (Path.home() / ".pwnproxy")
-    config_path = config_dir / "config.toml"
+    config_dir = config_dir or shared_config_dir()
+    config_path = config_dir / CONFIG_FILE_NAME
     data: dict = {}
     if config_path.exists():
         try:

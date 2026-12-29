@@ -27,6 +27,8 @@ from pwnproxy.shared.models import Flow
 # Both names are URL-like, so the SSRF filter keeps them like every other point.
 SCAN_URL = "http://target.local/a?url=http://inner.example/&redirect=/home"
 LFI_URL = "http://target.local/p?file=/etc/passwd&id=1"
+#: One XML-valued query parameter plus a plain one XXE must not test.
+XML_URL = "http://target.local/p?doc=%3Croot%3E%3Cx%3E1%3C%2Fx%3E%3C%2Froot%3E&id=1"
 
 
 def _flow(url: str) -> Flow:
@@ -116,6 +118,7 @@ class TestPointFamilyTakeCoverage:
             "points_total": 2,
             "points_truncated": 2,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [
                 {"name": "redirect", "location": "query", "truncated": True},
                 {"name": "url", "location": "query", "truncated": True},
@@ -140,6 +143,7 @@ class TestPointFamilyTakeCoverage:
             "points_total": 2,
             "points_truncated": 0,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [],
             "capped": False,
             "skip_reason": None,
@@ -186,6 +190,7 @@ class TestPointFamilyTakeCoverage:
             "points_total": 2,
             "points_truncated": 0,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [],
             "capped": False,
             "skip_reason": None,
@@ -207,6 +212,7 @@ class TestChainFamilyTakeCoverage:
             "points_total": 2,
             "points_truncated": 2,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [
                 {"name": "file", "location": "query", "truncated": True},
                 {"name": "id", "location": "query", "truncated": True},
@@ -223,14 +229,17 @@ class TestChainFamilyTakeCoverage:
         plugin._replayer = SimpleNamespace(flow=None)
         plugin._scanner = _ChainScannerStub(truncate=False)
 
-        _drain(plugin, _flow(LFI_URL))
+        # XXE only tests the body when it is XML and parameters whose value
+        # already looks like XML: one point here, the ``id=1`` is not tested.
+        _drain(plugin, _flow(XML_URL))
         taken = plugin.take_coverage()
         assert taken == {
             "scanner": "xxe",
             "status": "ran",
-            "points_total": 2,
+            "points_total": 1,
             "points_truncated": 0,
             "requests_sent": 0,
+            "requests_failed": 0,
             "points": [],
             "capped": False,
             "skip_reason": None,
@@ -280,6 +289,7 @@ class TestCollectCoverage:
                 "points_total": 3,
                 "points_truncated": 1,
                 "requests_sent": 0,
+                "requests_failed": 0,
                 "points": [{"name": "id", "location": "query", "truncated": True}],
                 "capped": True,
                 "skip_reason": None,

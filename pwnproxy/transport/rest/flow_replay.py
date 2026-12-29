@@ -26,6 +26,7 @@ from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.services.repeater.engine import RepeaterEngine
 from pwnproxy.shared.db import FlowRecord
+from pwnproxy.transport.rest.crawler import TargetBlockedDetail, enforce_single_target_policy
 from pwnproxy.transport.rest.repeater import (
     _get_session_name,
     _load_tabs,
@@ -41,6 +42,24 @@ MAX_RESPONSE_BODY = 8192
 
 #: Headers httpx must derive itself from the URL and the body.
 _RECOMPUTED_HEADERS = ("host", "content-length")
+
+#: OpenAPI declaration of the scope-gate refusal for the replay route below.
+_SCOPE_GATE_RESPONSES: dict[int | str, dict[str, Any]] = {
+    409: {
+        "model": TargetBlockedDetail,
+        "description": (
+            "Session scope gate closed (scope off or no include rules): "
+            "`detail` is a TargetBlockedDetail with the display-ready message."
+        ),
+    },
+    422: {
+        "model": TargetBlockedDetail,
+        "description": (
+            "Final URL out of scope: `detail` is a TargetBlockedDetail "
+            "(`reason` out_of_scope, `urls` lists the offending URL)."
+        ),
+    },
+}
 
 
 class ReplayFlowRequest(BaseModel):
@@ -193,13 +212,23 @@ def _build_raw_request(method: str, url: str, headers: dict[str, str], body: str
     return "\r\n".join(lines)
 
 
-@router.post("/repeater/replay-flow", response_model=ReplayFlowResponse)
+@router.post(
+    "/repeater/replay-flow",
+    response_model=ReplayFlowResponse,
+    responses=_SCOPE_GATE_RESPONSES,
+)
 async def replay_flow(request: Request, payload: ReplayFlowRequest):
     """Re-send a captured flow with surgical mutations (see ``ReplayFlowRequest``).
 
     The request secrets of the captured flow (cookies, Authorization) are
     reused server-side and never echoed back: the answer carries only the
     server's response plus ``url_sent``/``method_sent``.
+
+    The final URL must pass the strict target-policy gate for every token
+    (session scope on, at least one include rule, URL in scope); the refusal
+    (``409``/``422``, see ``TargetBlockedDetail``) runs before the captured
+    headers are assembled, before any task row or tab is created, and
+    before anything is sent.
     """
     from pwnproxy.transport.rest.tasks import get_task_store
 
@@ -214,6 +243,9 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
         raise HTTPException(status_code=404, detail="Flow not found")
 
     url_sent = _resolve_url(flow.url, payload.url, payload.path)
+    # Strict gate on the final URL, for every token, before the captured
+    # credentials are assembled into headers or anything is persisted/sent.
+    enforce_single_target_policy(request, url_sent, "replay")
     method_sent = (payload.method or flow.method or "GET").upper()
     headers = _build_headers(flow, payload.header_overrides, payload.keep_content_length)
     body_text, json_patched = _resolve_body(payload, flow.request_body)

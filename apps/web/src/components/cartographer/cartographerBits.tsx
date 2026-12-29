@@ -4,7 +4,7 @@
  * the per-section empty state.
  */
 import type { CartographerCategory, CartographerCategoryCounts } from "@/api/cartographer/types";
-import { humanize } from "./cartographerLabels";
+import { formatCount, humanize } from "./cartographerLabels";
 
 const RISK_CLASSES: Record<string, string> = {
   high: "bg-red-900/40 text-red-400",
@@ -29,6 +29,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   static: "Static asset",
   noise: "Noise",
   out_of_scope: "Out of scope",
+  unconfirmed: "Unconfirmed",
 };
 
 const CATEGORY_TITLES: Record<string, string> = {
@@ -39,6 +40,8 @@ const CATEGORY_TITLES: Record<string, string> = {
   static: "Static asset by file extension",
   noise: "Malformed host or a path that is code, not a route",
   out_of_scope: "Explicitly excluded by the session scope",
+  unconfirmed:
+    "Nothing confirmed this route (only 404/410, a shared block page, temporary errors, only OPTIONS, or no answer) and no script mentions it",
 };
 
 const CATEGORY_CLASSES: Record<string, string> = {
@@ -49,6 +52,7 @@ const CATEGORY_CLASSES: Record<string, string> = {
   static: "bg-neutral-800 text-neutral-500",
   noise: "bg-neutral-800 text-neutral-400",
   out_of_scope: "bg-danger-900/40 text-danger-300",
+  unconfirmed: "bg-neutral-800 text-neutral-500",
 };
 
 /** Readable words for a view category; never the raw snake_case enum. */
@@ -76,6 +80,7 @@ const HIDDEN_CATEGORY_KEYS: readonly CartographerCategory[] = [
   "static",
   "noise",
   "out_of_scope",
+  "unconfirmed",
 ];
 
 export interface HiddenCategoriesSummary {
@@ -209,6 +214,20 @@ export function EmptySection({ text }: { text: string }) {
   return <p class="px-4 py-8 text-center text-xs text-neutral-500">{text}</p>;
 }
 
+/**
+ * The single "tested" check mark: one SVG component shared by every surface
+ * that marks a tested route (map cards, endpoint table), so no copy drifts.
+ * It paints the mark only; callers place an `<span class="sr-only">tested</span>`
+ * beside it when screen readers must hear the word (a bare SVG is silent).
+ */
+export function TestedMark({ size = 11 }: { size?: number }) {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 14 14" width={size} height={size} class="flex-none text-success-300">
+      <path d="M2.5 7.5 L5.5 10.5 L11.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
 /** Shared table shell: semantic table, horizontal scroll only when needed. */
 export function DataTable({ headers, children }: { headers: string[]; children: preact.ComponentChildren }) {
   return (
@@ -232,7 +251,7 @@ export function DataTable({ headers, children }: { headers: string[]; children: 
 const selectCls = "rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 focus:border-primary-500 focus:outline-none";
 const inputCls = "rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-neutral-600 focus:border-primary-500 focus:outline-none";
 
-export interface MapTabItem<T extends string> { key: T; label: string; count: number }
+export interface MapTabItem<T extends string> { key: T; label: string; count?: number }
 
 interface MapFilterBarProps<T extends string> {
   tabs: MapTabItem<T>[];
@@ -240,19 +259,23 @@ interface MapFilterBarProps<T extends string> {
   onSelect: (key: T) => void;
   risk: string;
   host: string;
+  /** Tested-filter DRAFT value: `""` off, `"false"` not tested yet, `"true"` tested. */
+  tested: string;
   onRiskChange: (value: string) => void;
   onHostChange: (value: string) => void;
+  onTestedChange: (value: string) => void;
   onApply: () => void;
   onReset: () => void;
   resetDisabled: boolean;
 }
 
 /**
- * Section tabs with live counts plus the risk/host filter row (Apply/Reset).
- * Generic over the tab key so the page keeps its `TabKey` union typed.
+ * Section tabs with live counts plus the risk/host/tested filter row
+ * (Apply/Reset). Generic over the tab key so the page keeps its `TabKey`
+ * union typed.
  */
 export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
-  const { tabs, active, onSelect, risk, host, onRiskChange, onHostChange, onApply, onReset, resetDisabled } = props;
+  const { tabs, active, onSelect, risk, host, tested, onRiskChange, onHostChange, onTestedChange, onApply, onReset, resetDisabled } = props;
   return (
     <div class="flex flex-wrap items-center gap-2 border-b border-neutral-800 px-3 py-2">
       <div class="flex flex-wrap gap-1" role="tablist" aria-label="Map sections">
@@ -270,9 +293,11 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
             }`}
           >
             {tab.label}
-            <span class="ml-1.5 rounded-full bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-400">
-              {tab.count}
-            </span>
+            {typeof tab.count === "number" && (
+              <span class="ml-1.5 rounded-full bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-400">
+                {formatCount(tab.count)}
+              </span>
+            )}
           </button>
         ))}
       </div>
@@ -290,6 +315,20 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
           <option value="high">High</option>
           <option value="medium">Medium</option>
           <option value="low">Low</option>
+        </select>
+        <label class="sr-only" for="cartographer-tested-filter">
+          Tested filter
+        </label>
+        <select
+          id="cartographer-tested-filter"
+          value={tested}
+          title="Applies to routes: the Map and Endpoints tabs"
+          onChange={(e) => onTestedChange((e.target as HTMLSelectElement).value)}
+          class={selectCls}
+        >
+          <option value="">Tested or not</option>
+          <option value="false">Not tested yet</option>
+          <option value="true">Tested</option>
         </select>
         <label class="sr-only" for="cartographer-host-filter">
           Host filter
@@ -318,6 +357,64 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
           Reset
         </button>
       </div>
+    </div>
+  );
+}
+
+export interface KindFilterItem {
+  /** Empty key = no kind filter (`All`). */
+  key: string;
+  label: string;
+  /** Published count of this kind; `undefined` shows no number (never a fake zero). */
+  count?: number;
+  title?: string;
+}
+
+/**
+ * The endpoint-kind filter: one exclusive toggle per kind plus `All`, each
+ * button carrying the server's published count. The choice is applied by the
+ * server (`kind=`), so the buttons only report state (`aria-pressed`) and ask
+ * for a reload; nothing here counts or filters rows itself.
+ */
+export function KindFilterBar({
+  items,
+  active,
+  onSelect,
+  busy = false,
+}: {
+  items: KindFilterItem[];
+  active: string;
+  onSelect: (key: string) => void;
+  busy?: boolean;
+}) {
+  return (
+    <div
+      class="flex flex-wrap items-center gap-1 border-b border-neutral-800 px-3 py-2"
+      role="group"
+      aria-label="Endpoint kind filter"
+    >
+      {items.map((item) => (
+        <button
+          key={item.key}
+          type="button"
+          aria-pressed={active === item.key}
+          disabled={busy}
+          title={item.title}
+          onClick={() => onSelect(item.key)}
+          class={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+            active === item.key
+              ? "bg-primary-800/40 text-primary-200"
+              : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
+          }`}
+        >
+          {item.label}
+          {typeof item.count === "number" && (
+            <span class="ml-1.5 rounded-full bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-400">
+              {formatCount(item.count)}
+            </span>
+          )}
+        </button>
+      ))}
     </div>
   );
 }
