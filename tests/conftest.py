@@ -162,7 +162,7 @@ def install_fake_plugin(tmp_path, monkeypatch):
         *,
         dist: str = "pwnproxy-pro",
         version: str = "1.2.0",
-        plugin_name: str = "authorization-matrix",
+        plugin_name: str = "example-scanner",
         plugin_version: str = "2.0.0",
         class_name: str = "FakeScanner",
         group: str = "pwnproxy.plugins",
