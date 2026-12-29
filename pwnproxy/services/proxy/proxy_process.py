@@ -1,31 +1,84 @@
+"""Lifecycle of the proxy worker subprocess.
+
+The worker is launched, watched and stopped through
+:class:`~pwnproxy.shared.worker_process.WorkerProcess`; this class only adds
+the proxy specifics: the worker arguments, the TCP bridge to its events and
+the state the API publishes (``running`` / ``starting`` / ``active`` /
+``last_error``). The scope travels as the first stdin line and later
+``scope.updated`` lines, never on the command line.
+"""
+
+from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
-import signal
-import sys
 from collections.abc import Callable
 from typing import Any
 
 from pwnproxy.services.session.manager import ProxyConfig
 from pwnproxy.shared.bus.transports.tcp_bridge import TcpBridgeClient
+from pwnproxy.shared.worker_process import WorkerProcess, WorkerStartError
 
 logger = logging.getLogger(__name__)
+
+#: (host, port, ssl_insecure, upstream, db_path): the parameters a restart
+#: would change. Re-starting with the same tuple only re-sends the scope.
+_LaunchParams = tuple[str, int, bool, str | None, str | None]
+
+
+def _parse_scope_json(scope_json: str | None) -> dict | None:
+    """Parse a scope payload; ``None`` (no session/scope) means empty scope."""
+    if scope_json is None:
+        return {}
+    try:
+        data = json.loads(scope_json)
+    except ValueError as exc:
+        logger.warning("Ignoring an unreadable scope payload: %s", exc)
+        return None
+    if not isinstance(data, dict):
+        logger.warning("Ignoring a scope payload that is not an object: %r", data)
+        return None
+    return data
 
 
 class ProxyProcess:
     """Manages the proxy worker subprocess."""
 
-    def __init__(self):
-        self._proc: asyncio.subprocess.Process | None = None
-        self._event_port: int = 0
+    def __init__(self) -> None:
+        self._worker: WorkerProcess | None = None
         self._bridge: TcpBridgeClient | None = None
-        self._stderr_reader: asyncio.Task | None = None
-        self._ready = asyncio.Event()
+        self._event_port: int = 0
         self._on_event: Callable[[str, Any], None] | None = None
+        self._lock = asyncio.Lock()
+        self._last_error: str | None = None
+        self._last_params: _LaunchParams | None = None
+        self._stop_generation = 0
 
     @property
     def running(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
+        """The worker announced it is listening and is still alive."""
+        return self._worker is not None and self._worker.running
+
+    @property
+    def starting(self) -> bool:
+        """The worker was launched but has not announced itself yet."""
+        return (
+            self._worker is not None
+            and self._worker.alive
+            and not self._worker.running
+        )
+
+    @property
+    def active(self) -> bool:
+        """Running or starting: a scope-shaped change must reach either."""
+        return self.running or self.starting
+
+    @property
+    def last_error(self) -> str | None:
+        """Sentence of the last failed start/restart or unexpected end."""
+        return self._last_error
 
     def set_event_callback(self, callback: Callable[[str, Any], None]) -> None:
         """Register a callback to receive events from the worker.
@@ -33,25 +86,19 @@ class ProxyProcess:
         The callback receives the event name and the payload object.
         """
         self._on_event = callback
+        if self._bridge is not None:
+            self._bridge._on_event = callback  # noqa: SLF001 - same bridge owner
 
-    async def start(self, config: ProxyConfig, db_path: str | None = None, scope: list[str] | None = None, scope_json: str | None = None) -> None:
-        """Start the proxy subprocess and event bridge.
-
-        The caller can set an event callback via ``set_event_callback`` before
-        calling ``start``. The ``TcpBridgeClient`` will forward any event payload
-        received from the worker to that callback.
-
-        If ``scope_json`` is provided (preferred), it is passed as ``--scope-json``
-        to the worker, which deserializes it into a ``ScopeConfig``. The older
-        ``scope`` parameter (list of in_scope patterns) is kept for backward
-        compat but deprecated.
-        """
-        await self.stop()
-
+    @staticmethod
+    def _build_args(config: ProxyConfig, db_path: str | None) -> list[str]:
+        """Worker arguments (everything after ``sys.executable``)."""
         args = [
-            sys.executable, "-m", "pwnproxy.services.proxy.proxy_worker",
-            "--listen-host", config.host,
-            "--listen-port", str(config.port),
+            "-m",
+            "pwnproxy.services.proxy.proxy_worker",
+            "--listen-host",
+            config.host,
+            "--listen-port",
+            str(config.port),
         ]
         if config.ssl_insecure:
             args.append("--ssl-insecure")
@@ -59,88 +106,144 @@ class ProxyProcess:
             args.extend(["--upstream", config.upstream])
         if db_path:
             args.extend(["--db-path", db_path])
-        # Prefer scope_json (full config) over legacy scope list
-        if scope_json:
-            args.extend(["--scope-json", scope_json])
-        elif scope:
-            # Use new flag based scope configuration
-            args.append("--scope-enabled")
-            for pattern in scope:
-                args.extend(["--scope-pattern", pattern])
+        return args
 
-        logger.info(f"Starting proxy subprocess on {config.host}:{config.port}")
-        self._proc = await asyncio.create_subprocess_exec(
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-
-        line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=5)
-        raw = line.decode().strip()
-        if not raw.startswith("EVENT_PORT="):
-            self._proc.terminate()
-            raise RuntimeError(f"Unexpected worker output: {raw}")
-
-        self._event_port = int(raw.split("=")[1])
-        logger.info(f"Worker event port: {self._event_port}")
-
-        # Initialize TCP bridge client for event forwarding
-        self._bridge = TcpBridgeClient(
-            host="127.0.0.1",
-            port=self._event_port,
-            on_event=self._on_event,
-        )
-        await self._bridge.start()
-        self._stderr_reader = asyncio.create_task(self._read_stderr())
-
-    async def _read_stderr(self) -> None:
-        try:
-            while self._proc and self._proc.stderr:
-                try:
-                    line = await asyncio.wait_for(self._proc.stderr.readline(), timeout=0.5)
-                    if not line:
-                        break
-                    logger.warning(f"[worker stderr] {line.decode().strip()}")
-                except TimeoutError:
-                    continue
-        except Exception as e:
-            logger.debug(f"Stderr reader stopped: {e}")
-
+    async def start(
+        self,
+        config: ProxyConfig,
+        db_path: str | None = None,
+        scope_json: str | None = None,
+    ) -> None:
+        """Start the proxy worker, or just re-send the scope if it is
+        already active with the same parameters."""
+        async with self._lock:
+            await self._start_locked(config, db_path=db_path, scope_json=scope_json)
 
     async def stop(self) -> None:
-        # Stop TCP bridge if active
-        if self._bridge:
-            await self._bridge.stop()
-            self._bridge = None
-        if self._stderr_reader:
-            self._stderr_reader.cancel()
-            self._stderr_reader = None
+        """Stop the worker. A stop during a start wins over that start:
+        the stop is requested on the starting worker *before* waiting for
+        the lock, so the start is cancelled right away; then, under the
+        lock, the bridge client is closed first and the worker is stopped.
+        """
+        self._stop_generation += 1
+        worker = self._worker
+        if worker is not None:
+            worker.request_stop()
+        async with self._lock:
+            await self._stop_locked(clear_last_error=True)
 
-        if self._proc and self._proc.returncode is None:
-            logger.info("Stopping proxy subprocess")
-            self._proc.terminate()
-            try:
-                await asyncio.wait_for(self._proc.wait(), timeout=5)
-            except TimeoutError:
-                logger.warning("Proxy did not exit in time, killing")
-                self._proc.kill()
-                await self._proc.wait()
-
-        self._proc = None
-        self._event_port = 0
-
-    async def restart(self, config: ProxyConfig, db_path: str | None = None, scope: list[str] | None = None, scope_json: str | None = None) -> None:
-        await self.stop()
-        await self.start(config, db_path=db_path, scope=scope, scope_json=scope_json)
+    async def restart(
+        self,
+        config: ProxyConfig,
+        db_path: str | None = None,
+        scope_json: str | None = None,
+    ) -> None:
+        """Replace the current worker with a fresh one."""
+        async with self._lock:
+            await self._stop_locked(clear_last_error=False)
+            await self._start_locked(config, db_path=db_path, scope_json=scope_json)
 
     async def send_scope_update(self, scope_json: str) -> None:
-        if not self._proc or self._proc.returncode is not None:
+        """Send a new scope to the worker over its stdin control channel."""
+        worker = self._worker
+        if worker is None:
             return
-        import sys
-        if sys.platform != "win32":
-            self._proc.send_signal(signal.SIGUSR1)
-        else:
-            # Windows: file-watch in ProxyWorker polls scope.json mtime.
-            # The scope JSON has already been written by the caller.
-            # No additional signal needed.
-            pass
+        data = _parse_scope_json(scope_json)
+        if data is None:
+            return
+        worker.send("scope.updated", data)
+
+    # -- internals (callers hold the lock) ---------------------------------
+
+    async def _start_locked(
+        self,
+        config: ProxyConfig,
+        db_path: str | None = None,
+        scope_json: str | None = None,
+    ) -> None:
+        params: _LaunchParams = (
+            config.host,
+            config.port,
+            config.ssl_insecure,
+            config.upstream,
+            db_path,
+        )
+        if self.active and self._last_params == params:
+            await self.send_scope_update(scope_json or "{}")
+            return
+
+        generation = self._stop_generation
+        await self._stop_locked(clear_last_error=False)
+
+        scope = _parse_scope_json(scope_json)
+        if scope is None:
+            scope = {}
+
+        worker_holder: list[WorkerProcess] = []
+
+        def _on_exit(sentence: str) -> None:
+            worker = worker_holder[0] if worker_holder else None
+            if worker is not None and self._worker is not worker:
+                return  # a stale worker must not touch the current state
+            self._last_error = sentence
+            bridge = self._bridge
+            if bridge is not None:
+                asyncio.create_task(self._close_bridge(bridge))
+
+        worker = WorkerProcess("proxy", on_exit=_on_exit)
+        worker_holder.append(worker)
+        self._worker = worker
+        if generation != self._stop_generation:
+            # A stop() arrived while the old worker was stopping: it must
+            # win over this start too, not just over one already running.
+            worker.request_stop()
+
+        logger.info(
+            "Starting proxy subprocess on %s:%s", config.host, config.port
+        )
+        try:
+            port = await worker.start(
+                self._build_args(config, db_path), scope=scope
+            )
+        except WorkerStartError as exc:
+            # Includes WorkerStartCancelled: the sentence is the truth the
+            # API publishes until a good start or a requested stop clears it.
+            self._last_error = str(exc)
+            if self._worker is worker:
+                self._worker = None
+            raise
+        self._event_port = port
+        logger.info("Worker event port: %s", port)
+
+        bridge = TcpBridgeClient(
+            host="127.0.0.1",
+            port=port,
+            on_event=self._on_event,
+        )
+        self._bridge = bridge
+        await bridge.start()
+        self._last_params = params
+        self._last_error = None
+
+    async def _stop_locked(self, *, clear_last_error: bool) -> None:
+        """Close the bridge first, then stop the worker process."""
+        await self._close_bridge(self._bridge)
+        self._bridge = None
+        worker = self._worker
+        if worker is not None:
+            await worker.stop()
+        self._worker = None
+        self._event_port = 0
+        self._last_params = None
+        if clear_last_error:
+            self._last_error = None
+
+    async def _close_bridge(self, bridge: TcpBridgeClient | None) -> None:
+        if bridge is None:
+            return
+        with contextlib.suppress(Exception):
+            await bridge.stop()
+        if self._bridge is bridge:
+            self._bridge = None
+            self._event_port = 0
+            self._last_params = None

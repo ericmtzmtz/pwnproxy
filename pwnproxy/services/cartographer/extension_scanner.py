@@ -53,6 +53,10 @@ _ATTR_RE = re.compile(r"\b(rel|href)\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", re.IGN
 #: URL schemes / forms that are never filesystem references.
 _NON_FILE_PREFIXES = ("data:", "http://", "https://", "//", "mailto:", "javascript:")
 
+#: An absolute Windows path (``C:\...`` / ``C:/...``): a drive letter followed
+#: by ``:`` and a path separator.
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
 
 class ExtensionScanError(ValueError):
     """Raised when an extension directory cannot be scanned.
@@ -275,9 +279,28 @@ def _war_patterns(manifest: dict[str, Any], manifest_version: int) -> list[str]:
     return patterns
 
 
+def _is_absolute_reference(value: str) -> bool:
+    """True when ``value`` is an absolute path: POSIX-rooted (``/...``) or an
+    absolute Windows path (``C:\\...`` / ``C:/...``).
+
+    A legitimate ``web_accessible_resources`` glob or ``<script src>`` /
+    ``<link href>`` reference inside an extension is ALWAYS relative to the
+    extension root — nothing a real manifest or HTML page needs ever starts
+    with a POSIX root or a Windows drive letter. ``posixpath.join()`` treats
+    a leading ``/`` as an override that silently discards whatever directory
+    it is joined against (its documented behaviour, not a bug in this code),
+    so without this check such a reference would resolve to itself instead
+    of being rejected like a ``..`` segment.
+    """
+    return value.startswith("/") or bool(_WINDOWS_DRIVE_RE.match(value))
+
+
 def _pattern_escapes_root(pattern: str) -> bool:
-    """True when a WAR glob carries a ``..`` path segment (escape attempt)."""
+    """True when a WAR glob is an escape attempt: a ``..`` path segment, or
+    the pattern is itself an absolute path (POSIX or Windows drive-letter)."""
     normalized = pattern.replace("\\", "/")
+    if _is_absolute_reference(normalized):
+        return True
     return any(part == ".." for part in PurePosixPath(normalized).parts)
 
 
@@ -455,15 +478,21 @@ def _resolve_reference(html_rel: str, ref: str) -> tuple[str, str]:
     """Resolve an HTML-referenced script against the HTML file's directory.
 
     Returns ``("ok", rel_posix)`` for a local ``.js``/``.mjs`` reference,
-    ``("escape", "")`` when the reference leaves the extension root (the raw
-    ``ref`` text goes to ``rejected_paths``), or ``("skip", "")`` for remote /
-    data URLs and non-script assets (ignored, not rejections).
+    ``("escape", "")`` when the reference leaves the extension root — a
+    ``..`` segment, or the reference is itself an absolute path (POSIX or
+    Windows drive-letter), which ``posixpath.join()`` would otherwise resolve
+    by silently discarding ``html_rel``'s directory instead of rejecting it
+    (the raw ``ref`` text goes to ``rejected_paths``) — or ``("skip", "")``
+    for remote / data URLs and non-script assets (ignored, not rejections).
     """
     ref_clean = ref.split("#", 1)[0].split("?", 1)[0].strip()
     if not ref_clean or ref_clean.lower().startswith(_NON_FILE_PREFIXES):
         return "skip", ""
+    ref_posix = ref_clean.replace("\\", "/")
+    if _is_absolute_reference(ref_posix):
+        return "escape", ""
     base = PurePosixPath(html_rel).parent
-    joined = posixpath.normpath(posixpath.join(str(base), ref_clean.replace("\\", "/")))
+    joined = posixpath.normpath(posixpath.join(str(base), ref_posix))
     if joined == ".." or joined.startswith("../"):
         return "escape", ""
     if PurePosixPath(joined).suffix.lower() not in BUNDLE_SUFFIXES:

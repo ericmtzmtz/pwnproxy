@@ -92,23 +92,36 @@ class ScopeResponse(BaseModel):
     )
 
 
-async def _restart_crawler_for_scope(request: Request) -> None:
-    """Restart the crawler worker so its scope filter reflects the current scope.
-
-    The worker receives a snapshot of the scope at spawn time; after a scope
-    change the snapshot is stale, so restart it (idempotent via CrawlerProcess).
+async def push_scope(request: Request) -> None:
+    """Push the scope already stored on the session manager to every live
+    component (design D9): the interceptor addon, the proxy subprocess (when
+    ``active``, i.e. announced or still starting) and the crawler (when
+    ``running``). Callers run this right after ``manager.update_scope(data)``.
     """
     manager = getattr(request.app.state, "session_manager", None)
-    crawler = getattr(request.app.state, "crawler_process", None)
-    if not manager or not crawler or not manager.has_active_session:
+    if manager is None:
         return
-    try:
-        await crawler.restart(
-            db_path=str(manager.active_path / "crawler.db"),
-            scope_json=json.dumps(manager.scope.to_dict()),
-        )
-    except Exception as exc:
-        logger.warning("Could not restart crawler after scope change: %s", exc)
+    scope_dict = manager.scope.to_dict()
+
+    # Interceptor addon (embedded mode): re-wire if available.
+    intercept = getattr(request.app.state, "interceptor_controller", None)
+    if intercept and hasattr(intercept, "_addon"):
+        intercept._addon.set_scope_filter(lambda url: manager.scope.is_in_scope(url))
+
+    # Proxy: the embedded engine hot-swaps its FlowFilter; the subprocess
+    # worker receives the scope over stdin (also while still starting).
+    proxy = manager.get_proxy_engine()
+    if proxy:
+        flow_filter = getattr(proxy, "flow_filter", None)
+        if flow_filter is not None and hasattr(flow_filter, "set_scope"):
+            flow_filter.set_scope(manager.scope)
+        if getattr(proxy, "active", False) and hasattr(proxy, "send_scope_update"):
+            await proxy.send_scope_update(scope_json=json.dumps(scope_dict))
+
+    # Crawler: live scope.updated over its stdin control channel.
+    crawler = getattr(request.app.state, "crawler_process", None)
+    if crawler and crawler.running:
+        crawler.send_to_worker("scope.updated", scope_dict)
 
 
 def _db_size(session_path: Path, db_name: str) -> int:
@@ -230,32 +243,7 @@ async def update_scope(payload: ScopeUpdateRequest, request: Request):
     if "in_scope" in data and "enabled" not in data:
         data["enabled"] = True
     # SessionManager owns the scope write (mutate + save + publish callback).
-    scope_dict = await manager.update_scope(data)
-
-    # ── Push scope filter to running components (transport fan-out) ──
-    # HookBus: dynamic lambda, scope is already updated on SessionManager
-    # Interceptor addon (embedded mode): re-wire if available
-    intercept = getattr(request.app.state, "interceptor_controller", None)
-    if intercept and hasattr(intercept, "_addon"):
-        intercept._addon.set_scope_filter(lambda url: manager.scope.is_in_scope(url))
-
-    # Proxy (subprocess mode): live reload if supported, else restart.
-    # Embedded mode (ProxyEngine): hot-swap the shared FlowFilter.
-    proxy = manager.get_proxy_engine()
-    if proxy:
-        flow_filter = getattr(proxy, "flow_filter", None)
-        if flow_filter is not None and hasattr(flow_filter, "set_scope"):
-            flow_filter.set_scope(manager.scope)
-        if hasattr(proxy, "running") and proxy.running:
-            if hasattr(proxy, "send_scope_update"):
-                await proxy.send_scope_update(scope_json=json.dumps(scope_dict))
-            else:
-                await manager._apply_proxy_config()
-
-    # Crawler (subprocess mode): publish scope.updated via feed bridge
-    # (restart is the fallback if the worker can't handle live updates)
-    crawler = getattr(request.app.state, "crawler_process", None)
-    if crawler and crawler.running:
-        crawler.send_to_worker("scope.updated", scope_dict)
+    await manager.update_scope(data)
+    await push_scope(request)
 
     return {"status": "ok", "message": "Scope updated"}

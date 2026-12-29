@@ -289,7 +289,7 @@ def is_malformed_host(host: str) -> bool:
 
 @lru_cache(maxsize=16384)
 def is_dynamic_host(host: str) -> bool:
-    """True when the ONLY defect of ``host`` is ``{param}`` token(s) (D5).
+    """True when the ONLY defect of ``host`` is ``{param}`` token(s).
 
     A dynamic host is malformed, but every label is either a plain DNS label
     (``[a-z0-9_-]+``) or carries exactly one ``{param}`` token (whole label
@@ -419,7 +419,7 @@ def _is_dynamic_segment(segment: str) -> bool:
 
 
 def is_useless_path(path_template: str) -> bool:
-    """True when the path carries no literal segment (D5).
+    """True when the path carries no literal segment.
 
     ``""``, ``/`` and paths whose every segment is dynamic (``/{param}``,
     ``/:id``, ``/*``, ``/{param}/{id}``) carry no routing information.
@@ -631,7 +631,7 @@ def classify_endpoint(
     operation_key: str,
     context: ClassificationContext,
 ) -> EndpointCategory:
-    """Return the exclusive view category of one endpoint (D1 order)."""
+    """Return the exclusive view category of one endpoint."""
     del operation_key  # classification is host/path driven; kept for signature stability
     memo_key = (host or "", path_template or "")
     cached = context._memo.get(memo_key)

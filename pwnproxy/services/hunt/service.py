@@ -1,0 +1,875 @@
+"""Hunt run service: the single mutation point for ``hunt.db`` (D3).
+
+Every write to ``hunt_runs.status`` / ``ended_at`` / ``summary`` happens here
+— no other module touches those columns. Reads and writes to the other three
+tables (``hunt_events``, ``hunt_chain_candidates``, ``hunt_approvals``) also
+live here, so the lazy abandonment sweep (D3.1) and the lifecycle hooks
+(D12) always see a consistent picture inside the same transaction.
+
+Division of labor with the REST layer
+(:mod:`pwnproxy.transport.rest.hunt`), mirroring
+:mod:`pwnproxy.services.cartographer.discard_store` /
+``cartographer_discards.py``: the REST layer owns the complete D7 request
+contract (task 2.1) — vocabulary membership (``role``/``event_type``/
+candidate ``status``), the conditional-required rule (``request_count > 0``
+requires ``target_host``) and the D8 byte-size caps — and reports a
+violation as ``422`` before this service is ever called. This service
+trusts that content already cleared that gate and owns everything that DOES
+need the database: a run/candidate/approval existing (``404``), legal state
+transitions (``409``, via :mod:`pwnproxy.services.hunt.contracts`), the
+approval partial-unique-index race (``409``), and the lazy abandonment
+sweep + lifecycle hooks (D12). As the single mutation point it is also
+where every value gets cleaned (:func:`sanitize.clean_endpoint`,
+:func:`sanitize.normalize_host`) and redacted (D8,
+:func:`sanitize.sanitize_value`/:func:`sanitize.sanitize_text`) right
+before the INSERT — an invariant of the storage layer, not something every
+REST route has to remember to call.
+
+Every public method that can trigger the lazy abandonment sweep returns a
+:class:`HuntChange`: ``item`` is the method's own result (a dict, or an
+envelope dict for a list) and ``events`` is every ``hunt_events`` row this
+call inserted, in insertion order — including a ``run_abandoned`` row from
+the sweep, if one fired. The REST layer publishes each event in ``events``
+to the ``hunt.event`` bus topic after its own commit (D5); nothing here
+touches the bus directly.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
+
+from sqlalchemy import func, select, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from pwnproxy.services.hunt import hooks
+from pwnproxy.services.hunt.contracts import (
+    SYSTEM_ROLE,
+    TERMINAL_STATES,
+    HuntStatus,
+    InvalidHuntTransition,
+    transition,
+    transition_candidate,
+)
+from pwnproxy.services.hunt.sanitize import (
+    clean_endpoint,
+    normalize_host,
+    sanitize_text,
+    sanitize_value,
+)
+from pwnproxy.services.hunt.storage import (
+    HuntApprovalORM,
+    HuntChainCandidateORM,
+    HuntEventORM,
+    HuntRunORM,
+    utc_now_iso,
+)
+
+logger = logging.getLogger(__name__)
+
+#: Minutes of inactivity before a ``running`` run is swept into ``abandoned``
+#: (D3.1). Module constant, not configurable — the design review fixed both
+#: the mechanism and the value.
+HUNT_STALE_MINUTES = 60
+
+#: Fixed, never-echoing 404/409 detail strings (house style, see
+#: ``DISCARD_NOT_FOUND_DETAIL`` in
+#: :mod:`pwnproxy.services.cartographer.discard_store`).
+RUN_NOT_FOUND_DETAIL = "Hunt run not found"
+RUN_TERMINAL_DETAIL = "Hunt run is already terminal"
+CANDIDATE_NOT_FOUND_DETAIL = "Chain candidate not found"
+APPROVAL_NOT_FOUND_DETAIL = "Approval not found"
+APPROVAL_ALREADY_PENDING_DETAIL = "A pending approval already exists for this run"
+APPROVAL_NOT_PENDING_DETAIL = "Approval is not pending"
+
+
+class HuntRunNotFound(LookupError):
+    """No run with this id exists in the active session (404)."""
+
+
+class HuntRunTerminal(Exception):
+    """The run is terminal: no further writes are legal (409)."""
+
+
+class HuntCandidateNotFound(LookupError):
+    """No chain candidate with this id exists under this run (404)."""
+
+
+class HuntApprovalNotFound(LookupError):
+    """No approval with this id exists in the active session (404)."""
+
+
+class HuntApprovalConflict(Exception):
+    """A pending approval already exists, or this one is no longer pending (409)."""
+
+
+def _rowcount(result: Any) -> int:
+    """Rows changed by a DML statement (the session types it as ``Result``)."""
+    return int(cast(CursorResult[Any], result).rowcount or 0)
+
+
+def _parse_iso(value: str) -> datetime:
+    """Parse a ``datetime.now(UTC).isoformat()`` string back to a ``datetime``."""
+    return datetime.fromisoformat(value)
+
+
+def _loads(value: str | None, default: Any) -> Any:
+    """Best-effort JSON decode; a missing/blank column yields *default*."""
+    if not value:
+        return default
+    import json
+
+    try:
+        return json.loads(value)
+    except (ValueError, TypeError):
+        return default
+
+
+def _dumps(value: Any) -> str:
+    """Compact JSON encode for a column write."""
+    import json
+
+    return json.dumps(value, separators=(",", ":"))
+
+
+def _clean_and_sanitize_endpoint(endpoint: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize ``{method, host, route_template}`` then redact its text (D7, D8)."""
+    return cast(dict[str, Any], sanitize_value(clean_endpoint(endpoint)))
+
+
+def _clean_action(action: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize + redact one approval ``action`` (D7: adds ``reason`` to an endpoint)."""
+    cleaned = clean_endpoint(action)
+    cleaned["reason"] = str(action.get("reason", ""))
+    return cast(dict[str, Any], sanitize_value(cleaned))
+
+
+def _run_item(row: HuntRunORM, last_event_id: int | None) -> dict[str, Any]:
+    """Published shape of one run (D7 "run" shared form).
+
+    Args:
+        row: The run.
+        last_event_id: The highest ``hunt_events.id`` for this run, or
+            ``None`` when it has none yet (D7: ``last_event_id (int|null)``).
+            Always computed by the caller (:meth:`HuntService._last_event_id`
+            / :meth:`HuntService._last_event_ids`) so this stays a plain,
+            synchronous formatter with no DB access of its own.
+    """
+    return {
+        "id": row.id,
+        "status": row.status,
+        "started_at": row.started_at,
+        "ended_at": row.ended_at,
+        "model_policy": _loads(row.model_policy, {}),
+        "host_request_budget": row.host_request_budget,
+        "summary": row.summary,
+        "last_event_id": last_event_id,
+    }
+
+
+def _event_item(row: HuntEventORM) -> dict[str, Any]:
+    """Published shape of one event (D7 "event" shared form)."""
+    return {
+        "id": row.id,
+        "run_id": row.run_id,
+        "ts": row.ts,
+        "role": row.role,
+        "event_type": row.event_type,
+        "target_host": row.target_host,
+        "payload": _loads(row.payload, None),
+        "model_used": row.model_used,
+        "request_count": row.request_count,
+    }
+
+
+def _candidate_item(row: HuntChainCandidateORM) -> dict[str, Any]:
+    """Published shape of one chain candidate (D7 "candidate" shared form)."""
+    return {
+        "id": row.id,
+        "run_id": row.run_id,
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
+        "status": row.status,
+        "shared_key": row.shared_key,
+        "write_endpoint": _loads(row.write_endpoint, {}),
+        "read_endpoint": _loads(row.read_endpoint, {}),
+        "hypothesis": row.hypothesis,
+        "evidence_flow_ids": _loads(row.evidence_flow_ids, []),
+        "outcome_finding_id": row.outcome_finding_id,
+    }
+
+
+def _approval_item(row: HuntApprovalORM) -> dict[str, Any]:
+    """Published shape of one approval request (D7 "approval" shared form)."""
+    return {
+        "id": row.id,
+        "run_id": row.run_id,
+        "action": _loads(row.action, {}),
+        "status": row.status,
+        "requested_at": row.requested_at,
+        "decided_at": row.decided_at,
+        "decided_by": row.decided_by,
+        "decision_reason": row.decision_reason,
+    }
+
+
+@dataclass(frozen=True)
+class HuntChange:
+    """One service call's result: the item plus every event it inserted.
+
+    ``events`` is empty for a pure read that triggered no sweep abandonment,
+    one entry for most writes (the event the write itself caused), or more
+    when the lazy sweep (D3.1) also abandoned one or more OTHER runs of the
+    session during the same call.
+    """
+
+    item: dict[str, Any]
+    events: tuple[dict[str, Any], ...] = ()
+
+
+class HuntService:
+    """Hunt run tracking of one session: the only writer of ``hunt_runs``.
+
+    One instance per request, over the session's ``hunt.db`` engine — cheap
+    to construct (holds only the engine and a session factory).
+    """
+
+    def __init__(self, engine: AsyncEngine) -> None:
+        self._engine = engine
+        self._factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    # -- internal helpers -----------------------------------------------------
+
+    async def _get_run_row(self, session: AsyncSession, run_id: str) -> HuntRunORM:
+        """Fetch a run or raise :class:`HuntRunNotFound` (404)."""
+        row = await session.get(HuntRunORM, run_id)
+        if row is None:
+            raise HuntRunNotFound(RUN_NOT_FOUND_DETAIL)
+        return row
+
+    async def _insert_system_event(
+        self,
+        session: AsyncSession,
+        *,
+        run_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> HuntEventORM:
+        """Insert one ``system``-role event, in the SAME transaction as its trigger (D5)."""
+        row = HuntEventORM(
+            run_id=run_id,
+            ts=utc_now_iso(),
+            role=SYSTEM_ROLE,
+            event_type=event_type,
+            target_host=None,
+            payload=_dumps(payload),
+            model_used=None,
+            request_count=0,
+        )
+        session.add(row)
+        await session.flush()
+        return row
+
+    async def _cancel_pending_approval(self, session: AsyncSession, run_id: str) -> None:
+        """Cancel the run's pending approval, if any (D3: same transaction as close/abandon).
+
+        No event is published for the cancellation itself — the enclosing
+        ``run_closed``/``run_abandoned`` event is the signal (D2, D5).
+        """
+        await session.execute(
+            update(HuntApprovalORM)
+            .where(HuntApprovalORM.run_id == run_id, HuntApprovalORM.status == "pending")
+            .values(status="cancelled")
+        )
+
+    async def _last_event_id(self, session: AsyncSession, run_id: str) -> int | None:
+        """Highest ``hunt_events.id`` for one run, or ``None`` with none yet (D7)."""
+        return await session.scalar(
+            select(func.max(HuntEventORM.id)).where(HuntEventORM.run_id == run_id)
+        )
+
+    async def _last_event_ids(
+        self, session: AsyncSession, run_ids: list[str]
+    ) -> dict[str, int]:
+        """Highest ``hunt_events.id`` per run, in ONE grouped query (D7 run list)."""
+        if not run_ids:
+            return {}
+        result = await session.execute(
+            select(HuntEventORM.run_id, func.max(HuntEventORM.id))
+            .where(HuntEventORM.run_id.in_(run_ids))
+            .group_by(HuntEventORM.run_id)
+        )
+        return {run_id: last_id for run_id, last_id in result.all()}
+
+    # -- lazy abandonment sweep (D3.1) ----------------------------------------
+
+    async def _activity_clock(self, session: AsyncSession, run: HuntRunORM) -> datetime:
+        """``max(started_at, last event ts, last approval requested_at, last decided_at)``."""
+        timestamps = [_parse_iso(run.started_at)]
+        last_event_ts = await session.scalar(
+            select(func.max(HuntEventORM.ts)).where(HuntEventORM.run_id == run.id)
+        )
+        if last_event_ts:
+            timestamps.append(_parse_iso(last_event_ts))
+        last_requested = await session.scalar(
+            select(func.max(HuntApprovalORM.requested_at)).where(
+                HuntApprovalORM.run_id == run.id
+            )
+        )
+        if last_requested:
+            timestamps.append(_parse_iso(last_requested))
+        last_decided = await session.scalar(
+            select(func.max(HuntApprovalORM.decided_at)).where(
+                HuntApprovalORM.run_id == run.id
+            )
+        )
+        if last_decided:
+            timestamps.append(_parse_iso(last_decided))
+        return max(timestamps)
+
+    async def _abandon_one(self, run_id: str) -> dict[str, Any] | None:
+        """Abandon one run in its OWN transaction (D12: a bad hook never blocks
+        sweeping the rest of the session's runs).
+
+        Returns:
+            The published ``run_abandoned`` event, or ``None`` when the hook
+            vetoed it, a concurrent contact already changed the row, or
+            ``on_abandon`` raised (the whole abandonment is reverted and
+            retried on the next contact, per D12).
+        """
+        allowed = await hooks.consult_can_abandon(run_id)
+        if not allowed:
+            return None
+        now = utc_now_iso()
+        async with self._factory() as session:
+            result = await session.execute(
+                update(HuntRunORM)
+                .where(HuntRunORM.id == run_id, HuntRunORM.status == HuntStatus.RUNNING.value)
+                .values(status=HuntStatus.ABANDONED.value, ended_at=now)
+            )
+            if _rowcount(result) == 0:
+                await session.rollback()
+                return None  # a concurrent contact already moved this run
+            await self._cancel_pending_approval(session, run_id)
+            event_row = await self._insert_system_event(
+                session,
+                run_id=run_id,
+                event_type="run_abandoned",
+                payload={"run_id": run_id, "status": HuntStatus.ABANDONED.value},
+            )
+            try:
+                await hooks.run_on_abandon(session, run_id)
+            except Exception:
+                await session.rollback()
+                logger.warning(
+                    "on_abandon hook raised; abandonment of run %s reverted", run_id,
+                    exc_info=True,
+                )
+                return None
+            await session.commit()
+        return _event_item(event_row)
+
+    async def _sweep_stale_runs(self) -> tuple[dict[str, Any], ...]:
+        """Abandon every ``running`` run of the session past ``HUNT_STALE_MINUTES``.
+
+        Lazy (D3.1): called by every public method in the design review's
+        exact trigger list — list/get a run, add an event, read the budget,
+        and every candidate/approval operation. Deliberately NOT called by
+        :meth:`create_run`, :meth:`close_run` or :meth:`list_events`.
+
+        Uses its OWN, fully self-contained session for the read pass (closed
+        before any abandonment is attempted) so that each :meth:`_abandon_one`
+        call — and the caller's own subsequent session — always starts a
+        FRESH transaction and sees every prior commit (SQLite/WAL snapshot
+        isolation would otherwise let a long-lived session miss writes made
+        by a nested one).
+
+        Returns:
+            The ``run_abandoned`` events this call produced, oldest first.
+        """
+        async with self._factory() as session:
+            result = await session.execute(
+                select(HuntRunORM).where(HuntRunORM.status == HuntStatus.RUNNING.value)
+            )
+            running = list(result.scalars().all())
+            if not running:
+                return ()
+            now = datetime.now(UTC)
+            threshold = timedelta(minutes=HUNT_STALE_MINUTES)
+            stale_ids = [
+                run.id
+                for run in running
+                if now - await self._activity_clock(session, run) > threshold
+            ]
+        events: list[dict[str, Any]] = []
+        for run_id in stale_ids:
+            event = await self._abandon_one(run_id)
+            if event is not None:
+                events.append(event)
+        return tuple(events)
+
+    # -- runs -------------------------------------------------------------
+
+    async def create_run(
+        self,
+        *,
+        model_policy: dict[str, Any] | None = None,
+        host_request_budget: int | None = None,
+    ) -> HuntChange:
+        """Open a new run, ``status: running`` (D7 ``POST /runs``).
+
+        Does not trigger the lazy sweep: a run that does not exist yet
+        cannot be stale.
+        """
+        policy = model_policy if model_policy is not None else {}
+        sanitized_policy = sanitize_value(policy)
+        row = HuntRunORM(
+            id=str(uuid.uuid4()),
+            status=HuntStatus.RUNNING.value,
+            started_at=utc_now_iso(),
+            ended_at=None,
+            model_policy=_dumps(sanitized_policy),
+            host_request_budget=host_request_budget,
+            summary=None,
+        )
+        async with self._factory() as session:
+            session.add(row)
+            await session.commit()
+        # A brand-new run has zero events: no query needed for last_event_id.
+        return HuntChange(item=_run_item(row, None))
+
+    async def get_run(self, run_id: str) -> HuntChange:
+        """One run by id (D7 ``GET /runs/{run_id}``); 404 if unknown."""
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            row = await self._get_run_row(session, run_id)
+            last_event_id = await self._last_event_id(session, run_id)
+            return HuntChange(item=_run_item(row, last_event_id), events=sweep_events)
+
+    async def list_runs(
+        self, *, status: str | None = None, limit: int = 50, offset: int = 0
+    ) -> HuntChange:
+        """Runs of the session, newest first (D7 ``GET /runs``)."""
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            query = select(HuntRunORM).order_by(HuntRunORM.started_at.desc())
+            if status is not None:
+                query = query.where(HuntRunORM.status == status)
+            result = await session.execute(query)
+            rows = list(result.scalars().all())
+            total = len(rows)
+            page = rows[offset : offset + limit]
+            # Grouped in ONE query, only for the returned page (D7 run list).
+            last_ids = await self._last_event_ids(session, [row.id for row in page])
+        envelope = {
+            "runs": [_run_item(row, last_ids.get(row.id)) for row in page],
+            "total": total,
+        }
+        return HuntChange(item=envelope, events=sweep_events)
+
+    async def close_run(
+        self, run_id: str, *, status: str, summary: str | None = None
+    ) -> HuntChange:
+        """Terminate a run: ``completed`` / ``failed`` / ``stopped_on_proof`` (D3, D7).
+
+        Cancels the run's pending approval (if any) in the SAME transaction
+        and writes ``summary`` — the only place it is ever written. Does NOT
+        trigger the lazy sweep: a client actively closing its own run is, by
+        definition, not the run the sweep would have abandoned.
+
+        Raises:
+            HuntRunNotFound: Unknown run id (404).
+            HuntRunTerminal: The run is already terminal (409).
+        """
+        sanitized_summary = sanitize_text(summary) if summary else None
+        async with self._factory() as session:
+            run = await self._get_run_row(session, run_id)
+            try:
+                new_status = transition(HuntStatus(run.status), HuntStatus(status))
+            except InvalidHuntTransition:
+                raise HuntRunTerminal(RUN_TERMINAL_DETAIL) from None
+            run.status = new_status.value
+            run.ended_at = utc_now_iso()
+            run.summary = sanitized_summary
+            await self._cancel_pending_approval(session, run_id)
+            event_row = await self._insert_system_event(
+                session,
+                run_id=run_id,
+                event_type="run_closed",
+                payload={"run_id": run_id, "status": new_status.value},
+            )
+            try:
+                await hooks.run_on_close(session, run_id, new_status.value)
+            except Exception:
+                await session.rollback()
+                raise
+            await session.commit()
+        # event_row (``run_closed``) is the last thing inserted for this run
+        # inside this very transaction: it is necessarily its last_event_id.
+        return HuntChange(
+            item=_run_item(run, event_row.id), events=(_event_item(event_row),)
+        )
+
+    # -- events -------------------------------------------------------------
+
+    async def add_client_event(
+        self,
+        run_id: str,
+        *,
+        role: str,
+        event_type: str,
+        target_host: str | None = None,
+        payload: dict[str, Any] | None = None,
+        model_used: str | None = None,
+        request_count: int = 0,
+    ) -> HuntChange:
+        """Append one CLIENT event; PURE log — never transitions the run (D3, D7).
+
+        Trusts the caller (the REST content-validation dependency) already
+        checked ``role``/``event_type`` vocabulary, the
+        ``request_count > 0 => target_host`` rule and every D8 size cap.
+
+        Raises:
+            HuntRunNotFound: Unknown run id (404).
+            HuntRunTerminal: The run is already terminal (409).
+        """
+        normalized_host = (
+            sanitize_text(normalize_host(target_host)) if target_host else None
+        )
+        sanitized_payload = sanitize_value(payload) if payload is not None else None
+        sanitized_model_used = sanitize_text(model_used) if model_used else None
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            run = await self._get_run_row(session, run_id)
+            if run.status in TERMINAL_STATES:
+                raise HuntRunTerminal(RUN_TERMINAL_DETAIL)
+            row = HuntEventORM(
+                run_id=run_id,
+                ts=utc_now_iso(),
+                role=role,
+                event_type=event_type,
+                target_host=normalized_host,
+                payload=_dumps(sanitized_payload) if sanitized_payload is not None else None,
+                model_used=sanitized_model_used,
+                request_count=request_count,
+            )
+            session.add(row)
+            await session.commit()
+        event = _event_item(row)
+        return HuntChange(item=event, events=(event, *sweep_events))
+
+    async def list_events(
+        self, *, after_id: int = 0, run_id: str | None = None, limit: int = 100
+    ) -> HuntChange:
+        """Session-wide event cursor (D5, D7 ``GET /events``); ``run_id`` optional.
+
+        Does NOT trigger the lazy sweep (the design review's exact trigger
+        list excludes event listing — the high-frequency, every-30-s poll).
+
+        Raises:
+            HuntRunNotFound: ``run_id`` does not belong to this session (404).
+        """
+        async with self._factory() as session:
+            if run_id is not None:
+                await self._get_run_row(session, run_id)
+            query = select(HuntEventORM).where(HuntEventORM.id > after_id)
+            if run_id is not None:
+                query = query.where(HuntEventORM.run_id == run_id)
+            query = query.order_by(HuntEventORM.id.asc()).limit(limit)
+            result = await session.execute(query)
+            rows = list(result.scalars().all())
+        events = [_event_item(row) for row in rows]
+        next_after_id = events[-1]["id"] if events else after_id
+        return HuntChange(item={"events": events, "next_after_id": next_after_id})
+
+    # -- budget ---------------------------------------------------------------
+
+    async def hunt_budget(self, run_id: str) -> HuntChange:
+        """Declared-not-measured per-host spend (D6, D7 ``GET /runs/{run_id}/budget``)."""
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            run = await self._get_run_row(session, run_id)
+            result = await session.execute(
+                select(HuntEventORM.target_host, func.sum(HuntEventORM.request_count))
+                .where(HuntEventORM.run_id == run_id, HuntEventORM.target_host.is_not(None))
+                .group_by(HuntEventORM.target_host)
+            )
+            rows = result.all()
+        budget = run.host_request_budget
+        hosts = []
+        total_spent = 0
+        for host, spent in rows:
+            spent = int(spent or 0)
+            total_spent += spent
+            hosts.append(
+                {
+                    "host": host,
+                    "spent": spent,
+                    "over_budget": budget is not None and spent > budget,
+                }
+            )
+        envelope = {
+            "run_id": run_id,
+            "budget": budget,
+            "hosts": hosts,
+            "total_spent": total_spent,
+        }
+        return HuntChange(item=envelope, events=sweep_events)
+
+    # -- chain candidates -------------------------------------------------
+
+    async def create_candidate(
+        self,
+        run_id: str,
+        *,
+        shared_key: str,
+        write_endpoint: Mapping[str, Any],
+        read_endpoint: Mapping[str, Any],
+        hypothesis: str,
+        evidence_flow_ids: list[int] | None = None,
+    ) -> HuntChange:
+        """Propose a chain-building candidate, ``status: proposed`` (D7).
+
+        Raises:
+            HuntRunNotFound: Unknown run id (404).
+            HuntRunTerminal: The run is already terminal (409).
+        """
+        cleaned_write = _clean_and_sanitize_endpoint(write_endpoint)
+        cleaned_read = _clean_and_sanitize_endpoint(read_endpoint)
+        sanitized_key = sanitize_text(shared_key)
+        sanitized_hypothesis = sanitize_text(hypothesis)
+        ids = [int(flow_id) for flow_id in (evidence_flow_ids or [])]
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            run = await self._get_run_row(session, run_id)
+            if run.status in TERMINAL_STATES:
+                raise HuntRunTerminal(RUN_TERMINAL_DETAIL)
+            now = utc_now_iso()
+            row = HuntChainCandidateORM(
+                run_id=run_id,
+                created_at=now,
+                updated_at=now,
+                status="proposed",
+                shared_key=sanitized_key,
+                write_endpoint=_dumps(cleaned_write),
+                read_endpoint=_dumps(cleaned_read),
+                hypothesis=sanitized_hypothesis,
+                evidence_flow_ids=_dumps(ids),
+                outcome_finding_id=None,
+            )
+            session.add(row)
+            await session.flush()
+            event_row = await self._insert_system_event(
+                session,
+                run_id=run_id,
+                event_type="chain_proposed",
+                payload={"candidate_id": row.id, "status": "proposed"},
+            )
+            await session.commit()
+        candidate = _candidate_item(row)
+        event = _event_item(event_row)
+        return HuntChange(item=candidate, events=(event, *sweep_events))
+
+    async def list_candidates(self, run_id: str, *, status: str | None = None) -> HuntChange:
+        """Chain candidates of one run (D7 ``GET /runs/{run_id}/candidates``)."""
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            await self._get_run_row(session, run_id)
+            query = select(HuntChainCandidateORM).where(
+                HuntChainCandidateORM.run_id == run_id
+            )
+            if status is not None:
+                query = query.where(HuntChainCandidateORM.status == status)
+            query = query.order_by(HuntChainCandidateORM.id.asc())
+            result = await session.execute(query)
+            rows = list(result.scalars().all())
+        envelope = {"candidates": [_candidate_item(row) for row in rows]}
+        return HuntChange(item=envelope, events=sweep_events)
+
+    async def update_candidate(
+        self,
+        run_id: str,
+        candidate_id: int,
+        *,
+        status: str,
+        outcome_finding_id: str | None = None,
+    ) -> HuntChange:
+        """Transition a chain candidate (D7 ``PATCH .../candidates/{candidate_id}``).
+
+        ``outcome_finding_id`` is OPTIONAL even on ``confirmed`` (Q3: the
+        finding may live outside pwnproxy entirely).
+
+        Raises:
+            HuntRunNotFound: Unknown run id (404).
+            HuntCandidateNotFound: Unknown candidate id, or it belongs to a
+                different run (404).
+            HuntRunTerminal: The run is already terminal (409).
+            InvalidCandidateTransition: ``status`` is not a legal next state
+                for the candidate's current status (409) — raised by
+                :func:`pwnproxy.services.hunt.contracts.transition_candidate`
+                itself for an unknown ``status`` too, since no candidate
+                status has an unknown value among its legal next states.
+        """
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            run = await self._get_run_row(session, run_id)
+            row = await session.get(HuntChainCandidateORM, candidate_id)
+            if row is None or row.run_id != run_id:
+                raise HuntCandidateNotFound(CANDIDATE_NOT_FOUND_DETAIL)
+            if run.status in TERMINAL_STATES:
+                raise HuntRunTerminal(RUN_TERMINAL_DETAIL)
+            transition_candidate(row.status, status)
+            row.status = status
+            row.updated_at = utc_now_iso()
+            if outcome_finding_id is not None:
+                row.outcome_finding_id = str(outcome_finding_id)
+            await session.flush()
+            event_row = await self._insert_system_event(
+                session,
+                run_id=run_id,
+                event_type="chain_updated",
+                payload={"candidate_id": candidate_id, "status": status},
+            )
+            await session.commit()
+        candidate = _candidate_item(row)
+        event = _event_item(event_row)
+        return HuntChange(item=candidate, events=(event, *sweep_events))
+
+    # -- approvals ----------------------------------------------------------
+
+    async def create_approval(self, run_id: str, *, action: Mapping[str, Any]) -> HuntChange:
+        """Request a human decision before a sensitive action (D4, D7).
+
+        A friendly pre-check (a plain ``SELECT``) answers the common "already
+        pending" case without a failed insert; the partial unique index on
+        ``hunt_approvals`` is the AUTHORITATIVE, race-free guard for the rare
+        concurrent case (mirrors
+        :meth:`pwnproxy.services.cartographer.discard_store.DiscardStore.create`).
+
+        Raises:
+            HuntRunNotFound: Unknown run id (404).
+            HuntRunTerminal: The run is already terminal (409).
+            HuntApprovalConflict: A ``pending`` approval already exists (409).
+        """
+        cleaned_action = _clean_action(action)
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            run = await self._get_run_row(session, run_id)
+            if run.status in TERMINAL_STATES:
+                raise HuntRunTerminal(RUN_TERMINAL_DETAIL)
+            existing = await session.scalar(
+                select(HuntApprovalORM.id).where(
+                    HuntApprovalORM.run_id == run_id, HuntApprovalORM.status == "pending"
+                )
+            )
+            if existing is not None:
+                raise HuntApprovalConflict(APPROVAL_ALREADY_PENDING_DETAIL)
+            now = utc_now_iso()
+            row = HuntApprovalORM(
+                run_id=run_id,
+                action=_dumps(cleaned_action),
+                status="pending",
+                requested_at=now,
+                decided_at=None,
+                decided_by=None,
+                decision_reason=None,
+            )
+            session.add(row)
+            try:
+                await session.flush()
+            except IntegrityError:
+                await session.rollback()
+                raise HuntApprovalConflict(APPROVAL_ALREADY_PENDING_DETAIL) from None
+            run.status = transition(HuntStatus(run.status), HuntStatus.AWAITING_APPROVAL).value
+            event_row = await self._insert_system_event(
+                session,
+                run_id=run_id,
+                event_type="awaiting_approval",
+                payload={"approval_id": row.id, "run_id": run_id},
+            )
+            await session.commit()
+        approval = _approval_item(row)
+        event = _event_item(event_row)
+        return HuntChange(item=approval, events=(event, *sweep_events))
+
+    async def list_approvals(self, run_id: str) -> HuntChange:
+        """Approval requests of one run (D7 ``GET /runs/{run_id}/approvals``)."""
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            await self._get_run_row(session, run_id)
+            result = await session.execute(
+                select(HuntApprovalORM)
+                .where(HuntApprovalORM.run_id == run_id)
+                .order_by(HuntApprovalORM.id.asc())
+            )
+            rows = list(result.scalars().all())
+        envelope = {"approvals": [_approval_item(row) for row in rows]}
+        return HuntChange(item=envelope, events=sweep_events)
+
+    async def decide_approval(
+        self,
+        approval_id: int,
+        *,
+        decision: str,
+        decided_by: str,
+        decision_reason: str | None = None,
+    ) -> HuntChange:
+        """Approve or reject a pending request; the run returns to ``running`` (D4, D7).
+
+        "Quien pide no decide": the REST route restricts this to
+        ``Depends(require_scope("full"))`` — ``decided_by`` is the caller's
+        token scope, never a user id (pwnproxy is local, single-operator).
+
+        Race-free like :meth:`pwnproxy.services.cartographer.discard_store.DiscardStore.decide`:
+        a conditional ``UPDATE ... WHERE id = ? AND status = 'pending'`` and a
+        rowcount check — two concurrent decisions leave exactly one and the
+        loser gets :class:`HuntApprovalConflict`.
+
+        Raises:
+            HuntApprovalNotFound: Unknown id in this session (404).
+            HuntApprovalConflict: The approval is no longer ``pending`` (409).
+        """
+        sanitized_reason = sanitize_text(decision_reason) if decision_reason else None
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            row = await session.get(HuntApprovalORM, approval_id)
+            if row is None:
+                raise HuntApprovalNotFound(APPROVAL_NOT_FOUND_DETAIL)
+            run_id = row.run_id
+            result = await session.execute(
+                update(HuntApprovalORM)
+                .where(HuntApprovalORM.id == approval_id, HuntApprovalORM.status == "pending")
+                .values(
+                    status=decision,
+                    decided_at=utc_now_iso(),
+                    decided_by=decided_by,
+                    decision_reason=sanitized_reason,
+                )
+            )
+            if _rowcount(result) == 0:
+                await session.rollback()
+                raise HuntApprovalConflict(APPROVAL_NOT_PENDING_DETAIL)
+            run = await self._get_run_row(session, run_id)
+            run.status = transition(HuntStatus(run.status), HuntStatus.RUNNING).value
+            event_row = await self._insert_system_event(
+                session,
+                run_id=run_id,
+                event_type="approval_decided",
+                payload={"approval_id": approval_id, "status": decision},
+            )
+            await session.commit()
+        # The bulk UPDATE above does not refresh the ORM instance already
+        # loaded in ``row``: re-read it fresh, like
+        # ``DiscardStore.decide``/``DiscardStore._change`` do after a commit.
+        async with self._factory() as session:
+            fresh = await session.get(HuntApprovalORM, approval_id)
+            assert fresh is not None  # the row we just updated cannot vanish
+            approval = _approval_item(fresh)
+        event = _event_item(event_row)
+        return HuntChange(item=approval, events=(event, *sweep_events))

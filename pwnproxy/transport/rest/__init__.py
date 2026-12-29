@@ -7,6 +7,7 @@ from pwnproxy.transport.rest.docs import router as docs
 from pwnproxy.transport.rest.findings import router as findings
 from pwnproxy.transport.rest.flow_replay import router as flow_replay
 from pwnproxy.transport.rest.health import router as health
+from pwnproxy.transport.rest.hunt import router as hunt
 from pwnproxy.transport.rest.interceptor import router as interceptor
 from pwnproxy.transport.rest.intruder import router as intruder
 from pwnproxy.transport.rest.oob import router as oob
@@ -31,6 +32,7 @@ __all__ = [
     "findings",
     "flow_replay",
     "health",
+    "hunt",
     "interceptor",
     "intruder",
     "oob",

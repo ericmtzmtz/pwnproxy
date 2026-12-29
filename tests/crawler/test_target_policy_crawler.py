@@ -304,7 +304,7 @@ class TestLiveScopeCloseBlocksRunningJob:
         w._state["active_job_id"] = jid
         w._state["active_job_type"] = "crawl"
         try:
-            w._on_feed_event(
+            w._on_parent_message(
                 "scope.updated",
                 {"enabled": False, "in_scope": ["*://target.com/*"], "out_of_scope": []},
             )

@@ -24,7 +24,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
+from pwnproxy.ai.llm.errors import LLMUnavailable
 from pwnproxy.ai.llm.models import LLMResponse
+from pwnproxy.services.cartographer.node_labels import (
+    MAX_CONSECUTIVE_CLIENT_ERRORS,
+    NodeLabelBatch,
+    NodeLabelItem,
+)
 from pwnproxy.services.cartographer.schemas import (
     CART_RULES_VERSION,
     CartographerRunSummary,
@@ -1072,15 +1078,27 @@ class TestResolvedSignalPipeline:
 
 
 class _RecordingSemanticClient:
-    """Semantic client that records the slice text of every provider call."""
+    """Semantic client that records the slice text of every provider call.
+
+    A second structured call runs after ``save_run`` (the per-host node-label
+    batch): ``schemas`` records the schema of EVERY call so tests can tell
+    semantic calls from label calls, and a label batch simply answers with no
+    labels (the pass stores nothing and moves on).
+    """
 
     model = "record-model"
 
     def __init__(self) -> None:
         self.contents: list[str] = []
+        self.schemas: list[type] = []
 
     async def generate_structured(self, request, schema):  # noqa: ANN001, ANN201
         self.contents.append(request.messages[-1].content)
+        self.schemas.append(schema)
+        if schema is NodeLabelBatch:
+            return NodeLabelBatch(labels=[]), LLMResponse(
+                text="{}", provider="fake", model=self.model
+            )
         annotation = SliceSemanticAnnotation(
             inferred_gates=[],
             sink_tags=[],
@@ -1164,7 +1182,9 @@ class TestDiscardedSliceSelection:
 
         assert summary.llm_status == "ok"
         assert loads["count"] == 1
-        assert len(client.contents) == 1
+        # Exactly one SEMANTIC slice call (the post-save label batch call is
+        # recorded in ``schemas`` alongside).
+        assert [s.__name__ for s in client.schemas].count("SliceSemanticAnnotation") == 1
         assert "/api/admin/panel" in client.contents[0]
         assert "/api/static/a" not in client.contents[0]
         m = await storage.get_map(include_discarded=True, limit=100)
@@ -1200,7 +1220,9 @@ class TestDiscardedSliceSelection:
 
         assert summary.llm_status == "ok"
         # Only ACTIVE discards demote: the higher-scored static slice wins.
-        assert len(client.contents) == 1
+        # Exactly one SEMANTIC slice call (the post-save label batch call is
+        # recorded in ``schemas`` alongside).
+        assert [s.__name__ for s in client.schemas].count("SliceSemanticAnnotation") == 1
         assert "/api/static/a" in client.contents[0]
         assert "/api/admin/panel" not in client.contents[0]
         await traffic_engine.dispose()
@@ -1228,5 +1250,160 @@ class TestDiscardedSliceSelection:
         summary = await service.run(CartographerRunConfig(use_llm=False))
 
         assert summary.llm_status == "skipped"
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+
+#: One bundle touching four in-scope hosts so the label pass has several hosts.
+MULTI_HOST_BUNDLE = """\
+fetch("https://a.acme.example/api/x");
+fetch("https://b.acme.example/api/x");
+fetch("https://c.acme.example/api/x");
+fetch("https://d.acme.example/api/x");
+"""
+
+
+class _LabelOutageClient:
+    """Answers the slice pass, fails every node-label call like a down provider."""
+
+    model = "outage-model"
+
+    def __init__(self) -> None:
+        self.label_calls = 0
+        self.semantic_calls = 0
+
+    async def generate_structured(self, request, schema):  # noqa: ANN001, ANN201
+        if schema is NodeLabelBatch:
+            self.label_calls += 1
+            raise LLMUnavailable("provider down")
+        self.semantic_calls += 1
+        annotation = SliceSemanticAnnotation(
+            inferred_gates=[],
+            sink_tags=[],
+            contract_note="annotation from the outage client",
+            risk_upgrade="none",
+        )
+        return annotation, LLMResponse(text="{}", provider="fake", model=self.model)
+
+
+class _LabelEchoClient:
+    """Answers the slice pass and echoes a label for every requested prefix."""
+
+    model = "echo-model"
+
+    def __init__(self) -> None:
+        self.label_contents: list[str] = []
+
+    async def generate_structured(self, request, schema):  # noqa: ANN001, ANN201
+        if schema is NodeLabelBatch:
+            content = request.messages[-1].content
+            self.label_contents.append(content)
+            manifest = json.loads(content.split("Path prefixes:\n", 1)[1])
+            return NodeLabelBatch(
+                labels=[
+                    NodeLabelItem(path_prefix=entry["path_prefix"], label="echo label")
+                    for entry in manifest
+                ]
+            ), LLMResponse(text="{}", provider="fake", model=self.model)
+        annotation = SliceSemanticAnnotation(
+            inferred_gates=[],
+            sink_tags=[],
+            contract_note="annotation from the echo client",
+            risk_upgrade="none",
+        )
+        return annotation, LLMResponse(text="{}", provider="fake", model=self.model)
+
+
+class TestNodeLabelPassAfterSave:
+    @pytest.mark.asyncio
+    async def test_service_never_sends_a_confirmed_discard_to_the_label_provider(self, tmp_path):
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        await _seed_discard_demotion_traffic(traffic_engine)
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        await storage.create_table()
+        await _seed_discard(cartographer_engine, status="active")
+        client = _LabelEchoClient()
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            llm_client=client,
+            scope=_acme_scope(),
+        )
+
+        await service.run(CartographerRunConfig(use_llm=True, max_llm_slices=1))
+
+        sent = client.label_contents[0]
+        cached = await storage.get_cached_node_labels("app.acme.example", "echo-model")
+        assert {
+            "label_calls": len(client.label_contents),
+            "discarded_branch_sent": "/api/static" in sent,
+            "other_branch_sent": "/api/admin/panel" in sent,
+            "discarded_prefixes_stored": [
+                prefix for prefix in cached if prefix.startswith("/api/static")
+            ],
+            "admin_prefix_stored": "/api/admin/panel" in cached,
+            "every_label_echoed": all(item.label == "echo label" for item in cached.values()),
+        } == {
+            "label_calls": 1,
+            "discarded_branch_sent": False,
+            "other_branch_sent": True,
+            "discarded_prefixes_stored": [],
+            "admin_prefix_stored": True,
+            "every_label_echoed": True,
+        }
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_provider_outage_stops_the_label_pass_and_the_saved_run_survives(self, tmp_path):
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        await _seed_traffic(
+            traffic_engine,
+            [_js_flow("https://app.acme.example/static/app.js", MULTI_HOST_BUNDLE)],
+        )
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        await storage.create_table()
+        client = _LabelOutageClient()
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            llm_client=client,
+            scope=_acme_scope(),
+        )
+
+        summary = await service.run(CartographerRunConfig(use_llm=True, max_llm_slices=1))
+
+        saved = await storage.get_map(limit=100)
+        tree = await storage.get_tree(node="in_scope")
+        assert {
+            "run_status": summary.status,
+            "semantic_calls": client.semantic_calls,
+            "label_calls": client.label_calls,
+            "constants": MAX_CONSECUTIVE_CLIENT_ERRORS,
+            "has_run": saved["has_run"],
+            "saved_hosts": sorted({row["host"] for row in saved["endpoints"]}),
+            "tree_host_labels": [child["llm_label"] for child in tree["children"]],
+        } == {
+            "run_status": "completed",
+            "semantic_calls": 1,
+            "label_calls": 3,
+            "constants": 3,
+            "has_run": True,
+            "saved_hosts": [
+                "a.acme.example",
+                "b.acme.example",
+                "c.acme.example",
+                "d.acme.example",
+            ],
+            "tree_host_labels": [None, None, None, None],
+        }
         await traffic_engine.dispose()
         await cartographer_engine.dispose()

@@ -1,11 +1,11 @@
-"""Read-side tree view of the cartographer endpoints (D17, J1).
+"""Read-side tree view of the cartographer endpoints.
 
 Pure functions over the rows that :mod:`pwnproxy.services.cartographer.storage`
 already merged, grouped and filtered (no SQL and no engine here):
 ``storage.get_tree`` reads the persisted rows and delegates the CPU work to
 this module inside ``asyncio.to_thread``.
 
-Contract (D17 of ``openspec/changes/cartographer-signal-map``):
+Contract:
 
 - one level per call: root -> categories -> hosts -> path trie;
 - under a host the trie splits by COMPLETE segments; a chain with a single
@@ -20,12 +20,17 @@ Contract (D17 of ``openspec/changes/cartographer-signal-map``):
   more than 32 segments is malformed (path segments are controlled by the
   audited site, so depth is capped to keep the trie linear);
 - children order: branches with a row whose ``evidence`` is not
-  ``not_found`` first, then the best row per D12, then ``endpoint_count``
-  descending, then ``label``; endpoints: ``not_found`` rows last, then D12;
+  ``not_found`` first, then the best row per sort order, then ``endpoint_count``
+  descending, then ``label``; endpoints: ``not_found`` rows last, then the
+  sort order;
 - connections exist only with persisted evidence, only on ``host``/``path``
   nodes (``source_assets``, ghost-field ``entities``, ``shared_id_keys`` by
   key NAME — never values), each list capped at 20 with its total in
   ``connections.totals``;
+- every node payload also carries ``llm_label``: the cached LLM name of the
+  branch, looked up by exact ``(host, path_prefix)``, or ``None`` until a run
+  labels it — additive, ``label`` is never replaced, and reads never make a
+  live LLM call;
 - the envelope carries ``trail``: the ordered node ids from the category down
   to the requested node (this one included, ``[]`` at the root) — exactly the
   ids ``children`` returns when the level is opened one step at a time with
@@ -231,7 +236,7 @@ def _statuses(data: Mapping[str, Any]) -> list[int]:
 
 
 def is_not_found_only(data: Mapping[str, Any]) -> bool:
-    """A row whose ``evidence`` is ``not_found`` (D20).
+    """A row whose ``evidence`` is ``not_found``.
 
     The evidence comes from :func:`compact_evidence`: the value the view rule
     stored, or the single definition of
@@ -488,7 +493,7 @@ def _single_record(node: _TrieNode) -> MergeRecord:
 
 
 def _compressed_child(node: _TrieNode) -> _TrieNode:
-    """Descend a chain with a single child and no own rows (D17 compression)."""
+    """Descend a chain with a single child and no own rows (compression)."""
     current = node
     while not current.own and len(current.children) == 1:
         current = next(iter(current.children.values()))
@@ -642,7 +647,7 @@ class _TrailIndex:
                 bucket.append((record, segments))
             if routes is not None:
                 # First row in view order wins the category of a route shared
-                # by several categories (deterministic: D12 view order).
+                # by several categories (deterministic: view order).
                 routes.setdefault((host, segments), category)
         self._partition = partition
         if routes is not None:
@@ -725,7 +730,7 @@ def node_trail(
 
     Same construction as the envelope ``trail`` of a ``node=`` read; exposed
     for callers that answer a node which exists but holds no rows in this
-    placement (D19: a node covered by discards still has its chain to open).
+    placement (a node covered by discards still has its chain to open).
     """
     return _TrailIndex(rows, segments_of).trail_for_node(node)
 
@@ -740,6 +745,21 @@ def _child_sort_key(entry: tuple[dict[str, Any], dict[str, Any], str]) -> tuple:
     )
 
 
+def _llm_label_for(
+    node_labels: Mapping[str, Mapping[str, str]] | None, host: str, path_prefix: str
+) -> str | None:
+    """Cached LLM label of one branch, or ``None`` when none exists yet.
+
+    Exact-key lookup — ``(host, path_prefix)`` with the byte-for-byte prefix
+    the tree publishes — over the per-host cache the caller read ONCE for the
+    whole request. Reads never make a live LLM call; until a run labels the
+    branch this is simply ``None`` and the payload paints unchanged.
+    """
+    if not node_labels:
+        return None
+    return node_labels.get(host, {}).get(path_prefix) or None
+
+
 def _node_payload(
     *,
     node_id: str,
@@ -752,11 +772,15 @@ def _node_payload(
     tested_count: int,
     expandable: bool,
     discard: dict[str, Any] | None = None,
+    llm_label: str | None = None,
 ) -> dict[str, Any]:
     return {
         "id": node_id,
         "level": level,
         "label": label,
+        # Additive LLM name of the branch, next to the syntactic ``label``
+        # (which is never replaced). ``None`` until a run labels it.
+        "llm_label": llm_label,
         "category": category,
         "host": host,
         "path_prefix": path_prefix,
@@ -810,7 +834,7 @@ def _compact_endpoint(
         "category": _category_of(data),
         "evidence": compact_evidence(data),
         "in_js": compact_in_js(data),
-        # D20 published flag: the view build stores it on every row (both
+        # published flag: the view build stores it on every row (both
         # paths); an ``observed`` route that sometimes answers 401/403 and
         # sometimes succeeds.
         "access_varies": bool(data.get("access_varies")),
@@ -860,7 +884,7 @@ def _row_node_id(
     segments: tuple[str, ...],
     node_prefix: tuple[str, ...],
 ) -> str | None:
-    """Node id that a single-row branch publishes (D19).
+    """Node id that a single-row branch publishes.
 
     ``None`` for rows without path segments (their branch would be the whole
     host) and for the rows owned by the opened node (the node itself is the
@@ -890,7 +914,7 @@ def chunk_loaded_from_map(
 ) -> dict[str, str | None]:
     """``chunk_url`` -> ``from_asset`` of merged chunk entries (first wins).
 
-    Built once per cached view (D17.5) so opening a node never reads the chunk
+    Built once per cached view so opening a node never reads the chunk
     table again.
     """
     loaded_from: dict[str, str | None] = {}
@@ -1062,6 +1086,7 @@ def _category_children(
     discards: Any = None,
     *,
     host_counts: Mapping[str, int],
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
     by_host: dict[str, list[MergeRecord]] = defaultdict(list)
     for record in records:
@@ -1082,6 +1107,7 @@ def _category_children(
             tested_count=host_counts.get(host, 0),
             expandable=_host_has_path_children(host_rows, segments_by_id),
             discard=discards.discard_at(host, (), category) if discards is not None else None,
+            llm_label=_llm_label_for(node_labels, host, ""),
         )
         entries.append((payload, stats, label))
     return entries
@@ -1135,9 +1161,12 @@ def _category_level(
     offset: int,
     discards: Any = None,
     host_counts: Mapping[str, int],
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     stats = _aggregate(rows, keys)
-    entries = _category_children(rows, keys, segments_of, discards, host_counts=host_counts)
+    entries = _category_children(
+        rows, keys, segments_of, discards, host_counts=host_counts, node_labels=node_labels
+    )
     entries.sort(key=_child_sort_key)
     children = _paginate(entries, limit, offset)
     payload = _node_payload(
@@ -1168,6 +1197,7 @@ def _trie_level(
     trie_root: _TrieNode,
     prefix_counts: Mapping[tuple[str, ...], int],
     discards: Any = None,
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], str]], list[MergeRecord]]:
     """Materialize the children of a host/path node from its path trie.
 
@@ -1201,6 +1231,7 @@ def _trie_level(
                 if discards is not None
                 else None
             ),
+            llm_label=_llm_label_for(node_labels, host, prefix),
         )
         entries.append((payload, target.stats, prefix))
     entries.sort(key=_child_sort_key)
@@ -1223,6 +1254,7 @@ def _host_or_path_level(
     trail_index: _TrailIndex | None = None,
     full: bool = False,
     prefix_counts: Mapping[tuple[str, ...], int],
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     if node.level == LEVEL_HOST:
         prefix_segments: tuple[str, ...] = ()
@@ -1272,6 +1304,7 @@ def _host_or_path_level(
             if discards is not None
             else None
         ),
+        llm_label=_llm_label_for(node_labels, node.host, canonical_prefix),
     )
     entries, exposed = _trie_level(
         node_payload=payload,
@@ -1279,6 +1312,7 @@ def _host_or_path_level(
         trie_root=trie_root,
         prefix_counts=prefix_counts,
         discards=discards,
+        node_labels=node_labels,
     )
     children = _paginate(entries, limit, offset)
     exposed.sort(key=lambda record: _endpoint_sort_key(record, keys))
@@ -1354,6 +1388,7 @@ def build_tree_level(
     discarded_ids: AbstractSet[int] = frozenset(),
     full: bool = False,
     tested_records: Sequence[MergeRecord] | None = None,
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Build ONE tree level from the already request-filtered endpoint rows.
 
@@ -1361,9 +1396,9 @@ def build_tree_level(
         all_rows: endpoint rows after the request filters (risk, host,
             category/include_hidden), from the shared merged pipeline.
         node: parsed node id, or ``None`` for the root.
-        sort_keys: ``id(record)`` -> D12 sort tuple of the cached view; when
+        sort_keys: ``id(record)`` -> sort tuple of the cached view; when
             omitted (unit tests), it is computed from *frequencies*.
-        frequencies: D12 signal frequencies of the visible grouped view
+        frequencies: signal frequencies of the visible grouped view
             (only used when *sort_keys* is omitted).
         segments: ``id(record)`` -> canonical path segments of the cached
             view; when omitted it is computed for *all_rows* once.
@@ -1373,7 +1408,7 @@ def build_tree_level(
             (cached view evidence).
         limit/offset: pagination applied separately to ``children`` and
             ``endpoints``; totals are pre-pagination.
-        discards: discard index (D19) that annotates every node and row with
+        discards: discard index that annotates every node and row with
             its ``discard``; ``None`` (unit tests) means no annotation.
         discarded_ids: ``id(record)`` of the rows marked as discarded.
         full: expose the endpoint rows of the page complete (the ``/map`` row
@@ -1390,6 +1425,11 @@ def build_tree_level(
             (unit tests, session databases without route testing) leaves every
             counter at zero. The row-level ``tested`` field is filled by the
             caller over the page rows (it knows the placements).
+        node_labels: ``host`` -> ``path_prefix`` -> LLM label, read ONCE per
+            host by the caller for the whole request; every payload takes its
+            ``llm_label`` from it by exact key (``None`` when absent).
+            Category nodes never carry one. ``None`` (unit tests) leaves every
+            ``llm_label`` at ``None``.
 
     Returns:
         The level payload (``node``, ``children``, ``total_children``,
@@ -1439,6 +1479,7 @@ def build_tree_level(
             offset=offset,
             discards=discards,
             host_counts=_host_totals(tested_records, node.category),
+            node_labels=node_labels,
         )
         level["trail"] = [encode_node_id(node.category)]
         return level
@@ -1458,6 +1499,7 @@ def build_tree_level(
         trail_index=trail_index,
         full=full,
         prefix_counts=_prefix_totals(tested_records, node, segments_of),
+        node_labels=node_labels,
     )
     level["trail"] = trail_index.trail_for_node(node)
     return level
@@ -1470,8 +1512,9 @@ def empty_node_level(
     trail: Sequence[str] = (),
     tested_records: Sequence[MergeRecord] | None = None,
     segments: Mapping[int, tuple[str, ...]] | None = None,
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Level payload for a node that exists but has no rows in this placement (D19).
+    """Level payload for a node that exists but has no rows in this placement.
 
     It answered ``200`` because the discard-free view still had rows inside the
     node: lists empty, counters at zero, ``expandable: false`` and the node's
@@ -1538,6 +1581,11 @@ def empty_node_level(
         tested_count=tested_count,
         expandable=False,
         discard=discard,
+        llm_label=(
+            _llm_label_for(node_labels, host, path_prefix)
+            if node.level != LEVEL_CATEGORY
+            else None
+        ),
     )
     return {
         "node": payload,

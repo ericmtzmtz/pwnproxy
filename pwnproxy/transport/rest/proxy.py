@@ -1,7 +1,7 @@
-import json
-
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict
+
+from pwnproxy.shared.worker_process import WorkerStartCancelled, WorkerStartError
 
 router = APIRouter(prefix="/api/v1", tags=["proxy"])
 
@@ -11,6 +11,8 @@ class ProxyStatusResponse(BaseModel):
 
     capture_enabled: bool = False
     running: bool = False
+    starting: bool = False
+    last_error: str | None = None
     host: str | None = None
     port: int | None = None
     ssl_insecure: bool | None = None
@@ -49,9 +51,13 @@ def _get_proxy(request: Request):
 async def proxy_status(request: Request):
     proxy = _get_proxy(request)
     sm = _get_session_manager(request)
+    starting = getattr(proxy, "starting", False)
+    last_error = getattr(proxy, "last_error", None)
     return {
         "capture_enabled": sm.proxy_config.capture_enabled,
         "running": proxy.running,
+        "starting": starting if isinstance(starting, bool) else False,
+        "last_error": last_error if isinstance(last_error, str) else None,
         "host": sm.proxy_config.host,
         "port": sm.proxy_config.port,
         "ssl_insecure": sm.proxy_config.ssl_insecure,
@@ -69,12 +75,7 @@ async def proxy_toggle(request: Request):
 
 def _build_proxy_params(sm):
     """Build parameters for proxy start/restart, passing full scope config as JSON."""
-    db_path = None
-    scope_json = None
-    if sm.has_active_session:
-        db_path = str(sm.active_path / "traffic.db")
-        scope_json = json.dumps(sm.scope.to_dict())
-    return db_path, scope_json
+    return sm.proxy_launch_params()
 
 
 @router.post("/proxy/start", response_model=ProxyStatusResponse)
@@ -82,7 +83,12 @@ async def proxy_start(request: Request):
     sm = _get_session_manager(request)
     proxy = _get_proxy(request)
     db_path, scope_json = _build_proxy_params(sm)
-    await proxy.start(sm.proxy_config, db_path=db_path, scope_json=scope_json)
+    try:
+        await proxy.start(sm.proxy_config, db_path=db_path, scope_json=scope_json)
+    except WorkerStartCancelled as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except WorkerStartError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return await proxy_status(request)
 
 
@@ -98,5 +104,10 @@ async def proxy_restart(request: Request):
     sm = _get_session_manager(request)
     proxy = _get_proxy(request)
     db_path, scope_json = _build_proxy_params(sm)
-    await proxy.restart(sm.proxy_config, db_path=db_path, scope_json=scope_json)
+    try:
+        await proxy.restart(sm.proxy_config, db_path=db_path, scope_json=scope_json)
+    except WorkerStartCancelled as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except WorkerStartError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return await proxy_status(request)
