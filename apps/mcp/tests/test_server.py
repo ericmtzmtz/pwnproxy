@@ -480,6 +480,17 @@ EXPECTED_TOOLS = frozenset(
         "propose_discard",
         "list_discards",
         "withdraw_discard",
+        "create_hunt_run",
+        "list_hunt_runs",
+        "get_hunt_run",
+        "add_hunt_event",
+        "list_hunt_events",
+        "propose_chain_candidate",
+        "update_chain_candidate",
+        "request_hunt_approval",
+        "list_hunt_approvals",
+        "get_hunt_budget",
+        "close_hunt_run",
         "health_check",
         "raw_send",
     }
@@ -627,6 +638,31 @@ UNIVERSAL_ARGS = {
     "node": "in_scope|app.acme.example|/static",
     "reason": "static_content",
     "discard_id": 7,
+    "run_id": "r-1",
+    "model_policy": {"name": "policy"},
+    "host_request_budget": 100,
+    "status": "completed",
+    "role": "orchestrator",
+    "event_type": "progress",
+    "target_host": "target.example.test",
+    "payload": {"note": "x"},
+    "model_used": "gpt-test",
+    "request_count": 3,
+    "shared_key": "urlId",
+    "write_endpoint": {"method": "POST", "host": "api.example.test", "route_template": "/orders"},
+    "read_endpoint": {
+        "method": "GET",
+        "host": "api.example.test",
+        "route_template": "/orders/{id}",
+    },
+    "hypothesis": "shared id reused across write/read",
+    "evidence_flow_ids": [1, 2],
+    "candidate_id": 1,
+    "outcome_finding_id": "f-1",
+    "method": "GET",
+    "host": "api.example.test",
+    "route_template": "/orders/{id}",
+    "summary": "done",
 }
 
 
@@ -886,6 +922,251 @@ class TestProxyEngineTools:
 
         assert fastmcp_result == {"error": detail, "status_code": 503}
         assert rpc_result == {"error": detail, "status_code": 503}
+
+
+#: One call per hunt tool whose body is fixed (no optional query params):
+#: (tool, arguments, method, path, body sent). ``list_hunt_runs`` and
+#: ``list_hunt_events`` get their own tests below, since their filters travel
+#: in the query string, not a JSON body.
+HUNT_TOOL_CALLS = [
+    (
+        "create_hunt_run",
+        {"model_policy": {"name": "policy"}, "host_request_budget": 100},
+        "POST",
+        "/api/v1/hunt/runs",
+        {"model_policy": {"name": "policy"}, "host_request_budget": 100},
+    ),
+    ("get_hunt_run", {"run_id": "r-1"}, "GET", "/api/v1/hunt/runs/r-1", None),
+    (
+        "add_hunt_event",
+        {
+            "run_id": "r-1",
+            "role": "orchestrator",
+            "event_type": "progress",
+            "target_host": "target.example.test",
+            "payload": {"note": "x"},
+            "model_used": "gpt-test",
+            "request_count": 3,
+        },
+        "POST",
+        "/api/v1/hunt/runs/r-1/events",
+        {
+            "role": "orchestrator",
+            "event_type": "progress",
+            "request_count": 3,
+            "target_host": "target.example.test",
+            "payload": {"note": "x"},
+            "model_used": "gpt-test",
+        },
+    ),
+    (
+        "propose_chain_candidate",
+        {
+            "run_id": "r-1",
+            "shared_key": "urlId",
+            "write_endpoint": {
+                "method": "POST",
+                "host": "api.example.test",
+                "route_template": "/orders",
+            },
+            "read_endpoint": {
+                "method": "GET",
+                "host": "api.example.test",
+                "route_template": "/orders/{id}",
+            },
+            "hypothesis": "shared id reused across write/read",
+            "evidence_flow_ids": [1, 2],
+        },
+        "POST",
+        "/api/v1/hunt/runs/r-1/candidates",
+        {
+            "shared_key": "urlId",
+            "write_endpoint": {
+                "method": "POST",
+                "host": "api.example.test",
+                "route_template": "/orders",
+            },
+            "read_endpoint": {
+                "method": "GET",
+                "host": "api.example.test",
+                "route_template": "/orders/{id}",
+            },
+            "hypothesis": "shared id reused across write/read",
+            "evidence_flow_ids": [1, 2],
+        },
+    ),
+    (
+        "update_chain_candidate",
+        {"run_id": "r-1", "candidate_id": 1, "status": "confirmed", "outcome_finding_id": "f-1"},
+        "PATCH",
+        "/api/v1/hunt/runs/r-1/candidates/1",
+        {"status": "confirmed", "outcome_finding_id": "f-1"},
+    ),
+    (
+        "request_hunt_approval",
+        {
+            "run_id": "r-1",
+            "method": "DELETE",
+            "host": "api.example.test",
+            "route_template": "/accounts/{id}",
+            "reason": "destructive action needs sign-off",
+        },
+        "POST",
+        "/api/v1/hunt/runs/r-1/approvals",
+        {
+            "action": {
+                "method": "DELETE",
+                "host": "api.example.test",
+                "route_template": "/accounts/{id}",
+                "reason": "destructive action needs sign-off",
+            }
+        },
+    ),
+    ("list_hunt_approvals", {"run_id": "r-1"}, "GET", "/api/v1/hunt/runs/r-1/approvals", None),
+    ("get_hunt_budget", {"run_id": "r-1"}, "GET", "/api/v1/hunt/runs/r-1/budget", None),
+    (
+        "close_hunt_run",
+        {"run_id": "r-1", "status": "completed", "summary": "done"},
+        "POST",
+        "/api/v1/hunt/runs/r-1/close",
+        {"status": "completed", "summary": "done"},
+    ),
+]
+
+
+class TestHuntTools:
+    """The eleven hunt tools (D1-D12): each calls its exact REST route.
+
+    Mirrors ``GENERIC_TOOL_CALLS``/``PROXY_ENGINE_TOOLS`` above: one row per
+    tool proves the method, the path (including any id substitution) and the
+    body actually sent, through the JSON-RPC path (``handle_call``) a real
+    agent client uses.
+    """
+
+    @staticmethod
+    def _query(url: str) -> dict[str, str]:
+        from urllib.parse import parse_qsl, urlparse
+
+        return dict(parse_qsl(urlparse(url).query))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tool,arguments,method,path,body", HUNT_TOOL_CALLS)
+    async def test_each_hunt_tool_calls_its_route(self, api, tool, arguments, method, path, body):
+        from pwnproxy_mcp.server import handle_call
+
+        result = await handle_call(tool, arguments)
+
+        assert result == {"ok": True}
+        assert [(r["method"], r["url"], r["body"]) for r in api.seen] == [
+            (method, f"http://api.test{path}", body)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_list_hunt_runs_sends_its_filters_in_the_query_string(self, api):
+        from pwnproxy_mcp.server import handle_call
+
+        await handle_call("list_hunt_runs", {"status": "running", "limit": 10, "offset": 5})
+
+        assert self._query(api.seen[0]["url"]) == {
+            "status": "running",
+            "limit": "10",
+            "offset": "5",
+        }
+
+    @pytest.mark.asyncio
+    async def test_list_hunt_runs_defaults_omit_status(self, api):
+        """``status`` is the only optional field -- blank means every run, not a filter."""
+        from pwnproxy_mcp.server import handle_call
+
+        await handle_call("list_hunt_runs", {})
+
+        assert self._query(api.seen[0]["url"]) == {"limit": "50", "offset": "0"}
+
+    @pytest.mark.asyncio
+    async def test_list_hunt_events_sends_its_filters_in_the_query_string(self, api):
+        from pwnproxy_mcp.server import handle_call
+
+        await handle_call("list_hunt_events", {"after_id": 42, "run_id": "r-1", "limit": 25})
+
+        assert self._query(api.seen[0]["url"]) == {
+            "after_id": "42",
+            "run_id": "r-1",
+            "limit": "25",
+        }
+
+    @pytest.mark.asyncio
+    async def test_list_hunt_events_defaults_omit_run_id(self, api):
+        """No ``run_id`` means the session-wide cursor, every run (D5)."""
+        from pwnproxy_mcp.server import handle_call
+
+        await handle_call("list_hunt_events", {})
+
+        assert self._query(api.seen[0]["url"]) == {"after_id": "0", "limit": "100"}
+
+    @pytest.mark.asyncio
+    async def test_create_hunt_run_sends_explicit_nulls_when_omitted(self, api):
+        """Unlike its siblings, this builder never omits a key (design decision).
+
+        ``model_policy``/``host_request_budget`` are each either a real value
+        or an explicit JSON ``null`` -- there is no "absent key" branch to
+        confuse with the server's own default, because the two already mean
+        the same thing here.
+        """
+        from pwnproxy_mcp.server import handle_call
+
+        await handle_call("create_hunt_run", {})
+
+        assert api.seen[0]["body"] == {"model_policy": None, "host_request_budget": None}
+
+    @pytest.mark.asyncio
+    async def test_request_hunt_approval_is_the_same_through_both_paths(self, api):
+        """Both MCP paths wrap the four flat arguments into one ``action`` body."""
+        from pwnproxy_mcp import server
+
+        recorder = _ToolRecorder()
+        server._register_tools(recorder)
+        arguments = {
+            "run_id": "r-1",
+            "method": "DELETE",
+            "host": "api.example.test",
+            "route_template": "/accounts/{id}",
+            "reason": "destructive action needs sign-off",
+        }
+
+        await recorder.tools["request_hunt_approval"](**arguments)
+        await server.handle_call("request_hunt_approval", dict(arguments))
+
+        assert len(api.seen) == 2
+        expected_body = {
+            "action": {
+                "method": "DELETE",
+                "host": "api.example.test",
+                "route_template": "/accounts/{id}",
+                "reason": "destructive action needs sign-off",
+            }
+        }
+        assert api.seen[0]["body"] == expected_body
+        assert api.seen[1]["body"] == expected_body
+
+    @pytest.mark.asyncio
+    async def test_no_tool_routes_to_the_approval_decision_endpoint(self, api):
+        """D4 "quien pide no decide": no tool may reach the decision route.
+
+        Deciding needs the ``full`` token this server's ``agent`` token never
+        has, so dispatching every declared tool must never touch ``POST
+        /hunt/approvals/{id}/decision`` -- confirmed by watching every request
+        the fake API actually received, not by reading the source and hoping.
+        """
+        from pwnproxy_mcp.server import handle_call
+
+        for name in sorted(EXPECTED_TOOLS - {"configure"}):
+            await handle_call(name, dict(UNIVERSAL_ARGS))
+
+        assert not any("/decision" in r["url"] for r in api.seen)
+
+    def test_no_tool_is_named_to_decide_an_approval(self):
+        """Declarative half of D4: the verb itself never appears in a tool name."""
+        assert not any("decide" in name or "decision" in name for name in EXPECTED_TOOLS)
 
 
 class TestConfigureAppliesToEveryHandler:
