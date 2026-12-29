@@ -490,6 +490,86 @@ class TestCuts:
         assert (await env.service.get_task(task_id)).item["status"] == "in_progress"
 
 
+def _spending_run_turn():
+    async def spending(deps, llm, **kwargs):
+        request = LLMRequest(messages=[LLMMessage(role="user", content="hi")])
+        for _ in range(6):
+            await llm.generate(request)
+        return turn_module.TurnRunResult(
+            failed=False,
+            error=None,
+            cost_usd=llm.known_cost_usd,
+            cost_unknown_calls=llm.unknown_calls,
+            model=llm.model,
+            any_task_ended=False,
+        )
+
+    return spending
+
+
+class TestCutBrakeCheck:
+    @pytest.mark.asyncio
+    async def test_cost_cap_cut_crossing_the_brake_posts_the_brake_question(self, make_env, monkeypatch):
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+        replies = [_resp(cost=0.03, model="fake-1") for _ in range(6)]
+        monkeypatch.setattr(worker_module, "run_turn", _spending_run_turn())
+        worker = _make_worker(
+            env, llm=FakeLLMClient(replies), max_cost_per_turn_usd=0.05, max_cost_per_run_usd=0.01
+        )
+        turn_id = await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, turn_id, "failed"))
+            await _wait_until(lambda: _has_brake_question(env))
+            await asyncio.sleep(0.3)
+        finally:
+            await worker.stop()
+
+        turn = (await env.service.get_turn(turn_id)).item
+        assert turn["error"] == "turn cost cap"
+        assert len([m for m in await _messages(env) if m["kind"] == "question" and m["payload"] and "brake" in str(m["payload"])]) == 1
+        turns = await _turns(env)
+        assert [(t["state"], t["trigger"]) for t in turns] == [("failed", "kickoff")]  # no task_result
+        assert (await env.service.get_task(task_id)).item["status"] == "proposed"
+
+    @pytest.mark.asyncio
+    async def test_cut_with_brake_already_engaged_does_not_engage_again(self, make_env, monkeypatch):
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch, responses=[_resp(cost=0.02)])
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+        replies = [_resp(cost=0.03, model="fake-1") for _ in range(6)]
+        worker = _make_worker(
+            env, llm=FakeLLMClient(replies), max_cost_per_turn_usd=0.05, max_cost_per_run_usd=0.01
+        )
+        await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _has_brake_question(env))
+            monkeypatch.setattr(worker_module, "run_turn", _spending_run_turn())
+            human_id = await _enqueue(env, "human_message", "1")
+            await _wait_until(lambda: _turn_state(env, human_id, "failed"))
+            await asyncio.sleep(0.3)
+        finally:
+            await worker.stop()
+
+        turn = (await env.service.get_turn(human_id)).item
+        assert turn["error"] == "turn cost cap"
+        assert len([m for m in await _messages(env) if m["kind"] == "question" and m["payload"] and "brake" in str(m["payload"])]) == 1
+        turns = await _turns(env)
+        assert [(t["state"], t["trigger"]) for t in turns] == [
+            ("done", "kickoff"),
+            ("failed", "human_message"),
+        ]
+
+
 class TestColdStart:
     @pytest.mark.asyncio
     async def test_on_session_activated_recovers_and_starts_polling(self, make_env, monkeypatch):

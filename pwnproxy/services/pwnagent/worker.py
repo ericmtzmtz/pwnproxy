@@ -378,6 +378,19 @@ class PwnAgentWorker:
             )
         except Exception:
             logger.warning("could not finish cut turn %s as %s", turn_id, state, exc_info=True)
+        # A cut turn still spent money: re-check the brake exactly like the
+        # normal close path does, or a run whose turns keep getting cut
+        # would never trip it. Failure here must not mask the cut itself.
+        try:
+            engine = self._engine()
+            if engine is None:
+                logger.warning("no hunt engine while cutting turn %s; brake not re-checked", turn_id)
+            else:
+                status = await brake_status(engine, run_id, self._config)
+                if status.due is not None:
+                    await engage_brake(self._service, status, run_id)
+        except Exception:
+            logger.warning("brake check failed while cutting turn %s", turn_id, exc_info=True)
 
 
 __all__ = ["PwnAgentWorker"]
