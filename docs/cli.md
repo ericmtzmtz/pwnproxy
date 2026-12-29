@@ -155,7 +155,7 @@ pwnproxy findings --scanner sqli --limit 20
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--scanner`, `-s` | `all` | Filter by scanner: `sqli`, `xss`, `lfi`, `xxe`, `ssrf` |
+| `--scanner`, `-s` | `all` | Filter by scanner name (free text; the names present in the database are listed, e.g. `sqli`, `xss`, `lfi`, `xxe`, `ssrf`, `command-injection`, `hpp`, `header-pollution`, `jwt`, `cors`, `authorization-matrix`) |
 | `--limit`, `-n` | `20` | Max findings to show |
 
 ## pwnproxy session
@@ -238,7 +238,7 @@ pwnproxy scan url https://example.com --output sarif --output-file report.sarif
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--scanners`, `-s` | all active | Comma-separated scanner filter. Built-in names: `sqli`, `xss`, `lfi`, `xxe`, `ssrf`, `command-injection`; installed plugins use their plugin name (`pwnproxy plugin list`) |
+| `--scanners`, `-s` | all active | Comma-separated scanner filter. Built-in names: `sqli`, `xss`, `lfi`, `xxe`, `ssrf`, `command-injection`, `hpp`, `header-pollution`, `jwt`, `cors`, `authorization-matrix` (the last five ship off); installed plugins use their plugin name (`pwnproxy plugin list`) |
 | `--timeout`, `-t` | `60` | Scan timeout per URL in seconds |
 | `--output`, `-o` | `json` | Output format: `json`, `sarif`, `html`, `pdf` |
 | `--output-file`, `-f` | stdout | Write output to file |

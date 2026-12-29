@@ -216,7 +216,9 @@ keeps working). Every scanner MUST emit fully populated `Finding` objects:
 **Technique vocabulary (recommended):** `error-based`, `boolean-blind`, `time-based`,
 `oob`, `reflected`, `stored`, `dom-based`, `path-traversal`, `command-injection`,
 `code-injection`, `template-injection`, `parameter-pollution`, `header-pollution`,
-`web-cache-poisoning`.
+`web-cache-poisoning`, `bola`, `bfla`. The CORS scanner names its four techniques
+`cors-origin-reflected`, `cors-null-origin`, `cors-trusted-suffix` and
+`cors-untrusted-domain`.
 
 **Evidence** MUST be a human-readable string with concrete values, e.g.
 `"Response length diff: TRUE=246, FALSE=158 (diff=88)"`.
@@ -741,18 +743,18 @@ Discovery lives in **one** place: `pwnproxy/plugins/core/catalog.py`
 
 The catalog has two sources:
 
-1. **Drop-in** — a package under `pwnproxy/plugins/scanners/<name>/plugin.py` (the nine
-   built-ins: `command-injection`, `header-pollution`, `hpp`, `jwt`, `lfi`, `sqli`, `ssrf`,
-   `xss`, `xxe`). `source` is
-   `"builtin"` and `package` is `pwnproxy`. `header-pollution`, `hpp` and `jwt` ship with
-   `enabled_by_default=False`: they are discovered and listed (`enabled: false` in
-   `GET /api/v1/plugins`) but never loaded until the operator turns them on.
+1. **Drop-in** — a package under `pwnproxy/plugins/scanners/<name>/plugin.py` (the eleven
+   built-ins: `authorization-matrix`, `command-injection`, `cors`, `header-pollution`, `hpp`,
+   `jwt`, `lfi`, `sqli`, `ssrf`, `xss`, `xxe`). `source` is
+   `"builtin"` and `package` is `pwnproxy`. `authorization-matrix`, `cors`, `header-pollution`,
+   `hpp` and `jwt` ship with `enabled_by_default=False`: they are discovered and listed
+   (`enabled: false` in `GET /api/v1/plugins`) but never loaded until the operator turns them on.
 2. **Installed package** — any distribution that declares an entry point in the
    `pwnproxy.plugins` group:
 
    ```toml
    [project.entry-points."pwnproxy.plugins"]
-   authorization-matrix = "pwnproxy_pro.matrix:AuthorizationMatrixPlugin"
+   my-plugin = "my_package.plugin:MyPlugin"
    ```
 
    The value resolves to a `PwnPlugin` subclass (instantiated without arguments) or to
@@ -771,7 +773,7 @@ The catalog has two sources:
 ```toml
 [plugin.activation]
 sqli = false
-authorization-matrix = true
+cors = true
 ```
 
 **The one activation rule** lives in `pwnproxy/plugins/core/catalog.py`

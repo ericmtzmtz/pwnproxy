@@ -174,6 +174,8 @@ Built-in scanners currently include:
 | XXE | Error-based, XInclude, JSON mutation, and OOB workflows |
 | SSRF | OOB/callback confirmation only (fail-closed; no speculative error-based SSRF) |
 | Command injection | Output signatures of injected OS commands (Unix and Windows payloads); the output must be added over the baseline response and the body must be textual |
+| CORS (off by default) | Origin reflection, `Origin: null`, trusted-suffix and untrusted-domain techniques, each accepted only after a repeat; a private-data control drops answers that are public |
+| Authorization matrix (off by default) | Cross-identity replay (BOLA/BFLA) of captured flows with the stored identities, refreshed on `401`/`403`, confirmed with the origin's seeded marker and scored by impact |
 
 Findings use three confidence levels — **tentative**, **inferred**, and **confirmed** — so weak signals are not treated as exploits. LLM triage is opt-in; by default the pipeline stays on heuristics and **never sends `tentative` findings to the LLM judge**.
 
@@ -222,6 +224,62 @@ It reports a forged-token acceptance as one of `jwt-unsigned`, `jwt-signature-no
 list, named by entry position only) or `jwt-algorithm-confusion`. It never replays an
 unsafe method (POST/PUT/PATCH/DELETE), and an endpoint that answers even without the
 token is reported as a coverage skip, not a finding — that is a different defect class.
+
+#### CORS scanner (off by default)
+
+`cors` ships disabled. Turn it on in Settings; its settings live in
+`<config dir>/plugin-settings/cors.json`:
+
+| Setting | Meaning |
+|---|---|
+| `depth` | `standard` (every technique plus its repeat), `fast` (no repeat), `deep` (runs as `standard`) |
+| `max_requests_per_flow` | replays per flow, controls included, 1 to 20 (default 14) |
+| `check_null_origin` | test `Origin: null` |
+| `check_trusted_suffix` | test a random subdomain of the target (`<canary>.<host>`) |
+| `check_untrusted_domain` | test third-party domain shapes |
+
+It reports `cors-origin-reflected`, `cors-null-origin`, `cors-trusted-suffix` or
+`cors-untrusted-domain`, always `inferred` (never `confirmed`). Wildcard `Access-Control-Allow-Origin: *`
+never counts, a technique is published only after a second identical answer, and before a `high` is
+published the same probe is repeated **without** the credential headers: an answer that is public
+drops the finding. A captured flow without a session caps the severity at `medium`.
+
+#### Authorization matrix scanner (off by default)
+
+`authorization-matrix` ships disabled. It replays the captured flows of one identity with the
+credentials of the other **stored** identities and reports a cross-identity leak (BOLA/BFLA,
+`confirmed` when the origin identity's seeded marker shows up in the attacker's response) with an
+impact score that caps the severity by the deployment environment. It needs the anonymous identity
+plus at least one authenticated one, and stays idle otherwise. Only `GET`, `HEAD` and `OPTIONS`
+flows are replayed, only to hosts an authenticated identity declares, only when the captured
+baseline was `2xx`, at most once per attacker per flow; anything else is counted and reported as
+`skipped` in the coverage and never leaves the machine.
+
+Its configuration lives in `~/.pwnproxy/identities.db` (one global store, not per session) and is
+read and written through the generic plugin configuration routes:
+
+```bash
+pwnproxy plugin config show authorization-matrix
+pwnproxy plugin config set authorization-matrix environment=staging
+pwnproxy plugin config collection list authorization-matrix identities
+```
+
+| Setting / item field | Meaning |
+|---|---|
+| `environment` (setting) | `prod`, `staging`, `dev` or `unknown` (default): the environment factor of the score; `dev` caps at `medium` and `unknown` at `high` |
+| `anonymous_identity` (setting, read-only) | always `anonymous`; it is not an item of the collection |
+| `label` | name of the identity, immutable after creation, and the only way findings and messages refer to it |
+| `hosts` | hosts whose traffic may carry this identity's credentials (required) |
+| `cookie`, `authorization` | the credentials, write-only (`set`/`unset` on read), `full` token needed to write |
+| `markers` | values only this identity owns; a confirmed leak needs one of them |
+| `refresh_method`, `refresh_url`, `refresh_body`, `refresh_extract` | the per-identity recipe used on `401`/`403`: the new credential is read from a dotted path of the refresh answer; `refresh_url` must be one of the identity's `hosts` |
+| `state` (read-only) | `active` or `expired` |
+
+At most four authenticated identities exist (a fifth answers `409`). The two actions are
+`validate_identities` (does the matrix have enough to run? labels and counts only) and
+`identities_import` (load a TOML file all-or-nothing; credentials come as `${VAR}` references read
+from the environment of the process). No credential value ever leaves the store: responses, findings,
+evidence, logs and the audit line carry labels, counts and key names only.
 
 ### Repeater
 
