@@ -134,10 +134,10 @@ def _resp(*, cost=None, model="fake-1") -> LLMResponse:
 
 
 def _install_fake_orchestrator(monkeypatch, *, failed=False, error=None, responses=(), during=None):
-    calls: list[tuple[str, str | None]] = []
+    calls: list[tuple[str, str | None, int]] = []
 
-    async def fake(deps, llm, *, run_id, trigger, trigger_ref):
-        calls.append((trigger, trigger_ref))
+    async def fake(deps, llm, *, run_id, trigger, trigger_ref, max_parallel_tasks):
+        calls.append((trigger, trigger_ref, max_parallel_tasks))
         if during is not None:
             await during()
         return OrchestratorTurnResult(
@@ -278,7 +278,7 @@ class TestOrchestratorSkip:
 
         await _run(env, trigger="human_message", trigger_ref=str(free.item["id"]))
 
-        assert orch_calls == [("human_message", str(free.item["id"]))]
+        assert orch_calls == [("human_message", str(free.item["id"]), 3)]
 
     @pytest.mark.asyncio
     async def test_human_answer_to_taskless_question_does_not_skip(self, make_env, monkeypatch):
@@ -292,7 +292,7 @@ class TestOrchestratorSkip:
 
         await _run(env, trigger="human_message", trigger_ref=str(answer_id))
 
-        assert orch_calls == [("human_message", str(answer_id))]
+        assert orch_calls == [("human_message", str(answer_id), 3)]
 
     @pytest.mark.asyncio
     async def test_kickoff_never_skips(self, make_env, monkeypatch):
@@ -303,9 +303,9 @@ class TestOrchestratorSkip:
         await _in_progress(env, task_id)
         FakeLoop.behaviors[task_id] = {"result": _done()}
 
-        await _run(env, trigger="kickoff")
+        await _run(env, trigger="kickoff", max_parallel_tasks=2)
 
-        assert orch_calls == [("kickoff", None)]
+        assert orch_calls == [("kickoff", None, 2)]
 
     @pytest.mark.asyncio
     async def test_nothing_to_resume_does_not_skip(self, make_env, monkeypatch):
@@ -315,7 +315,7 @@ class TestOrchestratorSkip:
 
         result = await _run(env, trigger="approval_decided", trigger_ref="999")
 
-        assert orch_calls == [("approval_decided", "999")]
+        assert orch_calls == [("approval_decided", "999", 3)]
         assert result.any_task_ended is False
 
 

@@ -278,8 +278,9 @@ class DigestInputs:
     including candidates already terminal (whose update must read as an
     illegal transition, not as an unknown candidate).
     ``capacity`` (D19) is the precomputed idle-capacity summary of those
-    tasks; ``None`` (the default, for inputs built by hand) renders no
-    ``capacity`` section at all.
+    tasks (queued/running, the configured ``max_parallel_tasks`` ceiling
+    and the ``free_slots`` derived from it); ``None`` (the default, for
+    inputs built by hand) renders no ``capacity`` section at all.
     """
 
     run_id: str
@@ -365,7 +366,7 @@ async def _resolve_trigger_text(
 
 
 async def collect_digest_inputs(
-    deps: OrchestratorDeps, *, run_id: str, trigger: str, trigger_ref: str | None
+    deps: OrchestratorDeps, *, run_id: str, trigger: str, trigger_ref: str | None, max_parallel_tasks: int
 ) -> DigestInputs:
     """Read everything the digest needs (the async half of the digest).
 
@@ -374,6 +375,15 @@ async def collect_digest_inputs(
     candidate and the hunt budget. Rendering and the byte cap live in the
     pure :func:`build_digest`, so trimming rules are testable without a
     database.
+
+    Args:
+        deps: Services and session scope the digest reads through.
+        run_id: The hunt run the digest describes.
+        trigger: Why the turn exists (``trigger`` vocabulary, D4).
+        trigger_ref: Id of the message/task/approval that triggered it.
+        max_parallel_tasks: Configured ceiling on concurrently running
+            specialist loops, reported in ``capacity`` together with the
+            free slots derived from it.
 
     Raises:
         HuntRunNotFound: ``run_id`` is not a run of this session. Reads are
@@ -411,7 +421,7 @@ async def collect_digest_inputs(
         messages=messages,
         candidates=candidates,
         budget=budget,
-        capacity=_capacity_of(tasks, utc_now_iso()),
+        capacity=_capacity_of(tasks, utc_now_iso(), max_parallel_tasks=max_parallel_tasks),
     )
 
 
@@ -490,11 +500,17 @@ def _seconds_ago(now_iso: str, stamp: str | None) -> int | None:
     return max(0, int((now - then).total_seconds()))
 
 
-def _capacity_of(tasks: Sequence[dict[str, Any]], now_iso: str) -> dict[str, Any]:
+def _capacity_of(
+    tasks: Sequence[dict[str, Any]], now_iso: str, *, max_parallel_tasks: int
+) -> dict[str, Any]:
     """Idle-capacity summary of one run's tasks at *now_iso* (D19, pure).
 
     ``queued`` counts ``proposed`` tasks (created, not yet claimed by a
-    specialist); ``running`` counts ``in_progress`` ones. ``last_activity``
+    specialist); ``running`` counts ``in_progress`` ones.
+    ``max_parallel_tasks`` is the configured ceiling on concurrently
+    running specialist loops, and ``free_slots`` is
+    ``max(0, max_parallel_tasks - running)``: how many more loops could
+    start right now (0 once the ceiling is reached or passed). ``last_activity``
     is the newest stamp among every task's ``created_at`` and every running
     task's ``updated_at`` -- the closest the tables come to "when a task was
     last created or claimed", since there is no claimed-at column (a running
@@ -522,6 +538,8 @@ def _capacity_of(tasks: Sequence[dict[str, Any]], now_iso: str) -> dict[str, Any
     return {
         "queued": queued,
         "running": running,
+        "max_parallel_tasks": max_parallel_tasks,
+        "free_slots": max(0, max_parallel_tasks - running),
         "last_activity_seconds_ago": _seconds_ago(now_iso, max(stamps) if stamps else None),
     }
 
@@ -1280,7 +1298,13 @@ async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
 
 
 async def run_orchestrator_turn(
-    deps: OrchestratorDeps, llm: AgentLLM, *, run_id: str, trigger: str, trigger_ref: str | None
+    deps: OrchestratorDeps,
+    llm: AgentLLM,
+    *,
+    run_id: str,
+    trigger: str,
+    trigger_ref: str | None,
+    max_parallel_tasks: int,
 ) -> OrchestratorTurnResult:
     """Run one orchestrator turn: digest, one LLM call, validated actions.
 
@@ -1315,6 +1339,8 @@ async def run_orchestrator_turn(
         run_id: The hunt run this turn belongs to.
         trigger: Why the turn exists (``trigger`` vocabulary, D4).
         trigger_ref: Id of the message/task/approval that triggered it.
+        max_parallel_tasks: Configured ceiling on concurrently running
+            specialist loops, reported in the digest ``capacity`` section.
 
     Returns:
         Applied/rejected actions, dispatched task ids, every paid
@@ -1323,7 +1349,9 @@ async def run_orchestrator_turn(
     Raises:
         HuntRunNotFound: ``run_id`` does not exist (from reading the digest).
     """
-    inputs = await collect_digest_inputs(deps, run_id=run_id, trigger=trigger, trigger_ref=trigger_ref)
+    inputs = await collect_digest_inputs(
+        deps, run_id=run_id, trigger=trigger, trigger_ref=trigger_ref, max_parallel_tasks=max_parallel_tasks
+    )
     catalog = await deps.agents.list_agents(enabled_only=True)
     orchestrator = await deps.agents.get_agent(_ORCHESTRATOR_KEY)
     skills = await deps.agents.list_skills(_ORCHESTRATOR_KEY, enabled_only=True)

@@ -138,10 +138,10 @@ def _resp(*, cost=None, model="fake-1") -> LLMResponse:
 
 
 def _install_fake_orchestrator(monkeypatch, *, failed=False, error=None, responses=()):
-    calls: list[tuple[str, str | None]] = []
+    calls: list[tuple[str, str | None, int]] = []
 
-    async def fake(deps, llm, *, run_id, trigger, trigger_ref):
-        calls.append((trigger, trigger_ref))
+    async def fake(deps, llm, *, run_id, trigger, trigger_ref, max_parallel_tasks):
+        calls.append((trigger, trigger_ref, max_parallel_tasks))
         return OrchestratorTurnResult(
             applied=(),
             rejected=(),
@@ -276,7 +276,7 @@ class TestBrakeAfterTurn:
             m for m in await _messages(env) if m["kind"] == "question" and m["payload"] and "brake" in str(m["payload"])
         ]
         assert len(brake_questions) == 1  # never engaged twice
-        assert ("human_message", "1") in orch_calls
+        assert ("human_message", "1", 3) in orch_calls
 
     @pytest.mark.asyncio
     async def test_failed_turn_still_checks_the_brake(self, make_env, monkeypatch):
