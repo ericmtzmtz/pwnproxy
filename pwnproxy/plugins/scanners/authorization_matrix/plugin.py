@@ -36,9 +36,14 @@ from pwnproxy.plugins.core.base import (
     ScannerPlugin,
 )
 from pwnproxy.plugins.core.config_schema import PluginValidationError
-from pwnproxy.plugins.scanners.authorization_matrix import PLUGIN_NAME, PLUGIN_VERSION, messages_matrix
-from pwnproxy.plugins.scanners.authorization_matrix import messages_stateful
-from pwnproxy.plugins.scanners.authorization_matrix import stateful_ghost_fields, stateful_shadow_routes
+from pwnproxy.plugins.scanners.authorization_matrix import (
+    PLUGIN_NAME,
+    PLUGIN_VERSION,
+    messages_matrix,
+    messages_stateful,
+    stateful_ghost_fields,
+    stateful_shadow_routes,
+)
 from pwnproxy.plugins.scanners.authorization_matrix.config import PLUGIN_SCHEMA
 from pwnproxy.plugins.scanners.authorization_matrix.identities.store import IdentityStore
 from pwnproxy.plugins.scanners.authorization_matrix.plugin_config import PluginConfiguration

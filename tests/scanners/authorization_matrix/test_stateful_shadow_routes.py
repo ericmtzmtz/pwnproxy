@@ -16,7 +16,17 @@ import pytest
 
 from pwnproxy.plugins.scanners.authorization_matrix.stateful_shadow_routes import probe_shadow_routes
 
-from ._stateful_fakes import CANARY, HOST, OUTSIDE_HOST, FakeSessionReader, RecordingReplayer, endpoint, flow, identities, resp
+from ._stateful_fakes import (
+    CANARY,
+    HOST,
+    OUTSIDE_HOST,
+    FakeSessionReader,
+    RecordingReplayer,
+    endpoint,
+    flow,
+    identities,
+    resp,
+)
 
 pytestmark = pytest.mark.asyncio
 

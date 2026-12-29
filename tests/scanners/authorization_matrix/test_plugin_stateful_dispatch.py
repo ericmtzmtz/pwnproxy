@@ -33,7 +33,7 @@ from pwnproxy.plugins.scanners.authorization_matrix.identities.models import Tes
 from pwnproxy.plugins.scanners.authorization_matrix.identities.store import IdentityStore
 from pwnproxy.plugins.scanners.authorization_matrix.plugin import AuthorizationMatrixPlugin
 
-from ._matrix_lab import Lab, Reply
+from ._matrix_lab import Reply
 from ._stateful_fakes import FakeSessionReader, endpoint, flow, ghost
 
 pytestmark = pytest.mark.asyncio

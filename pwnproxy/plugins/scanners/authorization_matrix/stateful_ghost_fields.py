@@ -37,10 +37,9 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from pwnproxy.plugins.core.session_reader import SessionReader
-from pwnproxy.plugins.scanners.authorization_matrix import diff
+from pwnproxy.plugins.scanners.authorization_matrix import diff, stateful_values
 from pwnproxy.plugins.scanners.authorization_matrix import messages_stateful as messages
 from pwnproxy.plugins.scanners.authorization_matrix import stateful_sender as sender
-from pwnproxy.plugins.scanners.authorization_matrix import stateful_values
 from pwnproxy.plugins.scanners.authorization_matrix.findings import SCANNER_NAME, request_data
 from pwnproxy.plugins.scanners.authorization_matrix.hosts import host_key
 from pwnproxy.plugins.scanners.authorization_matrix.identities.models import TestIdentity
