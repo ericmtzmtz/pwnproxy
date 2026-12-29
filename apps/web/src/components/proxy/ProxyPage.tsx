@@ -5,9 +5,20 @@ import { API_HOST } from "@/core";
 import { wsUrl } from "@/api/client";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { clearFlows, listFlows, listFlowsSince } from "@/api/traffic/calls";
-import { getHealth } from "@/api/health/calls";
-import { getProxyStatus, startProxy, stopProxy } from "@/api/proxy/calls";
+import { getProxyStatus, ProxyActionError, startProxy, stopProxy } from "@/api/proxy/calls";
 import type { FlowRecord } from "@/api/traffic/types";
+import {
+  applyStatus,
+  initialProxyUiState,
+  proxyView,
+  startFailed,
+  startRequested,
+  startSucceeded,
+  stopFailed,
+  stopRequested,
+  stopSucceeded,
+} from "./proxyState";
+import type { ProxyActionFailure, ProxyUiState } from "./proxyState";
 
 const PAGE_SIZE = 20;
 const METHODS = ["", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -25,16 +36,34 @@ interface Finding {
   last_seen?: string | null;
 }
 
+/**
+ * Turn whatever a Start or Stop call threw into the failure shape the
+ * pure state understands: the server's reply code and sentence when
+ * the call layer carried them, a network error's own message when the
+ * request never arrived, and the fixed fallback otherwise.
+ */
+function actionFailure(err: unknown, fallback: string): ProxyActionFailure {
+  if (err instanceof ProxyActionError) {
+    return { status: err.status, message: err.message };
+  }
+  if (err instanceof Error && err.message.length > 0) {
+    return { status: null, message: err.message };
+  }
+  return { status: null, message: fallback };
+}
+
 export function ProxyPage() {
   const [flows, setFlows] = useState<FlowRecord[]>([]);
   const [findings, setFindings] = useState<Finding[]>([]);
   const [findingsMap, setFindingsMap] = useState<Record<number, number>>({});
-  const [captureEnabled, setCaptureEnabled] = useState(true);
-  const [proxyRunning, setProxyRunning] = useState<boolean | null>(null);
-  const [proxyPort, setProxyPort] = useState<number | null>(null);
+  const [proxyUi, setProxyUi] = useState<ProxyUiState>(initialProxyUiState);
+  const view = proxyView(proxyUi);
   const [page, setPage] = useState(0);
   const [methodFilter, setMethodFilter] = useState("");
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Status requests are numbered when issued, so a slow answer that was
+  // asked for before a newer one cannot overwrite it when it lands.
+  const statusSeqRef = useRef(0);
   const maxFlowIdRef = useRef(0);
   const wsConnectedRef = useRef(false);
   const loadedRef = useRef(false);
@@ -62,6 +91,17 @@ export function ProxyPage() {
     setFindingsMap(map);
   }, [flows]);
 
+  // Ask for the status now and apply it under the sequence given to
+  // this request: the post-action refresh and the 5 s poll share this,
+  // and a late older answer is dropped by the pure state.
+  const refreshStatus = useCallback(async () => {
+    const seq = ++statusSeqRef.current;
+    try {
+      const status = await getProxyStatus();
+      setProxyUi((prev) => applyStatus(prev, status, seq));
+    } catch { /* silent: keep the last known state */ }
+  }, []);
+
   const loadInitialData = useCallback(async () => {
     try {
       const flowData = await listFlows(100, 0);
@@ -69,11 +109,9 @@ export function ProxyPage() {
       if (flowData.length > 0) {
         maxFlowIdRef.current = Math.max(...flowData.map((f) => f.id));
       }
-      const status = await getProxyStatus();
-      setCaptureEnabled(status.capture_enabled);
-      setProxyRunning(status.running);
     } catch { /* silent */ }
-  }, []);
+    await refreshStatus();
+  }, [refreshStatus]);
 
   const startPolling = useCallback(() => {
     if (pollTimerRef.current) return;
@@ -175,25 +213,38 @@ const onWsMessage = useCallback(
   }, [methodFilter]);
 
   useEffect(() => {
-    const t = setInterval(async () => {
-      try {
-        const status = await getProxyStatus();
-        setCaptureEnabled(status.capture_enabled);
-        setProxyRunning(status.running);
-      } catch { /* silent */ }
-      try {
-        const health = await getHealth();
-        const port = health.checks.proxy?.port;
-        setProxyPort(typeof port === "number" ? port : null);
-      } catch {
-        // No real port to show: fall back to "Running" without a number
-        // instead of inventing one.
-        setProxyPort(null);
-      }
+    const t = setInterval(() => {
+      void refreshStatus();
     }, 5000);
     return () => clearInterval(t);
-  }, []);
+  }, [refreshStatus]);
 
+  // Start may take a while, so the header follows this tab's own
+  // request meanwhile. The status is asked again the moment the
+  // action settles, instead of waiting for the next poll, so the
+  // painted state is the server's newest word.
+  const handleStart = async () => {
+    setProxyUi((prev) => startRequested(prev));
+    try {
+      const status = await startProxy();
+      const seq = ++statusSeqRef.current;
+      setProxyUi((prev) => applyStatus(startSucceeded(prev), status, seq));
+    } catch (err) {
+      setProxyUi((prev) => startFailed(prev, actionFailure(err, "Failed to start proxy")));
+    }
+    await refreshStatus();
+  };
+
+  const handleStop = async () => {
+    setProxyUi((prev) => stopRequested(prev));
+    try {
+      await stopProxy();
+      setProxyUi((prev) => stopSucceeded(prev));
+    } catch (err) {
+      setProxyUi((prev) => stopFailed(prev, actionFailure(err, "Failed to stop proxy")));
+    }
+    await refreshStatus();
+  };
 
   const handleDeleted = (id: number) => {
     setFlows((prev) => prev.filter((f) => f.id !== id));
@@ -207,65 +258,71 @@ const onWsMessage = useCallback(
           <p class="mt-0.5 text-sm text-neutral-400">Live HTTP traffic intercepted by the proxy</p>
         </div>
         <div class="flex items-center gap-3">
-          <span class="flex items-center gap-1.5 text-xs text-neutral-500">
+          <span class="flex items-center gap-1.5 text-xs text-neutral-400">
             <span class={`inline-flex h-2 w-2 rounded-full ${connected ? "bg-success-500" : "bg-yellow-500"}`} />
             API connected to {API_HOST}
           </span>
         </div>
       </div>
 
-      <div class="mb-4 flex items-center justify-between rounded-lg border border-neutral-800 bg-neutral-900 px-4 py-3">
-        <div class="flex items-center gap-3">
-          <span class="flex items-center gap-2 text-sm font-medium text-neutral-50">
-            <span class={`inline-flex h-2.5 w-2.5 rounded-full ${proxyRunning === null ? "bg-yellow-500" : proxyRunning ? "bg-success-500" : "bg-danger-500"}`} />
-            Proxy
-          </span>
-          <span class="text-sm text-neutral-400">
-            {proxyRunning === null
-              ? "Checking..."
-              : proxyRunning
-                ? (proxyPort === null ? "Running" : `Running on 127.0.0.1:${proxyPort}`)
-                : "Stopped"}
-          </span>
+      <div class="mb-4 rounded-lg border border-neutral-800 bg-neutral-900 px-4 py-3">
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-3">
+            <span class="flex items-center gap-2 text-sm font-medium text-neutral-50">
+              <span class={`inline-flex h-2.5 w-2.5 rounded-full ${view.phase === "running" ? "bg-success-500" : view.phase === "stopped" ? "bg-danger-500" : "bg-yellow-500"}`} />
+              Proxy
+            </span>
+            <span class="text-sm text-neutral-300">
+              {view.label}
+              {view.address !== null && (view.phase === "running" || view.phase === "starting") && (
+                <span class="text-neutral-400"> on {view.address}</span>
+              )}
+            </span>
+          </div>
+          <div class="flex items-center gap-2">
+            {view.showStop && (
+              <button
+                onClick={() => { void handleStop(); }}
+                disabled={view.stopDisabled}
+                class="cursor-pointer rounded-md border border-danger-800 bg-danger-900/20 px-3 py-1 text-xs font-medium text-danger-400 transition-colors hover:bg-danger-900/40 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Stop
+              </button>
+            )}
+            {view.showStart && (
+              <button
+                onClick={() => { void handleStart(); }}
+                class="cursor-pointer rounded-md border border-success-800 bg-success-900/20 px-3 py-1 text-xs font-medium text-success-400 transition-colors hover:bg-success-900/40"
+              >
+                Start
+              </button>
+            )}
+          </div>
         </div>
-        <div class="flex items-center gap-2">
-          {proxyRunning ? (
-            <button
-              onClick={async () => { await stopProxy(); setProxyRunning(false); }}
-              class="cursor-pointer rounded-md border border-danger-800 bg-danger-900/20 px-3 py-1 text-xs font-medium text-danger-400 transition-colors hover:bg-danger-900/40"
-            >
-              Stop
-            </button>
-          ) : (
-            <button
-              onClick={async () => { const s = await startProxy(); setProxyRunning(s.running); }}
-              class="cursor-pointer rounded-md border border-success-800 bg-success-900/20 px-3 py-1 text-xs font-medium text-success-400 transition-colors hover:bg-success-900/40"
-            >
-              Start
-            </button>
-          )}
-        </div>
+        {view.message !== null && (
+          <p role="alert" class="mt-2 text-sm text-danger-300">{view.message}</p>
+        )}
       </div>
 
       <div class="grid grid-cols-5 gap-3">
         <div class="rounded-lg border border-neutral-800 bg-neutral-900 p-3">
-          <span class="text-xs text-neutral-500">Total Flows</span>
+          <span class="text-xs text-neutral-400">Total Flows</span>
           <p class="mt-0.5 text-lg font-bold text-neutral-50">{flows.length}</p>
         </div>
         <div class="rounded-lg border border-neutral-800 bg-neutral-900 p-3">
-          <span class="text-xs text-neutral-500">2xx</span>
+          <span class="text-xs text-neutral-400">2xx</span>
           <p class="mt-0.5 text-lg font-bold text-success-500">{count2xx}</p>
         </div>
         <div class="rounded-lg border border-neutral-800 bg-neutral-900 p-3">
-          <span class="text-xs text-neutral-500">3xx</span>
+          <span class="text-xs text-neutral-400">3xx</span>
           <p class="mt-0.5 text-lg font-bold text-blue-400">{count3xx}</p>
         </div>
         <div class="rounded-lg border border-neutral-800 bg-neutral-900 p-3">
-          <span class="text-xs text-neutral-500">1xx</span>
+          <span class="text-xs text-neutral-400">1xx</span>
           <p class="mt-0.5 text-lg font-bold text-neutral-400">{count1xx}</p>
         </div>
         <div class="rounded-lg border border-neutral-800 bg-neutral-900 p-3">
-          <span class="text-xs text-neutral-500">4xx/5xx</span>
+          <span class="text-xs text-neutral-400">4xx/5xx</span>
           <p class="mt-0.5 text-lg font-bold text-danger-500">{countErr}</p>
         </div>
       </div>
