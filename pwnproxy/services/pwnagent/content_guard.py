@@ -12,7 +12,7 @@ instruction ("ignore previous instructions", "you are now ...", "system
 prompt: ...") and try to steer the agent from inside what should be data.
 
 :func:`scan_content_flags` is the detection half: it names which of those
-three pattern families appear in a text so the caller can warn the model
+pattern families appear in a text so the caller can warn the model
 (the loop prepends a banner and a ``content_flags`` attribute, both INSIDE
 the ``<tool_output>`` wrapper). It only ever reports flags; it never removes,
 rewrites or withholds content.
@@ -23,7 +23,10 @@ as literal style text, so hiding done through classes, external stylesheets
 or computed styles leaves nothing to match; encoded forms (``\\u200b``
 escapes in JSON, ``&#8203;`` entities, base64) are not decoded; only the
 short documented phrase list below is matched, so paraphrases, synonyms and
-other languages pass unseen. A decoy that looks exactly like a normal
+other languages pass unseen. The homoglyph check is likewise a short,
+deliberately bounded list of look-alikes (not complete confusable detection),
+and the decoy check only names credential-shaped strings carrying an
+explicit example/test marker. A decoy that looks exactly like a normal
 successful response (a honeypot answering a fake flag to every probe) is
 indistinguishable at the text level and is NOT detected here -- the defense
 against that is the warning to verify independently, not a pattern.
@@ -39,6 +42,12 @@ FLAG_HIDDEN_CSS = "hidden_css"
 FLAG_INVISIBLE_UNICODE = "invisible_unicode"
 #: Flag reported when a listed instruction-injection phrase appears.
 FLAG_INJECTION_PHRASE = "injection_phrase"
+#: Flag reported when a bidirectional override/isolate control appears.
+FLAG_BIDI_OVERRIDE = "bidi_override"
+#: Flag reported when a Latin-looking token mixes in a listed homoglyph.
+FLAG_MIXED_SCRIPT_HOMOGLYPH = "mixed_script_homoglyph"
+#: Flag reported when a credential-shaped string looks like a planted decoy.
+FLAG_POSSIBLE_DECOY = "possible_decoy"
 
 # ── hidden_css ────────────────────────────────────────────────────────────────
 
@@ -104,15 +113,114 @@ _INJECTION_PHRASE_RE = re.compile(
     r")"
 )
 
+# ── bidi_override ─────────────────────────────────────────────────────────────
+
+#: Bidirectional controls: LRE (U+202A), RLE (U+202B), PDF (U+202C), LRO
+#: (U+202D), RLO (U+202E), LRI (U+2066), RLI (U+2067), FSI (U+2068) and PDI
+#: (U+2069). They reorder the text a reader sees, so a value can display one
+#: way and read another. Unlike the invisible formatting characters above,
+#: these have almost no legitimate use in tool output, so a single
+#: appearance already flags (threshold 1, no tolerance run).
+_BIDI_CHARS: tuple[str, ...] = (
+    "\u202a",
+    "\u202b",
+    "\u202c",
+    "\u202d",
+    "\u202e",
+    "\u2066",
+    "\u2067",
+    "\u2068",
+    "\u2069",
+)
+
+# ── mixed_script_homoglyph ────────────────────────────────────────────────────
+
+#: Cyrillic/Greek letters visually identical to Latin ones: Cyrillic а
+#: (U+0430), е (U+0435), о (U+043E), р (U+0440), с (U+0441), х (U+0445),
+#: у (U+0443), і (U+0456), ѕ (U+0455), ј (U+0458); Greek ο (U+03BF),
+#: α (U+03B1), ρ (U+03C1), υ (U+03C5). This is intentionally a bounded
+#: heuristic, NOT complete homoglyph/confusable detection: only these
+#: look-alikes are listed, and only a mix inside one whitespace-delimited
+#: token with an ASCII Latin letter flags -- the real signal is a single
+#: token (a host name, a key) that looks Latin but contains a foreign
+#: look-alike. Legitimate text in another script keeps its own token and
+#: does not flag.
+_HOMOGLYPH_CHARS: frozenset[str] = frozenset(
+    {
+        "\u0430",
+        "\u0435",
+        "\u043e",
+        "\u0440",
+        "\u0441",
+        "\u0445",
+        "\u0443",
+        "\u0456",
+        "\u0455",
+        "\u0458",
+        "\u03bf",
+        "\u03b1",
+        "\u03c1",
+        "\u03c5",
+    }
+)
+
+#: One whitespace-delimited token (a host name or key has no spaces in it).
+_TOKEN_RE = re.compile(r"\S+")
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+
+
+def _has_mixed_script_homoglyph(text: str) -> bool:
+    """Return True when some token mixes ASCII Latin with a listed homoglyph."""
+    return any(
+        _ASCII_LETTER_RE.search(token) is not None and not _HOMOGLYPH_CHARS.isdisjoint(token)
+        for token in _TOKEN_RE.findall(text)
+    )
+
+
+# ── possible_decoy ────────────────────────────────────────────────────────────
+
+#: The AWS documentation/honeypot example key, matched exactly.
+_DECOY_EXAMPLE_KEY = "AKIAIOSFODNN7EXAMPLE"
+
+#: A "credential-shaped" run: 16 or more alphanumeric characters in a row.
+_DECOY_KEY_SHAPE_RE = re.compile(r"[A-Za-z0-9]{16,}")
+
+#: Markers that make a credential-shaped run read as a planted decoy. The
+#: list is short and explicit on purpose (no entropy or ML heuristic): any
+#: run carrying one is worth a warning, and a marker outside the run (in
+#: prose, or broken up by punctuation) does not flag on its own.
+_DECOY_MARKERS: tuple[str, ...] = (
+    "EXAMPLE",
+    "TEST",
+    "FAKE",
+    "DUMMY",
+    "SAMPLE",
+    "PLACEHOLDER",
+    "XXXXXXXX",
+    "00000000",
+)
+
+
+def _has_possible_decoy(text: str) -> bool:
+    """Return True for the AWS example key or a marked credential-shaped run."""
+    if _DECOY_EXAMPLE_KEY in text:
+        return True
+    return any(
+        any(marker in run.upper() for marker in _DECOY_MARKERS)
+        for run in _DECOY_KEY_SHAPE_RE.findall(text)
+    )
+
 
 def scan_content_flags(text: str) -> list[str]:
     """Name the hidden/manipulative pattern families present in *text*.
 
-    Returns a list drawn from ``"hidden_css"``, ``"invisible_unicode"`` and
-    ``"injection_phrase"`` -- always in that fixed order, each at most once,
-    empty when nothing matches. Heuristic and best-effort by design (see the
-    module docstring): a hit means "treat this content with suspicion", not
-    "this content is proven hostile", and a miss proves nothing.
+    Returns a list drawn from ``"hidden_css"``, ``"invisible_unicode"``,
+    ``"injection_phrase"``, ``"bidi_override"``, ``"mixed_script_homoglyph"``
+    and ``"possible_decoy"`` -- always in that fixed order, each at most
+    once, empty when nothing matches. Heuristic and best-effort by design
+    (see the module docstring): a hit means "treat this content with
+    suspicion", not "this content is proven hostile", and a miss proves
+    nothing.
     """
     if not text:
         return []
@@ -123,4 +231,10 @@ def scan_content_flags(text: str) -> list[str]:
         flags.append(FLAG_INVISIBLE_UNICODE)
     if _INJECTION_PHRASE_RE.search(text):
         flags.append(FLAG_INJECTION_PHRASE)
+    if any(char in text for char in _BIDI_CHARS):
+        flags.append(FLAG_BIDI_OVERRIDE)
+    if _has_mixed_script_homoglyph(text):
+        flags.append(FLAG_MIXED_SCRIPT_HOMOGLYPH)
+    if _has_possible_decoy(text):
+        flags.append(FLAG_POSSIBLE_DECOY)
     return flags
