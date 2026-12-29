@@ -1,4 +1,5 @@
 """Pydantic models shared across the LLM layer."""
+import copy
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -52,6 +53,14 @@ class LLMMessage(BaseModel):
     #: no call id (see providers/ollama.py) and keys a tool result by name
     #: (``tool_name``) instead.
     name: str | None = None
+    #: Set on an ``"assistant"`` message: the calls the model asked for on that
+    #: turn, exactly as they arrived in ``LLMResponse.tool_calls``. The
+    #: ``"tool"`` messages that answer them follow it in the history.
+    tool_calls: list[LLMToolCall] = Field(default_factory=list)
+    #: Set on an ``"assistant"`` message: opaque payload copied from
+    #: ``LLMResponse.provider_state``. Only the provider that created it reads
+    #: it; everyone else carries it untouched.
+    provider_state: dict | None = None
 
 
 class LLMRequest(BaseModel):
@@ -66,6 +75,8 @@ class LLMRequest(BaseModel):
     #: features. ``UnifiedLLMClient.generate_structured`` (json_mode-only)
     #: strips ``tools`` before sending, even if a caller set both.
     tools: list[LLMToolSpec] | None = None
+    #: Time limit for this call, in seconds. ``None`` keeps the provider's own.
+    timeout_s: float | None = None
 
     @model_validator(mode="after")
     def _reject_json_mode_with_tools(self) -> "LLMRequest":
@@ -109,6 +120,26 @@ class LLMResponse(BaseModel):
     #: once per request, while ``tool_calls`` is read in a loop on every
     #: response — see docs/sesiones/ai.md for the full rationale.
     tool_calls: list[LLMToolCall] = Field(default_factory=list)
+    #: Cost of this call in USD. ``None`` means "unknown", never "free": a
+    #: spending limit must not read a missing price as ``0``.
+    cost_usd: float | None = None
+    #: What the provider needs back on the next turn (e.g. reasoning blocks).
+    #: Opaque: see ``LLMMessage.provider_state``.
+    provider_state: dict | None = None
+
+    def as_message(self) -> LLMMessage:
+        """Return the ``assistant`` turn to append to the history.
+
+        It goes before the ``"tool"`` messages that answer ``tool_calls``. The
+        calls and the provider state are deep copies, so editing the history
+        never alters this response (nor the other way around).
+        """
+        return LLMMessage(
+            role="assistant",
+            content=self.text,
+            tool_calls=[call.model_copy(deep=True) for call in self.tool_calls],
+            provider_state=copy.deepcopy(self.provider_state),
+        )
 
 
 def response_hit_cap(resp: LLMResponse, max_tokens: int) -> bool:
