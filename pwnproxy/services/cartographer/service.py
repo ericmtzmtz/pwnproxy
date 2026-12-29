@@ -245,9 +245,9 @@ def _resolve_and_route_cpu(
     chunk_manifest: Sequence[ChunkManifestEntry],
     scope_config: Any,
 ) -> tuple[TrafficRoutes, list[EndpointEntry], list[GhostFieldEntry], ClassificationContext]:
-    """CPU half of the D2/D20 pipeline: host chain, route rows, classification.
+    """CPU half of the run pipeline: host chain, route rows, classification.
 
-    Order matches design D2/D6/D20: (i) provisional context (traffic templates +
+    Order: (i) provisional context (traffic templates +
     endpoints) and steps 1-3 of the host chain; (ii) ``asset`` step with the
     context rebuilt from the page-resolved endpoints; (iii) ``build_traffic_routes``
     over the resolved mentions — EVERY catalog group becomes one row with its
@@ -291,11 +291,11 @@ def _build_endpoint_rewrites_cpu(
     traffic_catalog: TrafficCatalog | None = None,
     chunk_manifest: Sequence[ChunkManifestEntry] | None = None,
 ) -> list[EndpointRewrite]:
-    """CPU half of the D9 write-back: resolve host + classify every row.
+    """CPU half of the write-back: resolve host + classify every row.
 
     Deduplicated before the expensive work: ~40k persisted rows share ~3.5k
     ``(host, path_template, operation_key)`` keys and a few hundred assets, so
-    the D6 chain runs once per distinct ``(host, host_source, source_asset)``
+    the host chain runs once per distinct ``(host, host_source, source_asset)``
     and the classification once per ``(host, path_template)`` (the context
     memo). The SQL guards in ``save_run`` still decide what is written: this
     only computes the candidate rewrite per row.
@@ -692,7 +692,7 @@ class CartographerService:
 
                 is_discarded = is_discarded_entry
         deduped_slices = _dedupe_slices(slices)
-        # D20: the LLM sees ONLY the signal rows — ``shadow`` + ``blocked``,
+        # The LLM sees ONLY the signal rows — ``shadow`` + ``blocked``,
         # hidden categories included — and they ARE the same objects that get
         # saved below, so its notes and risk upgrades land on the stored rows.
         llm_targets = [entry for entry in map_endpoints if entry.kind in ("shadow", "blocked")]
@@ -714,7 +714,7 @@ class CartographerService:
         if is_cancelled is not None and is_cancelled():
             raise asyncio.CancelledError()
 
-        # D9 write-back: resolve host + classify EVERY persisted endpoint row
+        # Write-back: resolve host + classify EVERY persisted endpoint row
         # of the session with this run's context. CPU-bound (thousands of
         # rows), so it runs off the event loop and is deduplicated inside.
         session_rows = await self._storage.read_session_endpoints(session_id=self._session_id)
@@ -726,7 +726,7 @@ class CartographerService:
             chunk_manifest=manifest,
         )
 
-        # D20 counts: four NON-OVERLAPPING buckets that sum the stored rows.
+        # Counts: four NON-OVERLAPPING buckets that sum the stored rows.
         # ``unconfirmed`` = visible category, evidence != confirmed and no JS
         # mention; every other row counts by its kind (hidden categories
         # included). ``traffic_rows_dropped`` travels apart.

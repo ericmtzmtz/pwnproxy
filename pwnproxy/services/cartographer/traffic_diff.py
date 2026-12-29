@@ -8,7 +8,7 @@ The route rows of a run are built by :mod:`traffic_routes` from this catalog
 and the JS mentions; the shadow/blocked diff engine that used to live here is
 gone — every observed group is a row now, with its evidence and kind.
 
-PII-safe by construction (rule D8): scalar values are never extracted or
+PII-safe by construction (redaction rule): scalar values are never extracted or
 returned, request/response headers (including ``Authorization``) are never
 read except for ``Content-Type`` sniffing, the ``Origin``/``Referer`` host
 (the only header data kept is ``host[:port]`` lowercase), ``Sec-Fetch-Site``
@@ -104,14 +104,14 @@ _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH"})
 #: Bytes of a 401/403 HTML body read for the block-page fingerprint (cap).
 MAX_BLOCK_PAGE_BYTES = 262_144
 
-#: Occurrences of ONE URL variant rejected before its search stops (D20): a
+#: Occurrences of ONE URL variant rejected before its search stops: a
 #: rejected occurrence advances the scan ONE character — quadratic on hostile
 #: pages (an 8,000-char route against 256 KB of "/a" costed 3.6 s). Accepted
 #: removals are NOT capped; each variant gets its own budget (the remover is
 #: called once per variant).
 _MAX_URL_REMOVAL_REJECTIONS = 1_000
 
-#: ``Sec-Fetch-Site`` values meaning a page asked for the request (D20).
+#: ``Sec-Fetch-Site`` values meaning a page asked for the request.
 _PAGE_REQUESTED_VALUES = frozenset({"same-origin", "same-site", "cross-site"})
 
 #: The ONE marker substituted into block-page text before hashing: every
@@ -170,7 +170,7 @@ def sanitize_field_key(key: str) -> str | None:
 
 
 def sanitize_key_path(path: str) -> str | None:
-    """Validate a dotted key path segment by segment (conservative D8).
+    """Validate a dotted key path segment by segment (conservative).
 
     Any segment that fails :func:`sanitize_field_key` — including an empty
     segment from ``a..b`` — discards the WHOLE path: a suspicious intermediate
@@ -234,7 +234,7 @@ def extract_json_schema_keys(payload: Any, max_depth: int = MAX_SCHEMA_DEPTH) ->
                 if key is None:
                     continue
                 path = f"{prefix}.{key}" if prefix else key
-                # D8: the CONCATENATED path is what gets persisted, so it must
+                # the CONCATENATED path is what gets persisted, so it must
                 # pass the length cap too — per-segment sanitising alone let
                 # 70-113-char dot paths through on real sessions. An over-long
                 # path is dropped AND its subtree is never descended.
@@ -455,7 +455,7 @@ def _normalized_authority(url: str) -> str:
 
 
 def _page_requested(headers: Any) -> bool:
-    """Whether ``Sec-Fetch-Site`` says a page asked for the request (D20).
+    """Whether ``Sec-Fetch-Site`` says a page asked for the request.
 
     Case-insensitive, surrounding whitespace ignored; the values
     ``same-origin``, ``same-site`` and ``cross-site`` count as page-requested.
@@ -475,7 +475,7 @@ def _remove_url_occurrences(text: str, needle: str) -> str:
     :data:`_MAX_URL_REMOVAL_REJECTIONS` occurrences of ONE variant cannot be
     removed, that variant stops being searched: rejected candidates advance
     the scan one character at a time, which is quadratic on hostile pages
-    (D20). What was already removed stays removed, and every call (one
+    What was already removed stays removed, and every call (one
     per variant) gets its own budget. Linear scan otherwise.
     """
     if not needle:
@@ -512,7 +512,7 @@ def _scrub_volatile_strip(match: re.Match[str]) -> str:
 
 
 def _scrub_block_page_text(text: str, url: str) -> str:
-    """Reduce a 401/403 HTML body to its stable skeleton (D20 fingerprints).
+    """Reduce a 401/403 HTML body to its stable skeleton (fingerprints).
 
     Order (contract): HTML-entity unescape and ``\\/`` -> ``/`` (Akamai writes
     the URL with entities, Cloudflare with ``\\/``); then the requested URL,
@@ -563,7 +563,7 @@ def _block_page_fingerprint(
     response_headers: Any,
     response_body: bytes | None,
 ) -> str:
-    """sha256 fingerprint of a repeated block page, else ``""`` (D20).
+    """sha256 fingerprint of a repeated block page, else ``""``.
 
     Only 401/403 responses whose ``Content-Type`` (up to ``;``) is
     ``text/html`` with a non-empty decompressed body get a fingerprint; the
@@ -624,7 +624,7 @@ class CatalogFlow:
     of the request's ``Origin``/``Referer`` headers (used to resolve the page
     that loaded an asset); cookies and ``Authorization`` are never read.
 
-    D20 run signals (J3b), computed from data already read: ``authority`` is
+    Run signals, computed from data already read: ``authority`` is
     the persisted host form of the request URL (``normalize_host``, default
     port dropped, IPv6 without brackets — http and https stay together);
     ``page_requested`` says a page asked for the request (``Sec-Fetch-Site``
@@ -667,7 +667,7 @@ def _build_catalog_flow(
     response_body: bytes | None,
 ) -> CatalogFlow | None:
     """One catalog row; ``None`` when ``urlsplit`` cannot split ``url`` (bad
-    IPv6 brackets, NFKC-invalid netloc — D20): such a request stays OUT
+    IPv6 brackets, NFKC-invalid netloc): such a request stays OUT
     of the catalog and the rest of the load goes on. ONLY the parse is guarded
     — a real bug anywhere else in here must keep raising."""
     try:
