@@ -53,6 +53,7 @@ PLUGIN_NAMES = (
     "hpp",
     "header-pollution",
     "jwt",
+    "cors",
     "authorization-matrix",
     "example-checker",
 )
