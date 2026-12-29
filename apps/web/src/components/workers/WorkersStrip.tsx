@@ -71,6 +71,14 @@ export function WorkersStrip() {
   // strip only shows the verdict and the sentence it publishes.
   const scanPaused = data.active_scan_allowed === false;
   const pauseReason = data.active_scan_blocked_reason ?? "";
+  const droppedEntries = Object.entries(data.dropped_flows ?? {}).filter(([, count]) => count > 0);
+  const droppedTotal = droppedEntries.reduce((sum, [, count]) => sum + count, 0);
+  const droppedTitle =
+    droppedEntries.length > 0
+      ? `Flows skipped before reaching a scanner because its queue was full — ${droppedEntries
+          .map(([scanner, count]) => `${scanner}: ${count.toLocaleString()}`)
+          .join(", ")}`
+      : undefined;
 
   return (
     <div class="flex flex-wrap items-center gap-2 rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2">
@@ -105,6 +113,14 @@ export function WorkersStrip() {
         paused={scanPaused}
         title={scanPaused ? pauseReason : undefined}
       />
+      {droppedTotal > 0 ? (
+        <Chip
+          label="Dropped"
+          detail={`${droppedTotal.toLocaleString()} flows`}
+          busy={false}
+          title={droppedTitle}
+        />
+      ) : null}
       {scanPaused ? (
         <p role="status" class="w-full text-[11px] font-medium text-warning-300">
           {pauseReason}
