@@ -23,11 +23,12 @@ from pwnproxy.plugins.core.loader import PluginLoader
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.transport.rest.app import app
 
-#: Built-ins shipped in the tree, in the order the catalog sorts them. ``hpp``,
-#: ``header-pollution`` and ``jwt`` ship disabled by default: listed with
+#: Built-ins shipped in the tree, in the order the catalog sorts them. ``cors``,
+#: ``hpp``, ``header-pollution`` and ``jwt`` ship disabled by default: listed with
 #: ``enabled=False``, never loaded until the operator turns them on.
 BUILTIN_NAMES = [
     "command-injection",
+    "cors",
     "header-pollution",
     "hpp",
     "jwt",
@@ -108,6 +109,7 @@ def test_catalog_is_served_with_the_obligatory_fields(make_client):
         ("builtin", "pwnproxy", version, enabled, None, loaded, "scanner")
         for version, enabled, loaded in (
             ("0.1.0", True, True),  # command-injection
+            ("0.2.0", False, False),  # cors: disabled by default
             ("0.2.0", False, False),  # header-pollution: disabled by default
             ("0.2.0", False, False),  # hpp: disabled by default
             ("0.2.0", False, False),  # jwt: disabled by default
@@ -137,6 +139,7 @@ def test_two_calls_return_the_same_order(make_client):
 
     assert first == second == [
         ("command-injection", "builtin", True),
+        ("cors", "builtin", False),
         ("header-pollution", "builtin", False),
         ("hpp", "builtin", False),
         ("jwt", "builtin", False),

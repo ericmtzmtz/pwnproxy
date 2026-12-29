@@ -36,6 +36,7 @@ SCANNER_NAMES = frozenset(
         "hpp",
         "header-pollution",
         "jwt",
+        "cors",
     }
 )
 
