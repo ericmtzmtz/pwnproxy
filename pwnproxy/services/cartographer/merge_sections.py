@@ -7,7 +7,7 @@ algorithm and the public per-section helpers):
   contract bullets documented in ``merge.py``;
 - one stable entity **key** per section;
 - one field-**policies** table per section (every schema field covered);
-- one read-side **sort** per section (the D12 tuple for endpoints, replacing
+- one read-side **sort** per section (the sort tuple for endpoints, replacing
   the retired risk -> blocked -> hits order).
 
 Import direction is deliberate: this module only TYPE-checks :class in
@@ -133,7 +133,7 @@ def _host_source_rank(value: Any) -> int:
 
 
 def host_source_strongest(prev: Any, incoming: Any) -> Any:
-    """``host_source`` merges by PRECEDENCE, never "newest wins" (D9/D6).
+    """``host_source`` merges by PRECEDENCE, never "newest wins".
 
     ``literal`` > ``config`` > ``page`` > ``asset`` > ``""``: a later guess
     never degrades a fact, so an old ``literal`` host stays ``literal`` even
@@ -186,7 +186,7 @@ endpoint_policies = {
     "hit_count": latest_positive_int,
     "slice_snippet": latest_nonempty,
     "semantic_notes": lines_union,
-    # D9/D6: the view category is recomputed every run (freshest non-empty
+    # The view category is recomputed every run (freshest non-empty
     # observation wins); host provenance by precedence, never newest-wins;
     # a known bundle offset survives a later "-1 = unknown".
     "category": latest_nonempty,
@@ -195,7 +195,7 @@ endpoint_policies = {
 }
 
 
-#: D12 category order; every hidden category sorts after the visible ones with
+#: Category order; every hidden category sorts after the visible ones with
 #: its own deterministic rank (they only show up when explicitly requested).
 _CATEGORY_RANK: dict[str, int] = {
     "in_scope": 0,
@@ -208,19 +208,19 @@ _CATEGORY_RANK: dict[str, int] = {
     "unconfirmed": 7,
 }
 
-#: Risk rank of D12 (``high`` = 0); an absent/unknown risk sorts after ``low``.
+#: Risk rank (``high`` = 0); an absent/unknown risk sorts after ``low``.
 _RISK_RANK: dict[str, int] = {"high": 0, "medium": 1, "low": 2}
 _RISK_UNKNOWN_RANK = len(_RISK_RANK)
 
 
 def category_rank(category: Any) -> int:
-    """D12 category rank; absent/blank counts as ``unknown`` (visible)."""
+    """Category rank; absent/blank counts as ``unknown`` (visible)."""
     value = category if isinstance(category, str) and category else "unknown"
     return _CATEGORY_RANK.get(value, _CATEGORY_RANK["unknown"])
 
 
 def row_signals(data: dict[str, Any]) -> frozenset[str]:
-    """Interest words and sink tags carried by one row (the D12 signals).
+    """Interest words and sink tags carried by one row (the signals).
 
     ``INTEREST_WORDS`` is the single list in ``schemas``; each word matches
     case-insensitively as a substring of ``path_template + host +
@@ -239,7 +239,7 @@ def row_signals(data: dict[str, Any]) -> frozenset[str]:
 
 
 def signal_frequencies(rows: Iterable[dict[str, Any]]) -> dict[str, int]:
-    """Per signal, how many VISIBLE LEAD rows carry it (D12 rarity population).
+    """Per signal, how many VISIBLE LEAD rows carry it (rarity population).
 
     Callers pass ALL the already grouped rows, visible and hidden alike; this
     counts only the visible ones that are signal leads (:func:`is_lead`:
@@ -272,7 +272,7 @@ def signal_rarity(data: dict[str, Any], frequencies: Mapping[str, int]) -> float
 
 
 def endpoint_sort_key(record: MergeRecord, frequencies: Mapping[str, int] | None = None) -> tuple:
-    """D12 deterministic order tuple (smaller sorts first):
+    """Deterministic order tuple (smaller sorts first):
 
     1. risk: ``high``=0, ``medium``=1, ``low``=2 (anything else after ``low``);
     2. signal rarity: fewest visible rows sharing any interest word or sink

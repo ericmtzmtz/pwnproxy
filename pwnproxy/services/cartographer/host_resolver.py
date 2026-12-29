@@ -1,4 +1,4 @@
-"""Deterministic post-cache host resolution chain (design D6).
+"""Deterministic post-cache host resolution chain.
 
 Pure module: applies the ordered host chain AFTER the bundle cache, over
 endpoints whose ``source_asset`` was already re-linked by the service to the
@@ -172,7 +172,7 @@ def build_page_index(traffic_catalog: Any | None) -> dict[tuple[str, str], list[
 
 
 def _build_parent_map(chunk_manifest: Sequence[Any] | None) -> dict[str, tuple[str, ...]]:
-    """``from_asset`` ancestry per chunk asset key (D6 chunk chain)."""
+    """``from_asset`` ancestry per chunk asset key (chunk chain)."""
     parents: dict[str, list[str]] = {}
     for entry in chunk_manifest or ():
         child = _asset_key(str(_field(entry, "chunk_url", "") or ""))
@@ -326,7 +326,7 @@ def resolve_page_hosts(
     context: ClassificationContext | None = None,
     scope_config: Any | None = None,
 ) -> list[EndpointEntry]:
-    """Apply D6 steps 1-3: keep ``literal``/``config`` hosts, resolve ``page``.
+    """Apply steps 1-3: keep ``literal``/``config`` hosts, resolve ``page``.
 
     Returns new endpoints; the input sequence is never mutated. Without a
     ``context`` but with ``scope_config`` a classification context is built
@@ -350,7 +350,7 @@ def resolve_asset_hosts(
     *,
     context: ClassificationContext | None = None,
 ) -> list[EndpointEntry]:
-    """Apply D6 step 4 (``asset`` host) to endpoints that still have no host."""
+    """Apply step 4 (``asset`` host) to endpoints that still have no host."""
     return [_resolve_asset_endpoint(entry, context) for entry in endpoints]
 
 
@@ -362,7 +362,7 @@ def resolve_hosts(
     context: ClassificationContext | None = None,
     scope_config: Any | None = None,
 ) -> list[EndpointEntry]:
-    """Apply the full D6 chain (steps 1-5) as one pure function."""
+    """Apply the full host chain (steps 1-5) as one pure function."""
     resolved = resolve_page_hosts(
         endpoints,
         traffic_catalog=traffic_catalog,

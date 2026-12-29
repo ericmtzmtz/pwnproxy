@@ -1,10 +1,10 @@
-"""The ONE evidence/kind/risk table of the cartographer view and run (D20).
+"""The ONE evidence/kind/risk table of the cartographer view and run.
 
 Pure module: no SQLAlchemy, no database, no network. Every consumer reads the
 vocabulary and the rules from here: the run decides ``evidence`` per method+route
 (``traffic_routes``), the cross-run fusion settles it (:mod:`run_merge`), the
 view derives what the stored rows still lack (:func:`evidence_from_statuses`,
-applied when it builds the cached view) and the D12 order counts the leads
+applied when it builds the cached view) and the sort order counts the leads
 (:func:`is_lead`). ``tree.py`` and ``discards.py`` read what the rule stored,
 never statuses on their own.
 
@@ -20,12 +20,12 @@ Evidence vocabulary (``EndpointEvidence`` in ``schemas.py``, strongest first):
 Values that are not integers (``bool`` included) are ignored. On joining, the
 JS-mention exemption settles a stored value (:func:`settle_evidence`); the
 kind table (:func:`route_kind`), its base risk (:func:`base_risk`) and the
-D12 lead flag (:func:`is_lead`) all read the settled evidence.
+lead flag (:func:`is_lead`) all read the settled evidence.
 
-The view rule (D20): a row whose category is visible, whose evidence is not
+The view rule: a row whose category is visible, whose evidence is not
 ``confirmed`` and which is NOT mentioned by the JS is published as
 ``unconfirmed`` with ``risk = "low"``. The category lives in TWO places on a
-view record: ``data["category"]`` and ``MergeRecord.alternatives`` (D19);
+view record: ``data["category"]`` and ``MergeRecord.alternatives``;
 both are rewritten, otherwise opening a discarded branch would place the row
 back under its stored visible category.
 """
@@ -42,7 +42,7 @@ from pwnproxy.services.cartographer.schemas import (
     is_visible_category,
 )
 
-#: Statuses that do NOT confirm a route on their own (D20 table).
+#: Statuses that do NOT confirm a route on their own.
 UNCONFIRMED_STATUSES: frozenset[int] = frozenset({404, 410, 429, 502, 503, 504})
 
 #: Statuses that mean "the route does not exist".
@@ -51,7 +51,7 @@ NOT_FOUND_STATUSES: frozenset[int] = frozenset({404, 410})
 #: Statuses that mean "access denied" (the blocked edge of the kind table).
 DENIED_STATUSES: frozenset[int] = frozenset({401, 403})
 
-#: View-only category of a visible row nobody confirmed (D20).
+#: View-only category of a visible row nobody confirmed.
 UNCONFIRMED_CATEGORY = "unconfirmed"
 
 
@@ -71,7 +71,7 @@ def _status_codes(statuses: Iterable[object]) -> list[int]:
 
 
 def evidence_from_statuses(statuses: Iterable[object]) -> EndpointEvidence:
-    """Derive the ``evidence`` value from a row's observed statuses (D20).
+    """Derive the ``evidence`` value from a row's observed statuses.
 
     Precedence (first that applies): some status outside
     :data:`UNCONFIRMED_STATUSES` -> ``confirmed``; else some 404/410 ->
@@ -98,7 +98,7 @@ def evidence_from_statuses(statuses: Iterable[object]) -> EndpointEvidence:
 
 
 def settle_evidence(evidence: EndpointEvidence, in_js: bool) -> EndpointEvidence:
-    """Apply the JS-mention exemption to a stored ``evidence`` value (D20).
+    """Apply the JS-mention exemption to a stored ``evidence`` value.
 
     A ``generic_block`` label on a route a script mentions is own evidence —
     the repeat-block rule only labels what nobody mentioned — so it settles
@@ -110,7 +110,7 @@ def settle_evidence(evidence: EndpointEvidence, in_js: bool) -> EndpointEvidence
 
 
 def route_kind(evidence: EndpointEvidence, statuses: Iterable[object], in_js: bool) -> EndpointKind:
-    """The D20 kind table, in its order.
+    """The kind table, in its order.
 
     ``shadow`` when the JS mentions the route and no response confirms it (a
     404-only traffic included); else ``blocked`` when a 401/403 was seen and
@@ -134,7 +134,7 @@ def access_varies(kind: EndpointKind | str, statuses: Iterable[object]) -> bool:
 
 
 def base_risk(kind: str, statuses: Iterable[object]) -> RiskLevel:
-    """Base risk of a kind (D20 table): the risk column before any LLM upgrade.
+    """Base risk of a kind: the risk column before any LLM upgrade.
 
     ``observed`` rises to ``medium`` when the route sometimes answers
     401/403 and sometimes succeeds (:func:`access_varies`). A ``blocked`` row
@@ -152,7 +152,7 @@ def base_risk(kind: str, statuses: Iterable[object]) -> RiskLevel:
 
 
 def is_lead(data: Mapping[str, Any]) -> bool:
-    """Whether a row is a signal lead for the D12 rarity population.
+    """Whether a row is a signal lead for the rarity population.
 
     Leads are ``shadow``, ``blocked`` and ``observed`` rows whose access
     varies; normal rows use the leads' frequencies without adding to them, so
@@ -166,7 +166,7 @@ def is_lead(data: Mapping[str, Any]) -> bool:
 
 
 def in_js_from_data(data: Mapping[str, Any]) -> bool:
-    """Whether a script bundle mentions the route (``in_js`` of D20).
+    """Whether a script bundle mentions the route (``in_js``).
 
     True when the row's ``kind`` is ``shadow`` or it carries a non-empty
     ``source_asset``.
@@ -178,7 +178,7 @@ def in_js_from_data(data: Mapping[str, Any]) -> bool:
 
 
 def confirmed_or_in_js(evidence: object, in_js: object) -> bool:
-    """Whether a row carries positive route evidence (D20 novelty population).
+    """Whether a row carries positive route evidence (novelty population).
 
     Confirmed by traffic OR mentioned by the JS. The discard novelty counters
     (``discarded_new_count`` / ``new_since_count``) look only at these rows,
@@ -190,12 +190,12 @@ def confirmed_or_in_js(evidence: object, in_js: object) -> bool:
 
 
 def _turn_unconfirmed(record: Any, evidence: object, in_js: object) -> None:
-    """The ONE decision of the view-only ``unconfirmed`` category (D20).
+    """The ONE decision of the view-only ``unconfirmed`` category.
 
     A row whose category is visible, whose evidence is not ``confirmed`` and
     which no script mentions becomes the hidden ``unconfirmed`` category with
     ``risk = "low"``; the category is rewritten in ``MergeRecord.alternatives``
-    too (the candidate attrs of D19), otherwise opening a discarded branch
+    too (the candidate attrs), otherwise opening a discarded branch
     would place the row back under its stored visible category. Rows already
     hidden keep their category and risk. Both view paths reach this through
     here — the old one derives the two inputs from statuses, the fused one
@@ -232,7 +232,7 @@ def _turn_unconfirmed(record: Any, evidence: object, in_js: object) -> None:
 
 
 def apply_view_evidence(record: Any) -> None:
-    """Apply the D20 view rule to ONE merged/grouped record, in place.
+    """Apply the view rule to ONE merged/grouped record, in place.
 
     Writes ``evidence`` and ``in_js`` into ``record.data`` derived from the
     observed statuses (the old-format path: the derivation runs even when the
@@ -242,7 +242,7 @@ def apply_view_evidence(record: Any) -> None:
     Rows already hidden (``third_party``, ``static``, ``noise``,
     ``out_of_scope``, ``unconfirmed``) keep their category and risk. The
     stored ``kind``, ``risk`` and category of the database row are untouched:
-    this runs on the view record only, before frequencies and D12 sort keys.
+    this runs on the view record only, before frequencies and sort keys.
 
     Args:
         record: A :class:`~pwnproxy.services.cartographer.merge.MergeRecord`
@@ -257,13 +257,13 @@ def apply_view_evidence(record: Any) -> None:
 
 
 def apply_fused_verdict(record: Any) -> None:
-    """Apply the D20 verdict to ONE FUSED record, in place (new-format path).
+    """Apply the verdict to ONE FUSED record, in place (new-format path).
 
     The fusion already settled ``evidence`` and ``in_js`` (the module's table,
     strongest-first), so the row decides its own ``unconfirmed`` category
     through the SAME single decision (:func:`_turn_unconfirmed`) instead of
     deriving anything from statuses. Runs after grouping and BEFORE the signal
-    frequencies and the D12 sort keys, exactly like :func:`apply_view_evidence`.
+    frequencies and the sort keys, exactly like :func:`apply_view_evidence`.
 
     Args:
         record: A :class:`~pwnproxy.services.cartographer.merge.MergeRecord`
