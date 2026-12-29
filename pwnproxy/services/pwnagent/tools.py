@@ -602,6 +602,14 @@ class UpdateChainCandidateArgs(_Args):
     )
 
 
+class TriageCandidateArgs(_Args):
+    """D18: annotation only — never changes the candidate's status."""
+
+    candidate_id: int = Field(ge=1, description="Candidate id to triage.")
+    verdict: Literal["will_pay", "gray_area", "likely_na"] = Field(description="Triage verdict.")
+    note: str | None = Field(default=None, max_length=4096, description="Triage reasoning, free text.")
+
+
 class AddFindingArgs(_Args):
     scanner: str = Field(min_length=1, max_length=255, description="Plugin catalog name.")
     url: str = Field(min_length=1, max_length=8192, description="Finding URL.")
@@ -617,6 +625,19 @@ class AddFindingArgs(_Args):
     extra: dict[str, Any] = Field(default_factory=dict, description="Extra JSON fields.")
     request_data: dict[str, Any] | None = Field(default=None, description="Triggering request JSON.")
     response_data: dict[str, Any] | None = Field(default=None, description="Bounded response JSON.")
+
+
+class SetFindingCvssArgs(_Args):
+    """D18: the score is stored as assessed; severity is derived server-side."""
+
+    finding_id: int = Field(ge=1, description="Stored finding id.")
+    cvss_vector: str = Field(
+        min_length=1,
+        max_length=512,
+        pattern=r"^CVSS:3\.[01]/",
+        description="CVSS v3 vector string, e.g. CVSS:3.1/AV:N/AC:L/...",
+    )
+    cvss_score: float = Field(ge=0.0, le=10.0, description="CVSS base score, 0.0 to 10.0.")
 
 
 class TriggerScanArgs(_Args):
@@ -710,7 +731,7 @@ def build_tool_registry(
     poll_s: float = 1.0,
     sleep: _Sleep = asyncio.sleep,
 ) -> dict[str, ToolDefinition]:
-    """Build the 21 specialist tools over ``api``.
+    """Build the 23 specialist tools over ``api``.
 
     Args:
         api: The API client every tool calls (routes under ``/api/v1``).
@@ -720,8 +741,9 @@ def build_tool_registry(
 
     Returns:
         ``{name: ToolDefinition}`` with the 16 local and 5 request tools of
-        D6, in the D6 order. ``ask_human``/``finish_task`` carry no handler:
-        the loop owns those two signals.
+        D6 plus the 2 D18 local tools (``triage_candidate``,
+        ``set_finding_cvss``), in the D6 order. ``ask_human``/``finish_task``
+        carry no handler: the loop owns those two signals.
     """
 
     async def _call(
@@ -1070,6 +1092,20 @@ def build_tool_registry(
             return _error(reply)
         return _ok(_project_candidate(reply.data))
 
+    async def triage_candidate(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = TriageCandidateArgs.model_validate(model)
+        body: dict[str, Any] = {"verdict": args.verdict}
+        if args.note is not None:
+            body["note"] = args.note
+        reply = await _call(
+            "PATCH",
+            f"/api/v1/hunt/runs/{ctx.run_id}/candidates/{args.candidate_id}/triage",
+            json_body=body,
+        )
+        if _is_error(reply.status):
+            return _error(reply)
+        return _ok(_project_candidate(reply.data))
+
     async def add_finding(ctx: ToolContext, model: BaseModel) -> ToolResult:
         args = AddFindingArgs.model_validate(model)
         body: dict[str, Any] = {
@@ -1101,6 +1137,20 @@ def build_tool_registry(
             # finding, not on which session stored it.
             return _ok(_pick(data, ("id", "scanner", "duplicate")))
         return _ok(_project_finding_row(data, text_cap=160))
+
+    async def set_finding_cvss(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = SetFindingCvssArgs.model_validate(model)
+        reply = await _call(
+            "PATCH",
+            f"/api/v1/findings/{args.finding_id}/cvss",
+            json_body={"cvss_vector": args.cvss_vector, "cvss_score": args.cvss_score},
+        )
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        raw_finding = data.get("finding")
+        finding: Mapping[str, Any] = raw_finding if isinstance(raw_finding, Mapping) else data
+        return _ok(_pick(finding, ("id", "cvss_vector", "cvss_score", "cvss_severity")))
 
     # ── request tools (target-touching, budget-counted) ──
 
@@ -1308,7 +1358,9 @@ def build_tool_registry(
         _local("propose_discard", "Propose discarding a tree branch. A person confirms; nothing is hidden yet.", ProposeDiscardArgs, propose_discard),
         _local("propose_chain_candidate", "Propose a chained candidate in the current hunt run.", ProposeChainCandidateArgs, propose_chain_candidate),
         _local("update_chain_candidate", "Move a chain candidate to a new status.", UpdateChainCandidateArgs, update_chain_candidate),
+        _local("triage_candidate", "Record the triage verdict of a chain candidate (annotation, no status change).", TriageCandidateArgs, triage_candidate),
         _local("add_finding", "Publish one finding (scanner must be in the plugin catalog).", AddFindingArgs, add_finding),
+        _local("set_finding_cvss", "Record the CVSS vector and score of a stored finding.", SetFindingCvssArgs, set_finding_cvss),
         ToolDefinition(name="ask_human", description="Ask the human a question (loop signal).", tool_class="local", args_model=AskHumanArgs, handler=None),
         ToolDefinition(name="finish_task", description="Finish the task with a summary (loop signal).", tool_class="local", args_model=FinishTaskArgs, handler=None),
         _request("trigger_scan", "Scan a URL. Waits for completion unless wait_s runs out.", TriggerScanArgs, trigger_scan),
@@ -1340,7 +1392,9 @@ __all__ = [
     "ReplayFlowArgs",
     "RunCartographerArgs",
     "SearchFlowsArgs",
+    "SetFindingCvssArgs",
     "TriggerScanArgs",
+    "TriageCandidateArgs",
     "UpdateChainCandidateArgs",
     "build_tool_registry",
 ]

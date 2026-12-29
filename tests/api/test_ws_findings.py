@@ -63,6 +63,10 @@ EXPECTED_FINDING_EVENT = {
     "triage_verdict": None,
     "triage_method": None,
     "triage_reason": None,
+    # D18: present-but-unset until a validator records a CVSS assessment.
+    "cvss_vector": None,
+    "cvss_score": None,
+    "cvss_severity": None,
     "session_id": "demo",
 }
 

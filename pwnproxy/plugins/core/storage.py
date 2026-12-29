@@ -3,7 +3,7 @@ import logging
 from collections.abc import Awaitable
 from pathlib import Path
 
-from sqlalchemy import event, text
+from sqlalchemy import Float, String, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
@@ -37,6 +37,12 @@ class UnifiedFinding(Base):
     timestamp: Mapped[str]
     extra: Mapped[str]
     source_flow_id: Mapped[str | None] = mapped_column(default=None)
+    # CVSS assessment recorded after validation (D18). The REST findings
+    # surface is FindingORM (shared/findings/storage.py); these mirror it so
+    # this legacy table carries the same assessment when written here.
+    cvss_vector: Mapped[str | None] = mapped_column(String(512), nullable=True, default=None)
+    cvss_score: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    cvss_severity: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
 
 class _TestAsyncSession(AsyncSession):
     async def execute(self, statement, *args, **kwargs):  # type: ignore[override]
@@ -58,6 +64,25 @@ class PluginOutputStorage:
     async def create_tables(self) -> None:
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+        # Additive migration (same pattern as hunt/storage.py): this table
+        # predates the CVSS columns, and create_all never alters it.
+        def _add_missing_columns(sync_conn) -> None:
+            existing = {
+                row[0]
+                for row in sync_conn.execute(text("SELECT name FROM pragma_table_info('findings')"))
+            }
+            if not existing:
+                return
+            for name, ddl in (
+                ("cvss_vector", "VARCHAR(512)"),
+                ("cvss_score", "FLOAT"),
+                ("cvss_severity", "VARCHAR(20)"),
+            ):
+                if name not in existing:
+                    sync_conn.execute(text(f"ALTER TABLE findings ADD COLUMN {name} {ddl}"))
+
+        async with self.engine.begin() as conn:
+            await conn.run_sync(_add_missing_columns)
 
     async def save(self, finding) -> None:
         timestamp_str = (

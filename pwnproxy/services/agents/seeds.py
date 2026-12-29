@@ -60,7 +60,9 @@ LOCAL_TOOLS: tuple[str, ...] = (
     "propose_discard",
     "propose_chain_candidate",
     "update_chain_candidate",
+    "triage_candidate",
     "add_finding",
+    "set_finding_cvss",
     "ask_human",
     "finish_task",
 )
@@ -75,6 +77,14 @@ REQUEST_TOOLS: tuple[str, ...] = (
     "run_cartographer",
     "plugin_action",
 )
+
+#: D18 single-role tools: each is seeded ``allow`` for exactly one role —
+#: ``triage_candidate`` for ``triage-finder``, ``set_finding_cvss`` for
+#: ``exploit-validator`` — and for no other role, not even ``pwnproxy``
+#: (whose seed otherwise grants the full catalog). The triage/confirm split
+#: is the point: who judges a candidate may matter is never who confirms it
+#: or scores it. Regression-tested in ``tests/agents/test_seeds.py``.
+SINGLE_ROLE_TOOLS: tuple[str, ...] = ("triage_candidate", "set_finding_cvss")
 
 #: The 12 native role keys: D11's eleven, in D11's own listed order, plus
 #: ``surface-cleaner`` (added after D11, Lote B2).
@@ -149,7 +159,11 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "that specific request. You report what you tried and what you found, not just the "
             "parts that worked."
         ),
-        tools={tool: "allow" for tool in (*LOCAL_TOOLS, *REQUEST_TOOLS)},
+        tools={
+            tool: "allow"
+            for tool in (*LOCAL_TOOLS, *REQUEST_TOOLS)
+            if tool not in SINGLE_ROLE_TOOLS
+        },
     ),
     AgentSeed(
         key="pwnproxy-scope",
@@ -316,6 +330,7 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "get_task": "allow",
             "get_scope": "allow",
             "add_finding": "allow",
+            "set_finding_cvss": "allow",
             "ask_human": "allow",
             "finish_task": "allow",
             "replay_flow": "allow",
@@ -343,6 +358,7 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "search_flows": "allow",
             "get_flow": "allow",
             "get_app_map": "allow",
+            "triage_candidate": "allow",
             "ask_human": "allow",
             "finish_task": "allow",
         },
@@ -460,6 +476,7 @@ __all__ = [
     "LOCAL_TOOLS",
     "REQUEST_TOOLS",
     "SEED_KEYS",
+    "SINGLE_ROLE_TOOLS",
     "AgentSeed",
     "seed_default_agents",
 ]

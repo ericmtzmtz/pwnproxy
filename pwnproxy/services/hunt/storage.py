@@ -114,6 +114,14 @@ class HuntChainCandidateORM(HuntBase):
     outcome_finding_id: Mapped[str | None] = mapped_column(
         String(64), nullable=True, default=None
     )
+    #: Triage annotation (D18): one of ``will_pay`` / ``gray_area`` /
+    #: ``likely_na`` once the triage role has judged the candidate; ``None``
+    #: until then. Confirmation requires a confirmable verdict.
+    triage_verdict: Mapped[str | None] = mapped_column(
+        String(20), nullable=True, default=None
+    )
+    #: Free-text triage reasoning (D18), capped at the REST/tool layer.
+    triage_note: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
 
 class HuntApprovalORM(HuntBase):
