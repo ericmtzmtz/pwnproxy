@@ -321,8 +321,17 @@ class TaskStore:
             record.completed_at = datetime.now(UTC).isoformat()
             await s.commit()
         runner = self._running_tasks.pop(task_id, None)
-        if runner and not runner.done():
+        if runner is not None and not runner.done():
             runner.cancel()
+            done, _still = await asyncio.wait({runner}, timeout=CANCEL_ALL_WAIT_S)
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    logger.warning(
+                        "TaskStore: cancelled task raised during cleanup: %r", exc
+                    )
         return True
 
     async def delete(self, task_id: str) -> bool:

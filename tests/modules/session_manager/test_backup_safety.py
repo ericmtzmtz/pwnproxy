@@ -43,6 +43,7 @@ from pwnproxy.services.session.backup import (
 from pwnproxy.services.session.backup_fs import BackupLock
 from pwnproxy.services.session.manager import SessionManager
 from pwnproxy.services.session.names import existing_session_path
+from pwnproxy.services.session.paths import comparable_path
 
 
 def _make_sqlite(path: Path, values: list[str]) -> None:
@@ -266,6 +267,84 @@ class TestRestoreLeftovers:
                 backup.removable_restore_temp(candidate, sessions)
             refused += 1
         assert (refused, session.is_dir(), stray.is_dir()) == (4, True, True)
+
+
+class TestExtendedLengthPrefixComparison:
+    """`Path.resolve()` on Windows can return one of two paths naming the same
+    folder with the `\\\\?\\` extended-length prefix while the other has none
+    (seen while the automatic open copy was still creating the session's backup
+    folder during a delete). Every path guard must compare them as the same
+    folder; the synthetic prefixed paths here make the comparison deterministic.
+    """
+
+    @pytest.mark.parametrize("prefixed_side", ["parent", "child"])
+    def test_a_session_folder_is_accepted_when_one_side_resolves_with_the_extended_prefix(
+        self, home, monkeypatch, prefixed_side
+    ):
+        _sessions, _config, backups = home
+        sessions_dir = backups / SESSIONS_DIR_NAME
+        sessions_dir.mkdir(parents=True)
+        real_resolve = Path.resolve
+
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict)
+            prefixed = (
+                self == sessions_dir
+                if prefixed_side == "parent"
+                else self.name == "alpha"
+            )
+            if prefixed:
+                return Path("\\\\?\\" + str(resolved))
+            return resolved
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+        assert (
+            backup._checked_backup_session_name("alpha", backups),
+            str((sessions_dir / "alpha").resolve()).startswith("\\\\?\\"),
+        ) == ("alpha", prefixed_side == "child")
+
+    def test_a_backup_folder_that_resolves_with_the_extended_prefix_is_still_refused(
+        self, home, monkeypatch
+    ):
+        _sessions, config, _backups = home
+        real_resolve = Path.resolve
+        resolves: list[str] = []
+
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict)
+            resolves.append(str(self))
+            if len(resolves) == 1:
+                return Path("\\\\?\\" + str(resolved))
+            return resolved
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+        problem = backup.backup_location_problem(config)
+        assert (
+            problem is not None,
+            "is the same folder as" in (problem or ""),
+        ) == (True, True)
+
+    def test_a_restore_leftover_with_the_extended_prefix_is_still_removable(
+        self, home, monkeypatch
+    ):
+        sessions, _config, _backups = home
+        leftover = sessions / f"{RESTORE_TEMP_PREFIX}dead1"
+        leftover.mkdir()
+        real_resolve = Path.resolve
+
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict)
+            if self.name == leftover.name:
+                return Path("\\\\?\\" + str(resolved))
+            return resolved
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+        returned = backup.removable_restore_temp(leftover, sessions)
+        assert (
+            returned.name,
+            comparable_path(returned),
+            leftover.is_dir(),
+        ) == (leftover.name, real_resolve(leftover), True)
 
 
 class TestProtectionMarker:

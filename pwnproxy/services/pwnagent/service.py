@@ -77,6 +77,11 @@ patch_task          any other legal change                     progress    role_
                                                                                                              task transitions, the specialist it names
                                                                                                              has already produced the work this event
                                                                                                              reports on
+patch_task          ONLY ``agent_state`` (no *status*, no          *(none)*   --                              the specialist loop's per-step checkpoint
+                                                                                                              ``summary``)                                                                                    (B3, D7): written after every step, so
+                                                                                                              mirroring it would flood ``hunt_events``
+                                                                                                              with one progress row per save. Status
+                                                                                                              and summary changes keep emitting as above
 post_message        ``author_kind == "agent"``                 progress    role_to_hunt_role(author)
 post_message        ``author_kind in ("human", "system")``     progress    orchestrator
 post_message        ``run_id is None`` (session-level message)  *(none)*   --                              hunt events are inherently run-scoped;
@@ -204,7 +209,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -625,6 +630,28 @@ class PwnAgentService:
             raise PwnAgentRunTerminal(RUN_TERMINAL_DETAIL)
         return change.events
 
+    async def log_rejected_action(self, run_id: str, *, detail: str) -> PwnAgentChange:
+        """Record one rejected orchestrator action in the hunt event log (D5).
+
+        Emits a ``progress`` client event (role ``orchestrator``) whose
+        payload is ``{"detail": detail}`` -- the orchestrator passes the
+        literal ``orchestrator_rejected: <action>: <reason>`` line. The
+        mirror is best-effort like every :meth:`_emit_hunt_event` call: on
+        an already terminal run hunt accepts no client event, so nothing is
+        recorded and the returned ``events`` is empty instead of raising.
+
+        Args:
+            run_id: The run whose event log receives the rejection.
+            detail: The exact detail line to store.
+
+        Returns:
+            The detail line plus whatever event (if any) was mirrored.
+        """
+        events = await self._emit_hunt_event(
+            run_id, role="orchestrator", event_type="progress", payload={"detail": detail}
+        )
+        return PwnAgentChange(item={"run_id": run_id, "detail": detail}, events=events)
+
     # -- turns ------------------------------------------------------------
 
     async def enqueue_turn(
@@ -1029,6 +1056,11 @@ class PwnAgentService:
                 safety net against a transient commit-ordering race between
                 that hook's own transaction and this one (see the module
                 docstring's "Guarding against a terminal run" section).
+
+        A call carrying ONLY *agent_state* (no *status*, no *summary*) is
+        the specialist loop's checkpoint (B3/D7): it writes no hunt event.
+        Any *status* or *summary* change in the call keeps the mirrored
+        event described in the module docstring's mapping table.
         """
         if status is None and summary is None and agent_state is None:
             raise ValueError("patch_task requires at least one of status/summary/agent_state")
@@ -1067,18 +1099,21 @@ class PwnAgentService:
                 row.agent_state = None
             row.updated_at = utc_now_iso()
             await session.commit()
-        event_type = "discarded" if new_status is TaskStatus.DISCARDED else "progress"
-        events = await self._emit_hunt_event(
-            row.run_id,
-            role=role_to_hunt_role(row.role),
-            event_type=event_type,
-            payload={"task_id": task_id, "status": row.status, "agent_role": row.role},
-        )
+        if status is None and summary is None:
+            # Agent-state-only save (the specialist loop's per-step checkpoint,
+            # B3/D7): not a board change a human or another agent needs to see
+            # in hunt's trace log, and it happens after every step -- neither
+            # the hunt event nor a live notify should fire on every save.
+            events: tuple[dict[str, Any], ...] = ()
+        else:
+            event_type = "discarded" if new_status is TaskStatus.DISCARDED else "progress"
+            events = await self._emit_hunt_event(
+                row.run_id,
+                role=role_to_hunt_role(row.role),
+                event_type=event_type,
+                payload={"task_id": task_id, "status": row.status, "agent_role": row.role},
+            )
         change = PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
-        # An agent_state-only patch is a loop checkpoint, not a board
-        # change: it still mirrors its hunt event (above), but it does not
-        # notify -- a UI/worker listening for board changes must not wake
-        # on every specialist step.
         if status is not None or summary is not None:
             await self._notify("task", change)
         return change
@@ -1290,6 +1325,47 @@ class PwnAgentService:
             rows = list(result.scalars().all())
         messages = [_message_item(row) for row in rows]
         next_after_id = messages[-1]["id"] if messages else after_id
+        return PwnAgentChange(item={"messages": messages, "next_after_id": next_after_id})
+
+    async def list_recent_messages(
+        self,
+        run_id: str | None = None,
+        *,
+        limit: int = 20,
+        exclude_kinds: Collection[str] = (),
+    ) -> PwnAgentChange:
+        """The newest ``limit`` messages, oldest of the window first.
+
+        :meth:`list_messages` is a forward cursor (ascending from
+        ``after_id``); a caller that needs the LAST ``limit`` rows -- the
+        orchestrator's digest window -- would have to page the whole chat
+        through it. This read does that window in one ``ORDER BY id DESC``
+        query and reverses it back to ascending order.
+
+        Args:
+            run_id: Restrict to one run; ``None`` reads the whole session.
+            limit: Window size. ``0`` yields an empty window.
+            exclude_kinds: Message kinds left out of the window entirely
+                (the digest excludes ``progress`` lines); the window is
+                filled from the newest row backwards, so excluded rows
+                never crowd out older kept ones.
+
+        Raises:
+            ValueError: ``limit`` is negative.
+        """
+        if limit < 0:
+            raise ValueError("limit must not be negative")
+        async with self._factory() as session:
+            query = select(HuntMessageORM)
+            if run_id is not None:
+                query = query.where(HuntMessageORM.run_id == run_id)
+            if exclude_kinds:
+                query = query.where(HuntMessageORM.kind.notin_(tuple(exclude_kinds)))
+            query = query.order_by(HuntMessageORM.id.desc()).limit(limit)
+            result = await session.execute(query)
+            rows = list(reversed(list(result.scalars().all())))
+        messages = [_message_item(row) for row in rows]
+        next_after_id = messages[-1]["id"] if messages else 0
         return PwnAgentChange(item={"messages": messages, "next_after_id": next_after_id})
 
     async def _post_human_message_once(

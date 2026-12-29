@@ -3,7 +3,7 @@ import asyncio
 import logging
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, Column, Integer, String, Text
+from sqlalchemy import Boolean, Column, Float, Integer, String, Text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -43,6 +43,11 @@ class UsageRecordORM(UsageBase):
     # positional-index reads of this table (e.g. tests/ai/test_llm_telemetry.py)
     # keep working unchanged against every column that came before it.
     agent = Column(String(50), nullable=True)
+    # USD spent on this call (``LLMResponse.cost_usd``). Nullable and appended
+    # LAST, after ``agent``, for the same positional-read reason: ``NULL``
+    # means "cost unknown", never "free" — a call with no usable price must
+    # not read back as a 0.0 spend.
+    cost_usd = Column(Float, nullable=True)
 
 
 def default_ledger_engine() -> AsyncEngine:
@@ -73,8 +78,8 @@ class UsageLedger:
         """Add columns missing from a pre-existing ``ai_usage`` table.
 
         ``create_all`` above only creates the table when it does not exist at
-        all; an older ``ai_usage.db`` that predates a new column (``agent``)
-        needs an explicit ``ALTER TABLE`` instead. Pattern shared with
+        all; an older ``ai_usage.db`` that predates a new column (``agent``,
+        ``cost_usd``) needs an explicit ``ALTER TABLE`` instead. Pattern shared with
         ``pwnproxy/services/crawler/storage.py`` and
         ``pwnproxy/services/cartographer/storage.py``: read the live column
         names via ``pragma_table_info``, and add only what is missing. A
@@ -88,7 +93,7 @@ class UsageLedger:
             existing = {row[0] for row in result.fetchall()}
             if not existing:
                 return
-            for column, ddl in (("agent", "TEXT"),):
+            for column, ddl in (("agent", "TEXT"), ("cost_usd", "REAL")):
                 if column not in existing:
                     await conn.execute(text(f"ALTER TABLE ai_usage ADD COLUMN {column} {ddl}"))
                     logger.info("Migrated ai_usage table: added %s column", column)
@@ -124,6 +129,7 @@ class UsageLedger:
             schema_retry=schema_retry,
             success=True,
             agent=agent or None,
+            cost_usd=resp.cost_usd,
         )
         async with factory() as session:
             session.add(row)
@@ -149,6 +155,7 @@ class UsageLedger:
         circuit_state: str = "",
         schema_retry: int = 0,
         agent: str = "",
+        cost_usd: float | None = None,
     ) -> None:
         await self._ensure_table()
         from sqlalchemy.ext.asyncio import AsyncSession
@@ -168,6 +175,7 @@ class UsageLedger:
             schema_retry=schema_retry,
             success=False,
             agent=agent or None,
+            cost_usd=cost_usd,
         )
         async with factory() as session:
             session.add(row)

@@ -1,5 +1,6 @@
 """TaskStore state machine: create queued, legal transitions, illegal rejected."""
 import asyncio
+from contextlib import suppress
 
 import pytest
 
@@ -17,6 +18,32 @@ async def _store(tmp_path) -> TaskStore:
 
 async def _mk(store, task_type="scan") -> str:
     return await store.create(task_type, {"url": "http://t/"}, session_name="t")
+
+
+async def _track_gated_runner(store, tid):
+    """Track a runner whose cancellation cleanup blocks on a gate.
+
+    Returns ``(cleanup_started, release_cleanup, cleanup_done)`` so a test can
+    hold the runner inside its ``finally`` block while asserting that the
+    cancel call has not returned yet.
+    """
+    started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_done = asyncio.Event()
+
+    async def _runner() -> None:
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            cleanup_started.set()
+            await release_cleanup.wait()
+            cleanup_done.set()
+
+    store.track(tid, _runner())
+    await started.wait()
+    return cleanup_started, release_cleanup, cleanup_done
 
 
 @pytest.mark.asyncio
@@ -106,6 +133,71 @@ async def test_completed_cannot_be_cancelled(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_cancel_waits_for_runner_cleanup(tmp_path):
+    """``cancel`` returns only after the tracked runner has stopped.
+
+    Regression for the CI suite hang: cancelling a runner and returning
+    immediately left its DB cleanup (aiosqlite/SQLAlchemy connection
+    terminate) racing event-loop shutdown, where a shielded close task could
+    be abandoned forever.
+    """
+    store = await _store(tmp_path)
+    release_cleanup = None
+    try:
+        tid = await _mk(store)
+        await store.update(tid, status="running")
+        cleanup_started, release_cleanup, cleanup_done = await _track_gated_runner(store, tid)
+
+        cancel_task = asyncio.create_task(store.cancel(tid))
+        await cleanup_started.wait()
+        done, _pending = await asyncio.wait({cancel_task}, timeout=1)
+        assert done == set()
+        assert cleanup_done.is_set() is False
+
+        release_cleanup.set()
+        assert await cancel_task is True
+        assert cleanup_done.is_set() is True
+        assert store._running_tasks == {}
+        assert (await store.get(tid))["status"] == "cancelled"
+    finally:
+        if release_cleanup is not None:
+            release_cleanup.set()
+        await store._engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cancel_all_waits_for_runner_cleanup_before_returning(tmp_path):
+    """``cancel_all`` (the dispose path) waits for runners, not just cancels.
+
+    Its contract is that nothing is left running against a database that is
+    about to be disposed; returning while cleanup is still blocked breaks
+    that contract even though the rows are marked cancelled.
+    """
+    store = await _store(tmp_path)
+    release_cleanup = None
+    try:
+        tid = await _mk(store)
+        await store.update(tid, status="running")
+        cleanup_started, release_cleanup, cleanup_done = await _track_gated_runner(store, tid)
+
+        cancel_task = asyncio.create_task(store.cancel_all())
+        await cleanup_started.wait()
+        done, _pending = await asyncio.wait({cancel_task}, timeout=1)
+        assert done == set()
+        assert cleanup_done.is_set() is False
+
+        release_cleanup.set()
+        await cancel_task
+        assert cleanup_done.is_set() is True
+        assert store._running_tasks == {}
+        assert (await store.get(tid))["status"] == "cancelled"
+    finally:
+        if release_cleanup is not None:
+            release_cleanup.set()
+        await store._engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_transition_table(tmp_path):
     from pwnproxy.services.session.store import _task_transition_legal
     assert _task_transition_legal("queued", "failed") is True
@@ -175,10 +267,8 @@ async def test_cancel_all_does_not_hang_on_a_task_ignoring_cancellation(tmp_path
         stubborn_done = asyncio.Event()
 
         async def stubborn():
-            try:
+            with suppress(asyncio.CancelledError):  # ignore the cancellation request
                 await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                pass  # ignore the cancellation request
             await asyncio.sleep(2.0)
             stubborn_done.set()
 
@@ -212,7 +302,7 @@ async def test_cancel_all_one_tasks_failure_does_not_stop_the_rest(tmp_path):
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
-                raise RuntimeError("cleanup boom")
+                raise RuntimeError("cleanup boom") from None
 
         async def good_cleanup():
             try:
