@@ -798,7 +798,6 @@ class PwnAgentService:
                 ANY write, not only a ``status`` change -- or *status* is not
                 a legal next state for the task's current one (409).
             FieldTooLarge: *summary* or *agent_state* exceeds its D3 byte cap.
-
             HuntRunNotFound: The task's ``run_id`` has no matching
                 ``hunt_runs`` row (404) -- see the module docstring: this
                 module never validates ``run_id`` against ``hunt_runs`` at

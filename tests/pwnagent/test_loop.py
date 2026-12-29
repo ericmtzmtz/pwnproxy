@@ -545,7 +545,11 @@ async def test_tool_exception_becomes_model_error_and_counts_the_request(make_en
     assert result.request_calls == 1
     assert _executed_names(env) == ["repeater_send"]  # second call never reached the handler
     second = _tool_messages(fake.calls[1].messages)
-    assert second["c1"].content == "error: tool repeater_send failed: RuntimeError: boom"
+    assert second["c1"].content == (
+        '<tool_output tool="repeater_send">\n'
+        "error: tool repeater_send failed: RuntimeError: boom\n"
+        "</tool_output>"
+    )
     third = _tool_messages(fake.calls[2].messages)
     assert third["c2"].content == "error: request budget exhausted"
 
@@ -760,17 +764,28 @@ async def test_budget_exhausted_in_a_later_step_blocks(make_env):
 
 
 @pytest.mark.asyncio
-async def test_budget_none_is_unlimited_for_the_task(make_env):
+async def test_budget_none_uses_the_global_request_cap(make_env):
+    # D3: a task without a budget gets LoopLimits.max_request_calls (default
+    # 20) as its effective cap, with the same exhaustion rules.
     env = await make_env(budget=None)
-    fake = FakeLLMClient(
-        [
-            _resp(calls=[_call("c1", "repeater_send", {"url": "https://example.com/a"})]),
-            _resp(calls=[_call("c2", "repeater_send", {"url": "https://example.com/b"})]),
-            _resp(calls=[_finish()]),
-        ]
-    )
+    calls = [
+        _call(f"c{i}", "repeater_send", {"url": f"https://example.com/{i}"}) for i in range(21)
+    ]
+    fake = FakeLLMClient([_resp(calls=calls), _resp(calls=[_finish()])])
     result = await _loop(env, fake).run(env.task_id)
-    assert (result.outcome, result.request_calls) == (LoopOutcome.DONE, 2)
+    assert result == LoopResult(
+        outcome=LoopOutcome.DONE,
+        status="clean",
+        summary="nothing found",
+        steps=2,
+        request_calls=20,
+        cost_unknown_calls=2,
+        model="fake-1",
+    )
+    assert _executed_names(env) == ["repeater_send"] * 20
+    assert "20 request calls for this task" in fake.calls[0].messages[0].content
+    sent = _tool_messages(fake.calls[1].messages)
+    assert sent["c20"].content == "error: request budget exhausted"
 
 
 @pytest.mark.asyncio
@@ -823,7 +838,7 @@ async def test_llm_error_blocks_with_progress_saved(make_env):
     result = await _loop(env, fake).run(env.task_id)
     assert result == LoopResult(
         outcome=LoopOutcome.BLOCKED,
-        reason="llm error: LLMUnavailable",
+        reason="llm error: LLMUnavailable: down",
         steps=1,
         cost_usd=0.0625,
         model="fake-1",
@@ -1111,14 +1126,17 @@ async def test_cost_cap_counts_across_a_pause(make_env):
     result = await _loop(env, fake2, limits=LoopLimits(max_cost_usd=0.125)).run(
         env.task_id, resume=ResumeInput(kind="approved")
     )
+    # Rule change (orchestrator): the cap counts across the pause, but a
+    # finish_task already paid for in the crossing response still closes.
     assert result == LoopResult(
-        outcome=LoopOutcome.BLOCKED,
-        reason="task cost cap",
+        outcome=LoopOutcome.DONE,
+        status="clean",
+        summary="nothing found",
         steps=2,
         cost_usd=0.0625,
         model="fake-1",
     )
-    assert _executed_names(env) == ["search_flows"]  # approved call ran; finish did not close
+    assert _executed_names(env) == ["search_flows"]  # approved call ran, then finish closed
 
 
 # ── agent_state: provider state, pruning, size ─────────────────────────────────
@@ -1185,15 +1203,24 @@ async def test_oldest_tool_results_are_pruned_in_the_saved_copy_only(make_env):
     first_sent = _tool_messages(fake.calls[-1].messages)["s0a"]
     assert first_sent.content == '<tool_output tool="search_flows">\n' + "x" * 4096 + "\n</tool_output>"
 
-    # ...while the saved copy replaced it with {tool, args, preview}.
+    # ...while the saved copy replaced it with a pruned <tool_output> block
+    # whose JSON carries {tool, args, preview} of the INNER content.
     saved = await env.stored_state()
     size = len(json.dumps(saved, separators=(",", ":")).encode("utf-8"))
     assert size <= 64 * 1024
     saved_tools = _tool_messages([LLMMessage.model_validate(m) for m in saved["history"]])
-    preview = json.loads(saved_tools["s0a"].content)
-    assert (preview["tool"], preview["args"]) == ("search_flows", {"host": "example.com"})
-    assert preview["preview"].startswith('<tool_output tool="search_flows">')
-    assert len(preview["preview"]) == 200
+    saved_content = saved_tools["s0a"].content
+    assert saved_content.startswith('<tool_output tool="search_flows" pruned="true">\n')
+    assert saved_content.endswith("\n</tool_output>")
+    inner = saved_content.removeprefix(
+        '<tool_output tool="search_flows" pruned="true">\n'
+    ).removesuffix("\n</tool_output>")
+    preview = json.loads(inner)
+    assert preview == {
+        "tool": "search_flows",
+        "args": {"host": "example.com"},
+        "preview": "x" * 200,
+    }
 
 
 @pytest.mark.asyncio
@@ -1248,3 +1275,185 @@ async def test_every_sent_history_has_all_calls_answered(make_env):
     assert result.outcome is LoopOutcome.DONE
     for request in fake.calls:
         assert_history_complete(request.messages)
+
+
+# ── Corrections round: interrupted approvals and paid closes ───────────────────
+
+INTERRUPTED_TEXT = (
+    "error: this call was interrupted while it was running; it may or may not have "
+    "reached the target. Check the current state before asking for it again"
+)
+
+
+async def _cancel_inside_approved_call(make_env, subdir: str):
+    """Pause on an approved repeater_send, then cancel while it runs."""
+    env = await make_env(subdir=subdir, budget=5, modes={"repeater_send": "ask"})
+
+    async def cancel_now(ctx: ToolContext, args: BaseModel) -> ToolResult:
+        env.recorder.append(("repeater_send", ctx, args))
+        raise asyncio.CancelledError()
+
+    fake1 = FakeLLMClient(
+        [_resp(calls=[_call("c1", "repeater_send", {"url": "https://example.com/write"})])]
+    )
+    first = await _loop(env, fake1, registry=_registry(env.recorder)).run(env.task_id)
+    assert (first.outcome, _executed_names(env)) == (LoopOutcome.NEEDS_APPROVAL, [])
+
+    with pytest.raises(asyncio.CancelledError):
+        await _loop(
+            env, FakeLLMClient([]), registry=_registry(
+                env.recorder, handlers={"repeater_send": cancel_now}
+            ),
+        ).run(env.task_id, resume=ResumeInput(kind="approved"))
+    assert _executed_names(env) == ["repeater_send"]  # ran exactly once, then cancelled
+    saved = await env.stored_state()
+    assert (saved["pending"]["started"], saved["request_calls"]) == (True, 1)
+    return env
+
+
+@pytest.mark.asyncio
+async def test_interrupted_approved_call_is_not_rerun_on_approved_resume(make_env):
+    env = await _cancel_inside_approved_call(make_env, "interrupted-approved")
+    fake3 = FakeLLMClient([_resp(calls=[_finish(summary="checked after interruption")])])
+    result = await _loop(env, fake3).run(env.task_id, resume=ResumeInput(kind="approved"))
+    assert result.outcome is LoopOutcome.DONE
+    assert result.request_calls == 1
+    assert _executed_names(env) == ["repeater_send"]  # still once in total
+    sent = _tool_messages(fake3.calls[0].messages)
+    assert sent["c1"].content == INTERRUPTED_TEXT
+    assert_history_complete(fake3.calls[0].messages)
+
+
+@pytest.mark.asyncio
+async def test_interrupted_approved_call_is_not_rerun_without_resume(make_env):
+    env = await _cancel_inside_approved_call(make_env, "interrupted-none")
+    fake3 = FakeLLMClient([_resp(calls=[_finish(summary="checked after interruption")])])
+    result = await _loop(env, fake3).run(env.task_id)  # resume=None
+    assert result.outcome is LoopOutcome.DONE
+    assert result.request_calls == 1
+    assert _executed_names(env) == ["repeater_send"]
+    sent = _tool_messages(fake3.calls[0].messages)
+    assert sent["c1"].content == INTERRUPTED_TEXT
+
+
+@pytest.mark.asyncio
+async def test_cost_cap_allows_paid_finish_and_skips_sibling_calls(make_env):
+    env = await make_env()
+    fake = FakeLLMClient(
+        [
+            _resp(calls=[_call("c1", "get_flow", {"flow_id": 1})], cost=0.0625),
+            _resp(
+                calls=[
+                    _call("c2", "search_flows", {"host": "example.com"}),
+                    _finish(status="candidate", summary="paid close"),
+                    _call("c4", "get_flow", {"flow_id": 2}),
+                ],
+                cost=0.0625,
+            ),
+        ]
+    )
+    result = await _loop(env, fake, limits=LoopLimits(max_cost_usd=0.125)).run(env.task_id)
+    assert result == LoopResult(
+        outcome=LoopOutcome.DONE,
+        status="candidate",
+        summary="paid close",
+        steps=2,
+        cost_usd=0.125,
+        model="fake-1",
+    )
+    assert _executed_names(env) == ["get_flow"]  # siblings of the paid finish never ran
+    saved = _tool_messages([LLMMessage.model_validate(m) for m in (await env.stored_state())["history"]])
+    assert saved["c2"].content == "error: not executed; task finished"
+    assert saved["c_finish"].content == "task finished"
+    assert saved["c4"].content == "error: not executed; task finished"
+
+
+@pytest.mark.asyncio
+async def test_cost_cap_allows_paid_plain_text_close(make_env):
+    env = await make_env()
+    fake = FakeLLMClient(
+        [
+            _resp(calls=[_call("c1", "get_flow", {"flow_id": 1})], cost=0.0625),
+            _resp("wrapping up", cost=0.0625),
+        ]
+    )
+    result = await _loop(env, fake, limits=LoopLimits(max_cost_usd=0.125)).run(env.task_id)
+    assert result == LoopResult(
+        outcome=LoopOutcome.DONE,
+        status="partial",
+        summary="wrapping up",
+        steps=2,
+        cost_usd=0.125,
+        model="fake-1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_cost_cap_blocks_an_invalid_finish_task(make_env):
+    env = await make_env()
+    fake = FakeLLMClient(
+        [
+            _resp(calls=[_call("c1", "get_flow", {"flow_id": 1})], cost=0.0625),
+            _resp(
+                calls=[_call("c2", "finish_task", {"status": "vulnerable", "summary": "x"})],
+                cost=0.0625,
+            ),
+        ]
+    )
+    result = await _loop(env, fake, limits=LoopLimits(max_cost_usd=0.125)).run(env.task_id)
+    assert result == LoopResult(
+        outcome=LoopOutcome.BLOCKED,
+        reason="task cost cap",
+        steps=2,
+        cost_usd=0.125,
+        model="fake-1",
+    )
+    assert _executed_names(env) == ["get_flow"]
+
+
+@pytest.mark.asyncio
+async def test_tool_exception_text_is_wrapped_sanitized_and_truncated(make_env):
+    env = await make_env()
+    registry = _registry(
+        env.recorder,
+        handlers={
+            "repeater_send": _handler(
+                env.recorder,
+                "repeater_send",
+                exc=RuntimeError("Authorization: Bearer SECRETTOKEN " + "x" * 5000),
+            )
+        },
+    )
+    fake = FakeLLMClient(
+        [
+            _resp(calls=[_call("c1", "repeater_send", {"url": "https://example.com/"})]),
+            _resp(calls=[_finish()]),
+        ]
+    )
+    result = await _loop(env, fake, registry=registry).run(env.task_id)
+    assert result.outcome is LoopOutcome.DONE
+    content = _tool_messages(fake.calls[1].messages)["c1"].content
+    assert content.startswith('<tool_output tool="repeater_send">\n')
+    assert content.endswith("\n</tool_output>")
+    assert "SECRETTOKEN" not in content
+    assert "[redacted]" in content
+    assert "RuntimeError" in content
+    inner = content.removeprefix('<tool_output tool="repeater_send">\n').removesuffix(
+        "\n</tool_output>"
+    )
+    assert len(inner.encode("utf-8")) <= 4096
+
+
+@pytest.mark.asyncio
+async def test_llm_error_reason_carries_sanitized_detail_capped_at_200(make_env):
+    env = await make_env()
+    fake = FakeLLMClient(
+        [LLMUnavailable("fake", "Authorization: Bearer SECRETTOKEN " + "z" * 500)]
+    )
+    result = await _loop(env, fake).run(env.task_id)
+    assert result.outcome is LoopOutcome.BLOCKED
+    assert result.reason is not None
+    assert result.reason.startswith("llm error: LLMUnavailable:")
+    assert "SECRETTOKEN" not in result.reason
+    assert "[redacted]" in result.reason
+    assert len(result.reason) == 200

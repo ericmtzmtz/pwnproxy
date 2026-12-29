@@ -21,13 +21,18 @@ Checkpoint format (``agent_state``, ``v: 1``)
   verbatim on the next turn. The round trip is verified before every write.
 - ``pending`` is ``None``, or ``{"kind": "approval"|"human", "call",
   "args_sha256", "remaining": [{"call", "args_sha256"}], "executed_tools",
-  "offered", "step"}``: the call the loop paused on, the calls after it in
-  the same step, the tools that already ran in that step, the tools offered
-  that step, and the step number. ``args_sha256`` fingerprints the pending
-  call's (and each remaining call's) arguments as they were when the model
-  chose them; ``patch_task`` sanitizes the saved copy, so a credential-like
-  argument comes back changed -- the fingerprint mismatch is how a later
-  ``approved`` resume knows not to execute it.
+  "offered", "step", "started"}``: the call the loop paused on, the calls
+  after it in the same step, the tools that already ran in that step, the
+  tools offered that step, the step number, and whether execution of an
+  approved call had already begun when the checkpoint was written.
+  ``args_sha256`` fingerprints the pending call's (and each remaining
+  call's) arguments as they were when the model chose them; ``patch_task``
+  sanitizes the saved copy, so a credential-like argument comes back
+  changed -- the fingerprint mismatch is how a later ``approved`` resume
+  knows not to execute it. ``started`` is checkpointed (with the request
+  already counted) immediately before an approved call executes, so a
+  crash or cancellation inside the handler means the call is answered with
+  the interrupted-call error on the next run -- never executed twice.
 
 Untrusted data rule (R2): every executed tool's answer is sanitized,
 truncated to 4096 UTF-8 bytes and wrapped in
@@ -49,7 +54,7 @@ import logging
 import re
 import zlib
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ValidationError
@@ -96,6 +101,13 @@ _PREVIEW_CHARS = 200
 LAST_STEP_WARNING = "This is your last step: close now with finish_task."
 #: Marker left when a tool answer is cut to TOOL_OUTPUT_MAX_BYTES.
 _TRUNCATION_MARKER = "\n…[truncated]"
+#: Answer given to a call that was interrupted while running after being
+#: approved: it may have reached the target, so it is never re-executed and
+#: the model is told to check the current state first.
+INTERRUPTED_CALL_ERROR = (
+    "error: this call was interrupted while it was running; it may or may not have "
+    "reached the target. Check the current state before asking for it again"
+)
 #: A closing tag inside tool content is neutralized to this form so the
 #: content can never terminate its own ``<tool_output>`` block early.
 _CLOSING_TAG_RE = re.compile(r"(?i)</tool_output")
@@ -105,10 +117,13 @@ _CLOSING_TAG_REPLACEMENT = "<\\/tool_output"
 @dataclass(frozen=True)
 class LoopLimits:
     """Hard stops for one task's loop (D6/D7). ``max_cost_usd`` is the
-    per-task cap: three tasks at the default fit under the 0.50 turn cap."""
+    per-task cap: three tasks at the default fit under the 0.50 turn cap.
+    ``max_request_calls`` is the effective request budget for a task that
+    sets none (D3: budget NULL = global cap)."""
 
     max_steps: int = 12  # one step = one call to the model
     max_cost_usd: float = 0.15
+    max_request_calls: int = 20
     max_output_tokens: int = 8192
     request_timeout_s: float = 120.0
 
@@ -189,7 +204,13 @@ class _PendingCall:
 
 @dataclass(frozen=True)
 class _PendingState:
-    """A paused step: the call we stopped on plus everything after it."""
+    """A paused step: the call we stopped on plus everything after it.
+
+    ``started`` is checkpointed (with the request already counted) right
+    before an approved call executes, so a crash or cancellation inside the
+    handler can never cause a second execution after a restart: the call
+    was approved exactly once.
+    """
 
     kind: Literal["approval", "human"]
     call: LLMToolCall
@@ -198,6 +219,7 @@ class _PendingState:
     executed_tools: tuple[str, ...]
     offered: tuple[str, ...]
     step: int
+    started: bool = False
 
 
 @dataclass
@@ -347,6 +369,7 @@ def _pending_to_dict(pending: _PendingState) -> dict[str, Any]:
         "executed_tools": list(pending.executed_tools),
         "offered": list(pending.offered),
         "step": pending.step,
+        "started": pending.started,
     }
 
 
@@ -371,6 +394,7 @@ def _pending_from_dict(raw: Any) -> _PendingState:
         executed_tools=tuple(str(tool) for tool in raw.get("executed_tools", [])),
         offered=tuple(str(tool) for tool in raw.get("offered", [])),
         step=int(raw["step"]),
+        started=bool(raw.get("started", False)),
     )
 
 
@@ -496,8 +520,9 @@ class SpecialistLoop:
         out_scope = ", ".join(str(item) for item in getattr(scope, "out_of_scope", [])) or "(none)"
         budget = task.get("budget")
         if budget is None:
-            budget_text = "no per-task request budget (unlimited for this task)"
-        elif budget == 0:
+            # D3: budget NULL means the global cap, not unlimited.
+            budget = self._limits.max_request_calls
+        if budget == 0:
             budget_text = "0 request calls (read-only task): no request tool is offered"
         else:
             budget_text = f"{budget} request calls for this task"
@@ -654,14 +679,27 @@ class SpecialistLoop:
             if target is None:
                 raise _StateTooLarge(f"agent_state for task {task_id} exceeds {STATE_MAX_BYTES} bytes")
             message = history[target]
-            preview = str(message.get("content", ""))[:_PREVIEW_CHARS]
-            message["content"] = json.dumps(
+            # The pruned copy is target data too: the preview comes from
+            # inside the original <tool_output> block and the JSON payload
+            # is wrapped again (marked pruned), so a truncated opening tag
+            # can never leak into the prompt as a bare fragment.
+            raw_content = str(message.get("content", ""))
+            tool_name = message.get("name")
+            opening_prefix = f"<tool_output tool={json.dumps(tool_name)}>\n"
+            inner = raw_content
+            if inner.startswith(opening_prefix) and inner.endswith("\n</tool_output>"):
+                inner = inner[len(opening_prefix) : -len("\n</tool_output>")]
+            payload = json.dumps(
                 {
-                    "tool": message.get("name"),
+                    "tool": tool_name,
                     "args": _find_call_arguments(history, message.get("tool_call_id")),
-                    "preview": preview,
+                    "preview": inner[:_PREVIEW_CHARS],
                 },
                 separators=(",", ":"),
+            )
+            message["content"] = (
+                f"<tool_output tool={json.dumps(tool_name)} pruned=\"true\">\n"
+                f"{payload}\n</tool_output>"
             )
             pruned.add(target)
         await self._service.patch_task(task_id, agent_state=sanitized)
@@ -695,7 +733,13 @@ class SpecialistLoop:
             raise
         except Exception as exc:
             logger.exception("pwnagent tool %s failed for task %s", definition.name, task_id)
-            return f"error: tool {definition.name} failed: {type(exc).__name__}: {sanitize_text(str(exc))}"
+            # The exception text can carry target content (a validation
+            # error echoes the received value), so it travels the same
+            # wrapped/sanitized/truncated path as a normal result.
+            return _wrap_tool_output(
+                definition.name,
+                f"error: tool {definition.name} failed: {type(exc).__name__}: {exc}",
+            )
         content = result.content if result.ok else f"error: {result.content}"
         return _wrap_tool_output(definition.name, content)
 
@@ -997,12 +1041,55 @@ class SpecialistLoop:
                     else:
                         if definition.tool_class == "request":
                             state.request_calls += 1
+                        # Checkpoint BEFORE executing: the human approved
+                        # this call once. If the turn is cancelled or the
+                        # app dies inside the handler, the stored pending
+                        # carries started=True (and the request already
+                        # counted), so a later run answers it with the
+                        # interrupted-call error instead of sending it again.
+                        state.pending = replace(
+                            pending, started=True, executed_tools=tuple(executed)
+                        )
+                        blocked_save = await self._try_save(state, task_id, ctx)
+                        if blocked_save is not None:
+                            return blocked_save
                         content = await self._execute_tool(
                             definition, validated, task_id, run_id, role
                         )
                         self._append_tool_message(state, call, content)
                         executed.append(call.name)
 
+        return await self._complete_pending_step(
+            state=state,
+            ctx=ctx,
+            task_id=task_id,
+            run_id=run_id,
+            role=role,
+            budget=budget,
+            definitions=definitions,
+            pending=pending,
+            executed=tuple(executed),
+        )
+
+    async def _complete_pending_step(
+        self,
+        *,
+        state: _LoopState,
+        ctx: _RunContext,
+        task_id: str,
+        run_id: str,
+        role: str,
+        budget: int | None,
+        definitions: Mapping[str, ToolDefinition],
+        pending: _PendingState,
+        executed: tuple[str, ...],
+    ) -> LoopResult | None:
+        """Process the calls that remained after a pending one.
+
+        Shared by a normal resume and by the interrupted-call path: returns
+        a result when the step ends the run (done/blocked/paused again), or
+        ``None`` when the step completed and the main loop continues.
+        """
         remaining_works = [
             _WorkItem(call=item.call, args_sha256=item.args_sha256, resumed=True)
             for item in pending.remaining
@@ -1016,8 +1103,8 @@ class SpecialistLoop:
             definitions=definitions,
             offered=pending.offered,
             works=remaining_works,
-            step_number=step_number,
-            initial_executed=tuple(executed),
+            step_number=pending.step,
+            initial_executed=executed,
         )
         if outcome.kind in ("done", "blocked"):
             state.pending = None
@@ -1027,7 +1114,7 @@ class SpecialistLoop:
                 task_id=task_id,
                 role=role,
                 outcome=outcome,
-                step_number=step_number,
+                step_number=pending.step,
             )
         if outcome.kind in ("pause_approval", "pause_human"):
             assert outcome.pause_index is not None
@@ -1037,7 +1124,7 @@ class SpecialistLoop:
                 pause_index=outcome.pause_index,
                 executed=outcome.executed,
                 offered=pending.offered,
-                step=step_number,
+                step=pending.step,
             )
             blocked_save = await self._try_save(state, task_id, ctx)
             if blocked_save is not None:
@@ -1047,8 +1134,41 @@ class SpecialistLoop:
         blocked_save = await self._try_save(state, task_id, ctx)
         if blocked_save is not None:
             return blocked_save
-        await self._emit_progress(state, task_id, role, step_number, outcome.executed)
+        await self._emit_progress(state, task_id, role, pending.step, outcome.executed)
         return None
+
+    async def _resume_started(
+        self,
+        *,
+        state: _LoopState,
+        ctx: _RunContext,
+        task_id: str,
+        run_id: str,
+        role: str,
+        budget: int | None,
+        definitions: Mapping[str, ToolDefinition],
+    ) -> LoopResult | None:
+        """Answer an approved call interrupted mid-execution, then continue.
+
+        The call is never re-executed and never re-asked for: whatever
+        ``resume`` arrived with (including ``None``), the model receives the
+        interrupted-call error and the loop proceeds with the remaining
+        calls of that step.
+        """
+        pending = state.pending
+        assert pending is not None and pending.started
+        self._append_tool_message(state, pending.call, INTERRUPTED_CALL_ERROR)
+        return await self._complete_pending_step(
+            state=state,
+            ctx=ctx,
+            task_id=task_id,
+            run_id=run_id,
+            role=role,
+            budget=budget,
+            definitions=definitions,
+            pending=pending,
+            executed=pending.executed_tools,
+        )
 
     # -- main entry ------------------------------------------------------------
 
@@ -1071,8 +1191,12 @@ class SpecialistLoop:
         role = str(task["role"])
         run_id = str(task["run_id"])
         raw_budget = task.get("budget")
-        budget: int | None = (
-            raw_budget if isinstance(raw_budget, int) and not isinstance(raw_budget, bool) else None
+        # D3: NULL budget = the global cap (LoopLimits.max_request_calls),
+        # never unlimited.
+        budget: int = (
+            raw_budget
+            if isinstance(raw_budget, int) and not isinstance(raw_budget, bool)
+            else self._limits.max_request_calls
         )
         ctx = _RunContext()
 
@@ -1089,8 +1213,11 @@ class SpecialistLoop:
         # Pending first: with no resume the loop simply reports the wait
         # again (a task that found the approval queue busy is parked this
         # way), and a mismatched resume is a caller bug, not a task outcome.
+        # An interrupted (started) call is the exception: it is answered
+        # with the interrupted-call error and the loop continues, whatever
+        # resume arrived (including None) -- no re-ask, no ValueError.
         pending = state.pending
-        if pending is not None:
+        if pending is not None and not pending.started:
             if resume is None:
                 return self._pause_result(state, ctx, pending)
             matches = (pending.kind == "approval" and resume.kind in ("approved", "rejected")) or (
@@ -1100,7 +1227,7 @@ class SpecialistLoop:
                 raise ValueError(
                     f"resume kind {resume.kind!r} does not match pending kind {pending.kind!r}"
                 )
-        elif resume is not None:
+        elif pending is None and resume is not None:
             raise ValueError("resume given but the task has no pending call")
 
         agent = await self._agents.get_agent(role)
@@ -1115,18 +1242,29 @@ class SpecialistLoop:
         request_model = resolve_agent_model(role, agent.model).request_model
 
         if state.pending is not None:
-            assert resume is not None  # validated above
-            resumed_result = await self._resume_pending(
-                state=state,
-                ctx=ctx,
-                task=task,
-                task_id=task_id,
-                run_id=run_id,
-                role=role,
-                budget=budget,
-                definitions=definitions,
-                resume=resume,
-            )
+            if state.pending.started:
+                resumed_result = await self._resume_started(
+                    state=state,
+                    ctx=ctx,
+                    task_id=task_id,
+                    run_id=run_id,
+                    role=role,
+                    budget=budget,
+                    definitions=definitions,
+                )
+            else:
+                assert resume is not None  # validated above
+                resumed_result = await self._resume_pending(
+                    state=state,
+                    ctx=ctx,
+                    task=task,
+                    task_id=task_id,
+                    run_id=run_id,
+                    role=role,
+                    budget=budget,
+                    definitions=definitions,
+                    resume=resume,
+                )
             if resumed_result is not None:
                 return resumed_result
 
@@ -1159,13 +1297,69 @@ class SpecialistLoop:
                 blocked_save = await self._try_save(state, task_id, ctx)
                 if blocked_save is not None:
                     return blocked_save
-                return self._make_result(
-                    state, ctx, LoopOutcome.BLOCKED, reason=f"llm error: {type(exc).__name__}"
-                )
+                # Detail included (sanitized, 200 chars total): the type
+                # alone is useless to whoever must fix the configuration.
+                reason = f"llm error: {type(exc).__name__}: {sanitize_text(str(exc))}"[:200]
+                return self._make_result(state, ctx, LoopOutcome.BLOCKED, reason=reason)
             state.steps = step_number
             ctx.note(state, response)
 
             if state.known_cost_usd is not None and state.known_cost_usd >= self._limits.max_cost_usd:
+                # The crossing call is usually the most expensive one and
+                # often IS the close: a paid-for valid finish_task (or a
+                # normal plain-text answer) still closes DONE. Anything
+                # else does not execute tools and blocks on the cap.
+                finish_args: FinishTaskArgs | None = None
+                finish_index: int | None = None
+                if response.tool_calls:
+                    finish_definition = definitions.get(FINISH_TASK_TOOL)
+                    for idx, tool_call in enumerate(response.tool_calls):
+                        if tool_call.name != FINISH_TASK_TOOL or finish_definition is None:
+                            continue
+                        validated, error = _validate_call_args(finish_definition, tool_call)
+                        if error is None and isinstance(validated, FinishTaskArgs):
+                            finish_args = validated
+                            finish_index = idx
+                        break
+                if finish_args is not None:
+                    state.history.append(response.as_message())
+                    for idx, tool_call in enumerate(response.tool_calls):
+                        answer = (
+                            "task finished"
+                            if idx == finish_index
+                            else "error: not executed; task finished"
+                        )
+                        self._append_tool_message(state, tool_call, answer)
+                    state.bad_streak = 0
+                    blocked_save = await self._try_save(state, task_id, ctx)
+                    if blocked_save is not None:
+                        return blocked_save
+                    return self._make_result(
+                        state,
+                        ctx,
+                        LoopOutcome.DONE,
+                        status=finish_args.status,
+                        summary=finish_args.summary,
+                        evidence=tuple(finish_args.evidence),
+                        requests=tuple(finish_args.requests),
+                    )
+                if (
+                    not response.tool_calls
+                    and response.text.strip()
+                    and not response_hit_cap(response, self._limits.max_output_tokens)
+                ):
+                    state.history.append(response.as_message())
+                    state.bad_streak = 0
+                    blocked_save = await self._try_save(state, task_id, ctx)
+                    if blocked_save is not None:
+                        return blocked_save
+                    return self._make_result(
+                        state,
+                        ctx,
+                        LoopOutcome.DONE,
+                        status="partial",
+                        summary=response.text,
+                    )
                 if response.tool_calls:
                     state.history.append(response.as_message())
                     for tool_call in response.tool_calls:
