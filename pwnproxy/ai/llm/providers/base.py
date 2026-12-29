@@ -106,8 +106,8 @@ class Provider(ABC):
         that overrides the model gets no price from somebody else's tariff:
         ``None`` ("unknown"), never a guess.
         """
-        in_price = getattr(self, "input_price_per_mtok", None)
-        out_price = getattr(self, "output_price_per_mtok", None)
+        in_price = self.input_price_per_mtok
+        out_price = self.output_price_per_mtok
         if in_price is None or out_price is None:
             return None
         if model != self.model:
