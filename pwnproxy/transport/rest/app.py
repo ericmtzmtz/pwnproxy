@@ -7,6 +7,7 @@ from starlette.responses import Response
 from pwnproxy.shared.observability import gen_correlation_id, set_correlation_id
 from pwnproxy.shared.ports import DEFAULT_WEB_PORT
 from pwnproxy.transport.rest import (
+    agents,
     auth,
     cartographer,
     cartographer_discards,
@@ -22,6 +23,7 @@ from pwnproxy.transport.rest import (
     plugin_config,
     plugins,
     proxy,
+    pwnagent,
     repeater,
     reports,
     scanners,
@@ -43,7 +45,7 @@ ALLOWED_ORIGINS = [o.strip() for o in _ORIGINS_ENV.split(",") if o.strip()]
 #: Headers the browser is allowed to send. ``*`` would also work, but the list
 #: is the contract: ``Authorization`` has to be here or the Web UI's token never
 #: leaves the browser.
-ALLOWED_HEADERS = ["Authorization", "Content-Type", "X-Correlation-ID"]
+ALLOWED_HEADERS = ["Authorization", "Content-Type", "X-Correlation-ID", "X-PwnAgent-Participant"]
 
 #: Methods the API actually answers.
 ALLOWED_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
@@ -108,6 +110,8 @@ app.include_router(crawler)
 app.include_router(cartographer)
 app.include_router(cartographer_discards)
 app.include_router(hunt)
+app.include_router(pwnagent)
+app.include_router(agents)
 app.include_router(proxy)
 app.include_router(oob)
 app.include_router(health)

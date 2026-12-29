@@ -1,4 +1,5 @@
 """REST API routers."""
+from pwnproxy.transport.rest.agents import router as agents
 from pwnproxy.transport.rest.auth import router as auth
 from pwnproxy.transport.rest.cartographer import router as cartographer
 from pwnproxy.transport.rest.cartographer_discards import router as cartographer_discards
@@ -14,6 +15,7 @@ from pwnproxy.transport.rest.oob import router as oob
 from pwnproxy.transport.rest.plugin_config import router as plugin_config
 from pwnproxy.transport.rest.plugins import router as plugins
 from pwnproxy.transport.rest.proxy import router as proxy
+from pwnproxy.transport.rest.pwnagent import router as pwnagent
 from pwnproxy.transport.rest.repeater import router as repeater
 from pwnproxy.transport.rest.reports import router as reports
 from pwnproxy.transport.rest.scanners import router as scanners
@@ -24,6 +26,7 @@ from pwnproxy.transport.rest.traffic import router as traffic
 from pwnproxy.transport.rest.workers import router as workers
 
 __all__ = [
+    "agents",
     "auth",
     "cartographer",
     "cartographer_discards",
@@ -39,6 +42,7 @@ __all__ = [
     "plugin_config",
     "plugins",
     "proxy",
+    "pwnagent",
     "repeater",
     "reports",
     "scanners",
