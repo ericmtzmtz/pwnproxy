@@ -248,3 +248,39 @@ def settings_unknown_key(key: str, known: Sequence[str]) -> str:
         f"'{key}' is not a setting of pwnproxy (settings: {', '.join(sorted(known))}). "
         "See GET /api/v1/plugins/authorization-matrix/schema for the declared ones."
     )
+
+
+def collection_unknown(collection: str, known: Sequence[str]) -> str:
+    """A client asked for a collection the plugin does not publish.
+
+    Args:
+        collection: The collection name the client wrote.
+        known: Collections the plugin declares today.
+
+    Returns:
+        The refusal; it names the collection and the declared ones.
+    """
+    return (
+        f"'{collection}' is not a collection of pwnproxy (collections: "
+        f"{', '.join(sorted(known))}). See "
+        f"GET /api/v1/plugins/authorization-matrix/schema for the declared ones."
+    )
+
+
+def action_unknown(action: str, known: Sequence[str]) -> str:
+    """A client ran an action the plugin does not publish.
+
+    The core answers ``404`` for an undeclared action before calling the plugin, so
+    this is the fail-closed inside the plugin: no action runs by accident.
+
+    Args:
+        action: The action the client ran.
+        known: Actions the plugin declares today.
+
+    Returns:
+        The refusal; it names the action and the declared ones.
+    """
+    return (
+        f"'{action}' is not an action of pwnproxy (actions: {', '.join(sorted(known))}). "
+        f"See GET /api/v1/plugins/authorization-matrix/schema for the declared ones."
+    )
