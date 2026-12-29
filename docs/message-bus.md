@@ -31,7 +31,9 @@ Every message is wrapped in an `Envelope`:
 
 | Topic | Producer | Consumer(s) | Payload |
 |-------|----------|-------------|---------|
-| `proxy.flow` | `proxy_worker.py` | Scanner plugins | `Flow` (as dict over TCP, deserialized at bridge) |
+| `proxy.flow` | `proxy_worker.py` (`BridgeRelay`, on response/error — see below) | Scanner plugins | `Flow` (as dict over TCP, deserialized at bridge) |
+| `proxy.done` | `proxy_worker.py` (`StorageAddon`, after the row is stored and the auto-scan gate allows it) | Scanner plugins (auto-scan) | clean dict: `Flow.to_dict()` with `id` replaced by `str(db_id)` (`session_id` when known); bodies are decoded text and both `request_body_truncated` / `response_body_truncated` travel as fields |
+| `proxy.flow_stored` | `proxy_worker.py` (`StorageAddon`, every stored flow) | HookBus relay / live UI | `{id, method, url, status_code}` (+ `session_id` when known) |
 | `finding.new` | Scanner plugins | `FindingStorage`, WS broadcaster | `Finding` |
 | `finding.stored` | whoever saves the row (loader's storage consumer, `POST /api/v1/findings`) | `/ws/findings`, `/ws/events`, `RoomDispatcher` | stored row as `dict` (+ `session_id`) |
 | `scan.request` | API | Scanner plugins | `ScanRequest` |
@@ -83,7 +85,7 @@ Used for: proxy subprocess → main process event forwarding.
 │  proxy_worker.py (subprocess)                                   │
 │                                                                 │
 │  mitmproxy                                                      │
-│    ├── BridgeRelay (request/response/error → proxy.flow)        │
+│    ├── BridgeRelay (response/error → proxy.flow, once only)      │
 │    │     └── TcpBridgeServer                                    │
 │    └── StorageAddon (flow_stored/done/finding → proxy.*)        │
 │          └── BridgeHookBus ──→ TcpBridgeServer                  │
@@ -113,12 +115,19 @@ Used for: proxy subprocess → main process event forwarding.
 
 1. Browser sends request through proxy at `127.0.0.1:17170`
 2. mitmproxy (in `proxy_worker.py`) processes the HTTP flow
-3. `BridgeRelay.response(f)` is called — converts mitmproxy flow to pwnproxy `Flow` via `Flow.from_mitmproxy(f)`, then serializes to dict via `flow.to_dict()`
+3. `BridgeRelay` publishes the flow **once**, when the response arrives (`response(f)`) or when the flow errors (`error(f)`); there is no `request` hook, so a request is never published twice. It converts the mitmproxy flow to pwnproxy `Flow` via `Flow.from_mitmproxy(f)` (after the shared `FlowFilter.allow()` check), then serializes to dict via `flow.to_dict()`
 4. `TcpBridgeServer.publish("proxy.flow", flow_dict)` sends the dict as JSON line over TCP
 4a. A single `StorageAddon` writer task stores flows one by one in arrival order (retrying
     while the database is busy) and then publishes `flow_stored` and (if auto-scan) `done`
     events via `BridgeHookBus`, which wraps `TcpBridgeServer.publish()` with a `proxy.` topic prefix
 4b. `TcpBridgeServer` sends these as JSON lines over the same TCP connection
+4c. `proxy.done` carries a clean, readable dict (`{**flow.to_dict(), "id": str(db_id)}`, plus
+    `session_id` when known): bodies are decoded text and both `*_truncated` flags are
+    fields — never a stringified `b'...'` repr. In the main process, `relay_worker_event`
+    drops a `proxy.flow`/`proxy.done` whose request body exceeds 64 KiB
+    (`AUTO_SCAN_MAX_REQUEST_BODY` in `pwnproxy/services/proxy/relay.py`) before publishing it
+    to the plugins, with an `info` log line; the stored row and the always-relayed
+    `proxy.flow_stored` are unaffected
 5. `TcpBridgeClient._run()` receives the line, parses JSON, calls `self._on_event("proxy.flow", data)`
 6. `_on_proxy_event()` in `start.py` reconstructs `Flow.from_dict(data)`, then `hook_bus.publish("flow", flow)`
 7. `PluginLoader._run_consumer` gets the `Flow` from its HookBus queue, calls `_handle_flow(plugin, flow)`
@@ -183,6 +192,40 @@ assert received[0].data == {"hello": "world"}
 2. Wire it in `start.py` or equivalent entry point
 3. Subscribers and publishers do not need changes — they use the same `publish`/`subscribe` interface
 
+## Parent Control Channel (stdin, not the bus)
+
+Control traffic from the main process to a worker does **not** travel over the
+TCP bridge. Both workers (proxy and crawler) read newline-delimited JSON lines
+`{"topic": ..., "data": {...}}` from their stdin
+(`pwnproxy/shared/parent_channel.py`, `ParentChannel`):
+
+- The **first** line is always `scope.updated` with `ScopeConfig.to_dict()`,
+  and the worker reads it before opening its listening port (proxy) or its
+  event bridge/feed (crawler), so nothing runs with a stale scope.
+- Later lines are scope changes (`scope.updated`, applied live: the proxy
+  hot-swaps its `FlowFilter` via `set_scope`; the crawler mutates its existing
+  `ScopeConfig`) or crawler orders (`crawl.start`, `crawl.stop`,
+  `bruteforce.start`, `bruteforce.stop`, handled in `crawler_worker.py`). The
+  crawler's TCP feed carries only `crawler.feed` (main → worker flows);
+  control never rides it.
+- A line that is not UTF-8, not JSON, or lacks a string `topic` and dict
+  `data` is dropped with a warning; it never ends the channel. A handler that
+  raises loses only that message.
+- **End of stdin means "terminate"**: the parent exiting (or closing the
+  channel for a stop) makes the worker shut down in order — for the proxy,
+  mitmproxy's `done` hook flushes pending flows first. This is how a dead
+  parent is detected, with no polling and no orphan worker.
+
+Launching, watching and stopping the subprocesses is the shared
+`WorkerProcess` (`pwnproxy/shared/worker_process.py`), used by both
+`ProxyProcess` and `CrawlerProcess`. The worker announces readiness with one
+stdout line, `EVENT_PORT=<port>` (the proxy prints it from its `running` hook,
+once its port accepts connections; the crawler once its bridge is open), or
+`START_FAILED=<json sentence>` followed by a non-zero exit. `WorkerProcess`
+relies on that line instead of probing ports: `running` means announced and
+alive. Closing the worker's stdin (`request_stop`/`stop`) is the stop signal;
+after a grace period the process is killed.
+
 ## TcpBridge Details
 
 ### BridgeHookBus (proxy worker only)
@@ -237,3 +280,14 @@ Messages are newline-delimited JSON:
 ```
 
 The client sends a heartbeat newline periodically. The server keeps the connection open until an error occurs.
+
+The client opens the connection with a 16 MiB line limit
+(`BRIDGE_LINE_LIMIT = 16 * 1024 * 1024` in `tcp_bridge.py`, passed as `limit`
+to `asyncio.open_connection`). A single bad line loses only itself: an
+over-limit line (`ValueError` from `readline()`), a non-UTF-8 or non-JSON
+line, a line without a string `topic` and a `data` field, and an event whose
+callback raises are each dropped with a `warning` (naming the topic or the
+line), and the loop keeps reading the same connection. `CancelledError` is
+never swallowed. `TcpBridgeServer.stop()` closes its client writers first and
+then waits at most 1 s for `wait_closed()`, so a connected client cannot hang
+shutdown.
