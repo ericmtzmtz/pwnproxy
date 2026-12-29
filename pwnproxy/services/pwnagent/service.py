@@ -55,6 +55,15 @@ enqueue_turn        a NEW ``queued`` row was actually inserted  progress    orch
 claim_turn          a turn was actually claimed                progress    orchestrator                    nothing queued -> returns ``None``, no event
 finish_turn         ``state="done"``                           progress    orchestrator
 finish_turn         ``state="failed"``                         error       orchestrator
+finish_turn         ``state="cancelled"``                      progress    orchestrator                    also the ONE method exempt from the terminal-run guard below
+cancel_queued_turn  a ``queued`` turn was cancelled            progress    orchestrator
+request_turn_cancel a ``running`` turn was flagged             progress    orchestrator
+release_tasks       per released task (``in_progress`` ->      progress    role_to_hunt_role(task.role)    only this method may use that transition (cut turns)
+                    ``proposed``, ``agent_state`` kept)
+post_human_message  the human message (+ the turn, if newly    progress    orchestrator                    one transaction: message + resume + enqueue (see its docstring)
+                    enqueued)
+recover_interrupted per failed turn / released task / system   error /     orchestrator (turns, messages), startup repair (see its docstring)
+                    message                                    progress    role_to_hunt_role(task.role) (tasks)
 create_task         always                                     progress    orchestrator                    ``create_task`` is always an orchestrator
                                                                                                              action (D5); ``created_by`` is "participante
                                                                                                              o agent:orchestrator" (D3), never a D11 role
@@ -133,15 +142,19 @@ Two methods needed a deliberate call on top of just "call the guard":
   over. Accepted tradeoff: in that (expected-impossible) scenario, the one
   stuck row blocks :meth:`claim_turn` from reaching any OTHER run's queued
   turn until a human clears it by hand.
-- :meth:`finish_turn` ALSO 409s via this guard, even though this means a
-  turn still ``running`` when its own run gets closed (closing only flags
-  ``cancel_requested`` on a ``running`` turn per D17 -- it never forces that
-  turn's own ``state``) can never call :meth:`finish_turn` again to
-  conclude normally, leaving it stuck ``running`` forever from pwnagent's
-  own API surface. Not a new, unhandled problem: ``tasks.md`` task 3.6 (a
-  later lot) is the ALREADY-designed cleanup for exactly this shape of row
-  -- on every app cold start, every turn still ``running`` -> ``failed``
-  regardless of its owning run's own status.
+- :meth:`finish_turn` is the ONE deliberate exception to this guard (an
+  A2 rule changed by the turn-base lot, with its test updated to match):
+  concluding a turn is not new work, it is recording the end of work
+  already done. A run that closes while its turn is still ``running``
+  only flags ``cancel_requested`` (D17) -- the loop must still be able to
+  land that turn's cost/model/state, or the spend is silently lost and
+  the row strands ``running``. So :meth:`finish_turn` never calls
+  :meth:`_require_run_open`; its hunt-event mirroring stays best-effort
+  (hunt rejects events on a terminal run and the change simply carries
+  none). The cold-start recovery (:meth:`recover_interrupted`) remains
+  the cleanup for a turn whose loop died before it could finish -- a
+  different shape: no caller left at all. Every OTHER run-scoped write
+  still 409s on a terminal run.
 
 :meth:`patch_task`'s existing "task already terminal" check
 (:class:`~pwnproxy.services.pwnagent.contracts.InvalidTaskTransition`) makes
@@ -191,13 +204,14 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from sqlalchemy import func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from pwnproxy.services.hunt.contracts import CLIENT_ROLES, TERMINAL_STATES
 from pwnproxy.services.hunt.sanitize import FieldTooLarge, normalize_host, sanitize_text, sanitize_value
@@ -207,7 +221,7 @@ from pwnproxy.services.hunt.sanitize import FieldTooLarge, normalize_host, sanit
 # ``_require_run_open`` (see that method's own docstring), so this module
 # documents it in several "Raises:" sections without importing it.
 from pwnproxy.services.hunt.service import HuntService
-from pwnproxy.services.hunt.storage import utc_now_iso
+from pwnproxy.services.hunt.storage import HuntRunORM, utc_now_iso
 from pwnproxy.services.pwnagent.contracts import (
     PWNAGENT_EVENT_TYPES,
     TERMINAL_TASK_STATES,
@@ -240,6 +254,18 @@ PARTICIPANT_NAME_TAKEN_DETAIL = "A participant with this name already exists"
 #: constant (not imported) since the two modules' 409 detail strings are
 #: independent house style, not a shared contract.
 RUN_TERMINAL_DETAIL = "Hunt run is already terminal"
+
+#: Fixed ``hunt_turns.error`` for a turn a restart killed mid-flight
+#: (:meth:`PwnAgentService.recover_interrupted`, task 3.6).
+INTERRUPTED_BY_RESTART_ERROR = "interrupted by restart"
+
+#: Body of the per-run ``system`` message recovery posts (task 3.6): says
+#: the run was interrupted and that it can continue.
+RECOVERY_SYSTEM_BODY = (
+    "Interrupted by a restart: the turn that was running was marked failed "
+    "and its in-progress tasks were returned to proposed. You can continue "
+    "the run — queued turns and open questions were preserved."
+)
 
 #: Byte cap per pwnagent field name (D3). Deliberately pwnagent's OWN table,
 #: separate from :data:`pwnproxy.services.hunt.sanitize.FIELD_LIMITS`: the
@@ -297,9 +323,9 @@ class PwnAgentRunTerminal(Exception):
     Raised by :meth:`PwnAgentService._require_run_open`, the single guard
     every run-scoped mutating method below calls before touching its own
     tables -- see the module docstring's "Guarding against a terminal run"
-    section for the full mechanism and the two documented, deliberate
-    edge-case tradeoffs (:meth:`PwnAgentService.claim_turn`,
-    :meth:`PwnAgentService.finish_turn`).
+    section for the full mechanism and the documented, deliberate
+    edge-case tradeoff (:meth:`PwnAgentService.claim_turn` raises loudly;
+    :meth:`PwnAgentService.finish_turn` is exempt, by design).
     """
 
 
@@ -379,6 +405,7 @@ def _turn_item(row: HuntTurnORM) -> dict[str, Any]:
         "started_at": row.started_at,
         "ended_at": row.ended_at,
         "cost": row.cost,
+        "cost_unknown_calls": row.cost_unknown_calls,
         "model": row.model,
         "error": row.error,
         "cancel_requested": row.cancel_requested,
@@ -429,6 +456,47 @@ class PwnAgentChange:
     events: tuple[dict[str, Any], ...] = ()
 
 
+#: Which table a committed mutation touched (the ``on_change`` listener's
+#: first argument). ``"participant"`` exists for symmetry with the four
+#: tables even though participants never mirror into hunt's event log.
+ChangeKind = Literal["message", "task", "turn", "participant"]
+
+#: Post-commit change listener (see :class:`PwnAgentService`): awaited
+#: AFTER the mutation's transaction commits, once per affected row. A
+#: listener that raises is logged and swallowed -- the operation that
+#: already committed still returns normally.
+ChangeListener = Callable[[ChangeKind, PwnAgentChange], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class HumanMessageResult:
+    """What :meth:`PwnAgentService.post_human_message` committed, in one
+    transaction: the human's chat ``message`` and the ``turn`` it enqueued
+    (newly inserted, or the already-queued one it grouped into)."""
+
+    message: PwnAgentChange
+    turn: PwnAgentChange
+
+
+@dataclass(frozen=True)
+class RecoveryReport:
+    """What one :meth:`PwnAgentService.recover_interrupted` sweep repaired.
+
+    Attributes:
+        turns_failed: ``running`` turns moved to ``failed`` (including
+            turns of already-closed runs).
+        tasks_released: ``in_progress`` tasks of open runs returned to
+            ``proposed`` (their ``agent_state`` is kept).
+        run_ids: Every run touched by either repair -- failed turns and
+            released tasks alike, open or already closed -- sorted. The
+            ``system`` message goes only to the OPEN subset of these runs.
+    """
+
+    turns_failed: int
+    tasks_released: int
+    run_ids: tuple[str, ...]
+
+
 class PwnAgentService:
     """pwnagent's work board, chat, turns and participants: the only writer
     of its four tables.
@@ -436,14 +504,53 @@ class PwnAgentService:
     One instance per request, over the session's ``hunt.db`` engine -- the
     SAME engine instance :class:`~pwnproxy.services.hunt.service.HuntService`
     already uses for hunt's own four tables (D1).
+
+    Args:
+        engine: The session's shared hunt/pwnagent engine.
+        on_change: Optional post-commit listener (see :data:`ChangeListener`).
+            Every mutation awaits it AFTER its transaction commits --
+            persist first, publish after -- once per affected row, with the
+            :class:`PwnAgentChange` this method returns for that row. A
+            listener that raises is logged and swallowed; the committed
+            operation still returns normally. Two deliberate exceptions,
+            where nothing actually changed: :meth:`enqueue_turn` coalescing
+            into an existing ``queued`` row, and a :meth:`patch_task` that
+            carries only ``agent_state`` (a loop checkpoint, not a board
+            change). Pure reads never notify.
     """
 
-    def __init__(self, engine: AsyncEngine) -> None:
+    def __init__(self, engine: AsyncEngine, *, on_change: ChangeListener | None = None) -> None:
         self._engine = engine
+        self._on_change = on_change
         self._factory = async_sessionmaker(engine, expire_on_commit=False)
         #: Cheap to construct (holds only the engine and a session factory,
         #: per its own docstring) -- built once here instead of per call.
         self._hunt_service = HuntService(engine)
+
+    @property
+    def engine(self) -> AsyncEngine:
+        """The async engine this service writes through (same shape as
+        :class:`~pwnproxy.services.pwnagent.storage.PwnAgentStorage.engine`)."""
+        return self._engine
+
+    async def _notify(self, kind: ChangeKind, change: PwnAgentChange) -> None:
+        """Await the change listener for one committed mutation, if any.
+
+        Called only after the mutation's commit (and after its hunt-event
+        mirroring, so ``change.events`` is complete). A listener failure is
+        logged and swallowed: the row is already persisted, and the caller
+        must not learn of a failure retroactively.
+        """
+        if self._on_change is None:
+            return
+        try:
+            await self._on_change(kind, change)
+        except Exception:
+            logger.warning(
+                "pwnagent on_change listener failed for a %s change (the mutation already committed)",
+                kind,
+                exc_info=True,
+            )
 
     # -- hunt event mirroring --------------------------------------------------
 
@@ -574,7 +681,9 @@ class PwnAgentService:
         events = await self._emit_hunt_event(
             run_id, role="orchestrator", event_type="progress", payload={"turn_id": row.id, "trigger": trigger}
         )
-        return PwnAgentChange(item=_turn_item(row), events=(*events, *sweep_events))
+        change = PwnAgentChange(item=_turn_item(row), events=(*events, *sweep_events))
+        await self._notify("turn", change)
+        return change
 
     async def claim_turn(self) -> PwnAgentChange | None:
         """Move the oldest ``queued`` turn of the WHOLE session to ``running`` (D4).
@@ -631,7 +740,9 @@ class PwnAgentService:
         events = await self._emit_hunt_event(
             row.run_id, role="orchestrator", event_type="progress", payload={"turn_id": row.id}
         )
-        return PwnAgentChange(item=_turn_item(row), events=(*events, *sweep_events))
+        change = PwnAgentChange(item=_turn_item(row), events=(*events, *sweep_events))
+        await self._notify("turn", change)
+        return change
 
     async def finish_turn(
         self,
@@ -639,29 +750,45 @@ class PwnAgentService:
         *,
         state: str,
         cost: float | None = None,
+        cost_unknown_calls: int = 0,
         model: str | None = None,
         error: str | None = None,
     ) -> PwnAgentChange:
-        """Terminate a ``running`` turn as ``done`` or ``failed`` (D4).
+        """Terminate a ``running`` turn as ``done``, ``failed`` or ``cancelled`` (D4).
+
+        The ONE deliberate exception to the module docstring's terminal-run
+        guard: finishing a turn is not new work, it is recording the end of
+        work already done -- closing a run only flags ``cancel_requested``
+        on its ``running`` turn (D17), and that turn's loop still has to
+        land its cost/model here. Requiring the run to be open (the
+        original A2 rule) stranded exactly those turns ``running`` forever
+        and silently lost their spend, which the cold-start recovery then
+        had to guess at. So this method never raises
+        ``PwnAgentRunTerminal``; hunt-event mirroring stays best-effort
+        (hunt rejects events on a terminal run, :meth:`_emit_hunt_event`
+        logs it and the change simply carries no events). Every OTHER
+        run-scoped write still 409s on a terminal run.
+
+        Args:
+            cost: Known USD spend of the turn (``None`` = no cost data,
+                never a free turn).
+            cost_unknown_calls: How many of the turn's LLM calls reported
+                no cost -- persisted alongside *cost* so a later reader can
+                tell a total from a partial sum.
 
         Raises:
-            ValueError: *state* is neither ``"done"`` nor ``"failed"``.
+            ValueError: *state* is none of ``"done"``/``"failed"``/
+                ``"cancelled"``, or *cost_unknown_calls* is negative.
             PwnAgentTurnNotFound: Unknown turn id (404).
             PwnAgentTurnConflict: The turn is not ``running`` (409).
-            HuntRunNotFound: The turn's ``run_id`` has no matching
-                ``hunt_runs`` row (404) -- see the module docstring: this
-                module never validates ``run_id`` against ``hunt_runs`` at
-                write time, so this can only surface a caller's own earlier
-                mistake.
-            PwnAgentRunTerminal: The turn's owning run is already terminal
-                (D17, 409) -- see the module docstring's "Guarding against a
-                terminal run" section for why this can leave a turn stuck
-                ``running`` (task 3.6's cold-start sweep is the designed
-                cleanup for exactly that row shape).
         """
         new_state = TurnState(state)
-        if new_state not in (TurnState.DONE, TurnState.FAILED):
-            raise ValueError(f"finish_turn only accepts 'done' or 'failed', got {state!r}")
+        if new_state not in (TurnState.DONE, TurnState.FAILED, TurnState.CANCELLED):
+            raise ValueError(
+                f"finish_turn only accepts 'done', 'failed' or 'cancelled', got {state!r}"
+            )
+        if cost_unknown_calls < 0:
+            raise ValueError(f"cost_unknown_calls must be >= 0, got {cost_unknown_calls!r}")
         sanitized_error = sanitize_text(error) if error else None
         sanitized_model = sanitize_text(model) if model else None
         async with self._factory() as session:
@@ -670,28 +797,24 @@ class PwnAgentService:
                 raise PwnAgentTurnNotFound(TURN_NOT_FOUND_DETAIL)
             if row.state != TurnState.RUNNING.value:
                 raise PwnAgentTurnConflict(TURN_NOT_RUNNING_DETAIL)
-            run_id = row.run_id
-        sweep_events = await self._require_run_open(run_id)
-        now = utc_now_iso()
-        async with self._factory() as session:
-            row = await session.get(HuntTurnORM, turn_id)
-            assert row is not None  # confirmed to exist in the read phase above
-            if row.state != TurnState.RUNNING.value:
-                raise PwnAgentTurnConflict(TURN_NOT_RUNNING_DETAIL)
             row.state = new_state.value
-            row.ended_at = now
+            row.ended_at = utc_now_iso()
             row.cost = cost
+            row.cost_unknown_calls = cost_unknown_calls
             row.model = sanitized_model
             row.error = sanitized_error
+            run_id = row.run_id
             await session.commit()
         event_type = "error" if new_state is TurnState.FAILED else "progress"
-        payload: dict[str, Any] = {"turn_id": turn_id}
+        payload: dict[str, Any] = {"turn_id": turn_id, "state": new_state.value}
         if sanitized_error is not None:
             payload["error"] = sanitized_error
         events = await self._emit_hunt_event(
-            row.run_id, role="orchestrator", event_type=event_type, payload=payload
+            run_id, role="orchestrator", event_type=event_type, payload=payload
         )
-        return PwnAgentChange(item=_turn_item(row), events=(*events, *sweep_events))
+        change = PwnAgentChange(item=_turn_item(row), events=events)
+        await self._notify("turn", change)
+        return change
 
     async def get_turn(self, turn_id: int) -> PwnAgentChange:
         """One turn by id; 404 if unknown."""
@@ -700,6 +823,91 @@ class PwnAgentService:
             if row is None:
                 raise PwnAgentTurnNotFound(TURN_NOT_FOUND_DETAIL)
             return PwnAgentChange(item=_turn_item(row))
+
+    # -- turn cancellation (stop primitives, D4) ----------------------------
+
+    async def cancel_queued_turn(self, run_id: str) -> PwnAgentChange | None:
+        """Cancel *run_id*'s ``queued`` turn, if it has one (D4 stop path).
+
+        Returns ``None`` when nothing is queued -- already claimed,
+        already cancelled, or no such run. Deliberately no run-open guard
+        and no 404: this is a cleanup primitive (like :meth:`finish_turn`'s
+        exemption), safe to call against a run that is closing right now.
+        ``ended_at`` is NOT stamped, mirroring the close hooks' own
+        ``queued -> cancelled`` write exactly.
+        """
+        async with self._factory() as session:
+            candidate_id = await session.scalar(
+                select(HuntTurnORM.id).where(
+                    HuntTurnORM.run_id == run_id, HuntTurnORM.state == TurnState.QUEUED.value
+                )
+            )
+            if candidate_id is None:
+                return None
+            result = await session.execute(
+                update(HuntTurnORM)
+                .where(
+                    HuntTurnORM.id == candidate_id,
+                    HuntTurnORM.state == TurnState.QUEUED.value,
+                )
+                .values(state=TurnState.CANCELLED.value)
+            )
+            if _rowcount(result) == 0:
+                await session.rollback()
+                return None
+            await session.commit()
+            row = await session.get(HuntTurnORM, candidate_id)
+            assert row is not None  # just updated it above
+        events = await self._emit_hunt_event(
+            run_id,
+            role="orchestrator",
+            event_type="progress",
+            payload={"turn_id": row.id, "state": TurnState.CANCELLED.value},
+        )
+        change = PwnAgentChange(item=_turn_item(row), events=events)
+        await self._notify("turn", change)
+        return change
+
+    async def request_turn_cancel(self, run_id: str) -> PwnAgentChange | None:
+        """Flag *run_id*'s ``running`` turn for cooperative cancellation (D4).
+
+        Sets ``cancel_requested`` and leaves ``state`` untouched -- the loop
+        executing that row owns its end (it lands via :meth:`finish_turn`).
+        Returns ``None`` when no turn is running. Idempotent: flagging an
+        already-flagged turn returns its change again (and notifies again;
+        listeners must tolerate duplicates).
+        """
+        async with self._factory() as session:
+            candidate_id = await session.scalar(
+                select(HuntTurnORM.id).where(
+                    HuntTurnORM.run_id == run_id, HuntTurnORM.state == TurnState.RUNNING.value
+                )
+            )
+            if candidate_id is None:
+                return None
+            result = await session.execute(
+                update(HuntTurnORM)
+                .where(
+                    HuntTurnORM.id == candidate_id,
+                    HuntTurnORM.state == TurnState.RUNNING.value,
+                )
+                .values(cancel_requested=True)
+            )
+            if _rowcount(result) == 0:
+                await session.rollback()
+                return None
+            await session.commit()
+            row = await session.get(HuntTurnORM, candidate_id)
+            assert row is not None  # just updated it above
+        events = await self._emit_hunt_event(
+            run_id,
+            role="orchestrator",
+            event_type="progress",
+            payload={"turn_id": row.id, "cancel_requested": True},
+        )
+        change = PwnAgentChange(item=_turn_item(row), events=events)
+        await self._notify("turn", change)
+        return change
 
     # -- tasks --------------------------------------------------------------
 
@@ -774,7 +982,9 @@ class PwnAgentService:
             event_type="progress",
             payload={"task_id": row.id, "title": sanitized_title, "created_by": created_by},
         )
-        return PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
+        change = PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
+        await self._notify("task", change)
+        return change
 
     async def patch_task(
         self,
@@ -785,6 +995,9 @@ class PwnAgentService:
         agent_state: dict[str, Any] | None = None,
     ) -> PwnAgentChange:
         """Transition a task and/or update its summary/paused state (D3, D5 ``close_task``).
+
+        Closing a task (``done``/``discarded``) clears ``agent_state`` in
+        the same UPDATE: a terminal task has no loop left to resume.
 
         Raises:
             ValueError: None of *status*/*summary*/*agent_state* was given.
@@ -836,6 +1049,12 @@ class PwnAgentService:
                 row.summary = sanitized_summary
             if dumped_agent_state is not None:
                 row.agent_state = dumped_agent_state
+            if new_status in TERMINAL_TASK_STATES:
+                # A closed task has no loop left to resume: its checkpoint
+                # dies with it, in this same UPDATE (never a separate write
+                # a crash could split) -- and wins over a same-call
+                # agent_state, which the line above may just have set.
+                row.agent_state = None
             row.updated_at = utc_now_iso()
             await session.commit()
         event_type = "discarded" if new_status is TaskStatus.DISCARDED else "progress"
@@ -845,7 +1064,14 @@ class PwnAgentService:
             event_type=event_type,
             payload={"task_id": task_id, "status": row.status, "agent_role": row.role},
         )
-        return PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
+        change = PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
+        # An agent_state-only patch is a loop checkpoint, not a board
+        # change: it still mirrors its hunt event (above), but it does not
+        # notify -- a UI/worker listening for board changes must not wake
+        # on every specialist step.
+        if status is not None or summary is not None:
+            await self._notify("task", change)
+        return change
 
     async def get_task(self, task_id: str) -> PwnAgentChange:
         """One task by id; 404 if unknown."""
@@ -866,7 +1092,88 @@ class PwnAgentService:
             rows = list(result.scalars().all())
         return PwnAgentChange(item={"tasks": [_task_item(row) for row in rows]})
 
+    async def release_tasks(self, run_id: str) -> tuple[PwnAgentChange, ...]:
+        """Return *run_id*'s ``in_progress`` tasks to ``proposed`` (D4 cut-turn cleanup).
+
+        The ``in_progress -> proposed`` step the D3 transition table forbids
+        in :meth:`patch_task` -- allowed ONLY here, for tasks whose loop was
+        cut mid-flight; :func:`~pwnproxy.services.pwnagent.contracts.transition_task`
+        still forbids it everywhere else. ``agent_state`` is KEPT: the loop
+        resumes from its checkpoint when the task is dispatched again.
+
+        A terminal run releases nothing and returns ``()``: the close hooks
+        already discarded its open tasks in the closing transaction.
+
+        Returns:
+            One change per released task, oldest first (``()`` when there
+            was nothing to release).
+
+        Raises:
+            HuntRunNotFound: Unknown run id (404), via ``HuntService.get_run``.
+        """
+        run_change = await self._hunt_service.get_run(run_id)
+        if run_change.item["status"] in TERMINAL_STATES:
+            return ()
+        now = utc_now_iso()
+        async with self._factory() as session:
+            result = await session.execute(
+                select(HuntTaskORM)
+                .where(
+                    HuntTaskORM.run_id == run_id,
+                    HuntTaskORM.status == TaskStatus.IN_PROGRESS.value,
+                )
+                .order_by(HuntTaskORM.created_at.asc(), HuntTaskORM.id.asc())
+            )
+            rows = list(result.scalars().all())
+            for row in rows:
+                row.status = TaskStatus.PROPOSED.value
+                row.updated_at = now
+            if rows:
+                await session.commit()
+        changes: list[PwnAgentChange] = []
+        for row in rows:
+            events = await self._emit_hunt_event(
+                run_id,
+                role=role_to_hunt_role(row.role),
+                event_type="progress",
+                payload={
+                    "task_id": row.id,
+                    "status": TaskStatus.PROPOSED.value,
+                    "agent_role": row.role,
+                    "released": True,
+                },
+            )
+            change = PwnAgentChange(item=_task_item(row), events=events)
+            await self._notify("task", change)
+            changes.append(change)
+        return tuple(changes)
+
     # -- messages -------------------------------------------------------------
+
+    async def _resume_awaiting_task(
+        self, session: AsyncSession, parent: HuntMessageORM | None, *, now: str
+    ) -> HuntTaskORM | None:
+        """Return a question's task to ``in_progress``, inside *session*'s
+        transaction (D7's resume path, shared by :meth:`post_message` and
+        :meth:`post_human_message`).
+
+        Only fires when *parent* is a ``question`` carrying a ``task_id``
+        whose task is currently ``awaiting_human``; anything else (no
+        parent, a non-question parent, an already-resumed task) leaves the
+        task untouched and returns ``None``. The caller owns the commit.
+        """
+        if (
+            parent is None
+            or parent.kind != MessageKind.QUESTION.value
+            or parent.task_id is None
+        ):
+            return None
+        task_row = await session.get(HuntTaskORM, parent.task_id)
+        if task_row is None or task_row.status != TaskStatus.AWAITING_HUMAN.value:
+            return None
+        task_row.status = TaskStatus.IN_PROGRESS.value
+        task_row.updated_at = now
+        return task_row
 
     async def post_message(
         self,
@@ -931,24 +1238,20 @@ class PwnAgentService:
             )
             session.add(row)
             await session.flush()
-            if (
-                parent is not None
-                and parent.kind == MessageKind.QUESTION.value
-                and parent.task_id is not None
-            ):
-                task_row = await session.get(HuntTaskORM, parent.task_id)
-                if task_row is not None and task_row.status == TaskStatus.AWAITING_HUMAN.value:
-                    task_row.status = TaskStatus.IN_PROGRESS.value
-                    task_row.updated_at = now
+            await self._resume_awaiting_task(session, parent, now=now)
             await session.commit()
         if run_id is None:
-            return PwnAgentChange(item=_message_item(row))
+            change = PwnAgentChange(item=_message_item(row))
+            await self._notify("message", change)
+            return change
         role = role_to_hunt_role(author) if author_kind == "agent" else "orchestrator"
         event_payload: dict[str, Any] = {"message_id": row.id, "kind": kind, "author_kind": author_kind}
         if author_kind == "agent":
             event_payload["agent_role"] = author
         events = await self._emit_hunt_event(run_id, role=role, event_type="progress", payload=event_payload)
-        return PwnAgentChange(item=_message_item(row), events=(*events, *sweep_events))
+        change = PwnAgentChange(item=_message_item(row), events=(*events, *sweep_events))
+        await self._notify("message", change)
+        return change
 
     async def list_messages(
         self, *, run_id: str | None = None, after_id: int = 0, limit: int = 100
@@ -964,6 +1267,193 @@ class PwnAgentService:
         messages = [_message_item(row) for row in rows]
         next_after_id = messages[-1]["id"] if messages else after_id
         return PwnAgentChange(item={"messages": messages, "next_after_id": next_after_id})
+
+    async def _post_human_message_once(
+        self, run_id: str, *, participant: str, text: str, in_reply_to: int | None
+    ) -> tuple[HuntMessageORM, HuntTurnORM, bool]:
+        """One attempt at :meth:`post_human_message`'s single transaction.
+
+        Returns the message row, the turn row and whether that turn was
+        newly inserted (``False`` = grouped into the already-queued one).
+        Raises :class:`PwnAgentMessageNotFound` before writing anything,
+        and may raise :class:`IntegrityError` from the queued-turn insert
+        when a concurrent enqueue wins the slot -- the caller retries the
+        WHOLE transaction once (the rollback discarded the first attempt,
+        so no duplicate message can survive the retry).
+        """
+        now = utc_now_iso()
+        async with self._factory() as session:
+            parent: HuntMessageORM | None = None
+            if in_reply_to is not None:
+                parent = await session.get(HuntMessageORM, in_reply_to)
+                if parent is None:
+                    raise PwnAgentMessageNotFound(MESSAGE_NOT_FOUND_DETAIL)
+            message_row = HuntMessageORM(
+                run_id=run_id,
+                ts=now,
+                author_kind="human",
+                author=participant,
+                kind=MessageKind.TEXT.value,
+                body=text,
+                payload=None,
+                in_reply_to=in_reply_to,
+                task_id=None,
+            )
+            session.add(message_row)
+            await session.flush()  # assigns message_row.id (the turn's trigger_ref)
+            await self._resume_awaiting_task(session, parent, now=now)
+            existing_id = await session.scalar(
+                select(HuntTurnORM.id).where(
+                    HuntTurnORM.run_id == run_id, HuntTurnORM.state == TurnState.QUEUED.value
+                )
+            )
+            if existing_id is not None:
+                turn_row = await session.get(HuntTurnORM, existing_id)
+                assert turn_row is not None
+                turn_created = False
+            else:
+                turn_row = HuntTurnORM(
+                    run_id=run_id,
+                    state=TurnState.QUEUED.value,
+                    trigger=TriggerType.HUMAN_MESSAGE.value,
+                    trigger_ref=str(message_row.id),
+                    created_at=now,
+                )
+                session.add(turn_row)
+                await session.flush()
+                turn_created = True
+            await session.commit()
+        return message_row, turn_row, turn_created
+
+    async def post_human_message(
+        self,
+        run_id: str,
+        *,
+        participant: str,
+        text: str,
+        in_reply_to: int | None = None,
+    ) -> HumanMessageResult:
+        """Post a human message and enqueue its turn, in ONE transaction (D8).
+
+        The message insert, the ``awaiting_human -> in_progress`` resume
+        (when *in_reply_to* answers that task's question -- the same rule
+        as :meth:`post_message`, via :meth:`_resume_awaiting_task`) and the
+        turn enqueue commit together or not at all: a failure anywhere
+        leaves neither the message nor the turn behind. The turn enqueue
+        reuses :meth:`enqueue_turn`'s coalescing rule (an already-queued
+        turn is returned as-is; the new message simply groups into it),
+        races included -- on an :class:`IntegrityError` from the one-queued
+        index the whole transaction retries once, which is safe precisely
+        because the first attempt rolled back.
+
+        Mirroring: the message mirrors like a human :meth:`post_message`;
+        a newly inserted turn mirrors like :meth:`enqueue_turn` (a grouped
+        turn mirrors nothing, as there). Notifications after the commit:
+        ``("message", ...)`` always, then ``("turn", ...)`` only when the
+        turn row was newly inserted.
+
+        Raises:
+            FieldTooLarge: *text* exceeds the D3 body cap.
+            PwnAgentMessageNotFound: *in_reply_to* does not resolve (404).
+            HuntRunNotFound: Unknown run id (404).
+            PwnAgentRunTerminal: The run is already terminal (D17, 409).
+        """
+        sanitized_text = sanitize_text(text)
+        _check_field_size("body", sanitized_text)
+        sweep_events = await self._require_run_open(run_id)
+        message_row: HuntMessageORM
+        turn_row: HuntTurnORM
+        turn_created: bool
+        for attempt in (0, 1):
+            try:
+                message_row, turn_row, turn_created = await self._post_human_message_once(
+                    run_id, participant=participant, text=sanitized_text, in_reply_to=in_reply_to
+                )
+                break
+            except IntegrityError:
+                if attempt == 1:
+                    raise
+        message_payload: dict[str, Any] = {
+            "message_id": message_row.id,
+            "kind": MessageKind.TEXT.value,
+            "author_kind": "human",
+        }
+        if in_reply_to is not None:
+            message_payload["in_reply_to"] = in_reply_to
+        message_events = await self._emit_hunt_event(
+            run_id, role="orchestrator", event_type="progress", payload=message_payload
+        )
+        message_change = PwnAgentChange(
+            item=_message_item(message_row), events=(*message_events, *sweep_events)
+        )
+        await self._notify("message", message_change)
+        if turn_created:
+            turn_events = await self._emit_hunt_event(
+                run_id,
+                role="orchestrator",
+                event_type="progress",
+                payload={"turn_id": turn_row.id, "trigger": TriggerType.HUMAN_MESSAGE.value},
+            )
+        else:
+            turn_events = ()
+        turn_change = PwnAgentChange(item=_turn_item(turn_row), events=turn_events)
+        if turn_created:
+            await self._notify("turn", turn_change)
+        return HumanMessageResult(message=message_change, turn=turn_change)
+
+    async def latest_question(self, task_id: str) -> PwnAgentChange | None:
+        """The newest ``question`` message for *task_id*, or ``None``.
+
+        ``None`` both when the task was never asked anything and when the
+        task id is unknown -- this is a pure read ("is there an open
+        question, and which is latest"), not a lookup that 404s.
+        """
+        async with self._factory() as session:
+            row = (
+                (
+                    await session.execute(
+                        select(HuntMessageORM)
+                        .where(
+                            HuntMessageORM.task_id == task_id,
+                            HuntMessageORM.kind == MessageKind.QUESTION.value,
+                        )
+                        .order_by(HuntMessageORM.id.desc())
+                        .limit(1)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+        if row is None:
+            return None
+        return PwnAgentChange(item=_message_item(row))
+
+    async def reply_to(self, message_id: int) -> PwnAgentChange | None:
+        """The newest HUMAN reply to *message_id*, or ``None``.
+
+        Agent/system replies do not count: this answers "has a person
+        responded to this message (and what did they last say)?" -- the
+        newest human answer wins when a question drew several.
+        """
+        async with self._factory() as session:
+            row = (
+                (
+                    await session.execute(
+                        select(HuntMessageORM)
+                        .where(
+                            HuntMessageORM.in_reply_to == message_id,
+                            HuntMessageORM.author_kind == "human",
+                        )
+                        .order_by(HuntMessageORM.id.desc())
+                        .limit(1)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+        if row is None:
+            return None
+        return PwnAgentChange(item=_message_item(row))
 
     # -- participants ---------------------------------------------------------
 
@@ -1003,7 +1493,9 @@ class PwnAgentService:
                 await session.rollback()
                 raise PwnAgentParticipantConflict(PARTICIPANT_NAME_TAKEN_DETAIL) from None
             await session.commit()
-        return PwnAgentChange(item=_participant_item(row))
+        change = PwnAgentChange(item=_participant_item(row))
+        await self._notify("participant", change)
+        return change
 
     async def list_participants(self) -> PwnAgentChange:
         """Every participant of the session, in join order."""
@@ -1013,3 +1505,156 @@ class PwnAgentService:
             )
             rows = list(result.scalars().all())
         return PwnAgentChange(item={"participants": [_participant_item(row) for row in rows]})
+
+    # -- cold-start recovery (task 3.6) ---------------------------------------
+
+    async def recover_interrupted(self) -> RecoveryReport:
+        """Repair whatever a crash/restart interrupted, in one transaction.
+
+        To run when a session becomes active and no turn may legitimately
+        still be ``running``:
+
+        - every ``running`` turn -> ``failed`` with
+          ``error = "interrupted by restart"`` -- including turns of
+          already-closed runs (their spend history must not strand);
+        - every ``in_progress`` task of an OPEN run -> ``proposed``, with
+          its ``agent_state`` kept (the loop resumes from its checkpoint);
+        - one ``system`` message per affected OPEN run (a run with a
+          failed turn and/or a released task) saying the work was
+          interrupted and can continue (:data:`RECOVERY_SYSTEM_BODY`).
+
+        ``queued`` turns and ``awaiting_human``/``blocked`` tasks are NOT
+        touched: a queued turn will be claimed normally, and an open
+        question waits for its person across restarts (D7). Tasks of
+        closed runs are not released either -- the close hooks already
+        discarded them when the run closed.
+
+        Idempotent: a second consecutive call finds no ``running`` turn
+        and no open-run ``in_progress`` task, so it repairs nothing and
+        posts no further message (the counts come back zero).
+
+        Mirroring/notifications happen after the single commit, per row:
+        failed turns mirror as ``error``, released tasks as ``progress``
+        under their own role, system messages as ``progress`` -- the
+        shapes :meth:`finish_turn`/:meth:`patch_task`/:meth:`post_message`
+        already use.
+        """
+        now = utc_now_iso()
+        async with self._factory() as session:
+            running_turns = list(
+                (
+                    await session.execute(
+                        select(HuntTurnORM)
+                        .where(HuntTurnORM.state == TurnState.RUNNING.value)
+                        .order_by(HuntTurnORM.id.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for turn_row in running_turns:
+                turn_row.state = TurnState.FAILED.value
+                turn_row.error = INTERRUPTED_BY_RESTART_ERROR
+                turn_row.ended_at = now
+            in_progress_tasks = list(
+                (
+                    await session.execute(
+                        select(HuntTaskORM)
+                        .where(HuntTaskORM.status == TaskStatus.IN_PROGRESS.value)
+                        .order_by(HuntTaskORM.created_at.asc(), HuntTaskORM.id.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            candidate_run_ids = {row.run_id for row in running_turns} | {
+                row.run_id for row in in_progress_tasks
+            }
+            open_run_ids: set[str] = set()
+            if candidate_run_ids:
+                status_rows = (
+                    await session.execute(
+                        select(HuntRunORM.id, HuntRunORM.status).where(
+                            HuntRunORM.id.in_(candidate_run_ids)
+                        )
+                    )
+                ).all()
+                open_run_ids = {
+                    run_id
+                    for run_id, status in status_rows
+                    if status not in TERMINAL_STATES
+                }
+            released_tasks = [row for row in in_progress_tasks if row.run_id in open_run_ids]
+            for task_row in released_tasks:
+                task_row.status = TaskStatus.PROPOSED.value
+                task_row.updated_at = now
+            affected_open_run_ids = {row.run_id for row in running_turns if row.run_id in open_run_ids} | {
+                row.run_id for row in released_tasks
+            }
+            system_messages: list[HuntMessageORM] = []
+            for run_id in sorted(affected_open_run_ids):
+                message_row = HuntMessageORM(
+                    run_id=run_id,
+                    ts=now,
+                    author_kind="system",
+                    author="system",
+                    kind=MessageKind.SYSTEM.value,
+                    body=RECOVERY_SYSTEM_BODY,
+                    payload=None,
+                    in_reply_to=None,
+                    task_id=None,
+                )
+                session.add(message_row)
+                system_messages.append(message_row)
+            await session.commit()
+        touched_run_ids = tuple(
+            sorted(
+                {row.run_id for row in running_turns} | {row.run_id for row in released_tasks}
+            )
+        )
+        report = RecoveryReport(
+            turns_failed=len(running_turns),
+            tasks_released=len(released_tasks),
+            run_ids=touched_run_ids,
+        )
+        for turn_row in running_turns:
+            events = await self._emit_hunt_event(
+                turn_row.run_id,
+                role="orchestrator",
+                event_type="error",
+                payload={
+                    "turn_id": turn_row.id,
+                    "state": TurnState.FAILED.value,
+                    "error": INTERRUPTED_BY_RESTART_ERROR,
+                },
+            )
+            change = PwnAgentChange(item=_turn_item(turn_row), events=events)
+            await self._notify("turn", change)
+        for task_row in released_tasks:
+            events = await self._emit_hunt_event(
+                task_row.run_id,
+                role=role_to_hunt_role(task_row.role),
+                event_type="progress",
+                payload={
+                    "task_id": task_row.id,
+                    "status": TaskStatus.PROPOSED.value,
+                    "agent_role": task_row.role,
+                    "released": True,
+                },
+            )
+            change = PwnAgentChange(item=_task_item(task_row), events=events)
+            await self._notify("task", change)
+        for message_row in system_messages:
+            events = await self._emit_hunt_event(
+                message_row.run_id or "",
+                role="orchestrator",
+                event_type="progress",
+                payload={
+                    "message_id": message_row.id,
+                    "kind": MessageKind.SYSTEM.value,
+                    "author_kind": "system",
+                },
+            )
+            change = PwnAgentChange(item=_message_item(message_row), events=events)
+            await self._notify("message", change)
+        return report

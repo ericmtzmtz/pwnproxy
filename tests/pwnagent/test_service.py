@@ -96,6 +96,7 @@ class TestEnqueueTurn:
                     "started_at": None,
                     "ended_at": None,
                     "cost": None,
+                    "cost_unknown_calls": 0,
                     "model": None,
                     "error": None,
                     "cancel_requested": False,
@@ -317,7 +318,34 @@ class TestFinishTurn:
             await engine.dispose()
 
     @pytest.mark.asyncio
-    async def test_cancelled_is_a_legal_turnstate_but_not_a_legal_finish_target(
+    async def test_cancelled_is_a_legal_finish_target_and_records_unknown_calls(
+        self, tmp_path, frozen_clock
+    ):
+        """The turn-base lot made ``cancelled`` a legal ``finish_turn``
+        target (the stop path lands here): it records cost and the count
+        of unpriced calls like any other ending, and mirrors as progress
+        (a user stop is not an error)."""
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id = await _make_run(hunt)
+            await service.enqueue_turn(run_id, trigger="kickoff")
+            turn_id = (await service.claim_turn()).item["id"]
+            change = await service.finish_turn(
+                turn_id, state="cancelled", cost=0.25, cost_unknown_calls=2
+            )
+            assert (
+                change.item["state"],
+                change.item["cost"],
+                change.item["cost_unknown_calls"],
+                change.item["ended_at"] is not None,
+            ) == ("cancelled", 0.25, 2, True)
+            assert change.events[0]["event_type"] == "progress"
+            assert change.events[0]["payload"]["state"] == "cancelled"
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_negative_cost_unknown_calls_raises_value_error(
         self, tmp_path, frozen_clock
     ):
         service, hunt, engine = await _make_service(tmp_path)
@@ -325,8 +353,10 @@ class TestFinishTurn:
             run_id = await _make_run(hunt)
             await service.enqueue_turn(run_id, trigger="kickoff")
             turn_id = (await service.claim_turn()).item["id"]
-            with pytest.raises(ValueError, match="done.*failed"):
-                await service.finish_turn(turn_id, state="cancelled")
+            with pytest.raises(ValueError, match="cost_unknown_calls"):
+                await service.finish_turn(
+                    turn_id, state="done", cost_unknown_calls=-1
+                )
         finally:
             await engine.dispose()
 
@@ -1218,21 +1248,32 @@ class TestTerminalRunGuard:
             await engine.dispose()
 
     @pytest.mark.asyncio
-    async def test_finish_turn_raises_pwnagent_run_terminal_if_its_run_closed_while_running(
+    async def test_finish_turn_still_lands_when_its_run_closed_while_running(
         self, tmp_path, frozen_clock
     ):
-        """Documented tradeoff (module docstring): this leaves the turn
-        stuck ``running`` forever from pwnagent's own API surface -- task
-        3.6 (a later lot)'s cold-start sweep is the designed cleanup for
-        exactly this row shape."""
+        """Changed rule (turn-base lot, module docstring): concluding a
+        turn is not new work, so ``finish_turn`` is exempt from the
+        terminal-run guard -- the turn's cost must land even though its
+        run closed mid-flight. Mirroring stays best-effort, and hunt
+        rejects events on a terminal run, so the change carries no
+        events. (The A2 version of this test asserted the old 409.)"""
         service, hunt, engine = await _make_service(tmp_path)
         try:
             run_id = await _make_run(hunt)
             turn_id = (await service.enqueue_turn(run_id, trigger="kickoff")).item["id"]
             await service.claim_turn()
             await hunt.close_run(run_id, status="completed")
-            with pytest.raises(PwnAgentRunTerminal):
-                await service.finish_turn(turn_id, state="done")
+            change = await service.finish_turn(
+                turn_id, state="done", cost=0.5, cost_unknown_calls=1
+            )
+            assert (
+                change.item["state"],
+                change.item["cost"],
+                change.item["cost_unknown_calls"],
+                change.item["ended_at"] is not None,
+                change.events,
+            ) == ("done", 0.5, 1, True, ())
+            assert (await service.get_turn(turn_id)).item == change.item
         finally:
             await engine.dispose()
 

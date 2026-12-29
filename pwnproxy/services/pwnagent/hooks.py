@@ -22,9 +22,11 @@ hunt's own design). pwnagent is that registry's one real consumer today
     the loop calls once it notices the flag).
   - Every one of that run's tasks still in a non-terminal status
     (``proposed``/``in_progress``/``awaiting_human``/``blocked``) ->
-    ``discarded``, with ``closed_at`` stamped and ``summary`` set to a fixed
+    ``discarded``, with ``closed_at`` stamped, ``summary`` set to a fixed
     string identifying which path produced it (``"run closed"`` /
-    ``"run abandoned"``).
+    ``"run abandoned"``) and ``agent_state`` cleared (a discarded task has
+    no loop left to resume -- same rule as a task closed through the
+    service).
 
   :func:`_discard_run_tasks_and_turns` is the one place both effects are
   implemented; :func:`pwnagent_on_close`/:func:`pwnagent_on_abandon` only
@@ -156,6 +158,7 @@ async def _discard_run_tasks_and_turns(session: AsyncSession, run_id: str, *, su
             closed_at=now,
             updated_at=now,
             summary=summary,
+            agent_state=None,
         )
     )
 
