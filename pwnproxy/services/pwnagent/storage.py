@@ -155,6 +155,13 @@ class HuntTurnORM(PwnAgentBase):
     started_at: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
     ended_at: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
     cost: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
+    #: How many of this turn's LLM calls reported no cost (``cost_usd is
+    #: None`` on the response). ``cost`` alone cannot say whether it is a
+    #: total or a partial sum, so a brake/report that reads it must also
+    #: look here: together they distinguish "spent $X" from "spent at least
+    #: $X, plus N unpriced calls". Added after the original D3 table (an
+    #: additive migration, like ``cancel_requested`` below).
+    cost_unknown_calls: Mapped[int] = mapped_column(Integer, default=0)
     model: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
     error: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     #: NOT in design.md's D3 table spec: this change's own addition. D4/D17
