@@ -254,9 +254,9 @@ def register_pwnagent_hooks(get_hunt_engine: Callable[[], AsyncEngine | None]) -
     as :func:`~pwnproxy.services.hunt.hooks.register_run_hooks` itself
     already guarantees.
 
-    This function only REGISTERS. The actual call belongs in
-    ``pwnproxy/transport/rest/app.py``'s lifespan startup (a later lot's
-    task, deliberately NOT made here -- see the module docstring).
+    This function only REGISTERS. The actual call is wired in
+    ``apps/api/server.py``'s ``start_api_server()`` -- see the module
+    docstring for exactly where and why.
 
     Args:
         get_hunt_engine: Resolves the active session's shared hunt/pwnagent
