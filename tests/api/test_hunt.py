@@ -49,8 +49,11 @@ from pwnproxy.services.hunt.service import (
     APPROVAL_NOT_FOUND_DETAIL,
     APPROVAL_NOT_PENDING_DETAIL,
     CANDIDATE_NOT_FOUND_DETAIL,
+    EVIDENCE_EMPTY_DETAIL,
     RUN_NOT_FOUND_DETAIL,
     RUN_TERMINAL_DETAIL,
+    TRIAGE_LIKELY_NA_DETAIL,
+    TRIAGE_MISSING_DETAIL,
 )
 from pwnproxy.services.hunt.storage import HuntRunORM, HuntStorage
 from pwnproxy.shared.api_token import SCOPE_AGENT, write_token
@@ -539,16 +542,25 @@ class TestCandidates:
                 "hypothesis": "shared_id_key across tenants",
                 "evidence_flow_ids": [],
                 "outcome_finding_id": None,
+                "triage_verdict": None,
+                "triage_note": None,
             },
             {"candidates": [created]},
         )
 
     def test_legal_transition_chain(self, hunt_app):
+        # D18: confirming needs recorded evidence + a confirmable triage
+        # verdict first; the triage PATCH annotates without moving status.
         client = hunt_app.client
         run_id = _create_run(client)["id"]
         candidate_id = client.post(
-            f"{BASE}/runs/{run_id}/candidates", json=_candidate_body()
+            f"{BASE}/runs/{run_id}/candidates",
+            json=_candidate_body(evidence_flow_ids=[11]),
         ).json()["id"]
+        triaged = client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}/triage",
+            json={"verdict": "will_pay", "note": "pays"},
+        )
         testing = client.patch(
             f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "testing"}
         )
@@ -557,12 +569,15 @@ class TestCandidates:
             json={"status": "confirmed", "outcome_finding_id": "finding-123"},
         )
         assert (
+            triaged.status_code,
+            triaged.json()["triage_verdict"],
+            triaged.json()["status"],
             testing.status_code,
             testing.json()["status"],
             confirmed.status_code,
             confirmed.json()["status"],
             confirmed.json()["outcome_finding_id"],
-        ) == (200, "testing", 200, "confirmed", "finding-123")
+        ) == (200, "will_pay", "proposed", 200, "testing", 200, "confirmed", "finding-123")
 
     def test_proposed_to_confirmed_directly_is_conflict(self, hunt_app):
         client = hunt_app.client
@@ -581,8 +596,13 @@ class TestCandidates:
         client = hunt_app.client
         run_id = _create_run(client)["id"]
         candidate_id = client.post(
-            f"{BASE}/runs/{run_id}/candidates", json=_candidate_body()
+            f"{BASE}/runs/{run_id}/candidates",
+            json=_candidate_body(evidence_flow_ids=[11]),
         ).json()["id"]
+        client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}/triage",
+            json={"verdict": "gray_area"},
+        )
         client.patch(f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "testing"})
         client.patch(
             f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "confirmed"}
@@ -603,6 +623,77 @@ class TestCandidates:
         assert (response.status_code, response.json()) == (
             404, {"detail": CANDIDATE_NOT_FOUND_DETAIL},
         )
+
+    # ── D18 confirmation gates (evidence + triage) ──
+
+    def _testing_candidate(self, client, *, evidence_flow_ids, verdict=None):
+        run_id = _create_run(client)["id"]
+        candidate_id = client.post(
+            f"{BASE}/runs/{run_id}/candidates",
+            json=_candidate_body(evidence_flow_ids=evidence_flow_ids),
+        ).json()["id"]
+        if verdict is not None:
+            client.patch(
+                f"{BASE}/runs/{run_id}/candidates/{candidate_id}/triage",
+                json={"verdict": verdict},
+            )
+        client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "testing"}
+        )
+        return run_id, candidate_id
+
+    def test_confirm_without_evidence_is_conflict(self, hunt_app):
+        client = hunt_app.client
+        run_id, candidate_id = self._testing_candidate(
+            client, evidence_flow_ids=[], verdict="will_pay"
+        )
+        response = client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "confirmed"}
+        )
+        assert (response.status_code, response.json()) == (
+            409, {"detail": EVIDENCE_EMPTY_DETAIL},
+        )
+
+    def test_confirm_without_triage_is_conflict(self, hunt_app):
+        client = hunt_app.client
+        run_id, candidate_id = self._testing_candidate(client, evidence_flow_ids=[11])
+        response = client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "confirmed"}
+        )
+        assert (response.status_code, response.json()) == (
+            409, {"detail": TRIAGE_MISSING_DETAIL},
+        )
+
+    def test_confirm_with_likely_na_is_conflict(self, hunt_app):
+        client = hunt_app.client
+        run_id, candidate_id = self._testing_candidate(
+            client, evidence_flow_ids=[11], verdict="likely_na"
+        )
+        response = client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "confirmed"}
+        )
+        assert (response.status_code, response.json()) == (
+            409, {"detail": TRIAGE_LIKELY_NA_DETAIL},
+        )
+
+    def test_triage_unknown_candidate_is_404(self, hunt_app):
+        client = hunt_app.client
+        run_id = _create_run(client)["id"]
+        response = client.patch(
+            f"{BASE}/runs/{run_id}/candidates/999/triage", json={"verdict": "will_pay"}
+        )
+        assert (response.status_code, response.json()) == (
+            404, {"detail": CANDIDATE_NOT_FOUND_DETAIL},
+        )
+
+    def test_triage_invalid_verdict_is_422(self, hunt_app):
+        client = hunt_app.client
+        run_id, candidate_id = self._testing_candidate(client, evidence_flow_ids=[11])
+        response = client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}/triage",
+            json={"verdict": "bogus"},
+        )
+        assert response.status_code == 422
 
     def test_create_on_terminal_run_is_conflict(self, hunt_app):
         client = hunt_app.client

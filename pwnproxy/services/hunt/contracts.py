@@ -177,6 +177,14 @@ CANDIDATE_TRANSITIONS: dict[str, frozenset[str]] = {
     "rejected": frozenset(),
 }
 
+#: Triage verdicts a candidate may carry (annotation, never a transition):
+#: recorded by the ``triage-finder`` role BEFORE confirmation is attempted.
+TRIAGE_VERDICTS: frozenset[str] = frozenset({"will_pay", "gray_area", "likely_na"})
+
+#: Verdicts that allow the ``testing -> confirmed`` transition (D18): a
+#: candidate without a verdict, or judged ``likely_na``, may not be confirmed.
+CONFIRMABLE_TRIAGE_VERDICTS: frozenset[str] = frozenset({"will_pay", "gray_area"})
+
 
 class InvalidCandidateTransition(Exception):
     """Raised when a chain-candidate status transition is not allowed (409)."""
