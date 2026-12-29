@@ -68,6 +68,11 @@ patch_task          any other legal change                     progress    role_
                                                                                                              task transitions, the specialist it names
                                                                                                              has already produced the work this event
                                                                                                              reports on
+patch_task          ONLY ``agent_state`` (no *status*, no          *(none)*   --                              the specialist loop's per-step checkpoint
+                                                                                                              ``summary``)                                                                                    (B3, D7): written after every step, so
+                                                                                                              mirroring it would flood ``hunt_events``
+                                                                                                              with one progress row per save. Status
+                                                                                                              and summary changes keep emitting as above
 post_message        ``author_kind == "agent"``                 progress    role_to_hunt_role(author)
 post_message        ``author_kind in ("human", "system")``     progress    orchestrator
 post_message        ``run_id is None`` (session-level message)  *(none)*   --                              hunt events are inherently run-scoped;
@@ -829,6 +834,11 @@ class PwnAgentService:
                 safety net against a transient commit-ordering race between
                 that hook's own transaction and this one (see the module
                 docstring's "Guarding against a terminal run" section).
+
+        A call carrying ONLY *agent_state* (no *status*, no *summary*) is
+        the specialist loop's checkpoint (B3/D7): it writes no hunt event.
+        Any *status* or *summary* change in the call keeps the mirrored
+        event described in the module docstring's mapping table.
         """
         if status is None and summary is None and agent_state is None:
             raise ValueError("patch_task requires at least one of status/summary/agent_state")
@@ -861,13 +871,21 @@ class PwnAgentService:
                 row.agent_state = dumped_agent_state
             row.updated_at = utc_now_iso()
             await session.commit()
-        event_type = "discarded" if new_status is TaskStatus.DISCARDED else "progress"
-        events = await self._emit_hunt_event(
-            row.run_id,
-            role=role_to_hunt_role(row.role),
-            event_type=event_type,
-            payload={"task_id": task_id, "status": row.status, "agent_role": row.role},
-        )
+        if status is None and summary is None:
+            # Agent-state-only save (the specialist loop's per-step checkpoint,
+            # B3/D7): not a board change a human or another agent needs in
+            # hunt's trace log, and it happens after every step -- mirroring
+            # it would add one progress row per save. A status or summary
+            # change in the same call still emits exactly as before.
+            events: tuple[dict[str, Any], ...] = ()
+        else:
+            event_type = "discarded" if new_status is TaskStatus.DISCARDED else "progress"
+            events = await self._emit_hunt_event(
+                row.run_id,
+                role=role_to_hunt_role(row.role),
+                event_type=event_type,
+                payload={"task_id": task_id, "status": row.status, "agent_role": row.role},
+            )
         return PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
 
     async def get_task(self, task_id: str) -> PwnAgentChange:
