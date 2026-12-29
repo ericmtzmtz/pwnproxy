@@ -330,7 +330,14 @@ class UnifiedLLMClient:
         workflow: str = "",
         operation: str = "",
     ) -> tuple[T, "LLMResponse"]:
-        first = request.model_copy(update={"json_mode": True})
+        # ``tools`` and ``json_mode`` are mutually exclusive by contract (see
+        # ``LLMRequest._reject_json_mode_with_tools``); ``model_copy`` does
+        # NOT re-run validators, so a caller that reuses a tool-calling
+        # request here would otherwise silently reach a provider with BOTH
+        # set. Forcing json_mode for structured generation always wins:
+        # strip any inherited ``tools`` rather than let that combination
+        # through.
+        first = request.model_copy(update={"json_mode": True, "tools": None})
         schema_block = _schema_prompt(schema)
         # System messages appended: the concrete output schema first, then the
         # generic JSON-only instruction. Both are idempotent guards — the native
