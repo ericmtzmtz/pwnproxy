@@ -216,7 +216,9 @@ keeps working). Every scanner MUST emit fully populated `Finding` objects:
 **Technique vocabulary (recommended):** `error-based`, `boolean-blind`, `time-based`,
 `oob`, `reflected`, `stored`, `dom-based`, `path-traversal`, `command-injection`,
 `code-injection`, `template-injection`, `parameter-pollution`, `header-pollution`,
-`web-cache-poisoning`.
+`web-cache-poisoning`, `bola`, `bfla`. The CORS scanner names its four techniques
+`cors-origin-reflected`, `cors-null-origin`, `cors-trusted-suffix` and
+`cors-untrusted-domain`.
 
 **Evidence** MUST be a human-readable string with concrete values, e.g.
 `"Response length diff: TRUE=246, FALSE=158 (diff=88)"`.
@@ -417,6 +419,18 @@ generic scope body). It **can** write every non-secret setting: that is the spli
 reason a setting that must not be changed by an agent is a secret or moves behind an action. The
 bound of the scope is in §3.2 and has not changed: an agent with a shell on the same machine reads
 `~/.pwnproxy/api-token` and gets `full`.
+
+#### 3.4.5 A dedicated CLI façade is not a fourth channel
+
+A plugin whose configuration an operator thinks about by name may get a façade of its own — today
+`pwnproxy identity` (`apps/terminal/cli/identity.py`) over the `identities` collection and the two
+actions of `authorization-matrix`. It is **not** a new consumption channel: same REST routes, same
+`full` token, same rules enforced by the plugin, same refusals printed verbatim. The façade exists
+for ergonomics — repeatable options, one option per field, a read-fuse-write where the contract has
+no "append to an array" verb — and it decides nothing: it reuses `plugin_config`'s client and
+timeout, sends only the keys the operator named, and exits on the CLI's 0/1/2 (no code of its own).
+Do not put a business rule in one of these: a rule that lives in a client is a rule the other
+clients do not have.
 
 ### 3.5 Raw wire transport bridge (`PluginContext.wire_client`)
 
@@ -741,18 +755,18 @@ Discovery lives in **one** place: `pwnproxy/plugins/core/catalog.py`
 
 The catalog has two sources:
 
-1. **Drop-in** — a package under `pwnproxy/plugins/scanners/<name>/plugin.py` (the nine
-   built-ins: `command-injection`, `header-pollution`, `hpp`, `jwt`, `lfi`, `sqli`, `ssrf`,
-   `xss`, `xxe`). `source` is
-   `"builtin"` and `package` is `pwnproxy`. `header-pollution`, `hpp` and `jwt` ship with
-   `enabled_by_default=False`: they are discovered and listed (`enabled: false` in
-   `GET /api/v1/plugins`) but never loaded until the operator turns them on.
+1. **Drop-in** — a package under `pwnproxy/plugins/scanners/<name>/plugin.py` (the eleven
+   built-ins: `authorization-matrix`, `command-injection`, `cors`, `header-pollution`, `hpp`,
+   `jwt`, `lfi`, `sqli`, `ssrf`, `xss`, `xxe`). `source` is
+   `"builtin"` and `package` is `pwnproxy`. `authorization-matrix`, `cors`, `header-pollution`,
+   `hpp` and `jwt` ship with `enabled_by_default=False`: they are discovered and listed
+   (`enabled: false` in `GET /api/v1/plugins`) but never loaded until the operator turns them on.
 2. **Installed package** — any distribution that declares an entry point in the
    `pwnproxy.plugins` group:
 
    ```toml
    [project.entry-points."pwnproxy.plugins"]
-   authorization-matrix = "pwnproxy_pro.matrix:AuthorizationMatrixPlugin"
+   my-plugin = "my_package.plugin:MyPlugin"
    ```
 
    The value resolves to a `PwnPlugin` subclass (instantiated without arguments) or to
@@ -771,7 +785,7 @@ The catalog has two sources:
 ```toml
 [plugin.activation]
 sqli = false
-authorization-matrix = true
+cors = true
 ```
 
 **The one activation rule** lives in `pwnproxy/plugins/core/catalog.py`
