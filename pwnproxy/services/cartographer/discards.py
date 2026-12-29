@@ -1,11 +1,11 @@
-"""Pure discard rules for the cartographer view (D19, J2a).
+"""Pure discard rules for the cartographer view.
 
 No SQL and no engine here: :mod:`pwnproxy.services.cartographer.storage`
 reads the live discard rows (``proposed``/``active``) and hands them over as
 :class:`LiveDiscard` values; the CPU work (coverage index and row placement)
 runs in ``asyncio.to_thread`` just like the cached view build.
 
-Contract (D19):
+Contract:
 
 - **Key**: ``host`` + the prefix stored in the table, split on ``/`` and NEVER
   recanonicalized. A discard covers a host when the host matches and those raw
@@ -21,7 +21,7 @@ Contract (D19):
   a new record keeping only the remaining candidates in their order; when the
   primary host was covered it moves to the first remaining candidate and takes
   its attributes, recalculating ``can_target`` (the rest of the row stays the
-  union of the group). Only moved rows recalculate their D12 sort key, and
+  union of the group). Only moved rows recalculate their sort key, and
   with the cached view frequencies (rarity is never recomputed).
 - **Annotations**: the ``discard`` of a node or row is the most specific
   active discard covering it, else the most specific ``proposed`` one, else
@@ -33,7 +33,7 @@ Contract (D19):
   unknown (explicit ``run_id`` read or ``decided_run_id`` not among the runs
   read) the state is unknown and the total is ``None``.
 
-The decision rules of J2b live here too, still pure (no SQL, no engine):
+The decision rules for one discard live here too, still pure (no SQL, no engine):
 
 - **Key from a node**: the API accepts the opaque tree ``node`` and derives the
   key from it (:func:`discard_key_from_node`, ``parse_node_id`` of the tree
@@ -83,7 +83,7 @@ DISCARD_STATUSES: tuple[str, ...] = ("proposed", "active", "rejected", "revoked"
 #: Closed statuses (a decision was already made; never live again).
 CLOSED_STATUSES: tuple[str, ...] = ("rejected", "revoked")
 
-#: Per-session caps; exceeding one is a ``too_many_*`` conflict (D19).
+#: Per-session caps; exceeding one is a ``too_many_*`` conflict.
 MAX_PENDING_PROPOSALS = 100
 MAX_LIVE_DISCARDS = 500
 
@@ -370,7 +370,7 @@ def place_rows(
     sort_keys: Mapping[int, tuple] | None = None,
     opened_host: str | None = None,
 ) -> PlacedRows:
-    """One placement pass over the rows of the cached view (D19)."""
+    """One placement pass over the rows of the cached view."""
     if not discards.has_live:
         ordered = tuple(records)
         if sort_keys is not None:
@@ -480,7 +480,7 @@ def count_new_discarded(
 ) -> int | None:
     """``discarded_new_count`` over the discarded rows that pass the filters.
 
-    D20 novelty rule (J3c2, both view paths): it looks only at rows that are
+    the novelty rule (both view paths): it looks only at rows that are
     ``confirmed`` or mentioned by the JS — hidden categories included, since
     an image that only ever answered 404 carries no ``first_run_id`` and would
     otherwise surface as new in every run. If none of them remains the answer
@@ -512,7 +512,7 @@ def count_new_discarded(
     return new_rows
 
 
-# ── J2b: key from a tree node ────────────────────────────────────────────────
+# ── Key from a tree node ────────────────────────────────────────────────
 
 
 class InvalidDiscardNode(ValueError):
@@ -526,7 +526,7 @@ class InvalidDiscardNode(ValueError):
 
 
 def discard_key_from_node(node: str) -> tuple[str, str]:
-    """Discard key ``(host, path_prefix)`` of an opaque tree node id (D19).
+    """Discard key ``(host, path_prefix)`` of an opaque tree node id.
 
     The client sends the ``node`` the tree handed it and the server derives
     the key: the host of the node and the canonical path prefix
@@ -559,7 +559,7 @@ def discard_key_from_node(node: str) -> tuple[str, str]:
     raise InvalidNodeId("node must be a tree node id")
 
 
-# ── J2b: published reasons and detail cleaning ───────────────────────────────
+# ── Published reasons and detail cleaning ───────────────────────────────
 
 
 @dataclass(frozen=True)
@@ -579,7 +579,7 @@ class DiscardReason:
         }
 
 
-#: Every reason a discard may carry, in published order (D19).
+#: Every reason a discard may carry, in published order.
 DISCARD_REASONS: tuple[DiscardReason, ...] = (
     DiscardReason("third_party_service", "Third-party service", False),
     DiscardReason("static_content", "Static content", False),
@@ -610,7 +610,7 @@ def reason_label(reason: str) -> str:
 
 
 def clean_detail(raw: str) -> str:
-    """Clean client ``detail`` text for the human who will read it (D19).
+    """Clean client ``detail`` text for the human who will read it.
 
     Step 1 drops everything that is neither printable nor whitespace
     (``str.isprintable()`` or ``str.isspace()``): control characters, bidi
@@ -662,7 +662,7 @@ def prepare_discard_detail(reason: str, raw_detail: str | None) -> str:
     return cleaned
 
 
-# ── J2b: who may do what ─────────────────────────────────────────────────────
+# ── Who may do what ─────────────────────────────────────────────────────
 
 #: Scope published by the auth middleware; anything else fails closed as ``agent``.
 FULL_SCOPE = "full"
@@ -686,7 +686,7 @@ def initial_status(scope: str | None) -> str:
 
 @dataclass(frozen=True)
 class AllowedActions:
-    """What the caller may do with one discard right now (D19 table)."""
+    """What the caller may do with one discard right now."""
 
     confirm: bool
     reject: bool
@@ -694,7 +694,7 @@ class AllowedActions:
 
 
 def allowed_actions(*, status: str, created_by: str, scope: str | None) -> AllowedActions:
-    """THE function that decides confirm/reject/revoke for one row (D19).
+    """THE function that decides confirm/reject/revoke for one row.
 
     Used both by the ``can_confirm``/``can_reject``/``can_revoke`` fields the
     UI reads and by the refusal of the API routes: the two can never disagree.
@@ -728,7 +728,7 @@ def allowed_actions(*, status: str, created_by: str, scope: str | None) -> Allow
     )
 
 
-# ── J2b: conflict vocabulary ─────────────────────────────────────────────────
+# ── Conflict vocabulary ─────────────────────────────────────────────────
 
 CONFLICT_ALREADY_LIVE = "already_live"
 CONFLICT_COVERED_BY_ACTIVE = "covered_by_active"
@@ -739,7 +739,7 @@ CONFLICT_NOT_PROPOSED = "not_proposed"
 CONFLICT_NOT_LIVE = "not_live"
 
 #: Fixed client-facing sentence per conflict reason (shown verbatim; clients
-#: never translate ``reason``). Order of the D19 table: when several apply the
+#: never translate ``reason``). Order of the table: when several apply the
 #: first one wins.
 CONFLICT_MESSAGES: Mapping[str, str] = {
     CONFLICT_ALREADY_LIVE: "This branch already has a live discard",
@@ -755,7 +755,7 @@ CONFLICT_MESSAGES: Mapping[str, str] = {
 }
 
 
-# ── J2b: per-item counts (ONE pass over the cached rows) ─────────────────────
+# ── Per-item counts (ONE pass over the cached rows) ─────────────────────
 
 #: Risk buckets of an item's ``risk_counts``.
 RISK_KEYS: tuple[str, ...] = ("high", "medium", "low")
@@ -793,7 +793,7 @@ def count_discard_targets(
     discards: DiscardSet,
     ordinals: Mapping[str, int] | None,
 ) -> dict[int, DiscardCounts]:
-    """Count every target over the cached rows in ONE pass (D19, J2b).
+    """Count every target over the cached rows in ONE pass.
 
     Every target's key ``(host, prefix)`` is indexed in a dictionary; the pass
     walks each row's hosts and canonical-segment prefixes (same cost model as
@@ -816,8 +816,8 @@ def count_discard_targets(
     of the branch today (category of the row AT THAT HOST; tie:
     ``category_rank``), ``None`` when no row covers the branch.
     ``new_since_count`` exists only for ``active`` targets (``None`` otherwise):
-    the hidden rows that are ``confirmed`` or mentioned by the JS (D20 novelty
-    rule, J3c2 — hidden categories included) whose ``first_run_ordinal`` is
+    the hidden rows that are ``confirmed`` or mentioned by the JS (the novelty
+    rule, hidden categories included) whose ``first_run_ordinal`` is
     strictly after the ordinal of ``decided_run_id``; ``None`` when that run is
     not among the runs read (and 0 when none of the covering rows qualifies).
 
@@ -855,9 +855,9 @@ def count_discard_targets(
     endpoint: dict[int, int] = {target.id: 0 for target in targets}
     shared: dict[int, int] = {target.id: 0 for target in targets}
     new_rows: dict[int, int] = {target.id: 0 for target in targets}
-    # D20 novelty rule (J3c2): ``new_since_count`` looks only at rows that
+    # novelty rule: ``new_since_count`` looks only at rows that
     # are ``confirmed`` or mentioned by the JS — hidden categories included;
-    # ``node``/categories keep the J3a ``unconfirmed`` exclusion untouched.
+    # ``node``/categories keep the ``unconfirmed`` exclusion untouched.
     # ``endpoint_count``, ``shared_count`` and ``risk_counts`` count them all.
     real_endpoint: dict[int, int] = {target.id: 0 for target in targets}
     any_row: dict[int, bool] = {target.id: False for target in targets}

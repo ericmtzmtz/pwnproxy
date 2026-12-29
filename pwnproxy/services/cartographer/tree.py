@@ -1,11 +1,11 @@
-"""Read-side tree view of the cartographer endpoints (D17, J1).
+"""Read-side tree view of the cartographer endpoints.
 
 Pure functions over the rows that :mod:`pwnproxy.services.cartographer.storage`
 already merged, grouped and filtered (no SQL and no engine here):
 ``storage.get_tree`` reads the persisted rows and delegates the CPU work to
 this module inside ``asyncio.to_thread``.
 
-Contract (D17 of ``openspec/changes/cartographer-signal-map``):
+Contract:
 
 - one level per call: root -> categories -> hosts -> path trie;
 - under a host the trie splits by COMPLETE segments; a chain with a single
@@ -20,8 +20,9 @@ Contract (D17 of ``openspec/changes/cartographer-signal-map``):
   more than 32 segments is malformed (path segments are controlled by the
   audited site, so depth is capped to keep the trie linear);
 - children order: branches with a row whose ``evidence`` is not
-  ``not_found`` first, then the best row per D12, then ``endpoint_count``
-  descending, then ``label``; endpoints: ``not_found`` rows last, then D12;
+  ``not_found`` first, then the best row per sort order, then ``endpoint_count``
+  descending, then ``label``; endpoints: ``not_found`` rows last, then the
+  sort order;
 - connections exist only with persisted evidence, only on ``host``/``path``
   nodes (``source_assets``, ghost-field ``entities``, ``shared_id_keys`` by
   key NAME — never values), each list capped at 20 with its total in
@@ -235,7 +236,7 @@ def _statuses(data: Mapping[str, Any]) -> list[int]:
 
 
 def is_not_found_only(data: Mapping[str, Any]) -> bool:
-    """A row whose ``evidence`` is ``not_found`` (D20).
+    """A row whose ``evidence`` is ``not_found``.
 
     The evidence comes from :func:`compact_evidence`: the value the view rule
     stored, or the single definition of
@@ -492,7 +493,7 @@ def _single_record(node: _TrieNode) -> MergeRecord:
 
 
 def _compressed_child(node: _TrieNode) -> _TrieNode:
-    """Descend a chain with a single child and no own rows (D17 compression)."""
+    """Descend a chain with a single child and no own rows (compression)."""
     current = node
     while not current.own and len(current.children) == 1:
         current = next(iter(current.children.values()))
@@ -646,7 +647,7 @@ class _TrailIndex:
                 bucket.append((record, segments))
             if routes is not None:
                 # First row in view order wins the category of a route shared
-                # by several categories (deterministic: D12 view order).
+                # by several categories (deterministic: view order).
                 routes.setdefault((host, segments), category)
         self._partition = partition
         if routes is not None:
@@ -729,7 +730,7 @@ def node_trail(
 
     Same construction as the envelope ``trail`` of a ``node=`` read; exposed
     for callers that answer a node which exists but holds no rows in this
-    placement (D19: a node covered by discards still has its chain to open).
+    placement (a node covered by discards still has its chain to open).
     """
     return _TrailIndex(rows, segments_of).trail_for_node(node)
 
@@ -833,7 +834,7 @@ def _compact_endpoint(
         "category": _category_of(data),
         "evidence": compact_evidence(data),
         "in_js": compact_in_js(data),
-        # D20 published flag: the view build stores it on every row (both
+        # published flag: the view build stores it on every row (both
         # paths); an ``observed`` route that sometimes answers 401/403 and
         # sometimes succeeds.
         "access_varies": bool(data.get("access_varies")),
@@ -883,7 +884,7 @@ def _row_node_id(
     segments: tuple[str, ...],
     node_prefix: tuple[str, ...],
 ) -> str | None:
-    """Node id that a single-row branch publishes (D19).
+    """Node id that a single-row branch publishes.
 
     ``None`` for rows without path segments (their branch would be the whole
     host) and for the rows owned by the opened node (the node itself is the
@@ -913,7 +914,7 @@ def chunk_loaded_from_map(
 ) -> dict[str, str | None]:
     """``chunk_url`` -> ``from_asset`` of merged chunk entries (first wins).
 
-    Built once per cached view (D17.5) so opening a node never reads the chunk
+    Built once per cached view so opening a node never reads the chunk
     table again.
     """
     loaded_from: dict[str, str | None] = {}
@@ -1395,9 +1396,9 @@ def build_tree_level(
         all_rows: endpoint rows after the request filters (risk, host,
             category/include_hidden), from the shared merged pipeline.
         node: parsed node id, or ``None`` for the root.
-        sort_keys: ``id(record)`` -> D12 sort tuple of the cached view; when
+        sort_keys: ``id(record)`` -> sort tuple of the cached view; when
             omitted (unit tests), it is computed from *frequencies*.
-        frequencies: D12 signal frequencies of the visible grouped view
+        frequencies: signal frequencies of the visible grouped view
             (only used when *sort_keys* is omitted).
         segments: ``id(record)`` -> canonical path segments of the cached
             view; when omitted it is computed for *all_rows* once.
@@ -1407,7 +1408,7 @@ def build_tree_level(
             (cached view evidence).
         limit/offset: pagination applied separately to ``children`` and
             ``endpoints``; totals are pre-pagination.
-        discards: discard index (D19) that annotates every node and row with
+        discards: discard index that annotates every node and row with
             its ``discard``; ``None`` (unit tests) means no annotation.
         discarded_ids: ``id(record)`` of the rows marked as discarded.
         full: expose the endpoint rows of the page complete (the ``/map`` row
@@ -1513,7 +1514,7 @@ def empty_node_level(
     segments: Mapping[int, tuple[str, ...]] | None = None,
     node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Level payload for a node that exists but has no rows in this placement (D19).
+    """Level payload for a node that exists but has no rows in this placement.
 
     It answered ``200`` because the discard-free view still had rows inside the
     node: lists empty, counters at zero, ``expandable: false`` and the node's

@@ -106,7 +106,7 @@ def _no_token_detail() -> str:
 
 
 def _safe_text(value: Any) -> str:
-    """Server-controlled text rendered safely for the terminal (D19, J2c).
+    """Server-controlled text rendered safely for the terminal.
 
     Hosts, paths, field keys and ``detail`` are controlled by the audited site
     or by an agent that read it: an ``ESC[`` could erase or forge what the
@@ -407,7 +407,7 @@ def _positive_count(value: Any) -> int | None:
 
 
 def _discarded_count_lines(data: dict[str, Any]) -> list[str]:
-    """Count lines of the discarded rows and ghost fields (D19, J2c).
+    """Count lines of the discarded rows and ghost fields.
 
     Same rule as :func:`_hidden_counts_line`: a missing counter or ``0``
     prints nothing. The endpoint line adds ``(N new since the decision)``
@@ -805,7 +805,7 @@ app.add_typer(discards_app, name="discards")
 
 
 def _branch_label(item: dict[str, Any]) -> str:
-    """Readable branch of a discard item: host + path prefix (D19, J2c).
+    """Readable branch of a discard item: host + path prefix.
 
     ``(no host)`` when the host is empty, ``<host> (whole host)`` when the
     prefix is empty, else ``host/prefix``.
