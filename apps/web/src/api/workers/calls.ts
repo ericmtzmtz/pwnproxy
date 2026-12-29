@@ -18,6 +18,12 @@ export interface WorkersResponse {
   };
   proxy: { running: boolean; port: number | null; capture_enabled: boolean };
   /**
+   * Cumulative flows that never reached a scanner because its bounded queue
+   * was full, per scanner (`{ scanner: count }`). An absent scanner dropped
+   * none. Server-owned count of the auto-scan traffic that was skipped.
+   */
+  dropped_flows: Record<string, number>;
+  /**
    * Same verdict as `GET /sessions/scope`: `false` means the auto-scan is
    * paused (scope off or no include rules) and `active_scan_blocked_reason`
    * carries the sentence to show. Server-owned; never derived here.
