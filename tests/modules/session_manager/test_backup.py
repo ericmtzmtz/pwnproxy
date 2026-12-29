@@ -75,6 +75,7 @@ from pwnproxy.services.session.backup_fs import (
     wait_for_session_copies,
 )
 from pwnproxy.services.session.manager import SessionManager
+from pwnproxy.services.session.paths import comparable_path
 
 
 def _snapshot(path: Path) -> dict[str, bytes | None]:
@@ -618,6 +619,30 @@ class TestLock:
             elapsed < 10,
         ) == (7, True, True, True, True)
 
+    def test_the_thread_lock_of_a_lock_file_is_the_same_for_both_spellings(
+        self, tmp_path, monkeypatch
+    ):
+        lock_file = tmp_path / ".backup.lock"
+        lock_file.write_text("", encoding="utf-8")
+        real_resolve = Path.resolve
+        prefixed = {"on": False}
+
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict)
+            if prefixed["on"] and self == lock_file:
+                return Path("\\\\?\\" + str(resolved))
+            return resolved
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+        plain_lock = backup_fs._thread_lock_for(lock_file)
+        prefixed["on"] = True
+        prefixed_lock = backup_fs._thread_lock_for(lock_file)
+
+        assert (
+            plain_lock is prefixed_lock,
+            str(lock_file.resolve()).startswith("\\\\?\\"),
+        ) == (True, True)
+
 
 class TestFreeSpace:
     def test_not_enough_space_refuses_the_copy_removes_nothing_and_says_why(
@@ -735,6 +760,67 @@ class TestRetention:
 
 
 class TestSafeRemoval:
+    @pytest.mark.parametrize("prefixed_side", ["parent", "child"])
+    def test_a_copy_is_accepted_when_one_side_resolves_with_the_extended_prefix(
+        self, tmp_path, monkeypatch, prefixed_side
+    ):
+        session_dir = tmp_path / "sessions" / "alpha"
+        copy_dir = session_dir / "20260102T030405Z"
+        copy_dir.mkdir(parents=True)
+        plain = copy_dir.resolve()
+        real_resolve = Path.resolve
+
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict)
+            prefixed = (
+                self == session_dir if prefixed_side == "parent" else self == copy_dir
+            )
+            if prefixed:
+                return Path("\\\\?\\" + str(resolved))
+            return resolved
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+        returned = removable_copy_path(copy_dir, session_dir)
+
+        assert (
+            returned.name,
+            comparable_path(returned),
+            str(session_dir.resolve()).startswith("\\\\?\\"),
+            str(copy_dir.resolve()).startswith("\\\\?\\"),
+        ) == (copy_dir.name, plain, prefixed_side == "parent", prefixed_side == "child")
+
+    @pytest.mark.parametrize("candidate", ["session", "parent", "stray"])
+    def test_a_copy_check_still_refuses_anything_else_with_the_extended_prefix(
+        self, tmp_path, monkeypatch, candidate
+    ):
+        session_dir = tmp_path / "sessions" / "alpha"
+        copy_dir = session_dir / "20260102T030405Z"
+        copy_dir.mkdir(parents=True)
+        stray = session_dir / "notes"
+        stray.mkdir()
+        path = {
+            "session": session_dir,
+            "parent": session_dir.parent,
+            "stray": stray,
+        }[candidate]
+        real_resolve = Path.resolve
+
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict)
+            if self == session_dir:
+                return Path("\\\\?\\" + str(resolved))
+            return resolved
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+        with pytest.raises(BackupError):
+            removable_copy_path(path, session_dir)
+        assert (stray.is_dir(), str(session_dir.resolve()).startswith("\\\\?\\")) == (
+            True,
+            True,
+        )
+
     def test_removable_copy_path_accepts_only_a_stamped_direct_child(self, tmp_path):
         session_dir = tmp_path / "sessions" / "alpha"
         copy_dir = session_dir / "20260102T030405Z"
@@ -1149,6 +1235,36 @@ class TestActiveCopyRegistry:
             True,
             True,
         )
+
+    def test_a_copy_registered_and_released_under_different_prefix_spellings_balances(
+        self, tmp_path, monkeypatch
+    ):
+        """The registry key is the resolved folder without the `\\\\?\\` prefix,
+        so a copy registered as `<dir>` is seen and released as `\\\\?\\<dir>`."""
+        session = tmp_path / "alpha"
+        session.mkdir()
+        real_resolve = Path.resolve
+        prefixed = {"on": False}
+
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict)
+            if prefixed["on"] and self == session:
+                return Path("\\\\?\\" + str(resolved))
+            return resolved
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+        begin_session_copy(session)
+        prefixed["on"] = True
+        while_registered = wait_for_session_copies(session, timeout=0.05)
+        end_session_copy(session)
+        prefixed["on"] = False
+        after_release = wait_for_session_copies(session, timeout=0.05)
+
+        assert (
+            while_registered,
+            after_release,
+            backup_fs._ACTIVE_SESSION_COPIES.get(backup_fs._copy_key(session), 0),
+        ) == (False, True, 0)
 
 
 class TestClockAndStamps:
