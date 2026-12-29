@@ -1361,11 +1361,18 @@ grouping, `can_target`), so with the same filters the sum of the root's `endpoin
 
 `limit` and `offset` paginate `children` and `endpoints` separately, with the same pair of values;
 `total_children` and `total_endpoints` are the totals before pagination. A node carries `id`,
-`level` (`category`, `host` or `path`), `label`, `category`, `host`, `path_prefix`,
+`level` (`category`, `host` or `path`), `label`, `llm_label`, `category`, `host`, `path_prefix`,
 `endpoint_count`, `not_found_only_count`, `kind_counts` (`shadow`, `blocked`, `observed`),
 `tested_count`, `risk_counts`
 (`high`, `medium`, `low`) and `expandable`. `expandable: false` means the node has no child nodes,
 not that it is empty: every node has at least one row, read by opening it (`endpoints`).
+
+`llm_label` is the cached LLM name of the branch — a short one-line label of at most 60
+characters, control characters stripped — next to the syntactic `label`, which it never replaces.
+It is `null` (and absent from the Web map) until an LLM run labels the branch: with `use_llm=true`,
+after the run is saved, the configured provider labels each host's branches from the redacted
+route prefixes, at most 40 provider calls per run; confirmed discards are never sent. Reading the
+tree never calls the provider.
 `not_found_only_count` counts the rows whose `evidence` is `not_found` (only `404`/`410` answered):
 those rows sort at the end of `endpoints`; the ones a script mentions stay visible, the rest leave
 as `unconfirmed` (hidden by default, counted). Every compact row carries `evidence`, `in_js` and
@@ -1449,7 +1456,7 @@ Root call, captured from a real response over synthetic traffic (one child shown
   "node": null,
   "children": [
     {
-      "id": "in_scope", "level": "category", "label": "in_scope",
+      "id": "in_scope", "level": "category", "label": "in_scope", "llm_label": null,
       "category": "in_scope", "host": "", "path_prefix": "",
       "endpoint_count": 5, "not_found_only_count": 0,
       "tested_count": 0,
@@ -1491,6 +1498,7 @@ one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `
   "kind_counts": {"shadow": 1, "blocked": 1, "observed": 3},
   "node": {
     "id": "in_scope|app.example.com|/api", "level": "path", "label": "/api",
+    "llm_label": "api surface",
     "category": "in_scope", "host": "app.example.com", "path_prefix": "/api",
     "endpoint_count": 5, "not_found_only_count": 0,
     "tested_count": 0,
@@ -1502,6 +1510,7 @@ one of each kind, `/api/me` carrying `access_varies: true` — plus the deeper `
   "children": [
     {
       "id": "in_scope|app.example.com|/api/user", "level": "path", "label": "/api/user",
+      "llm_label": null,
       "category": "in_scope", "host": "app.example.com", "path_prefix": "/api/user",
       "endpoint_count": 2, "not_found_only_count": 0,
       "tested_count": 0,

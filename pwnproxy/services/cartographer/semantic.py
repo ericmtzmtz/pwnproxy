@@ -183,7 +183,7 @@ class SemanticPassResult:
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
-def _resolve_model_id(llm_client: LLMClient | None, model_id: str) -> str:
+def resolve_model_id(llm_client: LLMClient | None, model_id: str) -> str:
     """Deterministic cache key: explicit id, client's model, FIRST-CHAIN
     provider's model, or ``"default"`` — resolved BEFORE any cache lookup so
     the first and second run use the exact same ``(slice, prompt, model)`` key.
@@ -215,6 +215,11 @@ def _resolve_model_id(llm_client: LLMClient | None, model_id: str) -> str:
         if isinstance(provider_model, str) and provider_model:
             return model_with_effort(provider_model, getattr(first, "reasoning_effort", None))
     return "default"
+
+
+#: Legacy private alias kept for the internal callers of this module; the
+#: public name :func:`resolve_model_id` is used by the node-label pass.
+_resolve_model_id = resolve_model_id
 
 
 def _slice_covers(slice_record: SliceRecord, source_asset: str, position: int) -> bool:

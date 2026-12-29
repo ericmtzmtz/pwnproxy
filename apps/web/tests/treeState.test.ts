@@ -24,6 +24,7 @@ import {
   emptyTreeState,
   groupRouteCards,
   isAbortError,
+  llmLabelText,
   markPending,
   nearestVisibleAncestor,
   navigateTree,
@@ -1065,6 +1066,18 @@ test("crumbDisplayLabel writes category nodes in words, keeps other labels", () 
   );
   // An unknown node (a route-card crumb): the crumb label stays.
   assert.equal(crumbDisplayLabel({ id: "r", label: "/orders" }, undefined, categoryWords), "/orders");
+});
+
+test("llmLabelText returns the trimmed llm_label only when the server sent one", () => {
+  // Nodes without a label yet (the normal case until an LLM run) paint
+  // exactly as before — no line at all.
+  assert.equal(llmLabelText({ llm_label: null }), null);
+  assert.equal(llmLabelText({}), null);
+  assert.equal(llmLabelText({ llm_label: "" }), null);
+  assert.equal(llmLabelText({ llm_label: "   " }), null);
+  // A present label is painted under the syntactic label, trimmed.
+  assert.equal(llmLabelText({ llm_label: "admin panel" }), "admin panel");
+  assert.equal(llmLabelText({ llm_label: "  payments  " }), "payments");
 });
 
 test("activateReloadNeeded reloads on moved filters, pending refresh or an interruption", () => {

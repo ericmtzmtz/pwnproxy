@@ -349,6 +349,10 @@ async def get_cartographer_tree(
     with ``tested=false`` a wholly tested branch disappears and opening its
     ``node`` is ``404`` like any empty branch. An invalid ``tested`` value is
     ``422``.
+
+    Each node also carries ``llm_label``: the cached LLM name of the branch,
+    next to the syntactic ``label`` (which it never replaces), or ``null``
+    until an LLM run labels it.
     """
     if category is not None and category not in _VALID_CATEGORIES:
         raise HTTPException(
