@@ -9,6 +9,12 @@ Versions are tagged; this file tracks work since the hardening cycle.
 
 ## 0.2.0 (2026-12-28)
 
+### Changed (upgrading from 0.1.0)
+
+- **Default ports changed**: the proxy listens on `17170` (was `8080`) and the API on `17171` (was `8000`); the Web UI uses `17172` and the OOB callback `17173`. Point your browser and tools at the new proxy port (`--proxy-port` and `--api-port` override it).
+- **The API now requires a token**: every route except `GET /api/v1/health` and `/docs` needs `Authorization: Bearer <token>`. Run `pwnproxy api token` to get it; clients that send none now get `401`.
+- **Reinstall after updating** (`poetry install`): the CLI package moved, so an existing 0.1.0 install will not start.
+
 ### Security
 
 - Web UI Repeater: "Copy as cURL (bash)" could run commands or read local files when a command built from a hostile captured request was pasted into bash. Every value is now shell-quoted, it copies to the clipboard instead of overwriting the request, and it targets the same URL the Repeater sends to.
