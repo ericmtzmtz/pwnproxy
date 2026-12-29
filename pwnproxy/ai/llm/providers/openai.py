@@ -19,11 +19,42 @@ import httpx
 
 from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse, LLMToolCall
-from pwnproxy.ai.llm.providers.base import Provider, function_tool_specs, provider_state_matches
+from pwnproxy.ai.llm.providers.base import (
+    Provider,
+    function_tool_specs,
+    provider_state_matches,
+    valid_usd_amount,
+)
 
 
 def _is_openrouter(base_url: str) -> bool:
     return "openrouter.ai" in base_url.lower()
+
+
+def _openrouter_cost(usage: dict) -> float | None:
+    """Cost reported by OpenRouter in ``usage``, or ``None`` when unusable.
+
+    ``usage.cost`` is the amount OpenRouter charged for the call. On a BYOK
+    request (``usage.is_byok``) the upstream provider bills inference
+    separately, and OpenRouter reports that charge in
+    ``usage.cost_details.upstream_inference_cost`` — a field it only fills
+    for BYOK requests (usage-accounting docs: "only available for BYOK
+    requests; for all other requests it will be 0 or null") — so the real
+    total is the sum of both. An upstream figure that is not a usable
+    number adds nothing. A missing/unusable ``usage.cost`` (text, boolean,
+    negative) reads as no data and the caller falls through to the
+    configured prices.
+    """
+    cost = valid_usd_amount(usage.get("cost"))
+    if cost is None:
+        return None
+    if usage.get("is_byok") is True:
+        details = usage.get("cost_details")
+        if isinstance(details, dict):
+            upstream = valid_usd_amount(details.get("upstream_inference_cost"))
+            if upstream is not None:
+                cost += upstream
+    return cost
 
 
 def _render_message(
@@ -173,17 +204,29 @@ class OpenAIProvider(Provider):
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
         usage = data.get("usage") or {}
+        input_tokens = int(usage.get("prompt_tokens") or 0)
+        output_tokens = int(usage.get("completion_tokens") or 0)
+        # Cost order: OpenRouter's own accounting when this endpoint is
+        # OpenRouter; otherwise (or when it reported nothing usable) the
+        # configured per-token prices, which only apply to the configured
+        # model; otherwise unknown (None), never a guessed zero.
+        cost_usd = _openrouter_cost(usage) if _is_openrouter(self.base_url) else None
+        if cost_usd is None:
+            cost_usd = self._configured_cost(
+                input_tokens=input_tokens, output_tokens=output_tokens, model=payload_model
+            )
         return LLMResponse(
             text=message.get("text") or message.get("content") or "",
             provider=self.name,
             model=data.get("model", payload["model"]),
-            input_tokens=int(usage.get("prompt_tokens") or 0),
-            output_tokens=int(usage.get("completion_tokens") or 0),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
             latency_ms=getattr(self, "last_latency_ms", 0),
             # OpenAI already spells the tool-call stop "tool_calls" natively —
             # no normalization needed, unlike Anthropic/Ollama.
             finish_reason=str(choice.get("finish_reason") or ""),
             tool_calls=_parse_tool_calls(message.get("tool_calls")),
+            cost_usd=cost_usd,
             provider_state=_provider_state(
                 message, provider=self.name, base_url=self.base_url, model=payload_model
             ),

@@ -25,6 +25,8 @@ def build_providers(settings: LLMSettings) -> dict[str, Provider]:
             base_url=getattr(settings, name).base_url,
             timeout_s=settings.timeout_s,
             reasoning_effort=getattr(settings, name).reasoning_effort,
+            input_price_per_mtok=getattr(getattr(settings, name), "input_price_per_mtok", None),
+            output_price_per_mtok=getattr(getattr(settings, name), "output_price_per_mtok", None),
         )
         for name, cls in PROVIDER_CLASSES.items()
     }

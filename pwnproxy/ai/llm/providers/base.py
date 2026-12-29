@@ -1,4 +1,5 @@
 """Provider contract: turn an LLMRequest into an LLMResponse via httpx."""
+import math
 import time
 from abc import ABC, abstractmethod
 from typing import ClassVar
@@ -27,6 +28,21 @@ def provider_state_matches(
         and state.get("base_url") == base_url
         and state.get("model") == model
     )
+
+
+def valid_usd_amount(value: object) -> float | None:
+    """Return *value* as a float when it is a usable USD amount, else ``None``.
+
+    Usable means a real JSON number (``int``/``float``, never ``bool`` —
+    ``True`` is an ``int`` in Python but it is not one dollar), finite and
+    non-negative. Provider-reported costs arrive untrusted from the wire:
+    a string, a boolean or a negative number must read as "no data", never
+    as a spendable figure.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    amount = float(value)
+    return amount if math.isfinite(amount) and amount >= 0 else None
 
 
 def function_tool_specs(tools: list[LLMToolSpec]) -> list[dict]:
@@ -63,6 +79,8 @@ class Provider(ABC):
         base_url: str | None = None,
         timeout_s: float = 30.0,
         reasoning_effort: str | None = None,
+        input_price_per_mtok: float | None = None,
+        output_price_per_mtok: float | None = None,
     ):
         # A ``#effort`` suffix on the configured model is split off and kept as
         # ``self.reasoning_effort``; ``self.model`` is always the clean id.
@@ -72,6 +90,29 @@ class Provider(ABC):
         self.api_key = api_key
         self.base_url = (base_url or self.default_base_url).rstrip("/")
         self.timeout_s = timeout_s
+        #: Configured USD prices per million tokens for ``self.model`` only;
+        #: both set or both ``None`` (``ProviderSettings`` enforces that).
+        self.input_price_per_mtok = input_price_per_mtok
+        self.output_price_per_mtok = output_price_per_mtok
+
+    def _configured_cost(
+        self, *, input_tokens: int, output_tokens: int, model: str
+    ) -> float | None:
+        """Price a call from the configured per-million-token prices, or ``None``.
+
+        The configured prices describe THIS provider's configured model, so
+        they only apply when the model requested for this call (the clean,
+        effort-suffix-free payload model) is exactly that model. A request
+        that overrides the model gets no price from somebody else's tariff:
+        ``None`` ("unknown"), never a guess.
+        """
+        in_price = getattr(self, "input_price_per_mtok", None)
+        out_price = getattr(self, "output_price_per_mtok", None)
+        if in_price is None or out_price is None:
+            return None
+        if model != self.model:
+            return None
+        return (input_tokens * in_price + output_tokens * out_price) / 1_000_000
 
     @property
     def default_base_url(self) -> str:

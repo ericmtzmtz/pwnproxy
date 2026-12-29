@@ -200,6 +200,14 @@ class AnthropicProvider(Provider):
             if isinstance(block, dict) and block.get("type") == "text"
         )
         usage = data.get("usage") or {}
+        input_tokens = int(usage.get("input_tokens") or 0)
+        output_tokens = int(usage.get("output_tokens") or 0)
+        # Anthropic reports no per-call cost, so the configured prices are
+        # the only source — and only for the configured model (see
+        # ``Provider._configured_cost``); otherwise the cost is unknown.
+        cost_usd = self._configured_cost(
+            input_tokens=input_tokens, output_tokens=output_tokens, model=payload_model
+        )
         stop_reason = str(data.get("stop_reason") or "")
         if stop_reason == "max_tokens":
             finish_reason = "length"
@@ -211,14 +219,15 @@ class AnthropicProvider(Provider):
             text=text,
             provider=self.name,
             model=data.get("model", payload["model"]),
-            input_tokens=int(usage.get("input_tokens") or 0),
-            output_tokens=int(usage.get("output_tokens") or 0),
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
             latency_ms=getattr(self, "last_latency_ms", 0),
             # Anthropic spells the cap "max_tokens" and the tool stop
             # "tool_use"; normalized above to the cross-provider vocabulary
             # ("length" / "tool_calls").
             finish_reason=finish_reason,
             tool_calls=_parse_tool_calls(content_blocks),
+            cost_usd=cost_usd,
             provider_state=_provider_state(
                 content_blocks, provider=self.name, base_url=self.base_url, model=payload_model
             ),

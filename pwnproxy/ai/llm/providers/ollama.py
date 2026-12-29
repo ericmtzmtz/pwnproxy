@@ -118,13 +118,19 @@ class OllamaProvider(Provider):
         base_url: str | None = None,
         timeout_s: float = 30.0,
         reasoning_effort: str | None = None,
+        input_price_per_mtok: float | None = None,
+        output_price_per_mtok: float | None = None,
     ):
+        # Every ``Provider.__init__`` parameter must be accepted here too:
+        # ``build_providers`` passes them all by keyword (see ai.md trap).
         super().__init__(
             model=model,
             api_key=None,
             base_url=base_url,
             timeout_s=timeout_s,
             reasoning_effort=reasoning_effort,
+            input_price_per_mtok=input_price_per_mtok,
+            output_price_per_mtok=output_price_per_mtok,
         )
 
     async def generate(self, request: LLMRequest, http: httpx.AsyncClient) -> LLMResponse:
@@ -167,6 +173,10 @@ class OllamaProvider(Provider):
             latency_ms=getattr(self, "last_latency_ms", 0),
             finish_reason=finish_reason,
             tool_calls=tool_calls,
+            # A local daemon bills nothing: cost is known and exactly zero,
+            # ahead of any configured prices (which a self-hosted model
+            # would never be charged anyway).
+            cost_usd=0.0,
             provider_state=_provider_state(
                 message, provider=self.name, base_url=self.base_url, model=payload_model
             ),
