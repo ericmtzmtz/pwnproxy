@@ -18,15 +18,23 @@ from pwnproxy.services.session.paths import comparable_path
 
 
 class TestComparablePath:
+    """Expected-value literals use ``/`` on purpose, not ``\\``: pathlib treats
+    ``/`` as a valid separator on Windows too (these tests still pass there
+    unchanged), but ``PosixPath`` -- the flavour the Linux CI runner
+    constructs -- never treats ``\\`` as a separator, so a ``/`` literal is
+    the only spelling that keeps the same split-into-components meaning on
+    every host OS that runs this suite.
+    """
+
     def test_a_drive_path_loses_the_extended_prefix_and_keeps_its_meaning(self):
         assert comparable_path(
             Path("\\\\?\\C:\\data\\.pwnproxy-backup\\sessions\\s1")
-        ) == Path("C:\\data\\.pwnproxy-backup\\sessions\\s1")
+        ) == Path("C:/data/.pwnproxy-backup/sessions/s1")
 
     def test_a_unc_path_becomes_a_plain_unc_path(self):
         assert comparable_path(
             Path("\\\\?\\UNC\\server\\share\\.pwnproxy-backup\\sessions\\s1")
-        ) == Path("\\\\server\\share\\.pwnproxy-backup\\sessions\\s1")
+        ) == Path("//server/share/.pwnproxy-backup/sessions/s1")
 
     def test_a_path_without_the_prefix_is_returned_unchanged(self):
         plain = Path("C:\\data\\.pwnproxy-backup\\sessions\\s1")
@@ -34,7 +42,7 @@ class TestComparablePath:
 
     def test_the_result_is_normalized(self):
         assert comparable_path(Path("\\\\?\\C:\\data\\sessions\\s1\\..\\s1\\.\\x")) == Path(
-            "C:\\data\\sessions\\s1\\x"
+            "C:/data/sessions/s1/x"
         )
 
     @pytest.mark.parametrize("text", ["\\\\?\\", "\\\\?\\UNC\\"])
@@ -44,7 +52,7 @@ class TestComparablePath:
 
     def test_a_prefixed_path_compares_equal_to_its_plain_form(self):
         prefixed = Path("\\\\?\\C:\\data\\.pwnproxy-backup\\sessions\\s1")
-        plain = Path("C:\\data\\.pwnproxy-backup\\sessions\\s1")
+        plain = Path("C:/data/.pwnproxy-backup/sessions/s1")
         assert (prefixed == plain, comparable_path(prefixed) == comparable_path(plain)) == (
             False,
             True,
