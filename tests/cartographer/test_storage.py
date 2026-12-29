@@ -1,6 +1,6 @@
 """Persistence contract tests for :mod:`pwnproxy.services.cartographer.storage`.
 
-Covers: fresh-database creation (9 tables + WAL), the additive migration over
+Covers: fresh-database creation (10 tables + WAL), the additive migration over
 a pre-existing table missing columns, ``save_run`` atomicity observable
 through ``get_map`` (sections, risk/host filters, limit/offset, explicit and
 unknown ``run_id``), the empty envelope when no run exists, the D19 discard
@@ -46,6 +46,7 @@ EXPECTED_TABLES = {
     "cartographer_bundle_cache",
     "cartographer_slice_llm_cache",
     "cartographer_discards",
+    "cartographer_node_labels",
 }
 
 _ZERO_COUNTS = {
@@ -197,7 +198,7 @@ def _sample_entries():
 
 class TestCreateTable:
     @pytest.mark.asyncio
-    async def test_fresh_database_creates_nine_tables_with_wal(self, tmp_path):
+    async def test_fresh_database_creates_ten_tables_with_wal(self, tmp_path):
         engine = _make_engine(tmp_path)
         storage = CartographerStorage(engine)
         await storage.create_table()
@@ -1939,6 +1940,7 @@ class TestGetTree:
             "id": "in_scope",
             "level": "category",
             "label": "in_scope",
+            "llm_label": None,
             "category": "in_scope",
             "host": "",
             "path_prefix": "",
@@ -3437,6 +3439,7 @@ class TestDiscardTreeEffect:
             "id": "in_scope|app.acme.example|/api/v1/users",
             "level": "path",
             "label": "/api/v1/users",
+            "llm_label": None,
             "category": "in_scope",
             "host": "app.acme.example",
             "path_prefix": "/api/v1/users",
@@ -3524,6 +3527,7 @@ class TestDiscardTreeEffect:
             "id": "in_scope|app.acme.example|/api/v1/orders",
             "level": "path",
             "label": "/api/v1/orders",
+            "llm_label": None,
             "category": "in_scope",
             "host": "app.acme.example",
             "path_prefix": "/api/v1/orders",
@@ -3721,6 +3725,7 @@ class TestDiscardEmptiedNodeStillExists:
             "id": "related|h.acme.test",
             "level": "host",
             "label": "h.acme.test",
+            "llm_label": None,
             "category": "related",
             "host": "h.acme.test",
             "path_prefix": "",

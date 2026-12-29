@@ -26,6 +26,10 @@ Contract (D17 of ``openspec/changes/cartographer-signal-map``):
   nodes (``source_assets``, ghost-field ``entities``, ``shared_id_keys`` by
   key NAME — never values), each list capped at 20 with its total in
   ``connections.totals``;
+- every node payload also carries ``llm_label``: the cached LLM name of the
+  branch, looked up by exact ``(host, path_prefix)``, or ``None`` until a run
+  labels it — additive, ``label`` is never replaced, and reads never make a
+  live LLM call;
 - the envelope carries ``trail``: the ordered node ids from the category down
   to the requested node (this one included, ``[]`` at the root) — exactly the
   ids ``children`` returns when the level is opened one step at a time with
@@ -740,6 +744,21 @@ def _child_sort_key(entry: tuple[dict[str, Any], dict[str, Any], str]) -> tuple:
     )
 
 
+def _llm_label_for(
+    node_labels: Mapping[str, Mapping[str, str]] | None, host: str, path_prefix: str
+) -> str | None:
+    """Cached LLM label of one branch, or ``None`` when none exists yet.
+
+    Exact-key lookup — ``(host, path_prefix)`` with the byte-for-byte prefix
+    the tree publishes — over the per-host cache the caller read ONCE for the
+    whole request. Reads never make a live LLM call; until a run labels the
+    branch this is simply ``None`` and the payload paints unchanged.
+    """
+    if not node_labels:
+        return None
+    return node_labels.get(host, {}).get(path_prefix) or None
+
+
 def _node_payload(
     *,
     node_id: str,
@@ -752,11 +771,15 @@ def _node_payload(
     tested_count: int,
     expandable: bool,
     discard: dict[str, Any] | None = None,
+    llm_label: str | None = None,
 ) -> dict[str, Any]:
     return {
         "id": node_id,
         "level": level,
         "label": label,
+        # Additive LLM name of the branch, next to the syntactic ``label``
+        # (which is never replaced). ``None`` until a run labels it.
+        "llm_label": llm_label,
         "category": category,
         "host": host,
         "path_prefix": path_prefix,
@@ -1062,6 +1085,7 @@ def _category_children(
     discards: Any = None,
     *,
     host_counts: Mapping[str, int],
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> list[tuple[dict[str, Any], dict[str, Any], str]]:
     by_host: dict[str, list[MergeRecord]] = defaultdict(list)
     for record in records:
@@ -1082,6 +1106,7 @@ def _category_children(
             tested_count=host_counts.get(host, 0),
             expandable=_host_has_path_children(host_rows, segments_by_id),
             discard=discards.discard_at(host, (), category) if discards is not None else None,
+            llm_label=_llm_label_for(node_labels, host, ""),
         )
         entries.append((payload, stats, label))
     return entries
@@ -1135,9 +1160,12 @@ def _category_level(
     offset: int,
     discards: Any = None,
     host_counts: Mapping[str, int],
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     stats = _aggregate(rows, keys)
-    entries = _category_children(rows, keys, segments_of, discards, host_counts=host_counts)
+    entries = _category_children(
+        rows, keys, segments_of, discards, host_counts=host_counts, node_labels=node_labels
+    )
     entries.sort(key=_child_sort_key)
     children = _paginate(entries, limit, offset)
     payload = _node_payload(
@@ -1168,6 +1196,7 @@ def _trie_level(
     trie_root: _TrieNode,
     prefix_counts: Mapping[tuple[str, ...], int],
     discards: Any = None,
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any], str]], list[MergeRecord]]:
     """Materialize the children of a host/path node from its path trie.
 
@@ -1201,6 +1230,7 @@ def _trie_level(
                 if discards is not None
                 else None
             ),
+            llm_label=_llm_label_for(node_labels, host, prefix),
         )
         entries.append((payload, target.stats, prefix))
     entries.sort(key=_child_sort_key)
@@ -1223,6 +1253,7 @@ def _host_or_path_level(
     trail_index: _TrailIndex | None = None,
     full: bool = False,
     prefix_counts: Mapping[tuple[str, ...], int],
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     if node.level == LEVEL_HOST:
         prefix_segments: tuple[str, ...] = ()
@@ -1272,6 +1303,7 @@ def _host_or_path_level(
             if discards is not None
             else None
         ),
+        llm_label=_llm_label_for(node_labels, node.host, canonical_prefix),
     )
     entries, exposed = _trie_level(
         node_payload=payload,
@@ -1279,6 +1311,7 @@ def _host_or_path_level(
         trie_root=trie_root,
         prefix_counts=prefix_counts,
         discards=discards,
+        node_labels=node_labels,
     )
     children = _paginate(entries, limit, offset)
     exposed.sort(key=lambda record: _endpoint_sort_key(record, keys))
@@ -1354,6 +1387,7 @@ def build_tree_level(
     discarded_ids: AbstractSet[int] = frozenset(),
     full: bool = False,
     tested_records: Sequence[MergeRecord] | None = None,
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Build ONE tree level from the already request-filtered endpoint rows.
 
@@ -1390,6 +1424,11 @@ def build_tree_level(
             (unit tests, session databases without route testing) leaves every
             counter at zero. The row-level ``tested`` field is filled by the
             caller over the page rows (it knows the placements).
+        node_labels: ``host`` -> ``path_prefix`` -> LLM label, read ONCE per
+            host by the caller for the whole request; every payload takes its
+            ``llm_label`` from it by exact key (``None`` when absent).
+            Category nodes never carry one. ``None`` (unit tests) leaves every
+            ``llm_label`` at ``None``.
 
     Returns:
         The level payload (``node``, ``children``, ``total_children``,
@@ -1439,6 +1478,7 @@ def build_tree_level(
             offset=offset,
             discards=discards,
             host_counts=_host_totals(tested_records, node.category),
+            node_labels=node_labels,
         )
         level["trail"] = [encode_node_id(node.category)]
         return level
@@ -1458,6 +1498,7 @@ def build_tree_level(
         trail_index=trail_index,
         full=full,
         prefix_counts=_prefix_totals(tested_records, node, segments_of),
+        node_labels=node_labels,
     )
     level["trail"] = trail_index.trail_for_node(node)
     return level
@@ -1470,6 +1511,7 @@ def empty_node_level(
     trail: Sequence[str] = (),
     tested_records: Sequence[MergeRecord] | None = None,
     segments: Mapping[int, tuple[str, ...]] | None = None,
+    node_labels: Mapping[str, Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Level payload for a node that exists but has no rows in this placement (D19).
 
@@ -1538,6 +1580,11 @@ def empty_node_level(
         tested_count=tested_count,
         expandable=False,
         discard=discard,
+        llm_label=(
+            _llm_label_for(node_labels, host, path_prefix)
+            if node.level != LEVEL_CATEGORY
+            else None
+        ),
     )
     return {
         "node": payload,

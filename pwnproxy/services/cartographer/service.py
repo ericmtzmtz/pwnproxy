@@ -2,7 +2,8 @@
 
 The service wires the deterministic pipeline (traffic catalog -> chunk
 manifest -> optional static-asset harvest -> per-bundle slicing -> traffic
-route rows -> optional LLM semantic pass) into a single ``run()`` coroutine:
+route rows -> optional LLM semantic pass -> optional per-host LLM node
+labels, after persisting) into a single ``run()`` coroutine:
 
 - CPU-bound lexing/slicing never blocks the event loop: every bundle is
   processed through :func:`asyncio.to_thread`, with a cooperative
@@ -58,6 +59,7 @@ from pwnproxy.services.cartographer.host_resolver import (
 )
 from pwnproxy.services.cartographer.js_lexer import index_bundle
 from pwnproxy.services.cartographer.js_slicer import SliceRecord, slice_js_bundle
+from pwnproxy.services.cartographer.node_labels import label_nodes_with_llm
 from pwnproxy.services.cartographer.route_evidence import confirmed_or_in_js
 from pwnproxy.services.cartographer.schemas import (
     CART_RULES_VERSION,
@@ -678,7 +680,7 @@ class CartographerService:
         )
 
         await self._progress(progress_cb, 80, "semantic")
-        # D19: active branch discards demote slices whose own endpoints are all
+        # Active branch discards demote slices whose own endpoints are all
         # discarded (or hidden). Read once, and only when the LLM pass runs.
         is_discarded: Callable[[EndpointEntry], bool] | None = None
         if config.use_llm:
@@ -775,6 +777,29 @@ class CartographerService:
             boundaries=boundaries,
             endpoint_rewrites=endpoint_rewrites,
         )
+
+        # Per-host LLM branch labels run only AFTER the run is persisted,
+        # outside the save transaction — a provider failure here can never
+        # risk the run itself. Same ``use_llm`` switch as the slice pass;
+        # failures degrade to unlabeled branches, retried next run, and
+        # confirmed discards are never sent.
+        if config.use_llm:
+            await self._progress(progress_cb, 90, "node_labels")
+            try:
+                await label_nodes_with_llm(
+                    map_endpoints,
+                    storage=self._storage,
+                    use_llm=True,
+                    llm_client=self._llm_client,
+                    allow_config_fallback=self._allow_llm_config_fallback,
+                    is_cancelled=is_cancelled,
+                    is_discarded=is_discarded,
+                )
+            except Exception:  # post-save best effort: the run is already stored
+                logger.warning(
+                    "cartographer node-label pass failed; persisted run kept",
+                    exc_info=True,
+                )
         await self._progress(progress_cb, 100, "persisted")
 
         if self._hook_bus is not None:

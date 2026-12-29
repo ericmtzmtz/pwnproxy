@@ -32,6 +32,12 @@ SLICER_VERSION = "2.0"
 #: Prompt/cache version — bump when the annotation prompt changes.
 LLM_PROMPT_VERSION = "1.0"
 
+#: Prompt/cache version of the per-host node-label pass — bump when the
+#: labeling prompt changes. Independent of ``LLM_PROMPT_VERSION`` on purpose:
+#: raising that one would invalidate the whole slice-annotation cache for a
+#: prompt change that does not touch it.
+NODE_LABEL_PROMPT_VERSION = "1.0"
+
 #: View-classification rules version. The service writes it to
 #: ``cartographer_runs.rules_version`` (and the summary gains the field) in
 #: task F2, together with the additive column; the merged view uses it to
@@ -384,5 +390,29 @@ class CartographerRunSummary:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CartographerRunSummary:
+        known = _known_fields(cls)
+        return cls(**{name: data[name] for name in known if name in data})
+
+
+@dataclass
+class NodeLabel:
+    """One LLM label of a tree branch.
+
+    ``path_prefix`` is the exact canonical prefix the tree publishes for the
+    branch (``""`` for the host node itself): it is the cache key, byte for
+    byte, never free text. ``rationale`` stays ``None`` in this generation
+    (the labeling schema asks only for ``{path_prefix, label}``); the column
+    exists for a future tooltip.
+    """
+
+    path_prefix: str
+    label: str
+    rationale: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NodeLabel:
         known = _known_fields(cls)
         return cls(**{name: data[name] for name in known if name in data})
