@@ -369,7 +369,15 @@ class TestFollowUpTurns:
             await worker.stop()
 
         turns = await _turns(env)
-        assert [(t["state"], t["trigger"]) for t in turns] == [("done", "approval_decided")]
+        # Filter by trigger instead of asserting the full turn list: once the
+        # approval_decided turn finishes, the same _run_claimed_turn call may
+        # already have enqueued the follow-up task_result turn (the task ended
+        # DONE) before this test's poll observes the first turn done -- that
+        # scheduling race is incidental here and is asserted on purpose by
+        # test_done_task_enqueues_task_result_turn. What this test guarantees
+        # is exactly one approval_decided turn, done.
+        approval_turns = [(t["state"], t["trigger"]) for t in turns if t["trigger"] == "approval_decided"]
+        assert approval_turns == [("done", "approval_decided")]
         assert orch_calls == []  # pure resume turn: orchestrator skipped
         assert (await env.service.get_task(task_id)).item["status"] == "done"
 
