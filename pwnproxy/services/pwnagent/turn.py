@@ -270,7 +270,8 @@ async def run_turn(
         trigger_ref: The turn row's trigger reference (message/approval/task).
         limits: Per-task loop stops for every specialist loop this turn.
         max_parallel_tasks: How many loops may run at once (the semaphore
-            bounds concurrency, never how many tasks run this turn).
+            bounds concurrency, never how many tasks run this turn); also
+            reported to the orchestrator digest as the capacity ceiling.
         registry: The closed tool registry for the loops; ``None`` builds
             loops with an empty registry (only ``finish_task`` synthesized).
         turn_id: The claimed turn's id, when the caller has it -- used to
@@ -289,7 +290,12 @@ async def run_turn(
 
     if not skip_orchestrator:
         orchestrator_result = await run_orchestrator_turn(
-            deps, llm, run_id=run_id, trigger=trigger, trigger_ref=trigger_ref
+            deps,
+            llm,
+            run_id=run_id,
+            trigger=trigger,
+            trigger_ref=trigger_ref,
+            max_parallel_tasks=max_parallel_tasks,
         )
         for response in orchestrator_result.responses:
             cost.add_response(response)

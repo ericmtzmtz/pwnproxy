@@ -133,7 +133,7 @@ class TestDigestCollection:
                         body=f"progress-{i}",
                     )
             inputs = await collect_digest_inputs(
-                env.deps, run_id=run_id, trigger="human_message", trigger_ref="9999"
+                env.deps, run_id=run_id, trigger="human_message", trigger_ref="9999", max_parallel_tasks=3
             )
             parsed = _digest_of(env, build_digest(inputs))
             expected = [
@@ -202,7 +202,9 @@ class TestDigestCollection:
                 target_host="api.example.com",
                 request_count=3,
             )
-            inputs = await collect_digest_inputs(env.deps, run_id=run_id, trigger="manual", trigger_ref=None)
+            inputs = await collect_digest_inputs(
+                env.deps, run_id=run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+            )
             parsed = _digest_of(env, build_digest(inputs))
             assert (parsed["pending_approvals"], parsed["candidates"], parsed["budget"]) == (
                 [{"id": approval["id"], "action": approval["action"], "host": "api.example.com"}],
@@ -245,7 +247,7 @@ class TestDigestCollection:
                 )
             ).item
             by_message = await collect_digest_inputs(
-                env.deps, run_id=run_id, trigger="human_message", trigger_ref=str(message["id"])
+                env.deps, run_id=run_id, trigger="human_message", trigger_ref=str(message["id"]), max_parallel_tasks=3
             )
             task = (
                 await env.pwnagent.create_task(
@@ -254,7 +256,7 @@ class TestDigestCollection:
             ).item
             await env.pwnagent.patch_task(task["id"], status="in_progress", summary="found a thing")
             by_task = await collect_digest_inputs(
-                env.deps, run_id=run_id, trigger="task_result", trigger_ref=task["id"]
+                env.deps, run_id=run_id, trigger="task_result", trigger_ref=task["id"], max_parallel_tasks=3
             )
             approval = (
                 await env.hunt.create_approval(
@@ -271,7 +273,11 @@ class TestDigestCollection:
                 await env.hunt.decide_approval(approval["id"], decision="approved", decided_by="full")
             ).item
             by_approval = await collect_digest_inputs(
-                env.deps, run_id=run_id, trigger="approval_decided", trigger_ref=str(approval["id"])
+                env.deps,
+                run_id=run_id,
+                trigger="approval_decided",
+                trigger_ref=str(approval["id"]),
+                max_parallel_tasks=3,
             )
             assert (
                 (by_message.trigger_type, by_message.trigger_ref, by_message.trigger_text),
@@ -298,7 +304,9 @@ class TestDigestCollection:
             await env.pwnagent.post_message(
                 run_id, author_kind="human", author="person-1", kind="text", body=body
             )
-            inputs = await collect_digest_inputs(env.deps, run_id=run_id, trigger="manual", trigger_ref=None)
+            inputs = await collect_digest_inputs(
+                env.deps, run_id=run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+            )
             parsed = _digest_of(env, build_digest(inputs))
             assert (parsed["messages"], sorted(parsed.keys())) == (
                 [{"author": "person-1", "kind": "text", "body": body}],
@@ -394,7 +402,9 @@ class TestPromptAndCallShape:
             run_id = await env.make_run()
             reply = _actions_payload([])
             llm = FakeLLMClient([reply])
-            result = await run_orchestrator_turn(env.deps, llm, run_id=run_id, trigger="kickoff", trigger_ref=None)
+            result = await run_orchestrator_turn(
+                env.deps, llm, run_id=run_id, trigger="kickoff", trigger_ref=None, max_parallel_tasks=3
+            )
             request = llm.calls[0]
             system = request.messages[0].content
             digest = json.loads(request.messages[1].content)
@@ -469,7 +479,9 @@ def _expected_result(reply: str, applied=(), rejected=(), dispatched=(), failed=
 
 
 async def _turn(env: _Env, llm, run_id: str, trigger: str = "manual", trigger_ref=None):
-    return await run_orchestrator_turn(env.deps, llm, run_id=run_id, trigger=trigger, trigger_ref=trigger_ref)
+    return await run_orchestrator_turn(
+        env.deps, llm, run_id=run_id, trigger=trigger, trigger_ref=trigger_ref, max_parallel_tasks=3
+    )
 
 
 async def _seed_task(env: _Env, run_id: str, *, role="api-audit", host=None, title="seeded", status=None):
@@ -1716,9 +1728,11 @@ class TestCapacityOf:
     """The pure counter behind ``digest["capacity"]`` (D19)."""
 
     def test_zero_tasks(self):
-        assert _capacity_of((), "2026-12-29T01:00:00+00:00") == {
+        assert _capacity_of((), "2026-12-29T01:00:00+00:00", max_parallel_tasks=3) == {
             "queued": 0,
             "running": 0,
+            "max_parallel_tasks": 3,
+            "free_slots": 3,
             "last_activity_seconds_ago": None,
         }
 
@@ -1728,9 +1742,11 @@ class TestCapacityOf:
             {"status": "proposed", "created_at": "2026-12-29T00:59:30+00:00", "updated_at": "2026-12-29T00:59:30+00:00"},
             {"status": "done", "created_at": "2026-12-29T00:00:00+00:00", "updated_at": "2026-12-29T00:30:00+00:00"},
         )
-        assert _capacity_of(tasks, "2026-12-29T01:00:00+00:00") == {
+        assert _capacity_of(tasks, "2026-12-29T01:00:00+00:00", max_parallel_tasks=3) == {
             "queued": 2,
             "running": 0,
+            "max_parallel_tasks": 3,
+            "free_slots": 3,
             "last_activity_seconds_ago": 30,
         }
 
@@ -1741,28 +1757,84 @@ class TestCapacityOf:
         old = (
             {"status": "in_progress", "created_at": "2026-12-29T00:10:00+00:00", "updated_at": "2026-12-29T00:11:00+00:00"},
         )
-        assert _capacity_of(recent, "2026-12-29T01:00:00+00:00") == {
+        assert _capacity_of(recent, "2026-12-29T01:00:00+00:00", max_parallel_tasks=2) == {
             "queued": 0,
             "running": 1,
+            "max_parallel_tasks": 2,
+            "free_slots": 1,
             "last_activity_seconds_ago": 5,
         }
-        assert _capacity_of(old, "2026-12-29T01:00:00+00:00") == {
+        assert _capacity_of(old, "2026-12-29T01:00:00+00:00", max_parallel_tasks=2) == {
             "queued": 0,
             "running": 1,
+            "max_parallel_tasks": 2,
+            "free_slots": 1,
             "last_activity_seconds_ago": 2940,
+        }
+
+    def test_free_slots_track_running_against_the_ceiling(self):
+        now = "2026-12-29T01:00:00+00:00"
+
+        def running(count: int) -> tuple[dict[str, str], ...]:
+            return tuple(
+                {"status": "in_progress", "created_at": now, "updated_at": now} for _ in range(count)
+            )
+
+        assert _capacity_of(running(0), now, max_parallel_tasks=3) == {
+            "queued": 0,
+            "running": 0,
+            "max_parallel_tasks": 3,
+            "free_slots": 3,
+            "last_activity_seconds_ago": None,
+        }
+        assert _capacity_of(running(1), now, max_parallel_tasks=3) == {
+            "queued": 0,
+            "running": 1,
+            "max_parallel_tasks": 3,
+            "free_slots": 2,
+            "last_activity_seconds_ago": 0,
+        }
+        assert _capacity_of(running(3), now, max_parallel_tasks=3) == {
+            "queued": 0,
+            "running": 3,
+            "max_parallel_tasks": 3,
+            "free_slots": 0,
+            "last_activity_seconds_ago": 0,
+        }
+        assert _capacity_of(running(4), now, max_parallel_tasks=3) == {
+            "queued": 0,
+            "running": 4,
+            "max_parallel_tasks": 3,
+            "free_slots": 0,
+            "last_activity_seconds_ago": 0,
         }
 
 
 class TestDigestCapacity:
     def test_capacity_renders_only_when_collected(self):
         with_capacity = _pure_inputs(
-            capacity={"queued": 2, "running": 1, "last_activity_seconds_ago": 42}
+            capacity={
+                "queued": 2,
+                "running": 1,
+                "max_parallel_tasks": 3,
+                "free_slots": 2,
+                "last_activity_seconds_ago": 42,
+            }
         )
         without_capacity = _pure_inputs()
         assert (
             json.loads(build_digest(with_capacity))["capacity"],
             "capacity" in json.loads(build_digest(without_capacity)),
-        ) == ({"queued": 2, "running": 1, "last_activity_seconds_ago": 42}, False)
+        ) == (
+            {
+                "queued": 2,
+                "running": 1,
+                "max_parallel_tasks": 3,
+                "free_slots": 2,
+                "last_activity_seconds_ago": 42,
+            },
+            False,
+        )
 
     @pytest.mark.asyncio
     async def test_bottleneck_tasks_in_db(self, tmp_path, capacity_clock):
@@ -1772,13 +1844,17 @@ class TestDigestCapacity:
             for title in ("one", "two", "three"):
                 task = await _seed_task(env, run_id, title=title)
                 await _stamp_task(env, task["id"], created_at=capacity_clock.stamp(0), updated_at=capacity_clock.stamp(0))
-            inputs = await collect_digest_inputs(env.deps, run_id=run_id, trigger="manual", trigger_ref=None)
+            inputs = await collect_digest_inputs(
+                env.deps, run_id=run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=2
+            )
             parsed = json.loads(build_digest(inputs))
             # The capacity "now" is the collect's last clock call, so the age
             # is exact: ticks consumed so far minus the stamp offset (0s).
             assert parsed["capacity"] == {
                 "queued": 3,
                 "running": 0,
+                "max_parallel_tasks": 2,
+                "free_slots": 2,
                 "last_activity_seconds_ago": capacity_clock.calls,
             }
         finally:
@@ -1789,9 +1865,17 @@ class TestDigestCapacity:
         env = await _make_env(tmp_path)
         try:
             run_id = await env.make_run()
-            inputs = await collect_digest_inputs(env.deps, run_id=run_id, trigger="manual", trigger_ref=None)
+            inputs = await collect_digest_inputs(
+                env.deps, run_id=run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=2
+            )
             parsed = json.loads(build_digest(inputs))
-            assert parsed["capacity"] == {"queued": 0, "running": 0, "last_activity_seconds_ago": None}
+            assert parsed["capacity"] == {
+                "queued": 0,
+                "running": 0,
+                "max_parallel_tasks": 2,
+                "free_slots": 2,
+                "last_activity_seconds_ago": None,
+            }
         finally:
             await env.close()
 
@@ -1824,7 +1908,9 @@ class TestSuggestStopAction:
             assert (status.engaged, status.question_id) == (False, None)
             # The next digest tells the model a second consecutive suggestion
             # is required (the marker body states it up front).
-            inputs = await collect_digest_inputs(env.deps, run_id=run_id, trigger="manual", trigger_ref=None)
+            inputs = await collect_digest_inputs(
+                env.deps, run_id=run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+            )
             digest_messages = json.loads(build_digest(inputs))["messages"]
             assert "a second consecutive suggest_stop" in digest_messages[-1]["body"]
         finally:
