@@ -12,13 +12,17 @@ imported, per this repo's convention).
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from pwnproxy.services.hunt.service import HuntRunNotFound, HuntService
-from pwnproxy.services.hunt.storage import HuntStorage
+from pwnproxy.services.hunt.storage import HuntStorage, utc_now_iso
 from pwnproxy.services.pwnagent import hooks as pwnagent_hooks
+from pwnproxy.services.pwnagent import service as pwnagent_service_module
 from pwnproxy.services.pwnagent.contracts import InvalidTaskTransition
 from pwnproxy.services.pwnagent.service import (
     INTERRUPTED_BY_RESTART_ERROR,
@@ -717,5 +721,303 @@ class TestRecoverInterrupted:
             await service.enqueue_turn(run_id, trigger="kickoff")
             assert await service.recover_interrupted() == RecoveryReport(0, 0, ())
             assert (await service.list_messages(run_id=run_id)).item["messages"] == []
+        finally:
+            await engine.dispose()
+
+
+# ── review fixes: only a person's reply resumes; replies stay in their run ──
+
+
+async def _awaiting_setup(service: PwnAgentService, hunt: HuntService):
+    """Open run with an ``awaiting_human`` task and its agent question."""
+    run_id = await _make_run(hunt)
+    task_id = await _make_task(service, run_id)
+    await service.patch_task(task_id, status="in_progress")
+    await service.patch_task(task_id, status="awaiting_human")
+    question = await service.post_message(
+        run_id,
+        author_kind="agent",
+        author="api-audit",
+        kind="question",
+        body="which host?",
+        task_id=task_id,
+    )
+    return run_id, task_id, question.item["id"]
+
+
+class TestResumeOnlyByHuman:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("author_kind", "author"),
+        [("agent", "api-audit"), ("system", "system")],
+    )
+    async def test_a_non_human_reply_does_not_resume_the_task(
+        self, tmp_path, author_kind, author
+    ):
+        """An ``awaiting_human`` question is answered by a person: an agent
+        or system reply (even threaded as ``in_reply_to``) must not move
+        the task back to ``in_progress``."""
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id, task_id, question_id = await _awaiting_setup(service, hunt)
+            await service.post_message(
+                run_id,
+                author_kind=author_kind,
+                author=author,
+                kind="text",
+                body="still working on it",
+                in_reply_to=question_id,
+            )
+            assert (await service.get_task(task_id)).item["status"] == "awaiting_human"
+            # Control: the same threaded reply from a human does resume.
+            await service.post_message(
+                run_id,
+                author_kind="human",
+                author="eric",
+                kind="text",
+                body="host a",
+                in_reply_to=question_id,
+            )
+            assert (await service.get_task(task_id)).item["status"] == "in_progress"
+        finally:
+            await engine.dispose()
+
+
+class TestCrossRunReply:
+    @pytest.mark.asyncio
+    async def test_post_message_rejects_a_reply_to_another_runs_question(self, tmp_path):
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_a, task_id, question_id = await _awaiting_setup(service, hunt)
+            run_b = await _make_run(hunt)
+            with pytest.raises(PwnAgentMessageNotFound):
+                await service.post_message(
+                    run_b,
+                    author_kind="human",
+                    author="eric",
+                    kind="text",
+                    body="cross-run reply",
+                    in_reply_to=question_id,
+                )
+            assert (await service.list_messages(run_id=run_b)).item["messages"] == []
+            assert (await service.get_task(task_id)).item["status"] == "awaiting_human"
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_post_human_message_rejects_a_reply_to_another_runs_question(
+        self, tmp_path
+    ):
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_a, task_id, question_id = await _awaiting_setup(service, hunt)
+            run_b = await _make_run(hunt)
+            with pytest.raises(PwnAgentMessageNotFound):
+                await service.post_human_message(
+                    run_b, participant="eric", text="cross-run", in_reply_to=question_id
+                )
+            assert (await service.list_messages(run_id=run_b)).item["messages"] == []
+            assert await service.claim_turn() is None  # no turn enqueued anywhere
+            assert (await service.get_task(task_id)).item["status"] == "awaiting_human"
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_post_message_rejects_a_session_reply_to_a_run_question(self, tmp_path):
+        """``None`` (session-level) against a run id is also a mismatch."""
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_a, task_id, question_id = await _awaiting_setup(service, hunt)
+            with pytest.raises(PwnAgentMessageNotFound):
+                await service.post_message(
+                    None,
+                    author_kind="human",
+                    author="eric",
+                    kind="text",
+                    body="session-level reply",
+                    in_reply_to=question_id,
+                )
+            assert (await service.get_task(task_id)).item["status"] == "awaiting_human"
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_post_message_rejects_a_run_reply_to_a_session_question(self, tmp_path):
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            session_question = await service.post_message(
+                None,
+                author_kind="system",
+                author="system",
+                kind="question",
+                body="session question?",
+            )
+            run_a = await _make_run(hunt)
+            with pytest.raises(PwnAgentMessageNotFound):
+                await service.post_message(
+                    run_a,
+                    author_kind="human",
+                    author="eric",
+                    kind="text",
+                    body="run reply",
+                    in_reply_to=session_question.item["id"],
+                )
+            assert (await service.list_messages(run_id=run_a)).item["messages"] == []
+        finally:
+            await engine.dispose()
+
+
+class TestClaimTurnSkipsClosedRunTurn:
+    @pytest.mark.asyncio
+    async def test_claim_cancels_the_closed_runs_queued_row_and_claims_the_next(
+        self, tmp_path
+    ):
+        """The stranded-row shape: a ``queued`` turn whose run already
+        closed (inserted straight with the ORM, as a close landing
+        mid-enqueue would leave it) must not block the session: claim
+        cancels it and returns the open run's turn in the same call."""
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            closed_run = await _make_run(hunt)
+            await hunt.close_run(closed_run, status="completed")
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            async with factory() as session:
+                stranded = HuntTurnORM(
+                    run_id=closed_run,
+                    state="queued",
+                    trigger="kickoff",
+                    created_at=utc_now_iso(),
+                )
+                session.add(stranded)
+                await session.commit()
+                stranded_id = stranded.id
+
+            open_run = await _make_run(hunt)
+            open_turn_id = (await service.enqueue_turn(open_run, trigger="kickoff")).item["id"]
+
+            claimed = await service.claim_turn()
+
+            assert claimed is not None
+            assert (claimed.item["id"], claimed.item["run_id"]) == (open_turn_id, open_run)
+            assert (await service.get_turn(stranded_id)).item["state"] == "cancelled"
+        finally:
+            await engine.dispose()
+
+
+# ── post_human_message atomicity, mid-transaction ────────────────────────────
+
+
+async def _install_turn_insert_trigger(engine, *, sql: str) -> None:
+    async with engine.begin() as conn:
+        await conn.execute(text(sql))
+
+
+class TestPostHumanMessageAtomicity:
+    @pytest.mark.asyncio
+    async def test_a_turn_insert_failure_rolls_back_message_resume_and_turn(self, tmp_path):
+        """Failure AFTER the message insert, inside the same transaction:
+        a trigger aborts every ``hunt_turns`` insert. Neither the message
+        nor the turn may survive, and the ``awaiting_human`` task must not
+        have moved."""
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id, task_id, question_id = await _awaiting_setup(service, hunt)
+            await _install_turn_insert_trigger(
+                engine,
+                sql=(
+                    "CREATE TRIGGER fail_turn_insert BEFORE INSERT ON hunt_turns "
+                    "BEGIN SELECT RAISE(ABORT, 'forced turn insert failure'); END"
+                ),
+            )
+            with pytest.raises(IntegrityError):
+                await service.post_human_message(
+                    run_id, participant="eric", text="host a", in_reply_to=question_id
+                )
+            human_messages = [
+                m
+                for m in (await service.list_messages(run_id=run_id)).item["messages"]
+                if m["author_kind"] == "human"
+            ]
+            assert human_messages == []
+            assert await service.claim_turn() is None
+            assert (await service.get_task(task_id)).item["status"] == "awaiting_human"
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_the_retry_after_a_lost_enqueue_race_posts_one_message(self, tmp_path, monkeypatch):
+        """The retry path: the first attempt's turn insert collides (here a
+        trigger aborts only inserts stamped with the sentinel timestamp the
+        patched clock hands out first) and the whole transaction retries --
+        exactly ONE message and ONE turn must come out of it."""
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id, task_id, question_id = await _awaiting_setup(service, hunt)
+            await _install_turn_insert_trigger(
+                engine,
+                sql=(
+                    "CREATE TRIGGER fail_first_turn_insert BEFORE INSERT ON hunt_turns "
+                    "WHEN NEW.created_at = '2000-01-01T00:00:00+00:00' "
+                    "BEGIN SELECT RAISE(ABORT, 'forced first turn insert failure'); END"
+                ),
+            )
+
+            class _SentinelClock:
+                """Sentinel on the first call only, real time afterwards.
+
+                The first ``utc_now_iso`` call inside ``post_human_message``
+                is the transaction's ``now`` (one call per attempt), so a
+                turn inserted by the first attempt carries the sentinel
+                timestamp the trigger aborts on; the retry stamps real time
+                and goes through."""
+
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def __call__(self) -> str:
+                    self.calls += 1
+                    if self.calls == 1:
+                        return "2000-01-01T00:00:00+00:00"
+                    return utc_now_iso()
+
+            clock = _SentinelClock()
+            monkeypatch.setattr(pwnagent_service_module, "utc_now_iso", clock)
+
+            result = await service.post_human_message(
+                run_id, participant="eric", text="host a", in_reply_to=question_id
+            )
+            # Two attempts ran (the clock is consulted once per attempt):
+            # the retry path, not a plain first-try success, produced this.
+            assert clock.calls == 2
+
+            human_messages = [
+                m
+                for m in (await service.list_messages(run_id=run_id)).item["messages"]
+                if m["author_kind"] == "human"
+            ]
+            assert len(human_messages) == 1
+            assert human_messages[0]["id"] == result.message.item["id"]
+            assert result.turn.item["trigger_ref"] == str(result.message.item["id"])
+            assert (await service.get_task(task_id)).item["status"] == "in_progress"
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_two_concurrent_human_messages_group_into_one_turn(self, tmp_path):
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id = await _make_run(hunt)
+            first, second = await asyncio.gather(
+                service.post_human_message(run_id, participant="eric", text="one"),
+                service.post_human_message(run_id, participant="ana", text="two"),
+            )
+            assert first.message.item["id"] != second.message.item["id"]
+            assert first.turn.item["id"] == second.turn.item["id"]
+            messages = (await service.list_messages(run_id=run_id)).item["messages"]
+            assert sorted(m["body"] for m in messages) == ["one", "two"]
+            claimed = await service.claim_turn()
+            assert claimed is not None
+            assert claimed.item["id"] == first.turn.item["id"]
+            assert await service.claim_turn() is None
         finally:
             await engine.dispose()

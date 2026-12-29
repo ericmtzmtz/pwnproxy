@@ -424,6 +424,7 @@ class TestEngageTextUnknownCost:
             await _run_one_turn(service, run_id, cost=5.0, cost_unknown_calls=2)
             change = await engage_brake(service, await brake_status(engine, run_id, config), run_id)
             assert "known cost" in change.item["body"]
+            assert "so the real spend may be higher" in change.item["body"]
             assert "$5.00" in change.item["body"]
         finally:
             await engine.dispose()

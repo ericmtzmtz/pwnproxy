@@ -11,7 +11,7 @@ import asyncio
 
 import pytest
 
-from pwnproxy.ai.llm.errors import LLMError
+from pwnproxy.ai.llm.errors import LLMError, LLMTimeout
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse
 from pwnproxy.ai.llm.testing import FakeLLMClient
 from pwnproxy.services.pwnagent.metering import MeteredLLM, TurnCostCapReached
@@ -85,7 +85,9 @@ class TestAccounting:
     @pytest.mark.asyncio
     async def test_a_call_completed_before_cancellation_stays_counted(self):
         """The wrapping's whole point: the loop may die right after this
-        answer; the spend is already in the counter."""
+        answer; the spend is already in the counter. The call that WAS in
+        flight when cancellation hit may still have been charged by the
+        provider, so it counts as unknown spend (review fix)."""
         stub = _SwitchableStub([_response(cost=0.25)])
         metered = MeteredLLM(stub, cap_usd=10.0)
         await metered.generate(_request())
@@ -95,7 +97,19 @@ class TestAccounting:
         in_flight.cancel()
         with pytest.raises(asyncio.CancelledError):
             await in_flight
-        assert (metered.known_cost_usd, metered.unknown_calls, stub.calls) == (0.25, 0, 2)
+        assert (metered.known_cost_usd, metered.unknown_calls, stub.calls) == (0.25, 1, 2)
+
+    @pytest.mark.asyncio
+    async def test_a_timed_out_call_counts_as_unknown_and_reraises(self):
+        """A timeout may mean the provider charged the call anyway: count
+        it unknown (never as 0) and re-raise the same exception."""
+        metered = MeteredLLM(
+            FakeLLMClient([_response(cost=0.25), LLMTimeout("slow")]), cap_usd=10.0
+        )
+        await metered.generate(_request())
+        with pytest.raises(LLMTimeout, match="slow"):
+            await metered.generate(_request())
+        assert (metered.known_cost_usd, metered.unknown_calls) == (0.25, 1)
 
     @pytest.mark.asyncio
     async def test_wrapped_errors_propagate_and_count_nothing(self):

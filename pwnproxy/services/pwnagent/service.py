@@ -98,8 +98,9 @@ Guarding against a terminal run (D17)
 --------------------------------------
 
 D17 (verbatim): "Corrida terminal -> toda escritura de pwnagent 409 (como
-hunt)" -- no exceptions, defensively including :meth:`PwnAgentService.claim_turn`
-even though it takes no ``run_id`` of its own. :meth:`PwnAgentService._require_run_open`
+hunt)" -- with the two deliberate exceptions detailed below
+(:meth:`PwnAgentService.finish_turn`, :meth:`PwnAgentService.claim_turn`).
+:meth:`PwnAgentService._require_run_open`
 is the ONE guard every run-scoped mutating method below calls FIRST (after
 its own 422-tier input validation/sanitization, before any 409-tier check
 specific to its own entity -- the same precedence D13's REST layer already
@@ -128,20 +129,19 @@ airtight cross-schema constraint.
 
 Two methods needed a deliberate call on top of just "call the guard":
 
-- :meth:`claim_turn` has no ``run_id`` parameter (it claims session-wide)
-  -- restructured into read-the-oldest-queued-candidate, THEN
-  :meth:`_require_run_open` on its ``run_id``, THEN the race-free
-  conditional claim. This should be STRUCTURALLY UNREACHABLE once this same
-  lot's task 2.5 hooks are registered (``on_close``/``on_abandon`` cancel
-  every ``queued`` turn of a closing run in the SAME transaction as the
-  terminal transition, per D17), so hitting it is always either a
-  hooks-registration bug or a narrow race against that same transaction.
-  Deliberately RAISES :class:`PwnAgentRunTerminal` rather than silently
-  cancelling the stale row and moving on to the next candidate: a
-  hooks-misconfiguration should surface loudly, not get quietly papered
-  over. Accepted tradeoff: in that (expected-impossible) scenario, the one
-  stuck row blocks :meth:`claim_turn` from reaching any OTHER run's queued
-  turn until a human clears it by hand.
+- :meth:`claim_turn` has no ``run_id`` parameter (it claims session-wide).
+  It reads the oldest ``queued`` candidate, checks ITS run with
+  :meth:`_require_run_open`, and only then does the race-free conditional
+  claim. If that run is already terminal, the candidate is stale garbage
+  (``enqueue_turn`` checks the run outside the transaction that inserts,
+  so a close landing mid-enqueue can strand exactly this row): claim
+  cancels it -- reusing :meth:`cancel_queued_turn`'s conditional write --
+  and continues with the NEXT candidate in the same call. This replaces
+  A2's deliberate "raise loudly" rule (and its test): raising wedged
+  EVERY other run in the session behind that one row forever, which is
+  strictly worse than quietly discarding a turn whose run is gone. An
+  unknown candidate run still raises ``HuntRunNotFound`` -- that shape
+  can only be a caller's own earlier mistake, not a race.
 - :meth:`finish_turn` is the ONE deliberate exception to this guard (an
   A2 rule changed by the turn-base lot, with its test updated to match):
   concluding a turn is not new work, it is recording the end of work
@@ -324,7 +324,8 @@ class PwnAgentRunTerminal(Exception):
     every run-scoped mutating method below calls before touching its own
     tables -- see the module docstring's "Guarding against a terminal run"
     section for the full mechanism and the documented, deliberate
-    edge-case tradeoff (:meth:`PwnAgentService.claim_turn` raises loudly;
+    edge-case tradeoffs (:meth:`PwnAgentService.claim_turn` cancels a
+    stale queued row of a terminal run and moves on;
     :meth:`PwnAgentService.finish_turn` is exempt, by design).
     """
 
@@ -697,33 +698,42 @@ class PwnAgentService:
         orchestrator loop is expected to call this again on its next poll,
         not retry internally).
 
+        A candidate whose run is already terminal is stale garbage --
+        ``enqueue_turn`` checks the run outside the inserting transaction,
+        so a close landing mid-enqueue strands that ``queued`` row. Claim
+        cancels it (the same conditional write as
+        :meth:`cancel_queued_turn`) and moves on to the next candidate in
+        the same call, instead of raising and wedging every other run in
+        the session behind that row (changed from A2's raise-loudly rule;
+        see the module docstring).
+
         Returns:
-            ``None`` when nothing is queued, or the race for the one
-            candidate row found was lost.
+            ``None`` when nothing (claimable) is queued, or the race for
+            the one candidate row found was lost.
 
         Raises:
-            HuntRunTerminal, PwnAgentRunTerminal: Defensive only -- see the
-                module docstring's "Guarding against a terminal run (D17)"
-                section for why this should be structurally unreachable once
-                task 2.5's hooks are registered, and why it raises loudly
-                rather than self-healing.
+            HuntRunNotFound: The candidate's run does not exist at all --
+                a caller's own earlier mistake, not a race.
         """
-        async with self._factory() as session:
-            candidate = (
-                await session.execute(
-                    select(HuntTurnORM.id, HuntTurnORM.run_id)
-                    .where(HuntTurnORM.state == TurnState.QUEUED.value)
-                    .order_by(HuntTurnORM.id.asc())
-                    .limit(1)
-                )
-            ).first()
-            if candidate is None:
-                return None
-            candidate_id, candidate_run_id = candidate
-        # Defensive only -- see the module docstring and this method's own
-        # docstring above: structurally unreachable once 2.5's hooks are
-        # correctly registered.
-        sweep_events = await self._require_run_open(candidate_run_id)
+        while True:
+            async with self._factory() as session:
+                candidate = (
+                    await session.execute(
+                        select(HuntTurnORM.id, HuntTurnORM.run_id)
+                        .where(HuntTurnORM.state == TurnState.QUEUED.value)
+                        .order_by(HuntTurnORM.id.asc())
+                        .limit(1)
+                    )
+                ).first()
+                if candidate is None:
+                    return None
+                candidate_id, candidate_run_id = candidate
+            try:
+                sweep_events = await self._require_run_open(candidate_run_id)
+            except PwnAgentRunTerminal:
+                await self.cancel_queued_turn(candidate_run_id)
+                continue
+            break
         now = utc_now_iso()
         async with self._factory() as session:
             result = await session.execute(
@@ -1151,19 +1161,27 @@ class PwnAgentService:
     # -- messages -------------------------------------------------------------
 
     async def _resume_awaiting_task(
-        self, session: AsyncSession, parent: HuntMessageORM | None, *, now: str
+        self,
+        session: AsyncSession,
+        parent: HuntMessageORM | None,
+        *,
+        author_kind: str,
+        now: str,
     ) -> HuntTaskORM | None:
         """Return a question's task to ``in_progress``, inside *session*'s
         transaction (D7's resume path, shared by :meth:`post_message` and
         :meth:`post_human_message`).
 
-        Only fires when *parent* is a ``question`` carrying a ``task_id``
-        whose task is currently ``awaiting_human``; anything else (no
-        parent, a non-question parent, an already-resumed task) leaves the
-        task untouched and returns ``None``. The caller owns the commit.
+        Only fires when the reply is a PERSON's (``author_kind="human"`` --
+        an ``awaiting_human`` question is answered by a person, never by an
+        agent or the system), *parent* is a ``question`` carrying a
+        ``task_id`` whose task is currently ``awaiting_human``; anything
+        else leaves the task untouched and returns ``None``. The caller
+        owns the commit.
         """
         if (
-            parent is None
+            author_kind != "human"
+            or parent is None
             or parent.kind != MessageKind.QUESTION.value
             or parent.task_id is None
         ):
@@ -1189,10 +1207,14 @@ class PwnAgentService:
     ) -> PwnAgentChange:
         """Post one chat entry; may reopen a task awaiting human input (D3, D8).
 
-        If *in_reply_to* points to an existing ``question`` message with a
-        non-null ``task_id``, and that task is ``awaiting_human``, the task
-        transitions back to ``in_progress`` -- in the SAME transaction as
-        this INSERT (D7's ``ask_human`` resume path).
+        If this reply is a person's and *in_reply_to* points to an existing
+        ``question`` message with a non-null ``task_id`` whose task is
+        ``awaiting_human``, the task transitions back to ``in_progress``
+        -- in the SAME transaction as this INSERT (D7's ``ask_human``
+        resume path). Agent/system replies never resume: the question is
+        waiting for a person. And *in_reply_to* must name a message of
+        THIS run (session-level ``None`` included): answering another
+        run's question from here would resume a task nobody here attends.
 
         A session-level message (``run_id=None``) never mirrors into hunt's
         event log: hunt events are inherently run-scoped (see module
@@ -1202,7 +1224,9 @@ class PwnAgentService:
         Raises:
             ValueError: *author_kind*/*kind* is not a member of its
                 vocabulary.
-            PwnAgentMessageNotFound: *in_reply_to* does not resolve (404).
+            PwnAgentMessageNotFound: *in_reply_to* does not resolve, or
+                resolves to a message of another run/session (404) --
+                checked before anything is written.
             FieldTooLarge: *body* or *payload* exceeds its D3 byte cap.
             HuntRunNotFound: *run_id* is given and unknown (404).
             PwnAgentRunTerminal: *run_id* is given and already terminal
@@ -1221,7 +1245,7 @@ class PwnAgentService:
         async with self._factory() as session:
             if in_reply_to is not None:
                 parent = await session.get(HuntMessageORM, in_reply_to)
-                if parent is None:
+                if parent is None or parent.run_id != run_id:
                     raise PwnAgentMessageNotFound(MESSAGE_NOT_FOUND_DETAIL)
             else:
                 parent = None
@@ -1238,7 +1262,7 @@ class PwnAgentService:
             )
             session.add(row)
             await session.flush()
-            await self._resume_awaiting_task(session, parent, now=now)
+            await self._resume_awaiting_task(session, parent, author_kind=author_kind, now=now)
             await session.commit()
         if run_id is None:
             change = PwnAgentChange(item=_message_item(row))
@@ -1286,7 +1310,7 @@ class PwnAgentService:
             parent: HuntMessageORM | None = None
             if in_reply_to is not None:
                 parent = await session.get(HuntMessageORM, in_reply_to)
-                if parent is None:
+                if parent is None or parent.run_id != run_id:
                     raise PwnAgentMessageNotFound(MESSAGE_NOT_FOUND_DETAIL)
             message_row = HuntMessageORM(
                 run_id=run_id,
@@ -1301,7 +1325,7 @@ class PwnAgentService:
             )
             session.add(message_row)
             await session.flush()  # assigns message_row.id (the turn's trigger_ref)
-            await self._resume_awaiting_task(session, parent, now=now)
+            await self._resume_awaiting_task(session, parent, author_kind="human", now=now)
             existing_id = await session.scalar(
                 select(HuntTurnORM.id).where(
                     HuntTurnORM.run_id == run_id, HuntTurnORM.state == TurnState.QUEUED.value
@@ -1354,25 +1378,27 @@ class PwnAgentService:
 
         Raises:
             FieldTooLarge: *text* exceeds the D3 body cap.
-            PwnAgentMessageNotFound: *in_reply_to* does not resolve (404).
+            PwnAgentMessageNotFound: *in_reply_to* does not resolve, or
+                resolves to a message of another run (404) -- raised
+                before anything is written.
             HuntRunNotFound: Unknown run id (404).
             PwnAgentRunTerminal: The run is already terminal (D17, 409).
         """
         sanitized_text = sanitize_text(text)
         _check_field_size("body", sanitized_text)
         sweep_events = await self._require_run_open(run_id)
-        message_row: HuntMessageORM
-        turn_row: HuntTurnORM
-        turn_created: bool
+        outcome: tuple[HuntMessageORM, HuntTurnORM, bool] | None = None
         for attempt in (0, 1):
             try:
-                message_row, turn_row, turn_created = await self._post_human_message_once(
+                outcome = await self._post_human_message_once(
                     run_id, participant=participant, text=sanitized_text, in_reply_to=in_reply_to
                 )
                 break
             except IntegrityError:
                 if attempt == 1:
                     raise
+        assert outcome is not None  # a second IntegrityError re-raises above
+        message_row, turn_row, turn_created = outcome
         message_payload: dict[str, Any] = {
             "message_id": message_row.id,
             "kind": MessageKind.TEXT.value,

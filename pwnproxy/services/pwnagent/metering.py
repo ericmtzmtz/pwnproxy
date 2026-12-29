@@ -15,6 +15,9 @@ a failed turn (``error = "turn cost cap"``, D4). Inheriting from plain
 
 from __future__ import annotations
 
+import asyncio
+
+from pwnproxy.ai.llm.errors import LLMTimeout
 from pwnproxy.ai.llm.models import LLMRequest, LLMResponse
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM
 
@@ -38,7 +41,10 @@ class MeteredLLM:
     :class:`~pwnproxy.ai.llm.models.LLMResponse`) increments
     :attr:`unknown_calls` and adds nothing to the known total; the cap
     only ever trips on known spend, and the step/turn brakes remain the
-    backstop for unknown-cost providers (D4).
+    backstop for unknown-cost providers (D4). So do calls that never
+    answered because they were cancelled or timed out: the provider may
+    have charged them, so they count as unknown spend too (and the
+    exception still propagates).
 
     Args:
         llm: The wrapped client (its ``generate`` signature is forwarded
@@ -63,7 +69,9 @@ class MeteredLLM:
 
     @property
     def unknown_calls(self) -> int:
-        """How many answered calls reported no cost (``cost_usd is None``)."""
+        """How many calls' cost is unknown: answered with ``cost_usd is
+        None``, or cancelled/timed out before answering (the provider may
+        have charged them anyway)."""
         return self._unknown_calls
 
     @property
@@ -84,7 +92,10 @@ class MeteredLLM:
         Raises:
             TurnCostCapReached: The known spend already reached the cap --
                 raised BEFORE the wrapped client is called.
-            Exception: Whatever the wrapped client raises propagates
+            asyncio.CancelledError, LLMTimeout: Re-raised after counting
+                the call as unknown spend -- the provider may have charged
+                it anyway, and an unanswered call must never read as free.
+            Exception: Whatever else the wrapped client raises propagates
                 untouched (and counts nothing: no answer, no cost).
         """
         spent = self._known_cost_usd if self._known_cost_usd is not None else 0.0
@@ -92,7 +103,13 @@ class MeteredLLM:
             raise TurnCostCapReached(
                 f"turn cost cap reached: ${spent:.4f} known spend >= ${self._cap_usd:.4f} cap"
             )
-        response = await self._llm.generate(request, workflow=workflow, operation=operation, agent=agent)
+        try:
+            response = await self._llm.generate(
+                request, workflow=workflow, operation=operation, agent=agent
+            )
+        except (asyncio.CancelledError, LLMTimeout):
+            self._unknown_calls += 1
+            raise
         if self._model is None:
             self._model = response.model
         if response.cost_usd is None:

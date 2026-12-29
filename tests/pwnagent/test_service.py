@@ -1228,22 +1228,24 @@ class TestTerminalRunGuard:
             await engine.dispose()
 
     @pytest.mark.asyncio
-    async def test_claim_turn_raises_loudly_if_its_run_closed_without_hooks_registered(
+    async def test_claim_turn_cancels_a_queued_turn_left_behind_by_a_closed_run(
         self, tmp_path, frozen_clock
     ):
-        """Defensive only (module docstring): structurally unreachable once
-        task 2.5's hooks are registered (``on_close`` cancels every
-        ``queued`` turn of a closing run in the SAME transaction it closes
-        in). No pwnagent hooks exist yet at this point in the lot, so
-        closing the run here genuinely leaves the turn ``queued`` --
-        exactly the misconfiguration shape this defensive check guards."""
+        """Changed rule (turn-base review): ``enqueue_turn`` checks the run
+        outside the transaction that inserts, so a close landing mid-flight
+        can leave a ``queued`` row on a terminal run. ``claim_turn`` used
+        to raise ``PwnAgentRunTerminal`` for that candidate -- blocking
+        every other run in the session behind it. It now cancels that row
+        (the same conditional write as ``cancel_queued_turn``) and moves
+        on to the next candidate in the same call."""
         service, hunt, engine = await _make_service(tmp_path)
         try:
             run_id = await _make_run(hunt)
-            await service.enqueue_turn(run_id, trigger="kickoff")
+            turn_id = (await service.enqueue_turn(run_id, trigger="kickoff")).item["id"]
             await hunt.close_run(run_id, status="completed")
-            with pytest.raises(PwnAgentRunTerminal):
-                await service.claim_turn()
+            assert await service.claim_turn() is None
+            assert (await service.get_turn(turn_id)).item["state"] == "cancelled"
+            assert await service.claim_turn() is None
         finally:
             await engine.dispose()
 

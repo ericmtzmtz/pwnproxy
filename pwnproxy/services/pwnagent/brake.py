@@ -303,7 +303,7 @@ async def engage_brake(
             f"of the ${status.cost_limit_usd:.2f} limit"
         )
         if await _has_unknown_cost(service, run_id):
-            body += " (known cost; some turn costs are unknown, so the real spend is higher)"
+            body += " (known cost; some turn costs are unknown, so the real spend may be higher)"
         body += ". Reply to this question to open another tranche and continue."
     else:
         body = (
