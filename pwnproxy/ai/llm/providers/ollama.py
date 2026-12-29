@@ -137,7 +137,7 @@ class OllamaProvider(Provider):
         # Ollama has no effort knob: strip any ``#effort`` suffix so the wire
         # model is always the clean id.
         request_model, _ = resolve_model_and_effort(request.model, None)
-        payload_model = request_model or self.model
+        payload_model: str = request_model or self.model or self.default_model
         payload: dict = {
             "model": payload_model,
             "messages": [

@@ -162,7 +162,7 @@ class AnthropicProvider(Provider):
         # Anthropic's thinking API is out of scope here: strip any ``#effort``
         # suffix so the wire model is always the clean id.
         request_model, _ = resolve_model_and_effort(request.model, None)
-        payload_model = request_model or self.model
+        payload_model: str = request_model or self.model or self.default_model
         messages = _build_messages(
             request.messages, provider=self.name, base_url=self.base_url, model=payload_model
         )

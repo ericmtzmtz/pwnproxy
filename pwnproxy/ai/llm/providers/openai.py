@@ -172,7 +172,7 @@ class OpenAIProvider(Provider):
         # level wins over the provider-level ``reasoning_effort`` setting.
         request_model, request_effort = resolve_model_and_effort(request.model, None)
         effort = request_effort if request_effort is not None else self.reasoning_effort
-        payload_model = request_model or self.model
+        payload_model: str = request_model or self.model or self.default_model
         payload: dict = {
             # The wire model is ALWAYS the clean id — never ``base#effort``.
             "model": payload_model,
