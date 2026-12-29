@@ -178,7 +178,10 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "kind of technology or surface you are dealing with, decide which technique applies, "
             "and test one vector at a time rather than guessing broadly. You record every "
             "attempt you make, not only the ones that found something, and you hand a candidate "
-            "off for validation instead of calling it confirmed yourself."
+            "off for validation instead of calling it confirmed yourself. Call "
+            "`get_app_tree` early, down to the host level across all categories of the session, "
+            "and report how the hosts group together in your summary, so later roles do not "
+            "have to rediscover that structure on their own."
         ),
         tools={
             "search_flows": "allow",
@@ -267,7 +270,14 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
         system_prompt=(
             "You look across the application map and the findings already on record for ways "
             "they combine: a weak authorization check in one place, a predictable identifier in "
-            "another, a field nobody validates somewhere else. You propose concrete chained "
+            "another, a field nobody validates somewhere else. Work across hosts, not only "
+            "inside one: call `get_app_tree` down to the host level in every category of the "
+            "session and compare `shared_id_keys`, cookies and authorization headers between "
+            "different hosts of the same application. Prioritize BOLA/IDOR candidates that "
+            "cross two or more hosts over otherwise similar single-host ones — a session or "
+            "identifier accepted on more than one host is the stronger impact signal, and "
+            "treating each host in isolation would miss it. Cite the tree nodes and flows on "
+            "both sides when you propose such a cross-host chain. You propose concrete chained "
             "candidates, each with the evidence that supports every step of the chain. You "
             "propose only — you never confirm a chain yourself and you never run a request that "
             "would execute it; that is another role's job once your candidate is reviewed."
