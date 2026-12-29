@@ -147,7 +147,7 @@ pwnproxy is installed from source using Poetry. The project version is `0.2.0`
 (`pyproject.toml`); `CHANGELOG.md` tracks the changes since the hardening cycle.
 PyPI packaging is planned for a future release.
 
-Configuration lives in `~/.pwnproxy/config.toml` — see `config.example.toml` for `[triage]` / `[llm]` / `max_llm_per_scan` and scope settings. Core testing (proxy, scanners, storage) works without an LLM API key; triage runs on heuristics by default.
+Configuration lives in `~/.pwnproxy/config.toml` — see `config.example.toml` for `[triage]` / `[llm]` / `[pwnagent]` / `max_llm_per_scan` and scope settings. Core testing (proxy, scanners, storage) works without an LLM API key; triage runs on heuristics by default.
 
 ## Features
 
