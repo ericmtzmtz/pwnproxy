@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from pwnproxy.ai.llm.client import extract_json
@@ -34,8 +34,20 @@ from pwnproxy.ai.llm.errors import LLMError
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse
 from pwnproxy.services.agents.resolution import resolve_agent_model
 from pwnproxy.services.agents.storage import AgentRecord, AgentSkillRecord, AgentsStorage
-from pwnproxy.services.hunt.service import HuntService
-from pwnproxy.services.pwnagent.service import PwnAgentService
+from pwnproxy.services.hunt.contracts import InvalidCandidateTransition, transition_candidate
+from pwnproxy.services.hunt.sanitize import FieldTooLarge, normalize_host
+from pwnproxy.services.hunt.service import HuntCandidateNotFound, HuntRunTerminal, HuntService
+from pwnproxy.services.pwnagent.contracts import (
+    ACTION_NAMES,
+    InvalidTaskTransition,
+    TaskStatus,
+    transition_task,
+)
+from pwnproxy.services.pwnagent.service import (
+    PwnAgentRunTerminal,
+    PwnAgentService,
+    PwnAgentTaskNotFound,
+)
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM
 from pwnproxy.services.session.manager import ScopeConfig
 
@@ -68,6 +80,52 @@ _TRIGGER_TEXT_MAX_CHARS = 1000
 _TERMINAL_TASK_STATUSES: frozenset[str] = frozenset({"done", "discarded"})
 
 _ORCHESTRATOR_KEY = "orchestrator"
+
+#: Per-turn action caps (D5): more is rejected, never silently dropped.
+_MAX_ACTIONS_PER_TURN = 8
+_MAX_CREATE_TASK_PER_TURN = 3
+
+#: Closed field vocabulary per action (D5 table). An action carrying a
+#: field outside its set is schema-invalid, not partially applied.
+_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
+    "create_task": frozenset(
+        {
+            "action",
+            "role",
+            "title",
+            "host",
+            "question",
+            "hypothesis",
+            "request",
+            "expected",
+            "budget",
+            "priority",
+            "dispatch",
+        }
+    ),
+    "dispatch_task": frozenset({"action", "task_id"}),
+    "ask_human": frozenset({"action", "question", "task_id"}),
+    "present": frozenset(
+        {"action", "type", "title", "body", "candidate_id", "finding_id", "evidence_flow_ids", "next"}
+    ),
+    "update_candidate": frozenset({"action", "candidate_id", "status", "outcome_finding_id"}),
+    "close_task": frozenset({"action", "task_id", "status", "summary"}),
+    "note": frozenset({"action", "text"}),
+}
+
+#: D3 byte caps (UTF-8), mirroring ``PwnAgentService._FIELD_LIMITS`` -- the
+#: service re-checks every write and raises ``FieldTooLarge``, which the
+#: executor maps to the same reason; this table only decides the reason
+#: *before* the duplicate-open-task check, matching D5's validation order.
+_TEXT_CAPS: dict[str, int] = {
+    "title": 300,
+    "question": 2 * 1024,
+    "hypothesis": 2 * 1024,
+    "request": 2 * 1024,
+    "expected": 2 * 1024,
+    "summary": 8 * 1024,
+    "body": 8 * 1024,
+}
 
 _ACTIONS_GUIDANCE = """\
 ## Actions you may emit
@@ -547,6 +605,475 @@ def _short_error(exc: Exception) -> str:
     return message[:200]
 
 
+# ── Action validation and execution (3.2/3.3) ────────────────────────────────
+
+
+class _RejectAction(Exception):
+    """One action is refused with a literal reason (validation, D5)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _RunClosed(Exception):
+    """The run went terminal mid-turn; stop executing further actions."""
+
+
+@dataclass
+class _TurnContext:
+    """Mutable per-turn pools: what execution has applied so far.
+
+    ``tasks``/``candidates`` start as copies of the digest reads and are
+    updated after every applied action, so duplicate checks, id
+    resolution and transition legality see this turn's own earlier effects
+    (a task created by action 1 cannot be duplicated by action 3, and a
+    task closed by action 2 is terminal for action 4).
+    """
+
+    deps: OrchestratorDeps
+    run_id: str
+    role_by_key: dict[str, AgentRecord]
+    tasks: list[dict[str, Any]]
+    candidates: list[dict[str, Any]]
+    applied: list[AppliedAction] = field(default_factory=list)
+    rejected: list[RejectedAction] = field(default_factory=list)
+    dispatched: list[str] = field(default_factory=list)
+
+
+def _action_name(item: Any) -> str:
+    """The item's action name when valid, else ``"unknown"`` (for reports)."""
+    if isinstance(item, dict):
+        name = item.get("action")
+        if isinstance(name, str) and name in ACTION_NAMES:
+            return name
+    return "unknown"
+
+
+async def _record_rejection(ctx: _TurnContext, index: int, action: str, reason: str) -> None:
+    """Append one rejection and mirror it into ``hunt_events`` (D5)."""
+    ctx.rejected.append(RejectedAction(index=index, action=action, reason=reason))
+    await ctx.deps.pwnagent.log_rejected_action(
+        ctx.run_id, detail=f"orchestrator_rejected: {action}: {reason}"
+    )
+
+
+def _check_unknown_fields(item: dict[str, Any], action: str) -> None:
+    allowed = _ALLOWED_FIELDS[action]
+    for key in item:
+        if key not in allowed:
+            raise _RejectAction(f"invalid action: {key} unknown field")
+
+
+def _required_string(item: dict[str, Any], name: str) -> str:
+    if name not in item or item[name] is None:
+        raise _RejectAction(f"invalid action: {name} is required")
+    value = item[name]
+    if not isinstance(value, str):
+        raise _RejectAction(f"invalid action: {name} must be a string")
+    if not value.strip():
+        raise _RejectAction(f"invalid action: {name} must not be empty")
+    return value.strip()
+
+
+def _optional_string(item: dict[str, Any], name: str) -> str | None:
+    """Optional string field; missing/null/blank all read as absent."""
+    if name not in item or item[name] is None:
+        return None
+    value = item[name]
+    if not isinstance(value, str):
+        raise _RejectAction(f"invalid action: {name} must be a string")
+    return value.strip() or None
+
+
+def _required_enum(item: dict[str, Any], name: str, allowed: Sequence[str]) -> str:
+    if name not in item or item[name] is None:
+        raise _RejectAction(f"invalid action: {name} is required")
+    value = item[name]
+    if not isinstance(value, str) or value not in allowed:
+        raise _RejectAction(f"invalid action: {name} must be one of {', '.join(allowed)}")
+    return value
+
+
+def _is_plain_int(value: Any) -> bool:
+    """``True`` for real integers only -- ``True``/``False`` are not ints here."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _optional_int(item: dict[str, Any], name: str) -> int | None:
+    if name not in item or item[name] is None:
+        return None
+    value = item[name]
+    if not _is_plain_int(value):
+        raise _RejectAction(f"invalid action: {name} must be an integer")
+    return int(value)
+
+
+def _required_int(item: dict[str, Any], name: str) -> int:
+    if name not in item or item[name] is None:
+        raise _RejectAction(f"invalid action: {name} is required")
+    value = item[name]
+    if not _is_plain_int(value):
+        raise _RejectAction(f"invalid action: {name} must be an integer")
+    return int(value)
+
+
+def _budget_value(item: dict[str, Any]) -> int | None:
+    """Task budget: an integer in ``0..1000``, or the literal rejection."""
+    if "budget" not in item or item["budget"] is None:
+        return None
+    value = item["budget"]
+    if not _is_plain_int(value) or not 0 <= int(value) <= 1000:
+        raise _RejectAction("invalid budget")
+    return int(value)
+
+
+def _optional_bool(item: dict[str, Any], name: str) -> bool:
+    if name not in item or item[name] is None:
+        return False
+    value = item[name]
+    if type(value) is not bool:
+        raise _RejectAction(f"invalid action: {name} must be a boolean")
+    return value
+
+
+def _optional_int_list(item: dict[str, Any], name: str) -> list[int] | None:
+    if name not in item or item[name] is None:
+        return None
+    value = item[name]
+    if not isinstance(value, list) or any(not _is_plain_int(entry) for entry in value):
+        raise _RejectAction(f"invalid action: {name} must be a list of integers")
+    return [int(entry) for entry in value]
+
+
+def _optional_id(item: dict[str, Any], name: str) -> int | str | None:
+    """Optional id carried as int or string (``finding_id`` side of ``present``)."""
+    if name not in item or item[name] is None:
+        return None
+    value = item[name]
+    if _is_plain_int(value):
+        return int(value)
+    if isinstance(value, str):
+        return value.strip() or None
+    raise _RejectAction(f"invalid action: {name} must be an integer or a string")
+
+
+def _optional_outcome(item: dict[str, Any]) -> str | None:
+    """``outcome_finding_id``: stored as text by hunt, so ints become strings."""
+    value = _optional_id(item, "outcome_finding_id")
+    return None if value is None else str(value)
+
+
+def _check_text_size(field: str, value: str | None) -> None:
+    """D3 byte cap for one text field, reported before executing anything."""
+    if not value:
+        return
+    limit = _TEXT_CAPS.get(field)
+    if limit is not None and len(value.encode("utf-8")) > limit:
+        raise _RejectAction(f"field too large: {field}")
+
+
+def _resolve_task(tasks: Sequence[dict[str, Any]], task_id: str) -> dict[str, Any] | None:
+    """Task of this run by full id or unique 8-char prefix, else ``None``.
+
+    The pool only ever holds this run's tasks, so another run's task
+    resolves to ``None`` (``unknown task``). A prefix shorter than 8 that
+    is not an exact id never resolves, and a prefix shared by two tasks is
+    ambiguous and also resolves to ``None``.
+    """
+    for task in tasks:
+        if str(task["id"]) == task_id:
+            return task
+    if len(task_id) < 8:
+        return None
+    matches = [task for task in tasks if str(task["id"]).startswith(task_id)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _normalized_host(host: Any) -> str | None:
+    if not host:
+        return None
+    return normalize_host(str(host)) or None
+
+
+def _transition_or_reject(current: Any, new_status: TaskStatus) -> None:
+    try:
+        transition_task(TaskStatus(str(current)), new_status)
+    except (InvalidTaskTransition, ValueError):
+        raise _RejectAction("illegal task transition") from None
+
+
+async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    role = _required_string(item, "role")
+    title = _required_string(item, "title")
+    host = _optional_string(item, "host")
+    question = _optional_string(item, "question")
+    hypothesis = _optional_string(item, "hypothesis")
+    request_text = _optional_string(item, "request")
+    expected = _optional_string(item, "expected")
+    priority = _optional_int(item, "priority")
+    dispatch = _optional_bool(item, "dispatch")
+    record = ctx.role_by_key.get(role)
+    if record is None or role == _ORCHESTRATOR_KEY:
+        raise _RejectAction("unknown or disabled role")
+    normalized_host = _normalized_host(host)
+    if host is not None and normalized_host is None:
+        raise _RejectAction("invalid action: host must not be empty")
+    if normalized_host is not None and not (
+        ctx.deps.scope.is_in_scope(f"https://{normalized_host}")
+        or ctx.deps.scope.is_in_scope(f"http://{normalized_host}")
+    ):
+        raise _RejectAction("host out of scope")
+    budget = _budget_value(item)
+    for field_name, value in (
+        ("title", title),
+        ("question", question),
+        ("hypothesis", hypothesis),
+        ("request", request_text),
+        ("expected", expected),
+    ):
+        _check_text_size(field_name, value)
+    for task in ctx.tasks:
+        if task.get("status") in _TERMINAL_TASK_STATUSES:
+            continue
+        if task.get("role") == role and _normalized_host(task.get("host")) == normalized_host:
+            raise _RejectAction("duplicate open task")
+    try:
+        change = await ctx.deps.pwnagent.create_task(
+            ctx.run_id,
+            title=title,
+            role=role,
+            created_by="agent:orchestrator",
+            role_version=record.version,
+            host=host,
+            question=question,
+            hypothesis=hypothesis,
+            request=request_text,
+            expected=expected,
+            budget=budget,
+            priority=priority if priority is not None else 50,
+        )
+    except FieldTooLarge as exc:
+        raise _RejectAction(f"field too large: {exc.field}") from None
+    except (PwnAgentRunTerminal, HuntRunTerminal):
+        raise _RunClosed() from None
+    task = dict(change.item)
+    ctx.tasks.append(task)
+    task_id = str(task["id"])
+    ctx.applied.append(AppliedAction(index=index, action="create_task", ref=task_id))
+    if dispatch:
+        try:
+            await ctx.deps.pwnagent.patch_task(task_id, status="in_progress")
+        except InvalidTaskTransition:
+            raise _RejectAction("illegal task transition") from None
+        except PwnAgentTaskNotFound:
+            raise _RejectAction("unknown task") from None
+        except (PwnAgentRunTerminal, HuntRunTerminal):
+            # The task exists and is already reported applied; only the
+            # dispatch half was lost to the closing run.
+            raise _RunClosed() from None
+        task["status"] = "in_progress"
+        ctx.dispatched.append(task_id)
+
+
+async def _dispatch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    task_id = _required_string(item, "task_id")
+    task = _resolve_task(ctx.tasks, task_id)
+    if task is None:
+        raise _RejectAction("unknown task")
+    _transition_or_reject(task.get("status"), TaskStatus.IN_PROGRESS)
+    full_id = str(task["id"])
+    try:
+        await ctx.deps.pwnagent.patch_task(full_id, status="in_progress")
+    except InvalidTaskTransition:
+        raise _RejectAction("illegal task transition") from None
+    except PwnAgentTaskNotFound:
+        raise _RejectAction("unknown task") from None
+    except (PwnAgentRunTerminal, HuntRunTerminal):
+        raise _RunClosed() from None
+    task["status"] = "in_progress"
+    ctx.applied.append(AppliedAction(index=index, action="dispatch_task", ref=full_id))
+    ctx.dispatched.append(full_id)
+
+
+async def _ask_human(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    question = _required_string(item, "question")
+    _check_text_size("body", question)
+    task_id = _optional_string(item, "task_id")
+    task: dict[str, Any] | None = None
+    if task_id is not None:
+        task = _resolve_task(ctx.tasks, task_id)
+        if task is None:
+            raise _RejectAction("unknown task")
+        # Legality is checked BEFORE the question is posted, so an illegal
+        # transition never leaves an orphan question behind (D5).
+        _transition_or_reject(task.get("status"), TaskStatus.AWAITING_HUMAN)
+    try:
+        change = await ctx.deps.pwnagent.post_message(
+            ctx.run_id,
+            author_kind="agent",
+            author="orchestrator",
+            kind="question",
+            body=question,
+            task_id=str(task["id"]) if task is not None else None,
+        )
+    except FieldTooLarge as exc:
+        raise _RejectAction(f"field too large: {exc.field}") from None
+    except (PwnAgentRunTerminal, HuntRunTerminal):
+        raise _RunClosed() from None
+    if task is not None:
+        full_id = str(task["id"])
+        try:
+            await ctx.deps.pwnagent.patch_task(full_id, status="awaiting_human")
+        except InvalidTaskTransition:
+            raise _RejectAction("illegal task transition") from None
+        except PwnAgentTaskNotFound:
+            raise _RejectAction("unknown task") from None
+        except (PwnAgentRunTerminal, HuntRunTerminal):
+            raise _RunClosed() from None
+        task["status"] = "awaiting_human"
+    ctx.applied.append(
+        AppliedAction(index=index, action="ask_human", ref=str(change.item["id"]))
+    )
+
+
+async def _present(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    present_type = _required_enum(item, "type", ("candidate", "finding", "summary"))
+    title = _required_string(item, "title")
+    body = _required_string(item, "body")
+    _check_text_size("body", body)
+    candidate_id = _optional_int(item, "candidate_id")
+    finding_id = _optional_id(item, "finding_id")
+    evidence_flow_ids = _optional_int_list(item, "evidence_flow_ids")
+    next_text = _optional_string(item, "next")
+    if candidate_id is not None and all(c.get("id") != candidate_id for c in ctx.candidates):
+        raise _RejectAction("unknown candidate")
+    payload: dict[str, Any] = {"type": present_type, "title": title, "body": body}
+    if candidate_id is not None:
+        payload["candidate_id"] = candidate_id
+    if finding_id is not None:
+        payload["finding_id"] = finding_id
+    if evidence_flow_ids is not None:
+        payload["evidence_flow_ids"] = evidence_flow_ids
+    if next_text is not None:
+        payload["next"] = next_text
+    try:
+        change = await ctx.deps.pwnagent.post_message(
+            ctx.run_id,
+            author_kind="agent",
+            author="orchestrator",
+            kind="card",
+            body=body,
+            payload=payload,
+        )
+    except FieldTooLarge as exc:
+        raise _RejectAction(f"field too large: {exc.field}") from None
+    except (PwnAgentRunTerminal, HuntRunTerminal):
+        raise _RunClosed() from None
+    ctx.applied.append(
+        AppliedAction(index=index, action="present", ref=str(change.item["id"]))
+    )
+
+
+async def _update_candidate(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    candidate_id = _required_int(item, "candidate_id")
+    status = _required_enum(item, "status", ("testing", "confirmed", "rejected"))
+    outcome = _optional_outcome(item)
+    candidate = next((c for c in ctx.candidates if c.get("id") == candidate_id), None)
+    if candidate is None:
+        raise _RejectAction("unknown candidate")
+    try:
+        transition_candidate(str(candidate.get("status")), status)
+    except InvalidCandidateTransition:
+        raise _RejectAction("illegal candidate transition") from None
+    try:
+        await ctx.deps.hunt.update_candidate(
+            ctx.run_id, candidate_id, status=status, outcome_finding_id=outcome
+        )
+    except HuntCandidateNotFound:
+        raise _RejectAction("unknown candidate") from None
+    except InvalidCandidateTransition:
+        raise _RejectAction("illegal candidate transition") from None
+    except HuntRunTerminal:
+        raise _RunClosed() from None
+    candidate["status"] = status
+    if outcome is not None:
+        candidate["outcome_finding_id"] = outcome
+    ctx.applied.append(
+        AppliedAction(index=index, action="update_candidate", ref=str(candidate_id))
+    )
+
+
+async def _close_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    task_id = _required_string(item, "task_id")
+    status = _required_enum(item, "status", ("done", "discarded"))
+    summary = _optional_string(item, "summary")
+    _check_text_size("summary", summary)
+    task = _resolve_task(ctx.tasks, task_id)
+    if task is None:
+        raise _RejectAction("unknown task")
+    _transition_or_reject(task.get("status"), TaskStatus(status))
+    full_id = str(task["id"])
+    try:
+        await ctx.deps.pwnagent.patch_task(full_id, status=status, summary=summary)
+    except InvalidTaskTransition:
+        raise _RejectAction("illegal task transition") from None
+    except PwnAgentTaskNotFound:
+        raise _RejectAction("unknown task") from None
+    except FieldTooLarge as exc:
+        raise _RejectAction(f"field too large: {exc.field}") from None
+    except (PwnAgentRunTerminal, HuntRunTerminal):
+        raise _RunClosed() from None
+    task["status"] = status
+    if summary is not None:
+        task["summary"] = summary
+    ctx.applied.append(AppliedAction(index=index, action="close_task", ref=full_id))
+
+
+async def _note(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    text = _required_string(item, "text")
+    _check_text_size("body", text)
+    try:
+        change = await ctx.deps.pwnagent.post_message(
+            ctx.run_id, author_kind="agent", author="orchestrator", kind="text", body=text
+        )
+    except FieldTooLarge as exc:
+        raise _RejectAction(f"field too large: {exc.field}") from None
+    except (PwnAgentRunTerminal, HuntRunTerminal):
+        raise _RunClosed() from None
+    ctx.applied.append(AppliedAction(index=index, action="note", ref=str(change.item["id"])))
+
+
+async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
+    """Validate (closed schema first) and execute one action."""
+    if not isinstance(item, dict):
+        raise _RejectAction("invalid action: item must be an object")
+    if "action" not in item or item["action"] is None:
+        raise _RejectAction("invalid action: action is required")
+    name = item["action"]
+    if not isinstance(name, str):
+        raise _RejectAction("invalid action: action must be a string")
+    if name not in ACTION_NAMES:
+        raise _RejectAction(
+            "invalid action: action must be one of " + ", ".join(sorted(ACTION_NAMES))
+        )
+    _check_unknown_fields(item, name)
+    if name == "create_task":
+        await _create_task(ctx, index, item)
+    elif name == "dispatch_task":
+        await _dispatch_task(ctx, index, item)
+    elif name == "ask_human":
+        await _ask_human(ctx, index, item)
+    elif name == "present":
+        await _present(ctx, index, item)
+    elif name == "update_candidate":
+        await _update_candidate(ctx, index, item)
+    elif name == "close_task":
+        await _close_task(ctx, index, item)
+    else:  # "note" -- the only remaining member of ACTION_NAMES
+        await _note(ctx, index, item)
+
+
 async def run_orchestrator_turn(
     deps: OrchestratorDeps, llm: AgentLLM, *, run_id: str, trigger: str, trigger_ref: str | None
 ) -> OrchestratorTurnResult:
@@ -563,6 +1090,18 @@ async def run_orchestrator_turn(
     ``LLMError`` fails the turn with the error's short text, keeping every
     paid response already received in ``responses``. Any other exception
     propagates to the caller.
+
+    Actions are then validated and executed one by one in list order (at
+    most 8, at most 3 of them ``create_task``); each invalid one is
+    rejected with its literal reason, recorded in ``hunt_events`` and
+    never blocks the rest. Tasks created by the orchestrator carry
+    ``created_by="agent:orchestrator"`` and the role's catalog version.
+    Dispatched tasks are reported in ``dispatched_task_ids``; no turn is
+    enqueued here -- ``task_result`` is born when a specialist finishes
+    (D4). If the run closes mid-turn, execution stops, every remaining
+    action is rejected with ``"run closed"`` and the turn fails with that
+    error; a turn in which actions existed but none applied fails with
+    ``"all actions rejected"``.
 
     Args:
         deps: Services and session scope of this turn.
@@ -646,7 +1185,53 @@ async def run_orchestrator_turn(
                 error="invalid orchestrator output",
             )
 
-    # Stage 3.1 checkpoint: actions are parsed; execution lands with 3.2/3.3.
+    ctx = _TurnContext(
+        deps=deps,
+        run_id=run_id,
+        role_by_key={agent.key: agent for agent in catalog},
+        tasks=[dict(task) for task in inputs.tasks],
+        candidates=[dict(candidate) for candidate in inputs.candidates],
+    )
+    create_count = 0
+    run_closed = False
+    for index, item in enumerate(actions):
+        action = _action_name(item)
+        if run_closed:
+            await _record_rejection(ctx, index, action, "run closed")
+            continue
+        if index >= _MAX_ACTIONS_PER_TURN:
+            await _record_rejection(ctx, index, action, "turn action limit exceeded")
+            continue
+        if isinstance(item, dict) and item.get("action") == "create_task":
+            create_count += 1
+            if create_count > _MAX_CREATE_TASK_PER_TURN:
+                await _record_rejection(ctx, index, action, "create_task limit exceeded")
+                continue
+        applied_before = len(ctx.applied)
+        try:
+            await _execute_action(ctx, index, item)
+        except _RejectAction as rejected:
+            await _record_rejection(ctx, index, action, rejected.reason)
+        except FieldTooLarge as exc:
+            await _record_rejection(ctx, index, action, f"field too large: {exc.field}")
+        except (_RunClosed, PwnAgentRunTerminal, HuntRunTerminal):
+            run_closed = True
+            if len(ctx.applied) == applied_before:
+                await _record_rejection(ctx, index, action, "run closed")
+            # else: the action already applied (create_task whose dispatch
+            # half hit the closing run) -- the rest still reads run closed.
+
+    if run_closed:
+        failed, error = True, "run closed"
+    elif actions and not ctx.applied:
+        failed, error = True, "all actions rejected"
+    else:
+        failed, error = False, None
     return OrchestratorTurnResult(
-        applied=(), rejected=(), dispatched_task_ids=(), responses=tuple(responses), failed=False, error=None
+        applied=tuple(ctx.applied),
+        rejected=tuple(ctx.rejected),
+        dispatched_task_ids=tuple(ctx.dispatched),
+        responses=tuple(responses),
+        failed=failed,
+        error=error,
     )

@@ -518,6 +518,28 @@ class PwnAgentService:
             raise PwnAgentRunTerminal(RUN_TERMINAL_DETAIL)
         return change.events
 
+    async def log_rejected_action(self, run_id: str, *, detail: str) -> PwnAgentChange:
+        """Record one rejected orchestrator action in the hunt event log (D5).
+
+        Emits a ``progress`` client event (role ``orchestrator``) whose
+        payload is ``{"detail": detail}`` -- the orchestrator passes the
+        literal ``orchestrator_rejected: <action>: <reason>`` line. The
+        mirror is best-effort like every :meth:`_emit_hunt_event` call: on
+        an already terminal run hunt accepts no client event, so nothing is
+        recorded and the returned ``events`` is empty instead of raising.
+
+        Args:
+            run_id: The run whose event log receives the rejection.
+            detail: The exact detail line to store.
+
+        Returns:
+            The detail line plus whatever event (if any) was mirrored.
+        """
+        events = await self._emit_hunt_event(
+            run_id, role="orchestrator", event_type="progress", payload={"detail": detail}
+        )
+        return PwnAgentChange(item={"run_id": run_id, "detail": detail}, events=events)
+
     # -- turns ------------------------------------------------------------
 
     async def enqueue_turn(

@@ -14,6 +14,7 @@ import json
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from pwnproxy.ai.llm.errors import LLMError
 from pwnproxy.ai.llm.models import LLMResponse
 from pwnproxy.ai.llm.testing import FakeLLMClient
 from pwnproxy.services.agents.storage import AgentsStorage
@@ -21,8 +22,11 @@ from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntStorage
 from pwnproxy.services.pwnagent.orchestrator import (
     DIGEST_MAX_BYTES,
+    AppliedAction,
     DigestInputs,
     OrchestratorDeps,
+    OrchestratorTurnResult,
+    RejectedAction,
     build_digest,
     collect_digest_inputs,
     run_orchestrator_turn,
@@ -408,5 +412,883 @@ class TestPromptAndCallShape:
                 {"id": run_id, "status": "running", "started_at": digest["run"]["started_at"]},
                 "user",
             )
+        finally:
+            await env.close()
+
+
+# ── 3.2/3.3 actions: validation and execution ────────────────────────────────
+
+def _llm_for(actions: list) -> tuple[FakeLLMClient, str]:
+    reply = _actions_payload(actions)
+    return FakeLLMClient([reply]), reply
+
+
+def _expected_result(reply: str, applied=(), rejected=(), dispatched=(), failed=False, error=None):
+    return OrchestratorTurnResult(
+        applied=tuple(applied),
+        rejected=tuple(rejected),
+        dispatched_task_ids=tuple(dispatched),
+        responses=(LLMResponse(text=reply, provider="fake", model="fake-1"),),
+        failed=failed,
+        error=error,
+    )
+
+
+async def _turn(env: _Env, llm, run_id: str, trigger: str = "manual", trigger_ref=None):
+    return await run_orchestrator_turn(env.deps, llm, run_id=run_id, trigger=trigger, trigger_ref=trigger_ref)
+
+
+async def _seed_task(env: _Env, run_id: str, *, role="api-audit", host=None, title="seeded", status=None):
+    task = (
+        await env.pwnagent.create_task(
+            run_id, title=title, role=role, host=host, created_by="person-1"
+        )
+    ).item
+    if status is not None and status != "proposed":
+        task = (await env.pwnagent.patch_task(task["id"], status=status)).item
+    return task
+
+
+async def _db_tasks(env: _Env, run_id: str) -> list[dict]:
+    return (await env.pwnagent.list_tasks(run_id)).item["tasks"]
+
+
+async def _db_messages(env: _Env, run_id: str) -> list[dict]:
+    return (await env.pwnagent.list_messages(run_id=run_id, limit=500)).item["messages"]
+
+
+async def _rejection_details(env: _Env, run_id: str) -> list[str]:
+    events = (await env.hunt.list_events(run_id=run_id, limit=500)).item["events"]
+    return [
+        event["payload"]["detail"]
+        for event in events
+        if isinstance(event.get("payload"), dict) and "detail" in event["payload"]
+    ]
+
+
+async def _seed_candidate(env: _Env, run_id: str, *, status: str | None = None) -> dict:
+    endpoint = {"method": "POST", "host": "api.example.com", "route_template": "/a"}
+    candidate = (
+        await env.hunt.create_candidate(
+            run_id, shared_key="k", write_endpoint=endpoint, read_endpoint=endpoint, hypothesis="h"
+        )
+    ).item
+    if status is not None:
+        candidate = (await env.hunt.update_candidate(run_id, candidate["id"], status=status)).item
+    return candidate
+
+
+class TestCreateTask:
+    @pytest.mark.asyncio
+    async def test_create_proposed_task_with_role_version_and_created_by(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "role": "api-audit",
+                        "title": "audit the api",
+                        "host": "api.example.com",
+                        "question": "is it safe?",
+                        "budget": 10,
+                        "priority": 30,
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "create_task", tasks[0]["id"]),)
+            )
+            assert (
+                len(tasks),
+                tasks[0]["status"],
+                tasks[0]["role"],
+                tasks[0]["role_version"],
+                tasks[0]["created_by"],
+                tasks[0]["host"],
+                tasks[0]["budget"],
+                tasks[0]["priority"],
+                tasks[0]["question"],
+            ) == (1, "proposed", "api-audit", 7, "agent:orchestrator", "api.example.com", 10, 30, "is it safe?")
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_create_with_dispatch_true_starts_the_task(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [{"action": "create_task", "role": "web-vulns", "title": "scan", "dispatch": True}]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(0, "create_task", tasks[0]["id"]),),
+                dispatched=(tasks[0]["id"],),
+            )
+            assert tasks[0]["status"] == "in_progress"
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_unknown_disabled_and_orchestrator_roles_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {"action": "create_task", "role": "nope", "title": "a", "host": "a.example.com"},
+                    {"action": "create_task", "role": "disabled-role", "title": "b", "host": "b.example.com"},
+                    {"action": "create_task", "role": "orchestrator", "title": "c", "host": "c.example.com"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=tuple(
+                    RejectedAction(i, "create_task", "unknown or disabled role") for i in range(3)
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_tasks(env, run_id) == []
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_host_out_of_scope_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [{"action": "create_task", "role": "api-audit", "title": "x", "host": "evil.org"}]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "create_task", "host out of scope"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_tasks(env, run_id) == []
+        finally:
+            await env.close()
+
+    @pytest.mark.parametrize("budget", ["many", True, 1001, -1, 1.5])
+    @pytest.mark.asyncio
+    async def test_invalid_budget_rejected(self, tmp_path, budget):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [{"action": "create_task", "role": "api-audit", "title": "x", "budget": budget}]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "create_task", "invalid budget"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_tasks(env, run_id) == []
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_field_too_large_by_d3_cap(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {"action": "create_task", "role": "api-audit", "title": "t" * 301},
+                    {
+                        "action": "create_task",
+                        "role": "web-vulns",
+                        "title": "ok title",
+                        "question": "q" * 2049,
+                    },
+                    {"action": "create_task", "role": "web-vulns", "title": "fine"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(2, "create_task", tasks[0]["id"]),),
+                rejected=(
+                    RejectedAction(0, "create_task", "field too large: title"),
+                    RejectedAction(1, "create_task", "field too large: question"),
+                ),
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_duplicate_open_task_same_role_and_normalized_host(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            await _seed_task(env, run_id, role="api-audit", host="api.example.com")
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "role": "api-audit",
+                        "title": "again",
+                        "host": "https://API.example.com/some/path",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "create_task", "duplicate open task"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert len(await _db_tasks(env, run_id)) == 1
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_duplicate_open_task_without_host_counts_too(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            await _seed_task(env, run_id, role="web-vulns", host=None)
+            llm, reply = _llm_for([{"action": "create_task", "role": "web-vulns", "title": "again"}])
+            result = await _turn(env, llm, run_id)
+            assert result.rejected == (RejectedAction(0, "create_task", "duplicate open task"),)
+            assert len(await _db_tasks(env, run_id)) == 1
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_second_identical_create_in_same_turn_is_duplicate(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {"action": "create_task", "role": "api-audit", "title": "one", "host": "api.example.com"},
+                    {"action": "create_task", "role": "api-audit", "title": "two", "host": "api.example.com"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(0, "create_task", tasks[0]["id"]),),
+                rejected=(RejectedAction(1, "create_task", "duplicate open task"),),
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_more_than_three_create_tasks_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {"action": "create_task", "role": role, "title": title, "host": host}
+                    for role, title, host in (
+                        ("api-audit", "one", "a.example.com"),
+                        ("api-audit", "two", "b.example.com"),
+                        ("web-vulns", "three", "a.example.com"),
+                        ("web-vulns", "four", "b.example.com"),
+                    )
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=tuple(AppliedAction(i, "create_task", task["id"]) for i, task in enumerate(tasks)),
+                rejected=(RejectedAction(3, "create_task", "create_task limit exceeded"),),
+            )
+            assert len(tasks) == 3
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_more_than_eight_actions_only_first_eight_processed(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for([{"action": "note", "text": f"n{i}"} for i in range(9)])
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=tuple(
+                    AppliedAction(i, "note", str(message["id"])) for i, message in enumerate(messages)
+                ),
+                rejected=(RejectedAction(8, "note", "turn action limit exceeded"),),
+            )
+            assert [message["body"] for message in messages] == [f"n{i}" for i in range(8)]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_bool_priority_and_non_bool_dispatch_are_invalid(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {"action": "create_task", "role": "api-audit", "title": "a", "priority": True},
+                    {"action": "create_task", "role": "api-audit", "title": "b", "dispatch": "yes"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(0, "create_task", "invalid action: priority must be an integer"),
+                    RejectedAction(1, "create_task", "invalid action: dispatch must be a boolean"),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_tasks(env, run_id) == []
+        finally:
+            await env.close()
+
+
+class TestDispatchCloseAsk:
+    @pytest.mark.asyncio
+    async def test_dispatch_by_eight_char_prefix(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            seeded = await _seed_task(env, run_id)
+            llm, reply = _llm_for([{"action": "dispatch_task", "task_id": seeded["id"][:8]}])
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(0, "dispatch_task", seeded["id"]),),
+                dispatched=(seeded["id"],),
+            )
+            assert (await _db_tasks(env, run_id))[0]["status"] == "in_progress"
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_unknown_and_other_run_task(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            other_run = await env.make_run()
+            foreign = await _seed_task(env, other_run)
+            llm, reply = _llm_for(
+                [
+                    {"action": "dispatch_task", "task_id": "deadbeef"},
+                    {"action": "dispatch_task", "task_id": foreign["id"][:8]},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(0, "dispatch_task", "unknown task"),
+                    RejectedAction(1, "dispatch_task", "unknown task"),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (await _db_tasks(env, other_run))[0]["status"] == "proposed"
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_in_progress_is_illegal_transition(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            seeded = await _seed_task(env, run_id, status="in_progress")
+            llm, reply = _llm_for([{"action": "dispatch_task", "task_id": seeded["id"]}])
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "dispatch_task", "illegal task transition"),),
+                failed=True,
+                error="all actions rejected",
+            )
+        finally:
+            await env.close()
+
+    def test_ambiguous_prefix_resolves_to_no_task(self):
+        from pwnproxy.services.pwnagent.orchestrator import _resolve_task
+
+        tasks = [{"id": "abcd1234-1111-4000-8000-000000000000"}, {"id": "abcd1234-2222-4000-8000-000000000000"}]
+        assert (_resolve_task(tasks, "abcd1234"), _resolve_task(tasks, "abcd1234-1111-4000-8000-000000000000")) == (
+            None,
+            tasks[0],
+        )
+
+    @pytest.mark.asyncio
+    async def test_close_done_from_in_progress_stores_summary(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            seeded = await _seed_task(env, run_id, status="in_progress")
+            llm, reply = _llm_for(
+                [{"action": "close_task", "task_id": seeded["id"][:8], "status": "done", "summary": "all clean"}]
+            )
+            result = await _turn(env, llm, run_id)
+            task = (await _db_tasks(env, run_id))[0]
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "close_task", seeded["id"]),)
+            )
+            assert (task["status"], task["summary"], task["closed_at"] is not None) == (
+                "done",
+                "all clean",
+                True,
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_close_done_on_proposed_is_illegal_but_discarded_is_not(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            first = await _seed_task(env, run_id, role="api-audit", title="first")
+            second = await _seed_task(env, run_id, role="web-vulns", title="second")
+            llm, reply = _llm_for(
+                [
+                    {"action": "close_task", "task_id": first["id"], "status": "done"},
+                    {"action": "close_task", "task_id": second["id"], "status": "discarded"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(1, "close_task", second["id"]),),
+                rejected=(RejectedAction(0, "close_task", "illegal task transition"),),
+            )
+            assert [(t["status"]) for t in await _db_tasks(env, run_id)] == ["proposed", "discarded"]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_ask_human_with_task_moves_it_to_awaiting_human(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            seeded = await _seed_task(env, run_id, status="in_progress")
+            llm, reply = _llm_for(
+                [{"action": "ask_human", "question": "which account?", "task_id": seeded["id"][:8]}]
+            )
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "ask_human", str(messages[0]["id"])),)
+            )
+            assert (
+                messages[0]["kind"],
+                messages[0]["author_kind"],
+                messages[0]["author"],
+                messages[0]["body"],
+                messages[0]["task_id"],
+                (await _db_tasks(env, run_id))[0]["status"],
+            ) == ("question", "agent", "orchestrator", "which account?", seeded["id"], "awaiting_human")
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_ask_human_illegal_transition_posts_no_question(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            seeded = await _seed_task(env, run_id, status="proposed")
+            llm, reply = _llm_for(
+                [{"action": "ask_human", "question": "which account?", "task_id": seeded["id"]}]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "ask_human", "illegal task transition"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_messages(env, run_id) == []
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_ask_human_without_task_posts_plain_question(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for([{"action": "ask_human", "question": "what is the goal?"}])
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "ask_human", str(messages[0]["id"])),)
+            )
+            assert (messages[0]["kind"], messages[0]["task_id"]) == ("question", None)
+        finally:
+            await env.close()
+
+
+class TestPresentUpdateNote:
+    @pytest.mark.asyncio
+    async def test_note_posts_text_message_as_orchestrator(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for([{"action": "note", "text": "looking at the board"}])
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "note", str(messages[0]["id"])),)
+            )
+            assert (
+                messages[0]["kind"],
+                messages[0]["author_kind"],
+                messages[0]["author"],
+                messages[0]["body"],
+            ) == ("text", "agent", "orchestrator", "looking at the board")
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_present_posts_card_with_d9_payload(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            candidate = await _seed_candidate(env, run_id)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "present",
+                        "type": "candidate",
+                        "title": "chain found",
+                        "body": "write then read leaks",
+                        "candidate_id": candidate["id"],
+                        "evidence_flow_ids": [1, 2],
+                        "next": "confirm it",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "present", str(messages[0]["id"])),)
+            )
+            assert (messages[0]["kind"], messages[0]["payload"]) == (
+                "card",
+                {
+                    "type": "candidate",
+                    "title": "chain found",
+                    "body": "write then read leaks",
+                    "candidate_id": candidate["id"],
+                    "evidence_flow_ids": [1, 2],
+                    "next": "confirm it",
+                },
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_present_rejects_bad_type_and_unknown_candidate(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {"action": "present", "type": "bogus", "title": "t", "body": "b"},
+                    {"action": "present", "type": "candidate", "title": "t", "body": "b", "candidate_id": 9999},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(
+                        0, "present", "invalid action: type must be one of candidate, finding, summary"
+                    ),
+                    RejectedAction(1, "present", "unknown candidate"),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_messages(env, run_id) == []
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_update_candidate_proposed_to_testing(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            candidate = await _seed_candidate(env, run_id)
+            llm, reply = _llm_for(
+                [{"action": "update_candidate", "candidate_id": candidate["id"], "status": "testing"}]
+            )
+            result = await _turn(env, llm, run_id)
+            stored = (await env.hunt.list_candidates(run_id)).item["candidates"][0]
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "update_candidate", str(candidate["id"])),)
+            )
+            assert stored["status"] == "testing"
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_update_candidate_illegal_unknown_and_foreign(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            other_run = await env.make_run()
+            candidate = await _seed_candidate(env, run_id)
+            foreign = await _seed_candidate(env, other_run)
+            llm, reply = _llm_for(
+                [
+                    {"action": "update_candidate", "candidate_id": candidate["id"], "status": "confirmed"},
+                    {"action": "update_candidate", "candidate_id": 9999, "status": "testing"},
+                    {"action": "update_candidate", "candidate_id": foreign["id"], "status": "testing"},
+                    {"action": "update_candidate", "candidate_id": True, "status": "testing"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(0, "update_candidate", "illegal candidate transition"),
+                    RejectedAction(1, "update_candidate", "unknown candidate"),
+                    RejectedAction(2, "update_candidate", "unknown candidate"),
+                    RejectedAction(3, "update_candidate", "invalid action: candidate_id must be an integer"),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+        finally:
+            await env.close()
+
+
+class TestInvalidItemsAndLogging:
+    @pytest.mark.asyncio
+    async def test_invalid_action_in_the_middle_does_not_stop_the_rest(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {"action": "note", "text": "first"},
+                    {"action": "create_task", "title": "no role here"},
+                    {"action": "note", "text": "third"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(
+                    AppliedAction(0, "note", str(messages[0]["id"])),
+                    AppliedAction(2, "note", str(messages[1]["id"])),
+                ),
+                rejected=(RejectedAction(1, "create_task", "invalid action: role is required"),),
+            )
+            assert [message["body"] for message in messages] == ["first", "third"]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_non_object_and_unknown_action_names(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(["boom", {"action": "explode"}, {"action": "note", "text": "ok"}])
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            expected_names = (
+                "ask_human, close_task, create_task, dispatch_task, note, present, update_candidate"
+            )
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(2, "note", str(messages[0]["id"])),),
+                rejected=(
+                    RejectedAction(0, "unknown", "invalid action: item must be an object"),
+                    RejectedAction(1, "unknown", f"invalid action: action must be one of {expected_names}"),
+                ),
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_unknown_extra_field_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for([{"action": "note", "text": "hi", "bogus": 1}])
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "note", "invalid action: bogus unknown field"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_messages(env, run_id) == []
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_every_rejection_is_logged_in_hunt_events(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for([{"action": "note"}])
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "note", "invalid action: text is required"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _rejection_details(env, run_id) == [
+                "orchestrator_rejected: note: invalid action: text is required"
+            ]
+        finally:
+            await env.close()
+
+
+class TestParseRetryAndErrors:
+    @pytest.mark.asyncio
+    async def test_retry_recovers_from_invalid_output(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            good = _actions_payload([{"action": "note", "text": "recovered"}])
+            llm = FakeLLMClient(["not json at all", good])
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert (
+                result.applied,
+                result.rejected,
+                result.failed,
+                result.error,
+                [r.text for r in result.responses],
+                llm.call_kwargs,
+            ) == (
+                (AppliedAction(0, "note", str(messages[0]["id"])),),
+                (),
+                False,
+                None,
+                ["not json at all", good],
+                [
+                    {"workflow": "pwnagent", "operation": "orchestrator_turn", "agent": "orchestrator"},
+                    {"workflow": "pwnagent", "operation": "orchestrator_retry", "agent": "orchestrator"},
+                ],
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_wrong_shape_also_retries_once(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm = FakeLLMClient(['{"actions": {}}', _actions_payload([])])
+            result = await _turn(env, llm, run_id)
+            assert (result.applied, result.failed, result.error, len(result.responses)) == ((), False, None, 2)
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_second_invalid_output_fails_the_turn(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm = FakeLLMClient(["nope", "also nope"])
+            result = await _turn(env, llm, run_id)
+            assert result == OrchestratorTurnResult(
+                applied=(),
+                rejected=(),
+                dispatched_task_ids=(),
+                responses=(
+                    LLMResponse(text="nope", provider="fake", model="fake-1"),
+                    LLMResponse(text="also nope", provider="fake", model="fake-1"),
+                ),
+                failed=True,
+                error="invalid orchestrator output",
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_llm_error_on_first_call_fails_with_empty_responses(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm = FakeLLMClient([LLMError("provider down")])
+            result = await _turn(env, llm, run_id)
+            assert result == OrchestratorTurnResult(
+                applied=(), rejected=(), dispatched_task_ids=(), responses=(), failed=True, error="provider down"
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_llm_error_on_retry_keeps_first_paid_response(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm = FakeLLMClient(["bad", LLMError("down on retry")])
+            result = await _turn(env, llm, run_id)
+            assert result == OrchestratorTurnResult(
+                applied=(),
+                rejected=(),
+                dispatched_task_ids=(),
+                responses=(LLMResponse(text="bad", provider="fake", model="fake-1"),),
+                failed=True,
+                error="down on retry",
+            )
+        finally:
+            await env.close()
+
+
+class TestRunClosedMidTurn:
+    @pytest.mark.asyncio
+    async def test_run_closing_mid_turn_rejects_the_rest_as_run_closed(self, tmp_path, monkeypatch):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            original_post = env.pwnagent.post_message
+
+            async def closing_post(*args, **kwargs):
+                posted = await original_post(*args, **kwargs)
+                await env.hunt.close_run(run_id, status="completed")
+                return posted
+
+            monkeypatch.setattr(env.pwnagent, "post_message", closing_post)
+            llm, reply = _llm_for(
+                [
+                    {"action": "note", "text": "one"},
+                    {"action": "note", "text": "two"},
+                    {"action": "note", "text": "three"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(0, "note", str(messages[0]["id"])),),
+                rejected=(
+                    RejectedAction(1, "note", "run closed"),
+                    RejectedAction(2, "note", "run closed"),
+                ),
+                failed=True,
+                error="run closed",
+            )
+            assert [message["body"] for message in messages] == ["one"]
         finally:
             await env.close()
