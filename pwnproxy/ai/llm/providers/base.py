@@ -1,4 +1,5 @@
 """Provider contract: turn an LLMRequest into an LLMResponse via httpx."""
+import asyncio
 import math
 import time
 from abc import ABC, abstractmethod
@@ -130,18 +131,30 @@ class Provider(ABC):
         payload: dict,
         timeout_s: float | None = None,
     ) -> dict:
-        """POST *payload* as JSON; *timeout_s* overrides ``self.timeout_s`` when set."""
+        """POST *payload* as JSON; *timeout_s* overrides ``self.timeout_s`` when set.
+
+        The deadline is enforced twice. Passing it to httpx alone is not a
+        wall-clock bound: httpx resets its read timeout on every received
+        byte, and some backends (documented for DeepSeek) drip empty
+        keep-alive lines for minutes during long inferences, so the read
+        deadline would never fire while bytes keep arriving.
+        ``asyncio.timeout`` caps the whole call regardless of keep-alives;
+        its expiry surfaces as ``TimeoutError`` and maps to the same
+        ``LLMTimeout`` as an httpx timeout.
+        """
+        effective_timeout = timeout_s if timeout_s is not None else self.timeout_s
         start = time.monotonic()
         try:
-            resp = await http.post(
-                url,
-                headers=headers,
-                json=payload,
-                timeout=timeout_s if timeout_s is not None else self.timeout_s,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        except httpx.TimeoutException as e:
+            async with asyncio.timeout(effective_timeout):
+                resp = await http.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=effective_timeout,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except (TimeoutError, httpx.TimeoutException) as e:
             raise LLMTimeout(self.name) from e
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
