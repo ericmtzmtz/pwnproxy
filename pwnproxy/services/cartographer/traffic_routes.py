@@ -1,8 +1,8 @@
-"""Run rules turning ALL traffic and ALL JS mentions into route rows (D20).
+"""Run rules turning ALL traffic and ALL JS mentions into route rows.
 
 Pure module (no SQLAlchemy, no database, no network): :meth:`CartographerService.run`
 builds every stored route row through these rules. What lives here, per the
-D20 contract:
+contract:
 
 - **Groups**: traffic flows grouped by ``(authority, normalized path,
   operation_key, method)`` — the method counts now; an empty method groups as
@@ -128,7 +128,7 @@ def build_traffic_routes(
     *,
     max_rows: int = MAX_TRAFFIC_ROWS,
 ) -> TrafficRoutes:
-    """Turn ALL catalog traffic and ALL JS mentions into route rows (D20).
+    """Turn ALL catalog traffic and ALL JS mentions into route rows.
 
     Args:
         catalog: the run's traffic catalog (flows carry ``authority``,
@@ -175,7 +175,7 @@ def build_traffic_routes(
         return (flow.authority, flow.status_code, flow.block_page) in repeated_fingerprints
 
     def _route_evidence(group_flows: Sequence[CatalogFlow], in_js: bool) -> EndpointEvidence:
-        """The group's D20 evidence — the ONE function both sites use.
+        """The group's evidence — the ONE function both sites use.
 
         ``in_js`` toggles the JS-mention exemption; page-requested flows
         ALWAYS exempt themselves: a 403 HTML body on a route a browser page
@@ -256,10 +256,10 @@ def build_traffic_routes(
         # with ``in_js=False`` (what a page asked already counted there too).
         evidence: EndpointEvidence = "inconclusive" if method == "OPTIONS" else _route_evidence(group_flows, in_js)
 
-        # Kind and base risk come from the ONE D20 table (route_evidence).
+        # Kind and base risk come from the ONE evidence table (route_evidence).
         kind = route_kind(evidence, statuses, in_js)
 
-        # First joined mention BY (source_asset, bundle_offset) (D20) feeds
+        # First joined mention BY (source_asset, bundle_offset) feeds
         # asset/offset/snippet.
         first = None
         if mention_indices:
