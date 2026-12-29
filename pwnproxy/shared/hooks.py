@@ -67,6 +67,13 @@ class _HookChannelQueue:
     def coalesced(self) -> int:
         return self._q.coalesced
 
+    def set_drop_metrics(
+        self, label: str, on_drop: Callable[[int], None] | None
+    ) -> None:
+        """Name the subscriber in warnings and observe its drops."""
+        self._q.set_label(label)
+        self._q.set_on_drop(on_drop)
+
 
 class HookBus:
     """Async event bus with dynamic channel registration and QoS backpressure.

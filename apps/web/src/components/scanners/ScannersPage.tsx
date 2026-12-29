@@ -4,6 +4,7 @@ import { launchScan } from "@/api/scan/calls";
 import type { DetectionDepth } from "@/api/scan/types";
 import { listPlugins } from "@/api/plugins/calls";
 import type { PluginInfo } from "@/api/plugins/types";
+import { getWorkers } from "@/api/workers/calls";
 import { PluginToggle } from "@/components/plugins/PluginToggle";
 import { listTasks, pollTask, cancelTask, deleteTask } from "@/api/task/calls";
 import { coverageNeedsAttention, scanCoverage, scanVerdict } from "@/api/task/types";
@@ -109,6 +110,7 @@ export function ScannersPage() {
   const [plugins, setPlugins] = useState<PluginInfo[]>([]);
   const [pluginsError, setPluginsError] = useState<string | null>(null);
   const [pluginsLoaded, setPluginsLoaded] = useState(false);
+  const [droppedFlows, setDroppedFlows] = useState<Record<string, number>>({});
   const [history, setHistory] = useState<TaskStatus[]>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [page, setPage] = useState(0);
@@ -225,6 +227,25 @@ export function ScannersPage() {
   useEffect(() => {
     void loadPlugins();
   }, [loadPlugins]);
+
+  // Per-scanner flows its bounded queue dropped (status strip endpoint).
+  useEffect(() => {
+    let alive = true;
+    const poll = async () => {
+      try {
+        const workers = await getWorkers();
+        if (alive) setDroppedFlows(workers.dropped_flows ?? {});
+      } catch {
+        /* status unavailable: keep the last counts */
+      }
+    };
+    void poll();
+    const timer = setInterval(() => void poll(), POLL_INTERVAL);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   // A `?scanners=` name that is not an active plugin can no longer be scanned:
   // drop it once the catalog is known (a failed load leaves the URL untouched).
@@ -482,7 +503,12 @@ export function ScannersPage() {
         ) : (
           <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             {plugins.map((p) => (
-              <PluginToggle key={p.name} plugin={p} onChanged={loadPlugins} />
+              <PluginToggle
+                key={p.name}
+                plugin={p}
+                onChanged={loadPlugins}
+                droppedFlows={droppedFlows[p.name] ?? 0}
+              />
             ))}
           </div>
         )}

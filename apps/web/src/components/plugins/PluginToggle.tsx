@@ -7,6 +7,8 @@ interface PluginToggleProps {
   plugin: PluginInfo;
   /** Called after the server answered, so the caller can reload the catalog. */
   onChanged?: () => void;
+  /** Flows its queue dropped before scanning (from `GET /workers`). */
+  droppedFlows?: number;
 }
 
 /**
@@ -17,7 +19,7 @@ interface PluginToggleProps {
  * broken plugin keeps its switch off and unfocusable-but-readable
  * (`aria-disabled`), because the server answers `409` for it.
  */
-export function PluginToggle({ plugin, onChanged }: PluginToggleProps) {
+export function PluginToggle({ plugin, onChanged, droppedFlows = 0 }: PluginToggleProps) {
   const [pending, setPending] = useState(false);
   const errorId = useId();
   const state = pluginState(plugin);
@@ -84,6 +86,15 @@ export function PluginToggle({ plugin, onChanged }: PluginToggleProps) {
       </div>
 
       <p class={`mt-1.5 text-[11px] font-medium ${pluginStatusClass(plugin)}`}>{pluginStatus(plugin)}</p>
+
+      {droppedFlows > 0 ? (
+        <p
+          class="mt-1 text-[11px] font-medium text-warning-300"
+          title="Flows skipped before reaching this scanner because its queue was full"
+        >
+          {droppedFlows.toLocaleString()} flows dropped before scanning
+        </p>
+      ) : null}
 
       {plugin.description ? (
         <p class="mt-1 line-clamp-2 text-[11px] text-neutral-500" title={plugin.description}>
