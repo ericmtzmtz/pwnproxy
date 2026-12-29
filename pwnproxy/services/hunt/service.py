@@ -89,8 +89,9 @@ CANDIDATE_NOT_FOUND_DETAIL = "Chain candidate not found"
 APPROVAL_NOT_FOUND_DETAIL = "Approval not found"
 APPROVAL_ALREADY_PENDING_DETAIL = "A pending approval already exists for this run"
 APPROVAL_NOT_PENDING_DETAIL = "Approval is not pending"
-#: Confirmation-gate details (D18): fixed strings naming the missing piece,
-#: so the caller can fix it without guessing what was rejected.
+#: Confirmation-gate details (D18, finding gate D20): fixed strings naming
+#: the missing piece, so the caller can fix it without guessing what was
+#: rejected.
 EVIDENCE_EMPTY_DETAIL = (
     "Cannot confirm candidate: evidence_flow_ids is empty; "
     "record at least one captured flow id from this session as evidence first"
@@ -102,6 +103,14 @@ TRIAGE_MISSING_DETAIL = (
 TRIAGE_LIKELY_NA_DETAIL = (
     "Cannot confirm candidate: triage_verdict is 'likely_na'; "
     "only will_pay or gray_area may be confirmed"
+)
+OUTCOME_FINDING_REQUIRED_DETAIL = (
+    "Cannot confirm candidate: outcome_finding_id is not set; "
+    "link a finding with an assigned CVSS first"
+)
+OUTCOME_FINDING_MISSING_CVSS_DETAIL = (
+    "Cannot confirm candidate: outcome finding has no CVSS assigned; "
+    "set_finding_cvss must record its cvss_score first"
 )
 
 
@@ -127,8 +136,10 @@ class HuntApprovalConflict(Exception):
 
 class CandidateConfirmationBlocked(Exception):
     """A ``testing -> confirmed`` transition failed the D18 evidence/triage
-    gates (409): no recorded evidence flow, an evidence flow that does not
-    exist in this session, or a missing/non-confirmable triage verdict."""
+    gates or the D20 finding gate (409): no recorded evidence flow, an
+    evidence flow that does not exist in this session, a missing/
+    non-confirmable triage verdict, or no linked local finding with a CVSS
+    score already assigned."""
 
 
 def _rowcount(result: Any) -> int:
@@ -267,18 +278,25 @@ class HuntService:
     session's traffic store; the REST layer wires it from the session's
     traffic engine. ``None`` (direct service use/tests without a traffic
     store) skips the existence half of the evidence gate — the non-empty
-    half still applies. The finding a candidate ends in is never checked
-    (Q3: it may live outside pwnproxy); only the evidence flows must be real.
+    half still applies. ``finding_cvss_is_set`` (D20) is the symmetric
+    checker for the outcome finding: it answers ``True`` when the finding
+    exists in THIS session with a ``cvss_score`` already assigned, ``False``
+    when it exists without one, and ``None`` when no such finding exists;
+    the REST layer wires it from the session's scanner (findings) engine.
+    ``None`` (no findings store wired) skips that existence/CVSS half — the
+    requirement that an outcome finding id IS linked always applies.
     """
 
     def __init__(
         self,
         engine: AsyncEngine,
         flow_exists: Callable[[int], Awaitable[bool]] | None = None,
+        finding_cvss_is_set: Callable[[str], Awaitable[bool | None]] | None = None,
     ) -> None:
         self._engine = engine
         self._factory = async_sessionmaker(engine, expire_on_commit=False)
         self._flow_exists = flow_exists
+        self._finding_cvss_is_set = finding_cvss_is_set
 
     # -- internal helpers -----------------------------------------------------
 
@@ -728,14 +746,25 @@ class HuntService:
         envelope = {"candidates": [_candidate_item(row) for row in rows]}
         return HuntChange(item=envelope, events=sweep_events)
 
-    async def _check_confirmation_gates(self, row: HuntChainCandidateORM) -> None:
-        """D18 gates for ``testing -> confirmed``, read from the STORED row.
+    async def _check_confirmation_gates(
+        self, row: HuntChainCandidateORM, outcome_finding_id: str | None = None
+    ) -> None:
+        """D18 gates for ``testing -> confirmed``, plus the D20 finding gate.
 
         Evidence first: ``evidence_flow_ids`` must be non-empty and every id
         must exist in this session (via the injected ``flow_exists``; skipped
         only when no traffic store was wired). Then triage: ``triage_verdict``
-        must be confirmable (``will_pay`` / ``gray_area``). Raises
-        :class:`CandidateConfirmationBlocked` naming the missing piece.
+        must be confirmable (``will_pay`` / ``gray_area``). Then the outcome
+        finding (D20, replacing Q3's exemption): the EFFECTIVE finding id —
+        the ``outcome_finding_id`` incoming with this very call when it is
+        not ``None``, otherwise the one already stored on the row, because
+        this check runs BEFORE the row is updated — must be set, and (via
+        the injected ``finding_cvss_is_set``; skipped only when no findings
+        store was wired) must reference a finding of THIS session whose
+        ``cvss_score`` is already assigned. A finding id that does not
+        resolve is rejected exactly like a nonexistent evidence flow.
+        Raises :class:`CandidateConfirmationBlocked` naming the missing
+        piece.
         """
         stored = _loads(row.evidence_flow_ids, [])
         flow_ids = [int(flow_id) for flow_id in stored] if isinstance(stored, list) else []
@@ -752,6 +781,20 @@ class HuntService:
             raise CandidateConfirmationBlocked(TRIAGE_MISSING_DETAIL)
         if row.triage_verdict not in CONFIRMABLE_TRIAGE_VERDICTS:
             raise CandidateConfirmationBlocked(TRIAGE_LIKELY_NA_DETAIL)
+        effective_finding_id = (
+            outcome_finding_id if outcome_finding_id is not None else row.outcome_finding_id
+        )
+        if effective_finding_id is None or not str(effective_finding_id).strip():
+            raise CandidateConfirmationBlocked(OUTCOME_FINDING_REQUIRED_DETAIL)
+        if self._finding_cvss_is_set is not None:
+            cvss_is_set = await self._finding_cvss_is_set(str(effective_finding_id))
+            if cvss_is_set is None:
+                raise CandidateConfirmationBlocked(
+                    f"Cannot confirm candidate: outcome finding {effective_finding_id} "
+                    "does not exist in this session"
+                )
+            if not cvss_is_set:
+                raise CandidateConfirmationBlocked(OUTCOME_FINDING_MISSING_CVSS_DETAIL)
 
     async def triage_candidate(
         self,
@@ -814,10 +857,12 @@ class HuntService:
     ) -> HuntChange:
         """Transition a chain candidate (D7 ``PATCH .../candidates/{candidate_id}``).
 
-        ``outcome_finding_id`` is OPTIONAL even on ``confirmed`` (Q3: the
-        finding may live outside pwnproxy entirely). What is NOT optional
-        since D18 is the evidence/triage gates below: a finding may live
-        outside, but its replicable evidence flows must live inside.
+        ``outcome_finding_id`` stays optional on every NON-confirmed
+        transition, but since D20 it is REQUIRED to confirm: the effective
+        id (the incoming one when given, otherwise the stored one) must
+        reference a finding of this session with its CVSS already assigned.
+        Linking the finding in the same call that confirms is legal — the
+        gates see the incoming id, not only the stored row.
 
         Raises:
             HuntRunNotFound: Unknown run id (404).
@@ -830,9 +875,11 @@ class HuntService:
                 itself for an unknown ``status`` too, since no candidate
                 status has an unknown value among its legal next states.
             CandidateConfirmationBlocked: ``status == "confirmed"`` but the
-                D18 gates failed — no recorded evidence flow, an evidence
-                flow that does not exist in this session, or a missing /
-                ``likely_na`` triage verdict (409).
+                D18/D20 gates failed — no recorded evidence flow, an
+                evidence flow that does not exist in this session, a missing
+                / ``likely_na`` triage verdict, no linked outcome finding,
+                an outcome finding that does not exist in this session, or
+                one whose CVSS has not been assigned yet (409).
         """
         sweep_events = await self._sweep_stale_runs()
         async with self._factory() as session:
@@ -844,7 +891,7 @@ class HuntService:
                 raise HuntRunTerminal(RUN_TERMINAL_DETAIL)
             transition_candidate(row.status, status)
             if status == "confirmed":
-                await self._check_confirmation_gates(row)
+                await self._check_confirmation_gates(row, outcome_finding_id)
             row.status = status
             row.updated_at = utc_now_iso()
             if outcome_finding_id is not None:

@@ -109,8 +109,9 @@ class HuntChainCandidateORM(HuntBase):
     hypothesis: Mapped[str] = mapped_column(Text, default="")
     #: JSON array of flow ids ONLY — never flow content (D2, D8).
     evidence_flow_ids: Mapped[str] = mapped_column(Text, default="[]")
-    #: Reference to a finding id; optional, never validated against pwnproxy's
-    #: own findings table (Q3: the finding may come from outside the proxy).
+    #: Reference to a finding id; nullable while a candidate is proposed/
+    #: testing, but D20 requires it (pointing at a local finding with CVSS
+    #: already assigned) to reach ``confirmed``.
     outcome_finding_id: Mapped[str | None] = mapped_column(
         String(64), nullable=True, default=None
     )
