@@ -3,10 +3,12 @@
 Covers: MV3 broad WAR (``<all_urls>``) exposing an HTML file and dragging its
 referenced ``.js`` into the exposed set, MV2 string-list WAR (always broad),
 restricted MV3 WAR (not broad), containment enforcement (missing directory,
-missing/invalid/escaping manifest, ``..`` script escapes and a symlink pointing
-outside the extension are rejected and never opened) and the ``max_files`` /
-``max_depth`` limits. The bundle/boundary slicers are injected so this module
-is tested in total isolation from ``js_slicer``/``boundary_slicer``.
+missing/invalid/escaping manifest, ``..`` script escapes, absolute-path
+(POSIX and Windows drive-letter) script escapes, an absolute WAR glob
+rejected by ``validate_extension_dir``, and a symlink pointing outside the
+extension are rejected and never opened) and the ``max_files`` / ``max_depth``
+limits. The bundle/boundary slicers are injected so this module is tested in
+total isolation from ``js_slicer``/``boundary_slicer``.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import pytest
 from pwnproxy.services.cartographer.extension_scanner import (
     ExtensionScanError,
     scan_extension_dir,
+    validate_extension_dir,
 )
 from pwnproxy.services.cartographer.schemas import BoundaryEntry, EndpointEntry
 
@@ -260,6 +263,103 @@ class TestContainment:
         assert "linked.js" in result.rejected_paths
         assert all("SYMLINK_SECRET" not in call["source"] for call in bundle_calls)
         assert all(call["source_asset"] != "linked.js" for call in bundle_calls)
+
+    def test_script_src_absolute_posix_path_rejected_and_not_exposed(self, tmp_path):
+        """``posixpath.join()`` discards its base on an absolute component.
+
+        ``<script src="/etc/passwd.js">`` must be rejected exactly like a
+        ``..`` escape, never silently treated as the local file
+        ``/etc/passwd.js`` (which ``posixpath.join("", "/etc/passwd.js")``
+        would otherwise resolve to, since ``posixpath.join`` drops the base
+        whenever the joined component is absolute).
+        """
+        root = tmp_path / "ext-abs-escape"
+        _write(
+            root / "manifest.json",
+            json.dumps(
+                _manifest_dict(
+                    web_accessible_resources=[
+                        {"resources": ["*.html"], "matches": ["<all_urls>"]}
+                    ]
+                )
+            ),
+        )
+        _write(
+            root / "index.html",
+            "<script src=\"/etc/passwd.js\"></script><script src=\"local.js\"></script>",
+        )
+        _write(root / "local.js", "console.log('local');")
+        bundle_calls, _, bundle_slicer, boundary_slicer = _recording_slicers()
+
+        result = scan_extension_dir(
+            root, bundle_slicer=bundle_slicer, boundary_slicer=boundary_slicer
+        )
+
+        assert "/etc/passwd.js" in result.rejected_paths
+        assert "/etc/passwd.js" not in result.war_exposed_files
+        assert all(call["source_asset"] == "local.js" for call in bundle_calls)
+
+    def test_script_src_absolute_windows_drive_path_rejected_and_not_exposed(self, tmp_path):
+        """A Windows drive-letter reference is an escape too.
+
+        Manifests and HTML are cross-platform text: nothing a real extension
+        needs ever starts with ``C:\\`` or ``C:/``, and ``posixpath`` would
+        NOT treat it as absolute (only a leading ``/`` is, on POSIX), so this
+        must be caught by its own check rather than ``posixpath.join``.
+        """
+        root = tmp_path / "ext-abs-escape-win"
+        _write(
+            root / "manifest.json",
+            json.dumps(
+                _manifest_dict(
+                    web_accessible_resources=[
+                        {"resources": ["*.html"], "matches": ["<all_urls>"]}
+                    ]
+                )
+            ),
+        )
+        _write(
+            root / "index.html",
+            "<script src=\"C:\\Windows\\System32\\config.js\"></script>"
+            "<script src=\"local.js\"></script>",
+        )
+        _write(root / "local.js", "console.log('local');")
+        bundle_calls, _, bundle_slicer, boundary_slicer = _recording_slicers()
+
+        result = scan_extension_dir(
+            root, bundle_slicer=bundle_slicer, boundary_slicer=boundary_slicer
+        )
+
+        assert "C:\\Windows\\System32\\config.js" in result.rejected_paths
+        assert "C:\\Windows\\System32\\config.js" not in result.war_exposed_files
+        assert all(call["source_asset"] == "local.js" for call in bundle_calls)
+
+    def test_war_pattern_absolute_path_is_containment_escape(self, tmp_path):
+        """``validate_extension_dir`` fails closed on an absolute WAR glob.
+
+        ``_pattern_escapes_root`` only checked for ``..`` segments; an
+        absolute pattern like ``/etc/passwd`` has none, so the pre-check
+        would accept the manifest. It can never actually name a contained
+        file (real contained paths are always relative), but ``validate_
+        extension_dir``'s whole point is to fail closed on ANY escape
+        attempt, same as a ``..`` glob.
+        """
+        root = tmp_path / "ext-abs-war-pattern"
+        _write(
+            root / "manifest.json",
+            json.dumps(
+                _manifest_dict(
+                    web_accessible_resources=[
+                        {"resources": ["/etc/passwd"], "matches": ["<all_urls>"]}
+                    ]
+                )
+            ),
+        )
+
+        with pytest.raises(ExtensionScanError) as exc_info:
+            validate_extension_dir(root)
+        assert exc_info.value.reason == "containment_escape"
+        assert "/etc/passwd" in str(exc_info.value)
 
 
 class TestLimits:
