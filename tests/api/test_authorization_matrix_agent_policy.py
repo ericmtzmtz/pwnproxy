@@ -198,7 +198,12 @@ def test_the_agent_reads_the_configuration_and_never_a_credential(isolated_home,
             200,
             ["identities"],
             ["environment", "anonymous_identity"],
-            ["validate_identities", "identities_import"],
+            [
+                "validate_identities",
+                "identities_import",
+                "probe_shadow_routes",
+                "probe_ghost_fields",
+            ],
         ),
         (
             200,

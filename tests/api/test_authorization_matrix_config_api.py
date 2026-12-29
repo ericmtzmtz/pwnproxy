@@ -127,7 +127,12 @@ def test_the_configuration_is_read_and_written_through_the_contract(http, isolat
         200,
         ["identities"],
         ["environment", "anonymous_identity"],
-        ["validate_identities", "identities_import"],
+        [
+            "validate_identities",
+            "identities_import",
+            "probe_shadow_routes",
+            "probe_ghost_fields",
+        ],
         200,
         {"environment": {"value": "unknown"}, "anonymous_identity": {"value": "anonymous"}},
         200,
