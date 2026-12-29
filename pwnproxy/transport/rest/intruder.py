@@ -1,14 +1,17 @@
 import logging
 import re
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from pwnproxy.services.intruder.generator import read_wordlist
+from pwnproxy.services.intruder.generator import (
+    WordlistPathError,
+    read_wordlist,
+    resolve_wordlist_path,
+    wordlists_root,
+)
 from pwnproxy.services.repeater.parser import parse_raw_request, resolve_request_url
-from pwnproxy.shared.config_dir import config_dir
 from pwnproxy.transport.rest.crawler import TargetBlockedDetail, enforce_single_target_policy
 
 router = APIRouter(prefix="/api/v1", tags=["intruder"])
@@ -134,8 +137,11 @@ async def intruder_run(request: Request, body: IntruderRunRequest):
 
     enforce_intruder_scope(request, body.raw_request)
 
-    wordlist_path = Path(body.wordlist_path)
-    if not wordlist_path.exists():
+    try:
+        wordlist_path = resolve_wordlist_path(body.wordlist_path)
+    except WordlistPathError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not wordlist_path.is_file():
         raise HTTPException(status_code=400, detail=f"Wordlist not found: {body.wordlist_path}")
 
     wordlist = [w async for w in read_wordlist(str(wordlist_path))]
@@ -148,7 +154,7 @@ async def intruder_run(request: Request, body: IntruderRunRequest):
     config = {
         "raw_request": body.raw_request,
         "mode": body.mode,
-        "wordlist_path": body.wordlist_path,
+        "wordlist_path": str(wordlist_path),
         "concurrency": body.concurrency,
     }
     task_id = await store.create("intruder", config, session_name=session_name)
@@ -181,18 +187,29 @@ async def poll_attack(attack_id: str, request: Request):
 
 @router.get("/intruder/wordlists", response_model=list[WordlistEntry])
 async def list_wordlists(dir: str = ""):
-    base = Path(dir) if dir else config_dir() / "wordlists"
-    if not base.exists() or not base.is_dir():
+    root = wordlists_root()
+    if dir:
+        try:
+            base = resolve_wordlist_path(dir, subject="directory")
+        except WordlistPathError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        base = root
+    if not base.is_dir():
         return []
     entries: list[WordlistEntry] = []
     for f in sorted(base.iterdir()):
-        if f.is_file() and f.suffix in (".txt", ".lst"):
-            try:
-                line_count = sum(1 for _ in f.open("r", encoding="utf-8", errors="replace"))
-            except Exception:
-                line_count = 0
-            entries.append(WordlistEntry(
-                name=f.name, path=str(f.absolute()),
-                size_bytes=f.stat().st_size, line_count=line_count,
-            ))
+        if f.suffix not in (".txt", ".lst"):
+            continue
+        resolved = f.resolve()
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            continue
+        try:
+            line_count = sum(1 for _ in resolved.open("r", encoding="utf-8", errors="replace"))
+        except Exception:
+            line_count = 0
+        entries.append(WordlistEntry(
+            name=resolved.name, path=str(resolved),
+            size_bytes=resolved.stat().st_size, line_count=line_count,
+        ))
     return entries
