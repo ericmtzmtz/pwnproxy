@@ -1,4 +1,4 @@
-"""Per-engine cache of the merged endpoint view (D17, J1).
+"""Per-engine cache of the merged endpoint view.
 
 ``get_map`` and ``get_tree`` share one pipeline: light persisted rows ->
 cross-run merge -> inferred-host grouping -> ``can_target``. Recomputing it
@@ -19,19 +19,19 @@ Cache contract:
   in the database.
 - **Generation invalidation**: every write that can change rows already
   stored bumps the generation — ``CartographerStorage.save_run`` (new rows
-  AND the D9 write-back it applies to older rows in the same transaction) and
+  AND the write-back it applies to older rows in the same transaction) and
   an additive migration that adds columns to pre-existing tables. The
   generation is captured BEFORE the run set is read and re-checked on insert,
   so a concurrent write can never leave a view cached under the newer
   generation.
 - **Cross-process writes**: the cartographer worker may write the same SQLite
   file from another process; its ``save_run`` cannot bump this process's
-  generation. Every ``save_run`` inserts a run row (the D9 write-back runs in
+  generation. Every ``save_run`` inserts a run row (the write-back runs in
   the same transaction and there is no run deletion or in-place run rewrite),
   so the run set already changes for coalesced reads, and ``run_total`` — the
   ``COUNT(*)`` of ``cartographer_runs``, read on every lookup — changes the
   key for an explicit ``run_id`` read too.
-- **Derived work is cached too**: ``EndpointView`` carries the D12 signal
+- **Derived work is cached too**: ``EndpointView`` carries the signal
   frequencies, each row's sort key of the visible view, each row's canonical
   path segments and the connection evidence of the run set (merged ghost
   fields and the ``chunk_url -> from_asset`` map), so both ``get_map`` and
@@ -71,13 +71,13 @@ class EndpointView:
     ``candidate_hosts`` and ``can_target`` already computed. ``key_rows`` maps
     each stable endpoint key to the ``(run_ordinal, row_id)`` of the raw rows
     that produced it, so the page's snippets can be fetched by primary key
-    without scanning the table again. ``frequencies`` is the D12 signal
+    without scanning the table again. ``frequencies`` is the signal
     frequency map of the visible rows, ``sort_keys`` maps ``id(row)`` of each
-    record in ``rows`` to its D12 sort tuple and ``segments`` maps the same
+    record in ``rows`` to its sort tuple and ``segments`` maps the same
     ids to their canonical path segments (tree branching). ``ghost_fields``
     holds the merged ghost-field dicts of the same run set and
     ``chunk_loaded_from`` maps each merged chunk URL to the asset that loaded
-    it — the evidence tree connections are built from (D17.5). Treat every
+    it — the evidence tree connections are built from. Treat every
     dict inside ``rows``, ``ghost_fields`` and ``chunk_loaded_from`` as
     read-only: copy it before touching or returning it.
     """
@@ -115,7 +115,7 @@ def cache_generation(engine: Any) -> int:
 
 
 def engine_build_lock(engine: Any) -> asyncio.Lock:
-    """Lock that serializes view builds of *engine* (D17.4).
+    """Lock that serializes view builds of *engine*.
 
     Lives with the engine's cache so a closed engine's lock is never retained
     either. A caller acquires it, re-checks the cache and only then builds.

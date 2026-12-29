@@ -97,7 +97,8 @@ export const NOT_TARGETABLE_MESSAGE =
   "This host is not a concrete destination - no URL can be built";
 
 /**
- * Host for an endpoint: the server-resolved `entry.host` only (rule D7).
+ * Host for an endpoint: the server-resolved `entry.host` only (the same
+ * host rule applies to every row).
  * It is never derived from `source_asset`; an empty host stays empty and the
  * caller warns instead of guessing a destination.
  */

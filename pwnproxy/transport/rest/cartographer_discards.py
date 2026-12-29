@@ -1,4 +1,4 @@
-"""REST surface of the branch discards (D19, J2b).
+"""REST surface of the branch discards.
 
 Four routes over the ``cartographer_discards`` table of the active session,
 under the same session/engine gates as ``/map`` and ``/tree``:
@@ -16,7 +16,7 @@ under the same session/engine gates as ``/map`` and ``/tree``:
 - ``POST /api/v1/cartographer/discards/{id}/revoke``: withdraw a live discard
   (``full``: any live row; ``agent``: only its own proposal).
 
-Error order (D19, «Aclaraciones para J2b»): body (422) -> session/engine
+Error order: body (422) -> session/engine
 (409/503) -> token scope (403) -> ``node`` (400) -> branch without rows (404)
 -> conflicts (409). Conflicts carry ``detail = {reason, message, discard_id}``
 with a fixed English ``message`` the client shows verbatim. No error echoes
@@ -134,7 +134,7 @@ def _prevalidated_body(model: type[BaseModel]):
     token before a malformed body's 422. This dependency goes first in the
     chain and validates the same model, producing the same standard FastAPI
     errors FastAPI itself would produce (same type/loc/msg/input/ctx shape),
-    so the D19 order «body (422) -> session/engine (409/503) -> scope (403)»
+    so the contract order «body (422) -> session/engine (409/503) -> scope (403)»
     holds. Invalid JSON is already answered 422 by FastAPI before any
     dependency runs.
     """
@@ -179,7 +179,7 @@ async def _validate_discard_content(request: Request) -> None:
     Runs after :func:`_prevalidated_body` (shape already standard 422) and
     before the session/engine gate, so an out-of-vocabulary reason, a detail
     over the raw/clean cap or an ``other`` without detail is always a 422
-    first (D19 error order). Wrong types are left to FastAPI's standard 422.
+    first (error order). Wrong types are left to FastAPI's standard 422.
     """
     raw = await request.body()
     if not raw or not _is_json_content_type(request.headers.get("content-type")):
@@ -221,7 +221,7 @@ def _publish_discards_changed(
     session_id: str,
     change: DiscardChange,
 ) -> None:
-    """Publish ``cartographer.discards_changed`` after the commit (D19, J2b).
+    """Publish ``cartographer.discards_changed`` after the commit.
 
     Payload is exactly ``{session_id, id, status, counts, timestamp}`` — no
     host, path, reason or detail (it is relayed by ``/ws/events`` and fanned
@@ -259,7 +259,7 @@ async def list_discards(
     limit: int = Query(default=200, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
 ):
-    """List the session's branch discards with today's counts (D19, J2b).
+    """List the session's branch discards with today's counts.
 
     Envelope: ``{reasons: [{key, label, requires_detail}], counts, total,
     items}``. Each item carries ``node``, ``endpoint_count``, ``shared_count``,
