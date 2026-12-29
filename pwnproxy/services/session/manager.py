@@ -24,6 +24,7 @@ from pwnproxy.services.session.names import (
     new_session_path,
     removable_session_path,
 )
+from pwnproxy.services.session.paths import comparable_path
 from pwnproxy.services.session.scope_match import (
     matches_in_scope,
     matches_out_of_scope,
@@ -629,7 +630,9 @@ class SessionManager:
             return
         previous_name, previous_path = previous
         with contextlib.suppress(OSError):
-            if Path(previous_path).resolve() == Path(new_path).resolve():
+            if comparable_path(Path(previous_path).resolve()) == comparable_path(
+                Path(new_path).resolve()
+            ):
                 return
         backups = getattr(self, "_backups", None)
         if backups is not None:

@@ -31,6 +31,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pwnproxy.services.session.paths import comparable_path
+
 #: Longest name a new session may have (characters).
 MAX_SESSION_NAME_LENGTH = 100
 
@@ -173,11 +175,11 @@ def existing_session_path(name: str) -> Path:
         raise not_found
     root = _sessions_root()
     try:
-        resolved_root = root.resolve()
+        resolved_root = comparable_path(root.resolve())
         resolved = (root / name).resolve()
     except OSError as exc:
         raise not_found from exc
-    if resolved.parent != resolved_root or not resolved.is_dir():
+    if comparable_path(resolved).parent != resolved_root or not resolved.is_dir():
         raise not_found
     return resolved
 
@@ -202,12 +204,13 @@ def removable_session_path(path: Path) -> Path:
         ValueError: *path* is not a session folder (it is the root, an ancestor,
             a sibling or a deeper path); the message names the folder.
     """
-    root = _sessions_root().resolve()
+    root = comparable_path(_sessions_root().resolve())
     try:
         resolved = Path(path).resolve()
     except OSError as exc:
         raise ValueError(f"Refusing to delete '{path}': it cannot be resolved") from exc
-    if resolved == root or resolved.parent != root:
+    comparable = comparable_path(resolved)
+    if comparable == root or comparable.parent != root:
         raise ValueError(
             f"Refusing to delete '{resolved}': a session is a direct child of the sessions folder"
         )

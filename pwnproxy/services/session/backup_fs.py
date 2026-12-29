@@ -42,6 +42,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pwnproxy.services.session.paths import comparable_path
+
 logger = logging.getLogger(__name__)
 
 #: First bytes of every SQLite database file.
@@ -162,7 +164,7 @@ _ACTIVE_COPIES_CONDITION = threading.Condition()
 
 
 def _copy_key(session_path: Path) -> str:
-    return os.path.normcase(str(Path(session_path).resolve()))
+    return os.path.normcase(str(comparable_path(Path(session_path).resolve())))
 
 
 def begin_session_copy(session_path: Path) -> None:
@@ -559,7 +561,7 @@ _THREAD_LOCKS_GUARD = threading.Lock()
 
 def _thread_lock_for(path: Path) -> threading.Lock:
     """The in-process ``threading.Lock`` that goes with one lock file."""
-    key = os.path.normcase(str(Path(path).resolve()))
+    key = os.path.normcase(str(comparable_path(Path(path).resolve())))
     with _THREAD_LOCKS_GUARD:
         lock = _THREAD_LOCKS.get(key)
         if lock is None:
@@ -742,14 +744,18 @@ def removable_copy_path(path: Path, session_dir: Path) -> Path:
     Raises:
         BackupError: *path* is not a copy of this session.
     """
-    resolved_parent = Path(session_dir).resolve()
+    resolved_parent = comparable_path(Path(session_dir).resolve())
     try:
         resolved = Path(path).resolve()
     except OSError as exc:
         raise BackupError(f"refusing to delete '{path}': it cannot be resolved") from exc
     name = resolved.name
     base = name[: -len(PARTIAL_SUFFIX)] if name.endswith(PARTIAL_SUFFIX) else name
-    if resolved.parent != resolved_parent or not is_valid_stamp(base) or not resolved.is_dir():
+    if (
+        comparable_path(resolved).parent != resolved_parent
+        or not is_valid_stamp(base)
+        or not resolved.is_dir()
+    ):
         raise BackupError(
             f"refusing to delete '{resolved}': a backup copy is a stamped folder directly "
             f"under '{resolved_parent}'"
