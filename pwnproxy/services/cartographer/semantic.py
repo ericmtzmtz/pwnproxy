@@ -1,4 +1,4 @@
-"""Optional LLM semantic pass over cartographer slices (design decision D9).
+"""Optional LLM semantic pass over cartographer slices.
 
 The deterministic pipeline (lexer -> slicer -> route rows) never calls a
 provider. This module adds the opt-in enrichment on top: the top-scored slices
@@ -16,7 +16,7 @@ future runs stop paying for it, and the count lands in the run summary note.
 
 Two guard rails of ``cartographer-signal-map`` live here:
 
-- **D8 — positional gating with a per-slice cap.** An annotation applies only
+- **Positional gating with a per-slice cap.** An annotation applies only
   to entries of the SAME ``source_asset`` whose position falls inside the
   producer slice window (``start_offset <= bundle_offset < end_offset``;
   boundaries use their ``offset``). ``bundle_offset == -1`` never matches. At
@@ -25,7 +25,7 @@ Two guard rails of ``cartographer-signal-map`` live here:
   endpoint key). The old token-overlap matcher is gone: one shared 4-character
   token glued a single note onto hundreds of rows (443 notes pasted 12,640
   times in a measured session).
-- **D10 — slice budget.** Within ``max_llm_slices`` no ``source_asset`` may
+- **Slice budget.** Within ``max_llm_slices`` no ``source_asset`` may
   spend more than ``MAX_SLICES_PER_ASSET`` slices, and link tables (see
   :func:`is_link_table_slice`) plus slices whose in-range endpoints are all
   hidden categories are DEMOTED to a second stage that runs only with
@@ -74,7 +74,7 @@ _MAX_LLMM_SLICES = 200
 #: Maximum slice characters handed to the provider (token-budget guard).
 _MAX_SLICE_CHARS = 6000
 
-#: Sink tags the annotation schema is allowed to propose (D8: fixed vocabulary).
+#: Sink tags the annotation schema is allowed to propose (fixed vocabulary).
 _VALID_SINK_TAGS = frozenset(
     {"ssrf_webhook_candidate", "token_mint", "admin_mutation", "file_export"}
 )
@@ -100,7 +100,7 @@ _SYSTEM_PROMPT = (
     "answer; refer to them generically. Respond with JSON only."
 )
 
-# ── Secret redaction (D8, applied before anything leaves the process) ────────
+# ── Secret redaction (applied before anything leaves the process) ────────
 
 _JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
@@ -119,7 +119,7 @@ def _scrub_secrets(segment: str) -> str:
 def redact_slice_text(text: str) -> str:
     """Redact secret-shaped literals embedded in quoted strings of one slice.
 
-    JS bundles embed tokens/emails inside string literals; D8 requires they
+    JS bundles embed tokens/emails inside string literals; the redaction rule requires they
     never reach the provider even when they are embedded in code.
     """
     return _QUOTED_RE.sub(lambda match: _scrub_secrets(match.group(0)), text)
@@ -172,10 +172,10 @@ class SemanticPassResult:
     #: Slices explicitly skipped because the provider died at the output cap
     #: (negative-cached under the same key family; never schema-retried).
     slices_len_skipped: int = 0
-    #: D10: candidate slices dropped because their ``source_asset`` had
+    #: Candidate slices dropped because their ``source_asset`` had
     #: already spent its ``MAX_SLICES_PER_ASSET`` slots.
     slices_per_asset_capped: int = 0
-    #: D10: link-table slices detected and demoted behind the normal ones
+    #: Link-table slices detected and demoted behind the normal ones
     #: (they run only with leftover budget, never excluded).
     link_table_slices_demoted: int = 0
 
@@ -183,7 +183,7 @@ class SemanticPassResult:
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
-def _resolve_model_id(llm_client: LLMClient | None, model_id: str) -> str:
+def resolve_model_id(llm_client: LLMClient | None, model_id: str) -> str:
     """Deterministic cache key: explicit id, client's model, FIRST-CHAIN
     provider's model, or ``"default"`` — resolved BEFORE any cache lookup so
     the first and second run use the exact same ``(slice, prompt, model)`` key.
@@ -217,8 +217,13 @@ def _resolve_model_id(llm_client: LLMClient | None, model_id: str) -> str:
     return "default"
 
 
+#: Legacy private alias kept for the internal callers of this module; the
+#: public name :func:`resolve_model_id` is used by the node-label pass.
+_resolve_model_id = resolve_model_id
+
+
 def _slice_covers(slice_record: SliceRecord, source_asset: str, position: int) -> bool:
-    """D8 positional gate: one entry against one producer slice.
+    """Positional gate: one entry against one producer slice.
 
     The annotation applies only to entries of the SAME ``source_asset`` whose
     position falls inside the slice window
@@ -234,7 +239,7 @@ def _slice_covers(slice_record: SliceRecord, source_asset: str, position: int) -
 
 
 def _endpoint_key(entry: EndpointEntry) -> tuple[str, str, str, str]:
-    """Endpoint identity used as the deterministic tie-break of the D8 cap.
+    """Endpoint identity used as the deterministic tie-break of the cap.
 
     Same tuple as ``merge_sections.endpoint_key``:
     ``(method, host, operation_key, path_template)``.
@@ -245,7 +250,7 @@ def _endpoint_key(entry: EndpointEntry) -> tuple[str, str, str, str]:
 def _index_endpoints_by_asset(
     endpoints: Sequence[EndpointEntry],
 ) -> dict[str, list[EndpointEntry]]:
-    """Group entries by ``source_asset`` (the D8 gate starts by equality)."""
+    """Group entries by ``source_asset`` (the gate starts by equality)."""
     by_asset: dict[str, list[EndpointEntry]] = {}
     for entry in endpoints:
         by_asset.setdefault(entry.source_asset, []).append(entry)
@@ -272,7 +277,7 @@ def _apply_annotation(
 ) -> None:
     """Merge one annotation into the gated entries — additive only.
 
-    D8: only entries of the slice's own asset inside the slice window can
+    Only entries of the slice's own asset inside the slice window can
     receive anything, and at most ``MAX_ENTRIES_PER_SLICE`` endpoint entries
     do, picked deterministically (``hit_count`` desc, ``bundle_offset`` asc,
     endpoint key). Excluded entries keep their own deterministic signals
@@ -311,7 +316,7 @@ def _apply_annotation(
             entry.risk = annotation.risk_upgrade
 
 
-# ── D10: deterministic link-table detector and slice budget ───────────────────
+# ── Deterministic link-table detector and slice budget ───────────────────
 
 #: Characters that can sit inside one URL-like token. Structural JS
 #: punctuation (quotes, commas, brackets, parens, ``;``) is deliberately NOT
@@ -319,13 +324,13 @@ def _apply_annotation(
 _URL_TOKEN_RE = re.compile(r"[A-Za-z0-9._~%:?&=#@!$*+/\\{}-]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
-#: Link-table thresholds (D10): URL coverage and distinct URL tokens.
+#: Link-table thresholds: URL coverage and distinct URL tokens.
 _LINK_TABLE_MIN_URL_RATIO = 0.70
 _LINK_TABLE_MIN_DISTINCT_TOKENS = 8
 
 
 def is_link_table_slice(text: str) -> bool:
-    """Deterministic D10 detector: a slice that is mostly a table of links.
+    """Deterministic detector: a slice that is mostly a table of links.
 
     ``>= 70 %`` of the non-whitespace characters belong to URL-like tokens (a
     token that contains ``/``: an absolute URL, a protocol-relative URL or a
@@ -347,10 +352,10 @@ def _slice_targets_only_hidden_entries(
     endpoints_by_asset: Mapping[str, Sequence[EndpointEntry]],
     is_discarded: Callable[[EndpointEntry], bool] | None = None,
 ) -> bool:
-    """D10 stage 2: every endpoint the slice owns is hidden or discarded.
+    """Stage 2: every endpoint the slice owns is hidden or discarded.
 
     An endpoint is hidden when its category is in ``HIDDEN_CATEGORIES`` or when
-    ``is_discarded`` says an active branch discard covers it (D19; the callback
+    ``is_discarded`` says an active branch discard covers it (the callback
     comes from the caller so this module never imports ``discards``). A mix of
     hidden and discarded endpoints counts. A slice that owns NO in-range
     endpoint is not demoted by this rule (that would demote almost every slice
@@ -369,7 +374,7 @@ def _slice_targets_only_hidden_entries(
 
 @dataclass
 class _SliceSelection:
-    """Slices chosen for the pass, plus the D10 counters."""
+    """Slices chosen for the pass, plus the counters."""
 
     selected: list[SliceRecord]
     slices_per_asset_capped: int = 0
@@ -382,12 +387,12 @@ def _select_slices(
     max_llm_slices: int,
     is_discarded: Callable[[EndpointEntry], bool] | None = None,
 ) -> _SliceSelection:
-    """D10 two-stage slice queue within the ``max_llm_slices`` budget.
+    """Two-stage slice queue within the ``max_llm_slices`` budget.
 
     Stage 1 takes normal slices ordered by score (``-score, slice_sha1``),
     at most ``MAX_SLICES_PER_ASSET`` per ``source_asset``. Stage 2 runs only
     with LEFTOVER budget and always last: link tables and slices whose
-    in-range endpoints are all hidden categories or discarded branches (D19).
+    in-range endpoints are all hidden categories or discarded branches.
     A candidate skipped because its asset already spent its slots counts in
     ``slices_per_asset_capped``; every link table detected counts in
     ``link_table_slices_demoted``.
@@ -499,11 +504,12 @@ async def enrich_with_llm(
     The pass is strictly additive on top of the deterministic map (Paso A):
     a provider outage, an empty queue or a schema mismatch returns
     ``llm_status="degraded"`` with a readable note and leaves every endpoint
-    and boundary intact. The queue is selected per D10 (``MAX_SLICES_PER_ASSET``
-    per asset, link tables and slices whose own endpoints are all hidden or
-    discarded only with leftover budget) and every annotation is applied per
-    D8 (positional gate plus ``MAX_ENTRIES_PER_SLICE``). ``is_discarded`` is
-    the caller's predicate for active branch discards (D19); ``None`` means no
+    and boundary intact. The queue is selected within the budget
+    (``MAX_SLICES_PER_ASSET`` per asset, link tables and slices whose own
+    endpoints are all hidden or discarded only with leftover budget) and every
+    annotation is applied through the positional gate (plus
+    ``MAX_ENTRIES_PER_SLICE``). ``is_discarded`` is
+    the caller's predicate for active branch discards; ``None`` means no
     active discards, leaving the selection as before.
     """
     if not use_llm:

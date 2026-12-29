@@ -1,7 +1,4 @@
-import json
 import logging
-
-import pytest
 
 from pwnproxy.services.session.manager import ScopeConfig
 
@@ -48,42 +45,37 @@ class TestScopeConfigSanitization:
 
 
 class TestProxyWorkerScope:
-    @pytest.mark.asyncio
-    async def test_reload_scope(self, tmp_path):
+    def _make_worker(self, tmp_path):
         import argparse
 
         from pwnproxy.services.proxy.proxy_worker import ProxyWorker
-        scope_file = tmp_path / "scope.json"
-        scope_file.write_text(json.dumps({"in_scope": [], "out_of_scope": [], "enabled": False}))
+
         args = argparse.Namespace(
-            scope_enabled=False, scope_pattern=[], scope_json=None,
             listen_host="127.0.0.1", listen_port=8080,
             ssl_insecure=True, upstream=None,
             capture_enabled=True, db_path=str(tmp_path / "traffic.db"),
             confdir="~/.mitmproxy",
         )
-        worker = ProxyWorker(args)
-        assert worker._scope_config is None or worker._scope_config.enabled is False
+        return ProxyWorker(args)
 
-        new_cfg = {"enabled": True, "in_scope": ["*.example.com"], "out_of_scope": ["*.admin.com"]}
-        scope_file.write_text(json.dumps(new_cfg))
-        result = worker.reload_scope()
-        assert result is True
+    def test_scope_updated_message_replaces_the_live_scope(self, tmp_path):
+        worker = self._make_worker(tmp_path)
+        assert worker._scope_config.enabled is False
+
+        worker._on_parent_message("scope.updated", {
+            "enabled": True,
+            "in_scope": ["*.example.com"],
+            "out_of_scope": ["*.admin.com"],
+        })
         assert worker._scope_config.enabled is True
         assert worker._scope_config.is_in_scope("http://example.com/home") is True
         assert worker._scope_config.is_in_scope("http://admin.com/") is False
 
-    def test_scope_filter_accepts_url_string(self):
+    def test_scope_filter_accepts_url_string(self, tmp_path):
         """_scope_filter accepts string URL and matches via ScopeConfig."""
-        import argparse
-
-        from pwnproxy.services.proxy.proxy_worker import ProxyWorker
-        args = argparse.Namespace(
-            scope_enabled=True, scope_pattern=["*.example.com"], scope_json=None,
-            listen_host="127.0.0.1", listen_port=8080,
-            ssl_insecure=True, upstream=None,
-            capture_enabled=True, db_path=None, confdir="~/.mitmproxy",
-        )
-        worker = ProxyWorker(args)
+        worker = self._make_worker(tmp_path)
+        worker._on_parent_message("scope.updated", {
+            "enabled": True, "in_scope": ["*.example.com"], "out_of_scope": [],
+        })
         assert worker._scope_filter("http://example.com/test?x=1") is True
         assert worker._scope_filter("http://evil.com/") is False

@@ -88,9 +88,15 @@ class FlowFilter:
     scanners, future crawlers/exploiters) query this one service.
     """
 
-    def __init__(self, scope_config: ScopeConfig):
+    def __init__(self, scope_config: ScopeConfig, scope_provider=None):
+        # scope_provider (main process): a callable re-read on every decision,
+        # because update_scope/load replace the ScopeConfig instance.
         self._scope = scope_config
+        self._scope_provider = scope_provider
         self._capture_enabled = True
+
+    def set_scope(self, scope_config) -> None:
+        """Hot-swap the scope without rebuilding the filter (proxy worker)."""
 
     def allow(self, url: str) -> bool:
         """Central decision for ALL components.
@@ -113,6 +119,51 @@ class FlowFilter:
         self._capture_enabled = enabled
 ```
 
+## Scope delivery to the subprocesses (current contract)
+
+The scope is no longer passed to a worker as command-line arguments, and no
+worker watches a scope file on disk. Both subprocesses (proxy and crawler)
+take their control input from a stdin channel
+(`pwnproxy/shared/parent_channel.py`): newline-delimited JSON lines
+`{"topic": ..., "data": {...}}`. The **first** line is always `scope.updated`
+with the scope in force (`ScopeConfig.to_dict()`), and the worker reads it
+**before** it opens its listening port or its event feed, so no traffic is
+ever filtered with a stale or empty scope. Later lines with the same topic
+replace the scope live, in the same process, with no restart:
+
+- **main process:** `SessionManager.update_scope` stores the write, then
+  `push_scope` (`transport/rest/session.py`)
+  sends it to the interceptor, to the proxy when it is `active`
+  (`running` or `starting`, via `ProxyProcess.send_scope_update`) and to the
+  crawler when it is `running` (via `CrawlerProcess.send_to_worker`). Both
+  `PUT /sessions/scope` and `POST /import/burp` go through this one push.
+- **proxy worker:** `ProxyWorker._apply_scope` builds a `ScopeConfig` from the
+  message and hot-swaps it into the existing `FlowFilter` with `set_scope`, so
+  the `BridgeRelay` and the `StorageAddon` that share that filter instance see
+  the new rules immediately.
+- **crawler worker:** a `scope.updated` message mutates the fields of the
+  existing `ScopeConfig` object in place, and if the update closed the target
+  gate while a job is running, the active job is stopped with the policy
+  sentence (the same rule as before, now delivered over stdin).
+- **end of stdin means "terminate":** when the input closes — the parent
+  exited or asked for a stop — the worker shuts down in order (for the proxy:
+  mitmproxy's `done` hook flushes pending flows before the process exits).
+  No worker survives its parent, and no polling is involved.
+
+In the main process, `FlowFilter` additionally holds a `scope_provider` (the
+session manager's live `get_scope`): `update_scope`/`load` *replace* the
+`ScopeConfig` instance, so every decision re-reads the scope in force, and
+`set_scope` remains the explicit hot-swap for holders without a provider (the
+proxy worker).
+
+Two different questions, kept apart: `allow()` gates capture/persistence
+inside the worker, while `allow_active_scan()` gates delivery to the active
+scanners in the main process. A captured flow whose request body exceeds
+64 KiB (`AUTO_SCAN_MAX_REQUEST_BODY` in `pwnproxy/services/proxy/relay.py`) is
+still stored and announced on `flow_stored`, but it is not published on the
+`flow`/`done` channels the plugins consume — that skip is logged at `info`
+level, and normal capture/storage of the flow is unchanged.
+
 ## Integration Points
 
 ### 1. BridgeRelay (proxy_worker.py) — PRIMARY FILTER
@@ -133,6 +184,11 @@ class BridgeRelay:
 This single check at the entry point eliminates the need for filters downstream.
 StorageAddon, scanners, interceptors, future components — all receive only
 pre-filtered flows.
+
+Current form: `BridgeRelay` has no `request` hook. It publishes each flow
+exactly once, from `response` (or from `error` when no response arrives), and
+only when the shared `FlowFilter.allow()` passes; the same filter instance is
+handed to `StorageAddon` in the worker.
 
 ### 2. StorageAddon (storage.py) — REMOVE OWN CHECKS
 
@@ -203,8 +259,13 @@ class ProxyEngine:
    - ProxyEngine (→ ProxyWorker → BridgeRelay)
    - InterceptorAddon
 4. PUT /proxy/toggle → FlowFilter.set_capture_enabled()
-5. PUT /sessions/scope → updates SessionManager.scope
-   → FlowFilter reads it via reference (same ScopeConfig object)
+5. PUT /sessions/scope (and POST /import/burp) → update_scope + push_scope:
+   - main process: FlowFilter re-reads the scope via its scope_provider
+     (update_scope replaces the ScopeConfig instance, it does not mutate it)
+   - proxy worker (when active): scope.updated over stdin → set_scope() on the
+     live FlowFilter shared by BridgeRelay and StorageAddon
+   - crawler worker (when running): scope.updated over stdin → fields of its
+     ScopeConfig mutated in place
 6. POST /flows/{id}/outscope → mutates SessionManager.scope.out_of_scope
    → FlowFilter reads it automatically
 ```
@@ -225,8 +286,11 @@ class ProxyEngine:
 9. Clean up `start.py` - remove lambda scope_check/hook_bus.set_scope_filter
 
 ### Phase 3: Cleanup
-10. Remove `ProxyProcess.send_scope_update()` if FlowFilter reads live ScopeConfig
-11. Remove `reload_scope()` from ProxyWorker (no longer needed)
+10. ~~Remove `ProxyProcess.send_scope_update()` if FlowFilter reads live ScopeConfig~~ —
+    kept: it is the stdin writer for `scope.updated` to the proxy worker, which
+    applies it with `FlowFilter.set_scope()` on its live filter
+11. ~~Remove `reload_scope()` from ProxyWorker (no longer needed)~~ — done: the
+    worker applies scope messages through `_apply_scope` on the stdin channel
 12. Update tests
 13. Update docs
 
@@ -299,11 +363,13 @@ The **loader-level approach** is better — one change covers all scanners.
 
 ## Open Questions
 
-1. **Subprocess communication:** The BridgeRelay lives in the proxy subprocess.
-   How does FlowFilter.get_capture_enabled() update when toggled from API?
-   - Option A: Send signal (SIGUSR1) with new state
-   - Option B: FlowFilter in subprocess polls a shared file
-   - Option C: Pass capture_enabled via existing TcpBridge event
+1. **Subprocess communication:** resolved. The BridgeRelay lives in the proxy
+   subprocess and the scope reaches it over the worker's stdin control
+   channel: the first line is the scope in force (read before anything is
+   opened) and later `scope.updated` lines hot-swap the live `FlowFilter`.
+   End of stdin terminates the worker in order. (Capture toggling is a
+   separate main-process flag; in the worker the filter instance is shared by
+   the relay and storage addons.)
 
 2. **Backward compatibility:** Existing plugins may call
    `hook_bus.set_scope_filter()`. Deprecate gracefully or break?

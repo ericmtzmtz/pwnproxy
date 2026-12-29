@@ -64,6 +64,7 @@ import {
   emptyTreeState,
   groupRouteCards,
   isAbortError,
+  llmLabelText,
   markPending,
   navigateTree,
   nearestVisibleAncestor,
@@ -1922,6 +1923,9 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
       parentKey === ROOT_KEY || parentKey === undefined ? undefined : built.meta.payloadById.get(parentKey);
     const parentPrefix = parentPayload?.path_prefix ?? "";
     const name = displayNodeName(payload, parentPrefix);
+    // The LLM name of the branch, painted under the syntactic label when the
+    // server sent one; absent (the normal case) the card is unchanged.
+    const llmText = llmLabelText(payload);
     const open = tree.opened.has(payload.id);
     const expandable = canOpenNode(payload, tree.levels.get(payload.id) ?? null);
     const selected = tree.selectedId === payload.id;
@@ -1962,7 +1966,12 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
      * NEVER by the buttons: each span carries an id and the three are
      * listed in aria-labelledby. Closed rows paint no status line. */
     const showsStatusLine = discard !== null && (discard.status === "proposed" || discard.status === "active");
-    const labelledBy = [`${cardId}-t`, `${cardId}-c`, ...(showsStatusLine ? [`${cardId}-s`] : [])].join(" ");
+    const labelledBy = [
+      `${cardId}-t`,
+      ...(llmText !== null ? [`${cardId}-llm`] : []),
+      `${cardId}-c`,
+      ...(showsStatusLine ? [`${cardId}-s`] : []),
+    ].join(" ");
     return (
       <div
         key={placed.id}
@@ -2017,6 +2026,15 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             </svg>
           )}
         </span>
+        {llmText !== null && (
+          <span
+            id={`${cardId}-llm`}
+            class="mt-0.5 block truncate text-[11px] italic leading-snug text-neutral-400"
+            title={llmText}
+          >
+            {llmText}
+          </span>
+        )}
         <span id={`${cardId}-c`} class="mt-0.5 block text-[11px] leading-snug text-neutral-300">
           {/* The lead may wrap; each piece («N high», «N tested») stays whole
               on one line so a number never parts from its word. */}

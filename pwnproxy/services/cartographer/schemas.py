@@ -32,6 +32,12 @@ SLICER_VERSION = "2.0"
 #: Prompt/cache version — bump when the annotation prompt changes.
 LLM_PROMPT_VERSION = "1.0"
 
+#: Prompt/cache version of the per-host node-label pass — bump when the
+#: labeling prompt changes. Independent of ``LLM_PROMPT_VERSION`` on purpose:
+#: raising that one would invalidate the whole slice-annotation cache for a
+#: prompt change that does not touch it.
+NODE_LABEL_PROMPT_VERSION = "1.0"
+
 #: View-classification rules version. The service writes it to
 #: ``cartographer_runs.rules_version`` (and the summary gains the field) in
 #: task F2, together with the additive column; the merged view uses it to
@@ -49,12 +55,12 @@ MAX_SLICES_PER_ASSET = 4
 
 # ── Vocabulary ───────────────────────────────────────────────────────────────
 
-#: Type of an endpoint row, in the order of the D20 kind table: ``shadow``
+#: Type of an endpoint row, in the order of the kind table: ``shadow``
 #: (the JS mentions it and no response confirms it), ``blocked`` (a 401/403
 #: and nothing below 400) and ``observed`` (the rest of what traffic saw).
 EndpointKind = Literal["shadow", "blocked", "observed"]
 
-#: What the captured traffic proves about one method+route (D20), strongest
+#: What the captured traffic proves about one method+route, strongest
 #: first. ``confirmed`` means some response other than 404/410/429/502/503/504;
 #: ``generic_block`` a repeated block page — response bodies are its only
 #: source, so only the run rules produce it; the view derives the remaining
@@ -80,7 +86,7 @@ EndpointCategory = Literal[
 ]
 
 #: Categories hidden from the default map response (counted in
-#: ``category_counts``, never deleted). ``unconfirmed`` (D20) is view-only: a
+#: ``category_counts``, never deleted). ``unconfirmed`` is view-only: a
 #: visible row nobody confirmed that no script mentions; the classifier never
 #: returns it and it is never persisted.
 HIDDEN_CATEGORIES = frozenset(
@@ -92,7 +98,7 @@ VISIBLE_CATEGORIES = frozenset({"in_scope", "related", "unknown"})
 
 
 def is_visible_category(category: Any) -> bool:
-    """Visible unless it is one of the hidden vocabulary categories (D1)."""
+    """Visible unless it is one of the hidden vocabulary categories."""
     value = category if isinstance(category, str) and category else "unknown"
     return value not in HIDDEN_CATEGORIES
 
@@ -366,11 +372,11 @@ class CartographerRunSummary:
     lazy_chunks_hidden_count: int = 0
     websockets_count: int = 0
     high_risk_boundaries_count: int = 0
-    #: View-rules version of the run (D9): ``""`` on legacy rows, the service
+    #: View-rules version of the run: ``""`` on legacy rows, the service
     #: writes ``CART_RULES_VERSION``. Persisted in the additive column
     #: ``cartographer_runs.rules_version`` (task F2).
     rules_version: str = ""
-    #: D20 run totals, persisted in the additive columns
+    #: run totals, persisted in the additive columns
     #: ``cartographer_runs.observed_endpoints_count`` /
     #: ``unconfirmed_endpoints_count`` / ``traffic_rows_dropped``. ``None``
     #: marks an old-format run (every run written before the new format):
@@ -384,5 +390,29 @@ class CartographerRunSummary:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CartographerRunSummary:
+        known = _known_fields(cls)
+        return cls(**{name: data[name] for name in known if name in data})
+
+
+@dataclass
+class NodeLabel:
+    """One LLM label of a tree branch.
+
+    ``path_prefix`` is the exact canonical prefix the tree publishes for the
+    branch (``""`` for the host node itself): it is the cache key, byte for
+    byte, never free text. ``rationale`` stays ``None`` in this generation
+    (the labeling schema asks only for ``{path_prefix, label}``); the column
+    exists for a future tooltip.
+    """
+
+    path_prefix: str
+    label: str
+    rationale: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> NodeLabel:
         known = _known_fields(cls)
         return cls(**{name: data[name] for name in known if name in data})

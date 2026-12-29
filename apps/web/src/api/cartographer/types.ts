@@ -20,7 +20,7 @@ export type CartographerRisk = "high" | "medium" | "low";
  * `EndpointCategory` in `schemas.py`). Visible by default: `in_scope`,
  * `related`, `unknown`; hidden by default and counted in `category_counts`:
  * `third_party`, `static`, `noise`, `out_of_scope` and `unconfirmed` (a
- * visible row nobody confirmed that no script mentions, D20).
+ * visible row nobody confirmed that no script mentions).
  */
 export type CartographerCategory =
   | "in_scope"
@@ -72,7 +72,7 @@ export interface CartographerRunSummary {
   lazy_chunks_hidden_count: number;
   websockets_count: number;
   high_risk_boundaries_count: number;
-  /** D20 run totals; null on old-format runs (every run stored before the new format). */
+  /** Run totals; null on old-format runs (every run stored before the new format). */
   observed_endpoints_count: number | null;
   unconfirmed_endpoints_count: number | null;
   traffic_rows_dropped: number | null;
@@ -96,11 +96,11 @@ export interface EndpointEntry {
   semantic_notes: string;
   /** New contract fields; optional so an older server response still renders. */
   category?: CartographerCategory | string;
-  /** D20: what the traffic proves (`confirmed`, `generic_block`, `not_found`, `inconclusive`, `none`). */
+  /** What the traffic proves (`confirmed`, `generic_block`, `not_found`, `inconclusive`, `none`). */
   evidence?: string;
-  /** D20: a script bundle mentions the route. */
+  /** A script bundle mentions the route. */
   in_js?: boolean;
-  /** D20: an `observed` route sometimes answers 401/403 and sometimes succeeds. */
+  /** An `observed` route sometimes answers 401/403 and sometimes succeeds. */
   access_varies?: boolean;
   host_source?: string;
   /** Hosts of the inferred-host group, best candidate first (never null). */
@@ -191,7 +191,7 @@ export interface CartographerMapResponse {
    */
   category_counts?: CartographerCategoryCounts | null;
   /**
-   * D20: per-kind counts of the SAME request without `kind`, before pagination.
+   * Per-kind counts of the SAME request without `kind`, before pagination.
    * `null` when the read has no endpoint data; absent on older servers.
    */
   kind_counts?: CartographerKindCounts | null;
@@ -302,6 +302,10 @@ export interface CartographerTreeNode {
   /** Server level: `category` | `host` | `path`. */
   level: string;
   label: string;
+  /** Short one-line LLM name of the branch, next to `label` which it never
+   *  replaces. `null` until an LLM run labels the branch; optional so older
+   *  payloads and fixtures stay valid. */
+  llm_label?: string | null;
   category: string;
   host: string;
   path_prefix: string;

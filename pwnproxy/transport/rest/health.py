@@ -1,4 +1,3 @@
-import asyncio
 import logging
 from typing import Any
 
@@ -29,23 +28,42 @@ def _get_version() -> str:
         return "0.2.0"
 
 
-async def _check_port(host: str, port: int, timeout: float = 2.0) -> bool:
-    try:
-        _, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port),
-            timeout=timeout,
-        )
-        writer.close()
-        await writer.wait_closed()
-        return True
-    except Exception:
-        return False
+def _registered_proxy_engine(request: Request):
+    """The proxy engine the session manager registered, if any."""
+    sm = getattr(request.app.state, "session_manager", None)
+    if sm is not None:
+        getter = getattr(sm, "get_proxy_engine", None)
+        if callable(getter):
+            return getter()
+    return getattr(request.app.state, "proxy_engine", None)
 
 
 @router.get("/health", response_model=HealthResponse)
 async def health_check(request: Request):
     proxy_port = getattr(request.app.state, "proxy_port", DEFAULT_PROXY_PORT)
-    proxy_ok = await _check_port("127.0.0.1", proxy_port)
+
+    # The engine's own state is the truth; /health is public, so it only
+    # ever says whether the proxy accepts connections, is starting, or is
+    # not running — never the failure reason (that lives in /proxy/status).
+    proxy_engine = _registered_proxy_engine(request)
+    if proxy_engine is not None and getattr(proxy_engine, "running", False) is True:
+        proxy_check = {
+            "status": "ok",
+            "message": "Proxy is accepting connections",
+            "port": proxy_port,
+        }
+    elif proxy_engine is not None and getattr(proxy_engine, "starting", False) is True:
+        proxy_check = {
+            "status": "down",
+            "message": "Proxy is starting",
+            "port": proxy_port,
+        }
+    else:
+        proxy_check = {
+            "status": "down",
+            "message": "Proxy is not running",
+            "port": proxy_port,
+        }
 
     loader: PluginLoader | None = getattr(request.app.state, "plugin_loader", None)
     scanner_names = []
@@ -57,13 +75,7 @@ async def health_check(request: Request):
 
     checks = {
         "api": {"status": "ok", "message": "API is running"},
-        "proxy": {
-            "status": "ok" if proxy_ok else "down",
-            "message": "Proxy is accepting connections" if proxy_ok else "Proxy is not responding",
-            # The real port the proxy listens on, so the Web UI never has to
-            # guess one (it used to print a hardcoded port).
-            "port": proxy_port,
-        },
+        "proxy": proxy_check,
         "scanners": {
             "status": "ok" if scanner_names else "degraded",
             "count": len(scanner_names),

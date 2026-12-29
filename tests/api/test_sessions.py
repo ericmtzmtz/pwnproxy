@@ -1,3 +1,4 @@
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -181,6 +182,28 @@ class TestScopeAPI:
         callback.assert_awaited_once()
         arg = callback.call_args[0][0]
         assert arg["in_scope"] == ["https://z.com/*"]
+
+    def test_import_burp_writes_through_update_scope_and_pushes(self, scope_client):
+        """POST /import/burp goes through manager.update_scope (persisted)
+        and push_scope reaches a running crawler — not direct field mutation."""
+        crawler = MagicMock()
+        crawler.running = True
+        app.state.crawler_process = crawler
+        burp_config = json.dumps({
+            "target": {"scope": {"include": [{"prefix": "https://burp.example/*"}], "exclude": []}}
+        })
+        resp = scope_client.post("/api/v1/import/burp", json={"config": burp_config})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert (body["status"], body["imported"], body["include_count"], body["exclude_count"]) == ("ok", 1, 1, 0)
+        scope = app.state.session_manager.scope
+        assert scope.in_scope == ["https://burp.example/*"]
+        assert scope.enabled is True
+        app.state.session_manager.save.assert_awaited_once()
+        crawler.send_to_worker.assert_called_once_with(
+            "scope.updated",
+            {"in_scope": ["https://burp.example/*"], "out_of_scope": [], "enabled": True},
+        )
 
     def test_update_scope_sends_to_crawler(self, scope_client):
         """scope.updated is sent to crawler subprocess via feed bridge."""

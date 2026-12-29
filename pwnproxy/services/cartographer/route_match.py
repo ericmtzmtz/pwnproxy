@@ -1,4 +1,4 @@
-"""Pure matching of JS mentions against concrete traffic routes (D20).
+"""Pure matching of JS mentions against concrete traffic routes.
 
 One function, :func:`match_routes`, is THE matcher of the product: the
 cross-run fusion today, the view and the tree next all go through it, never
@@ -20,7 +20,7 @@ JS bundle mentions) claims a *concrete route* (a traffic group) when:
   one only matches a dynamic id), at least 2 literal segments coincide (3 when
   the route sits on a host that is not the pattern's own), AND the route's
   FIRST non-empty segment is one of those coinciding literals on both sides —
-  a marker at the front never licenses a later spend (D20, amended 27/12). A
+  a marker at the front never licenses a later spend. A
   marker never matches an empty segment.
 - **Operation**: compared by its last dotted part (``sessions.signIn`` ~
   ``signIn``); a mention WITHOUT operation matches any operation (``/graphql``).
@@ -35,7 +35,7 @@ And to WHICH ones it joins, in this order:
 2. **Method**: the same method; if there is none, ``UNKNOWN`` and ``GET``
    match whatever exists. ``POST``/``PUT``/``PATCH``/``DELETE`` without
    traffic of that method stay ``shadow``. An ``OPTIONS`` concrete route
-   matches NOTHING (this decides it here, D21 needs it too); ``HEAD`` gets no
+   matches NOTHING (decided here; tested-route matching relies on it too); ``HEAD`` gets no
    special treatment.
 3. **Evidence**: the pattern joins all ``confirmed`` routes on its own hosts;
    if none, all ``confirmed`` on other hosts; if none, all that remain on its
@@ -61,10 +61,10 @@ from pwnproxy.services.cartographer.traffic_diff import normalize_path_template
 #: Whole segment between braces with nothing else inside -> marker.
 _MARKER_SEGMENT_RE = re.compile(r"^\{[^{}]*\}$")
 
-#: Method spellings with fallback semantics (D20 join rule 2).
+#: Method spellings with fallback semantics (join rule 2).
 _FALLBACK_METHODS = frozenset({"UNKNOWN", "GET"})
 
-#: An OPTIONS concrete route matches nothing (D20, decided here).
+#: An OPTIONS concrete route matches nothing (decided here).
 _OPTIONS_METHOD = "OPTIONS"
 
 #: Literal coincidences required for a JS marker against a traffic literal:
@@ -92,7 +92,7 @@ def _operation_tail(operation_key: str) -> str:
 
 @dataclass(frozen=True)
 class RoutePattern:
-    """One JS mention reduced to what it claims (D20 matcher input).
+    """One JS mention reduced to what it claims (matcher input).
 
     ``hosts`` are the pattern's possible hosts in persisted form (port
     included); ``other_hosts`` opens the foreign-host branch (``page``/
@@ -109,7 +109,7 @@ class RoutePattern:
 
 @dataclass(frozen=True)
 class ConcreteRoute:
-    """One traffic group reduced to what it proves (D20 matcher input).
+    """One traffic group reduced to what it proves (matcher input).
 
     ``confirmed`` is the evidence verdict the caller computed WITHOUT counting
     the JS (block responses set aside as usual); the matcher only reads it.
@@ -129,7 +129,7 @@ def mention_pattern(
     host: str,
     host_source: str,
 ) -> RoutePattern:
-    """One stored JS mention reduced to its matcher pattern (D20).
+    """One stored JS mention reduced to its matcher pattern.
 
     The run and the view build patterns ONLY through this function, so both
     sides read the host branch the same way. With a host the pattern claims
@@ -241,8 +241,8 @@ class _PatternPlan:
     #: Every literal position (empty segments included) posted for lookup.
     literal_positions: tuple[tuple[int, str], ...]
     #: The same positions as a SET: "the route's first non-empty segment is
-    #: one of the coinciding literals" is an O(1) membership test (D20 line
-    #: 1128: the coincidences must include THE FIRST).
+    #: one of the coinciding literals" is an O(1) membership test (the
+    #: coincidences must include THE FIRST).
     literal_positions_set: frozenset[int]
     op_tail: str
     hosts: frozenset[str]
@@ -306,7 +306,7 @@ def _feasible_cost(plan: _PatternPlan, info: _RouteInfo, host_is_own: bool) -> i
         required = _MIN_LITERALS_OWN_HOST if host_is_own else _MIN_LITERALS_FOREIGN_HOST
         if plan.coincidences < required:
             return None
-        # The FIRST among the coinciding literals (D20, amended 27/12): the
+        # The FIRST among the coinciding literals: the
         # route's FIRST non-empty segment must BE one of them — a literal
         # position of the plan (postings guarantee equality there). A MARKER
         # at the front does not qualify, whatever the marker it faces and
@@ -396,7 +396,7 @@ def match_routes(
             ``OPTIONS`` routes never match anything.
 
     Returns:
-        One tuple per pattern of route indices ascending, following the D20
+        One tuple per pattern of route indices ascending, following the
         join order: most-specific-wins (ties keep all), then method, then
         the evidence tiers (confirmed own hosts, confirmed others, remaining
         own-host routes). Identical patterns share ONE computation and get

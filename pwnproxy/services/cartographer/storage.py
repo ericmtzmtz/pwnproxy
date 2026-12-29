@@ -1,6 +1,6 @@
-"""SQLite persistence for the JS application cartographer (Lote 1A).
+"""SQLite persistence for the JS application cartographer.
 
-Nine tables per session database (``cartographer.db`` next to ``traffic.db``):
+Ten tables per session database (``cartographer.db`` next to ``traffic.db``):
 
 - ``cartographer_runs``            — one row per run (lifecycle + counters).
 - ``cartographer_endpoints``       — discovered HTTP endpoints of a run.
@@ -10,7 +10,8 @@ Nine tables per session database (``cartographer.db`` next to ``traffic.db``):
 - ``cartographer_boundaries``      — trust-boundary crossings of a run.
 - ``cartographer_bundle_cache``    — parsed-bundle cache keyed by SHA-256.
 - ``cartographer_slice_llm_cache`` — LLM slice annotations keyed by SHA-1.
-- ``cartographer_discards``        — branch discards (audit log, additive, D19).
+- ``cartographer_discards``        — branch discards (audit log, additive).
+- ``cartographer_node_labels``     — LLM labels per tree branch.
 
 Patterns follow :mod:`pwnproxy.services.crawler.storage`: dedicated
 metadata (never shares ``Base.metadata``), ``PRAGMA journal_mode=WAL`` on
@@ -71,6 +72,7 @@ from pwnproxy.services.cartographer.run_merge import merge_session_rows
 from pwnproxy.services.cartographer.schemas import (
     HIDDEN_CATEGORIES,
     LLM_PROMPT_VERSION,
+    NODE_LABEL_PROMPT_VERSION,
     SLICER_VERSION,
     BoundaryEntry,
     CartographerRunSummary,
@@ -79,6 +81,7 @@ from pwnproxy.services.cartographer.schemas import (
     EndpointEntry,
     EndpointKind,
     GhostFieldEntry,
+    NodeLabel,
     WebSocketRouteEntry,
 )
 from pwnproxy.services.cartographer.tested_view import (
@@ -87,6 +90,7 @@ from pwnproxy.services.cartographer.tested_view import (
 )
 from pwnproxy.services.cartographer.traffic_diff import normalize_stored_path_template
 from pwnproxy.services.cartographer.tree import (
+    LEVEL_CATEGORY,
     LEVEL_HOST,
     LEVEL_PATH,
     NodeNotFound,
@@ -116,7 +120,7 @@ logger = logging.getLogger(__name__)
 #: Sections accepted by :meth:`CartographerStorage.get_map`.
 MAP_SECTIONS = ("all", "summary", "endpoints", "ghost_fields", "chunks", "websockets", "boundaries")
 
-#: The eight view categories, in the frozen vocabulary order (D1/D13/D20):
+#: The eight view categories, in the frozen vocabulary order:
 #: every ``category_counts`` map carries exactly these keys.
 _ALL_CATEGORIES: tuple[str, ...] = tuple(get_args(EndpointCategory))
 
@@ -127,9 +131,9 @@ _ALL_KINDS: tuple[str, ...] = tuple(get_args(EndpointKind))
 #: Row ids per primary-key snippet lookup batch (SQLite bind limits).
 _SNIPPET_ID_CHUNK = 500
 
-#: Bulk-write batch size (Core inserts and the D9 rewrite run in batches of
+#: Bulk-write batch size (Core inserts and the rewrite run in batches of
 #: 500 parameter sets: tens of thousands of rows never cross the event loop
-#: in one piece — D20/J3c budget keeps every stall under 100 ms).
+#: in one piece — the stall budget keeps every stall under 100 ms).
 _INSERT_BATCH = 500
 
 #: Row-read batch for the first-run search inside ``save_run``: materializing
@@ -137,7 +141,7 @@ _INSERT_BATCH = 500
 #: ~100 ms; each batch is folded in a worker thread instead.
 _READ_BATCH = 2000
 
-#: D9 write-back: always writes ``category``; fills ``host`` ONLY when the
+#: Write-back: always writes ``category``; fills ``host`` ONLY when the
 #: stored host is empty, and writes ``host_source`` only when it filled (a row
 #: that already had a host keeps its host AND its host_source). Never deletes
 #: rows and never rewrites any other column (the snippet is not touched). The
@@ -160,7 +164,7 @@ _WRITE_BACK_SQL = text(
 
 @dataclass(frozen=True)
 class SessionEndpointRow:
-    """One persisted endpoint row of a session (read side of the D9 write-back).
+    """One persisted endpoint row of a session (read side of the write-back).
 
     The entry never carries ``slice_snippet`` (the light read does not load
     the column): the write-back only resolves host and classifies, it never
@@ -174,7 +178,7 @@ class SessionEndpointRow:
 
 @dataclass(frozen=True)
 class EndpointRewrite:
-    """Write-back instruction for one persisted endpoint row (D9).
+    """Write-back instruction for one persisted endpoint row.
 
     ``save_run`` applies it in the SAME transaction as the new run: it writes
     ``category`` on every row, fills ``host`` only if the stored host is empty
@@ -218,11 +222,11 @@ class RunORM(CartographerBase):
     lazy_chunks_hidden_count: Mapped[int] = mapped_column(Integer, default=0)
     websockets_count: Mapped[int] = mapped_column(Integer, default=0)
     high_risk_boundaries_count: Mapped[int] = mapped_column(Integer, default=0)
-    #: D9 view-rules version (``""`` in legacy rows; additive column).
+    #: View-rules version (``""`` in legacy rows; additive column).
     rules_version: Mapped[str] = mapped_column(Text, default="")
-    #: D20 run totals (additive columns, NULL in old-format runs — a run whose
+    #: Run totals (additive columns, NULL in old-format runs — a run whose
     #: ``observed_endpoints_count`` is NULL writes NULL in the three endpoint
-    #: D20 columns too; readers decide the view path by this field).
+    #: run-total columns too; readers decide the view path by this field).
     observed_endpoints_count: Mapped[int | None] = mapped_column(
         Integer, nullable=True, default=None
     )
@@ -254,16 +258,16 @@ class EndpointORM(CartographerBase):
     hit_count: Mapped[int] = mapped_column(Integer, default=0)
     slice_snippet: Mapped[str] = mapped_column(Text, default="")
     semantic_notes: Mapped[str] = mapped_column(Text, default="")
-    #: D1/D2 view classification and host provenance (additive columns; a
-    #: legacy row gets ``unknown`` / ``""``), plus the anchor position D8.
+    #: View classification and host provenance (additive columns; a
+    #: legacy row gets ``unknown`` / ``""``), plus the anchor position.
     category: Mapped[str] = mapped_column(String(20), default="unknown")
     host_source: Mapped[str] = mapped_column(String(20), default="")
     bundle_offset: Mapped[int] = mapped_column(Integer, default=-1)
-    #: D20 evidence trio (additive columns; NULL in old-format rows). Note
+    #: Evidence trio (additive columns; NULL in old-format rows). Note
     #: ``in_js`` is THREE-state in SQL: ``IS NULL`` (old format / unknown),
     #: ``= 1`` and ``= 0`` are different cases — NULL is not False.
     #: ``first_run_id`` answers "was this row on the map when the branch was
-    #: discarded?" (D19); it is never published by ``/map`` nor ``/tree``.
+    #: discarded?"; it is never published by ``/map`` nor ``/tree``.
     evidence: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
     in_js: Mapped[bool | None] = mapped_column(Boolean, nullable=True, default=None)
     first_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None)
@@ -355,8 +359,29 @@ class SliceLLMCacheORM(CartographerBase):
     updated_at: Mapped[str] = mapped_column(String(40), default="")
 
 
+class NodeLabelORM(CartographerBase):
+    """LLM labels per tree branch of a host.
+
+    The composite key ``(host, path_prefix, prompt_version, model_id)``
+    deliberately carries NO ``category``: a branch's category can change
+    between runs while what the routes do (the label's meaning) does not, so
+    a category-free key maximizes cache reuse. ``path_prefix`` is the exact
+    canonical prefix the tree publishes (``""`` for the host node).
+    """
+
+    __tablename__ = "cartographer_node_labels"
+
+    host: Mapped[str] = mapped_column(String(255), primary_key=True)
+    path_prefix: Mapped[str] = mapped_column(Text, primary_key=True)
+    prompt_version: Mapped[str] = mapped_column(String(20), primary_key=True)
+    model_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    label: Mapped[str] = mapped_column(Text, default="")
+    rationale: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    created_at: Mapped[str] = mapped_column(String(40), default="")
+
+
 class DiscardORM(CartographerBase):
-    """Branch discards of a session (D19, J2a): append-only audit rows.
+    """Branch discards of a session: append-only audit rows.
 
     No row is ever deleted. A partial unique index keeps at most one live
     discard (``proposed``/``active``) per ``(host, path_prefix)`` key, so two
@@ -447,7 +472,7 @@ _LIGHT_ROW_FIELDS = (
     "first_run_id",
 )
 
-#: Ghost-field and chunk columns read with the view (D17.5): the connection
+#: Ghost-field and chunk columns read with the view: the connection
 #: evidence travels inside the cached ``EndpointView``, read once per build as
 #: plain tuples that are merged in the worker thread.
 _LIGHT_GHOST_COLUMNS = (
@@ -526,6 +551,7 @@ _ALL_TABLES = (
     BundleCacheORM.__table__,
     SliceLLMCacheORM.__table__,
     DiscardORM.__table__,
+    NodeLabelORM.__table__,
 )
 
 
@@ -571,9 +597,29 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _current_node_label_model_id() -> str:
+    """``model_id`` the tree read keys node labels by: the CURRENT one.
+
+    Resolved exactly like the labeling pass resolves it (config-fallback
+    client + :func:`...semantic.resolve_model_id`), so a label written by a
+    run is found by the next read. Local imports on purpose:
+    ``semantic`` imports this module, so a top-level import would cycle.
+    Never raises — any config problem falls back to ``"default"`` and the
+    tree simply reads without labels.
+    """
+    try:
+        from pwnproxy.ai.llm.providers import create_client_from_config
+        from pwnproxy.services.cartographer.semantic import resolve_model_id
+
+        return resolve_model_id(create_client_from_config(), "")
+    except Exception:  # malformed config, broken provider registry: read anyway
+        logger.debug("node-label model resolution failed; keying by 'default'", exc_info=True)
+        return "default"
+
+
 @dataclass(frozen=True)
 class _RunSelection:
-    """Runs of one map/tree read, oldest first (D17.6)."""
+    """Runs of one map/tree read, oldest first."""
 
     run_rows: list[RunORM]
     ordinals: dict[str, int]
@@ -582,7 +628,7 @@ class _RunSelection:
 
 @dataclass(frozen=True)
 class DiscardView:
-    """Everything the discard counters need from ONE read (D19, J2b).
+    """Everything the discard counters need from ONE read.
 
     ``view`` is the cached endpoint view over every run of the session (all
     categories, no request filters), ``ordinals`` maps each run id to its
@@ -603,7 +649,7 @@ async def _select_runs(
 ) -> _RunSelection | None:
     """Runs to read: an explicit ``run_id`` or every run of the session.
 
-    ONE function decides this for ``get_map`` and ``get_tree`` (D17.6). Returns
+    ONE function decides this for ``get_map`` and ``get_tree``. Returns
     ``None`` when there is nothing to read (unknown ``run_id`` or no run at
     all); every section coalesces over the returned runs, oldest first.
 
@@ -645,7 +691,7 @@ class CartographerStorage:
 
     @property
     def engine(self) -> AsyncEngine:
-        """The async engine this repository reads and writes (D19, J2b)."""
+        """The async engine this repository reads and writes."""
         return self._engine
 
     # -- schema ---------------------------------------------------------------
@@ -708,7 +754,7 @@ class CartographerStorage:
     ) -> None:
         """Persist a run and all of its entries in ONE atomic transaction.
 
-        ``endpoint_rewrites`` is the D9 write-back computed by the service
+        ``endpoint_rewrites`` is the write-back computed by the service
         over every persisted endpoint row of the session; it runs inside the
         same transaction (a failure rolls back the run and the write-back
         together) and never deletes rows or rewrites anything but ``category``,
@@ -716,7 +762,7 @@ class CartographerStorage:
         """
         run_row = RunORM(**summary.to_dict())
         # An old-format run (null observed count) stores NULL in the three
-        # endpoint D20 columns even though ``EndpointEntry`` defaults them.
+        # evidence columns even though ``EndpointEntry`` defaults them.
         new_format = summary.observed_endpoints_count is not None
         prepared = (
             await asyncio.to_thread(
@@ -728,7 +774,7 @@ class CartographerStorage:
         async with self._factory() as session:
             async with session.begin():
                 # FIRST WRITE of the transaction: SQLite opens the transaction
-                # and takes the write lock WITH it, so the D9 rewrite and the
+                # and takes the write lock WITH it, so the rewrite and the
                 # first-run search below all run inside. Everything preparable
                 # was prepared before this point (worker thread).
                 session.add(run_row)
@@ -810,12 +856,12 @@ class CartographerStorage:
                         }
                         for rewrite in endpoint_rewrites
                     ]
-                    # The D9 rewrite goes in batches too (same stall budget).
+                    # The rewrite goes in batches too (same stall budget).
                     for start in range(0, len(rewrites), _INSERT_BATCH):
                         await session.execute(
                             _WRITE_BACK_SQL, rewrites[start : start + _INSERT_BATCH]
                         )
-                # Order inside the transaction: run row -> D9 rewrite ->
+                # Order inside the transaction: run row -> rewrite ->
                 # first-run search (it must see the hosts the rewrite filled)
                 # -> endpoint rows. Rows are inserted with Core in batches, in
                 # the order received.
@@ -826,7 +872,7 @@ class CartographerStorage:
                     params_only = [params for params, _, _ in prepared]
                     for start in range(0, len(params_only), _INSERT_BATCH):
                         await session.execute(statement, params_only[start : start + _INSERT_BATCH])
-        # New run rows and the D9 write-back (which rewrites rows of older
+        # New run rows and the write-back (which rewrites rows of older
         # runs in the same transaction) both invalidate every cached view of
         # this engine.
         bump_generation(self._engine)
@@ -839,7 +885,7 @@ class CartographerStorage:
     ) -> None:
         """Fill ``first_run_id`` of the qualified rows of a NEW-format run.
 
-        Runs INSIDE the save transaction, AFTER the D9 write-back (which can
+        Runs INSIDE the save transaction, AFTER the write-back (which can
         fill the host of a previous run's key — the search must see it). P is
         the run before this one in ``_select_runs`` order (the view's order);
         the just-inserted run row is excluded by id so it never reads itself
@@ -849,7 +895,7 @@ class CartographerStorage:
           view key (several rows of the run sharing the key: the oldest one);
           with no row or a null value, this run.
         - P old-format (or no earlier run at all): the OLDEST run of the
-          session where the key was confirmed or in the JS, derived as in J3a
+          session where the key was confirmed or in the JS, derived
           over ONE pass of the historic rows (never a query per key); with no
           hit, this run.
 
@@ -1028,6 +1074,109 @@ class CartographerStorage:
                     row.annotation_json = json.dumps(annotation)
                     row.updated_at = now
 
+    async def get_cached_node_labels(
+        self,
+        host: str,
+        model_id: str,
+        prompt_version: str = NODE_LABEL_PROMPT_VERSION,
+    ) -> dict[str, NodeLabel]:
+        """Every cached LLM label of one host, indexed by ``path_prefix``.
+
+        One bulk query per host: the tree read calls this once per host per
+        request — never once per node — and looks each branch up with an
+        exact ``dict.get(path_prefix)``. An unknown host/model generation
+        simply answers ``{}``: reads never trigger a live LLM call.
+        """
+        async with self._factory() as session:
+            query = select(NodeLabelORM).where(
+                NodeLabelORM.host == host,
+                NodeLabelORM.prompt_version == prompt_version,
+                NodeLabelORM.model_id == model_id,
+            )
+            rows = (await session.execute(query)).scalars().all()
+            return {
+                row.path_prefix: NodeLabel(
+                    path_prefix=row.path_prefix,
+                    label=row.label,
+                    rationale=row.rationale,
+                )
+                for row in rows
+            }
+
+    async def put_node_labels(
+        self,
+        host: str,
+        model_id: str,
+        labels: Sequence[NodeLabel],
+        prompt_version: str = NODE_LABEL_PROMPT_VERSION,
+    ) -> None:
+        """Upsert one host's whole label batch in a single transaction.
+
+        Rows that already exist keep their key (and their ``created_at``);
+        their ``label``/``rationale`` are replaced. Nothing is ever deleted —
+        labels of other hosts (or of other prefixes of this host) survive
+        untouched, so the cache only grows.
+        """
+        if not labels:
+            return
+        now = _utc_now_iso()
+        async with self._factory() as session:
+            async with session.begin():
+                for item in labels:
+                    row = await session.get(
+                        NodeLabelORM, (host, item.path_prefix, prompt_version, model_id)
+                    )
+                    if row is None:
+                        session.add(
+                            NodeLabelORM(
+                                host=host,
+                                path_prefix=item.path_prefix,
+                                prompt_version=prompt_version,
+                                model_id=model_id,
+                                label=item.label,
+                                rationale=item.rationale,
+                                created_at=now,
+                            )
+                        )
+                    else:
+                        row.label = item.label
+                        row.rationale = item.rationale
+
+    async def _node_labels_for(
+        self, node_ref: NodeRef | None, ordered_rows: Sequence[MergeRecord]
+    ) -> dict[str, dict[str, str]]:
+        """LLM labels for ONE tree read: one cached read per host.
+
+        The root reads none (category nodes never carry a label); a category
+        level reads every host present in its rows; a host/path level reads
+        its single opened host. Best-effort by contract: any failure (label
+        table missing on an old database, unresolvable model) answers ``{}``
+        so the tree is served with every ``llm_label`` at ``None`` instead of
+        failing the read — reads never make a live LLM call.
+        """
+        try:
+            if node_ref is None:
+                return {}
+            if node_ref.level == LEVEL_CATEGORY:
+                hosts = sorted({str(record.data.get("host") or "") for record in ordered_rows})
+            else:
+                hosts = [node_ref.host]
+            model_id = _current_node_label_model_id()
+            labels: dict[str, dict[str, str]] = {}
+            for host in hosts:
+                cached = await self.get_cached_node_labels(host, model_id)
+                if cached:
+                    labels[host] = {
+                        prefix: item.label for prefix, item in cached.items() if item.label
+                    }
+            return labels
+        except Exception:
+            logger.debug(
+                "node labels unavailable for this read; serving tree without llm_label",
+                exc_info=True,
+            )
+            return {}
+
     # -- reads ------------------------------------------------------------------
 
     async def get_latest_run(self, session_id: str | None = None) -> CartographerRunSummary | None:
@@ -1049,8 +1198,8 @@ class CartographerStorage:
     ) -> list[SessionEndpointRow]:
         """Every persisted endpoint row of a session, without its snippet.
 
-        Read side of the D9 write-back: the service resolves hosts (D6) and
-        classifies (D2) these rows with the context of the new run and hands
+        Read side of the write-back: the service resolves hosts and
+        classifies these rows with the context of the new run and hands
         the resulting :class:`EndpointRewrite` list back to :meth:`save_run`,
         which applies it in the same transaction. ``slice_snippet`` is never
         loaded (the entry carries the default ``""``): the write-back never
@@ -1104,12 +1253,12 @@ class CartographerStorage:
         run contributes, the additive envelope key ``merged_run_ids`` lists
         them oldest-first. ``summary`` always describes the latest run.
 
-        Endpoint view (D9/D12/D13), in this order: persisted classification →
+        Endpoint view, in this order: persisted classification →
         normal merge over the UNION of every run → grouping of inferred-host
         duplicates (skipped for an explicit ``run_id``, which is raw history)
         → ``can_target`` computed per row from its final host (view-only, never
         persisted) → ``category``/``include_hidden`` filter → host/kind/risk filter →
-        D12 order (rarity computed over the visible, already grouped set) →
+        sort order (rarity computed over the visible, already grouped set) →
         ``limit``/``offset``. ``category_counts`` carries the eight category
         counts of the endpoint section after grouping, respecting host (by
         host or ``candidate_hosts``), kind and risk, and ignoring ``category``,
@@ -1143,7 +1292,7 @@ class CartographerStorage:
                 on never moves a row: placement is the same in both modes.
             exclude_kinds: INTERNAL kind-exclusion set applied before the
                 page is cut (plugin readers keep leads behind thousands of
-                normal rows; D20/J3c2). Neither REST nor MCP publishes it and
+                normal rows). Neither REST nor MCP publishes it and
                 it changes neither counter: ``kind_counts`` ignores it.
             tested: When ``true``/``false``, keep only the rows that did /
                 did not receive an answered probe (the published ``tested``
@@ -1177,9 +1326,9 @@ class CartographerStorage:
             "websockets": [],
             "boundaries": [],
             "category_counts": _zero_category_counts(),
-            # D20: no run -> the kind counters are 0, like ``category_counts``.
+            # no run -> the kind counters are 0, like ``category_counts``.
             "kind_counts": _zero_kind_counts(),
-            # D19: no run -> the three counters are 0, like ``category_counts``.
+            # no run -> the three counters are 0, like ``category_counts``.
             "discarded_count": 0,
             "discarded_new_count": 0,
             "discarded_ghost_fields_count": 0,
@@ -1195,7 +1344,7 @@ class CartographerStorage:
             # generation (see :mod:`...cartographer.view_cache`).
             generation = cache_generation(self._engine)
             # Runs are collected oldest-first by the shared selection helper
-            # (D17.6). The summary keeps describing the LATEST run honestly,
+            # The summary keeps describing the LATEST run honestly,
             # while every section coalesces across all of them by stable entity
             # keys (monotonicity: a degraded re-run never destroys previously
             # stored data — see :mod:`...cartographer.merge`).
@@ -1221,11 +1370,11 @@ class CartographerStorage:
                 "websockets": [],
                 "boundaries": [],
                 # ``None`` (no data, not a false zero) unless the endpoint
-                # section is part of this read (D13).
+                # section is part of this read.
                 "category_counts": None,
-                # D20: ``None`` unless the endpoint section is part of this read.
+                # ``None`` unless the endpoint section is part of this read.
                 "kind_counts": None,
-                # D19: ``None`` (no data) unless the matching section is read.
+                # ``None`` (no data) unless the matching section is read.
                 "discarded_count": None,
                 "discarded_new_count": None,
                 "discarded_ghost_fields_count": None,
@@ -1241,7 +1390,7 @@ class CartographerStorage:
                 # keep the classic envelope shape untouched.
                 envelope["merged_run_ids"] = list(run_ids)
 
-            # D19: the discard table is only read when the projection has
+            # the discard table is only read when the projection has
             # endpoints or ghost fields (the other sections do not change).
             discards = (
                 await self._load_discards(session)
@@ -1368,14 +1517,14 @@ class CartographerStorage:
     ) -> dict[str, Any]:
         """One level of the endpoint tree over the SAME view as :meth:`get_map`.
 
-        Contract D17: root (``node is None``) -> categories -> hosts -> path
+        Contract: root (``node is None``) -> categories -> hosts -> path
         trie, one level per call. Uses the shared merged view (cached per
         engine) and the same filter/count rules as ``get_map``; the CPU part
         runs in a worker thread. Connections (source assets, ghost-field
         entities, shared identifier key names) are built only for ``host`` and
         ``path`` nodes, from the connection evidence cached in the view of the
         same run set. Opening a hidden-category node is the explicit request:
-        it reads the same rows as ``include_hidden=True`` (D17.2); every other
+        it reads the same rows as ``include_hidden=True``; every other
         filter still applies, and an explicit ``category`` that differs from
         the node's still answers not-found.
 
@@ -1387,7 +1536,7 @@ class CartographerStorage:
         trail of the deepest node holding that route in the filtered view, or
         ``null`` when the route is not in the view.
 
-        D19: active discards are applied AFTER the cache, through the same
+        Active discards are applied AFTER the cache, through the same
         placement pass as ``get_map``. Opening a node wholly covered by an
         active discard implies ``include_discarded=True``; a node that exists
         only in the discard-free view (all its rows hidden or moved to another
@@ -1461,6 +1610,9 @@ class CartographerStorage:
             if node_ref is not None:
                 if picked.node_state == _NODE_MISSING:
                     raise NodeNotFound(node_ref)
+                # ONE cached label read per host for the whole request (never
+                # per node, never a live LLM call on read).
+                node_labels = await self._node_labels_for(node_ref, picked.ordered)
                 if picked.node_state == _NODE_EMPTY:
                     # No filtered rows here: the trail is the structural chain
                     # in the discard-free view (the placement has nothing).
@@ -1470,6 +1622,7 @@ class CartographerStorage:
                         trail=node_trail(view.rows, view.segments, node_ref),
                         tested_records=picked.tested_records,
                         segments=picked.segments,
+                        node_labels=node_labels,
                     )
                 else:
                     level = await asyncio.to_thread(
@@ -1486,6 +1639,7 @@ class CartographerStorage:
                         discarded_ids=picked.discarded_ids,
                         full=full,
                         tested_records=picked.tested_records,
+                        node_labels=node_labels,
                     )
             else:
                 level = await asyncio.to_thread(
@@ -1554,7 +1708,7 @@ class CartographerStorage:
     async def load_discard_view(
         self, *, session_id: str | None = None
     ) -> DiscardView | None:
-        """Cached endpoint view of every run, for the discard counters (J2b).
+        """Cached endpoint view of every run, for the discard counters.
 
         ONE read for the discard routes: the same ``_select_runs`` and cached
         view pipeline ``get_map``/``get_tree`` use (every run, every category,
@@ -1589,7 +1743,7 @@ class CartographerStorage:
             )
 
     async def load_discards(self) -> DiscardSet:
-        """Live discards (proposed or active) of the session, one query (D19).
+        """Live discards (proposed or active) of the session, one query.
 
         Public read for consumers outside this module (the LLM slice selection
         in :mod:`...cartographer.service`): opens its own session and reuses the
@@ -1600,7 +1754,7 @@ class CartographerStorage:
             return await self._load_discards(session)
 
     async def _load_discards(self, session: AsyncSession) -> DiscardSet:
-        """Live discards (proposed or active) of the session, one query (D19).
+        """Live discards (proposed or active) of the session, one query.
 
         With no live row the resulting set is empty and the callers skip the
         row traversal entirely: the only extra cost of the feature is this
@@ -1644,7 +1798,7 @@ class CartographerStorage:
         event loop; the merge, grouping, ``can_target`` computation and the
         connection evidence run in a worker thread over plain tuples (no
         SQLAlchemy object crosses threads) and only on a cache miss. One build
-        at a time per engine (D17.4): a reader that waited re-checks the cache
+        at a time per engine: a reader that waited re-checks the cache
         before building. See :mod:`...cartographer.view_cache` for the key and
         invalidation rules.
         """
@@ -1746,9 +1900,9 @@ class CartographerStorage:
         """Endpoint section of :meth:`get_map` plus its counters.
 
         Shares the cached merged view and the filter/count helper with
-        :meth:`get_tree` (D17). Rows are read WITHOUT ``slice_snippet``; only
+        :meth:`get_tree`. Rows are read WITHOUT ``slice_snippet``; only
         the returned page gets its winning snippet resolved afterwards (API
-        output is unchanged). Live discards (D19) are applied after the cache
+        output is unchanged). Live discards are applied after the cache
         through the shared selection pass (:func:`_select_endpoint_rows`, one
         worker-thread call covering placement, filters, order and the
         new-discard count): the returned page, ``category_counts`` and
@@ -1925,7 +2079,7 @@ def _zero_category_counts() -> dict[str, int]:
 
 
 def _zero_kind_counts() -> dict[str, int]:
-    """The kind counters, all zero, in vocabulary order (D20)."""
+    """The kind counters, all zero, in vocabulary order."""
     return {name: 0 for name in _ALL_KINDS}
 
 
@@ -1938,7 +2092,7 @@ def _category_of(data: Mapping[str, Any]) -> str:
 
 
 def _matches_endpoint_host(data: dict[str, Any], host: str) -> bool:
-    """D9 host filter: the row host OR any of its ``candidate_hosts``."""
+    """Host filter: the row host OR any of its ``candidate_hosts``."""
     if data.get("host") == host:
         return True
     candidates = data.get("candidate_hosts")
@@ -2005,7 +2159,7 @@ def _prepare_endpoint_rows(
 
     Pure CPU work meant for ``asyncio.to_thread`` (the JSON serialization of
     tens of thousands of rows must never block the event loop). An old-format
-    run (``new_format=False``) stores NULL in the three D20 columns even
+    run (``new_format=False``) stores NULL in the three evidence columns even
     though ``EndpointEntry`` defaults ``evidence="none"``/``in_js=False``:
     readers tell the formats apart by the STORED value. ``first_run_id``
     stays None here; :meth:`CartographerStorage.save_run` fills it inside the
@@ -2080,8 +2234,8 @@ def _signal_batch_fold(
 ) -> dict[tuple[str, str, str, str], int]:
     """View key -> earliest signal-run index over ONE batch of historic rows.
 
-    Old-P ``first_run_id`` derivation (D19/D20), batched: every historic row
-    is judged AS IN J3A — evidence derived from statuses and ``in_js`` from
+    Old-P ``first_run_id`` derivation, batched: every historic row
+    is judged the same way — evidence derived from statuses and ``in_js`` from
     kind/source asset, NEVER the stored values, even on rows of newer-format
     runs stored before — so what the map used to teach decides. Only the
     smallest index per key crosses back to the loop; the caller merges the
@@ -2124,12 +2278,12 @@ def _build_endpoint_view(
 ) -> EndpointView:
     """Merge, group and annotate the light rows (pure CPU, runs in a thread).
 
-    Recipient of the D17 shared pipeline: normal merge over the union of the
+    Recipient of the shared pipeline: normal merge over the union of the
     runs, grouping of inferred-host duplicates (skipped for an explicit
     ``run_id``, which is raw history), then ``can_target`` computed per row
     from its final host (view-only, never persisted), plus the merged
     ghost fields and the ``chunk_url -> from_asset`` map that tree connections
-    read (D17.5). *raw_rows*, *ghost_rows* and *chunk_rows* are plain tuples
+    read. *raw_rows*, *ghost_rows* and *chunk_rows* are plain tuples
     in ``_LIGHT_*_FIELDS`` order: no SQLAlchemy object or session ever crosses
     the thread boundary.
 
@@ -2139,7 +2293,7 @@ def _build_endpoint_view(
     :func:`~pwnproxy.services.cartographer.run_merge.merge_session_rows`
     (which keeps only the old rows the fused view still uses — traffic rows
     with the JS mark and mentions — and derives evidence/kind/risk itself);
-    without it, the J3a path is unchanged and the evidence is derived from
+    without it, the path is unchanged and the evidence is derived from
     statuses. ``first_run_ordinal`` comes from each row's ``first_run_id``
     when that run is among the ones read, else its own run. Every published
     row carries ``access_varies``; ``first_run_id`` never leaves this build.
@@ -2155,7 +2309,7 @@ def _build_endpoint_view(
             run_ordinal=ordinal,
             run_rules_version=run_versions.get(row.run_id, ""),
         )
-        # D19 provenance: a row inherited from an earlier run reports THAT
+        # provenance: a row inherited from an earlier run reports THAT
         # run ("was this route seen before the discard was decided?"); a null
         # id or one outside the read falls back to the row's own run.
         if row.first_run_id is not None:
@@ -2199,15 +2353,15 @@ def _build_endpoint_view(
                     present.add(pair)
                     bucket.append(pair)
     # Raw run history (explicit ``run_id``): read as stored, never grouped
-    # (D9). It still publishes ``candidate_hosts`` and the aligned
-    # ``alternatives`` (D19).
+    # It still publishes ``candidate_hosts`` and the aligned
+    # ``alternatives``.
     pipeline = (
         [with_candidate_hosts(record) for record in merged]
         if explicit_run
         else group_inferred_hosts(merged)
     )
-    # D20 verdict: AFTER merging and grouping (also for an explicit run_id —
-    # it is the same view) and BEFORE the signal frequencies and the D12 sort
+    # The verdict: AFTER merging and grouping (also for an explicit run_id —
+    # it is the same view) and BEFORE the signal frequencies and the sort
     # keys, so an ``unconfirmed`` row is not visible and never counts in the
     # rarity of the visible set. Both paths decide through the ONE function
     # of ``route_evidence``: the old one derives the inputs from statuses,
@@ -2296,10 +2450,10 @@ def _select_endpoint_rows(
     tested: bool | None = None,
     tested_flags: Mapping[tuple, dict[str, Any] | None] | None = None,
 ) -> _EndpointSelection:
-    """Shared D19 selection pass of ``get_map`` and ``get_tree``.
+    """Shared selection pass of ``get_map`` and ``get_tree``.
 
     Runs as ONE ``asyncio.to_thread`` call: placement (only with live
-    discards), request filters, D12 order, ``discarded_count`` /
+    discards), request filters, sort order, ``discarded_count`` /
     ``discarded_new_count`` and, for a ``node`` request, whether the node has
     rows here, is empty but existed (this placement or the discard-free view)
     or is missing. Pure over the cached view: never mutates it, and with no
@@ -2354,7 +2508,7 @@ def _select_endpoint_rows(
         if filter_rows_for_node(ordered, node_ref, segments):
             node_state = _NODE_WITH_ROWS
         elif discarded_in_node:
-            # D19: a node whose rows are only here as discarded rows (this
+            # a node whose rows are only here as discarded rows (this
             # placement has them, hidden or moved by the request) exists -> 200.
             node_state = _NODE_EMPTY
         else:
@@ -2408,19 +2562,19 @@ def _filter_endpoint_rows(
 ) -> tuple[
     list[MergeRecord], dict[str, int], dict[str, int], list[MergeRecord], list[MergeRecord]
 ]:
-    """Shared filters, counters and D12 order of map and tree (D17/D19/D20).
+    """Shared filters, counters and sort order of map and tree.
 
-    Order of the pass (D20): ``risk`` and ``host`` -> ``category_counts``
+    Order of the pass: ``risk`` and ``host`` -> ``category_counts``
     (carries the eight category counters after placement and grouping,
     respecting ``kind``, ignoring ``category``/``include_hidden``/pagination,
     host by ``host`` or ``candidate_hosts``) -> category, hidden and discarded
     filters -> ``kind_counts`` (the SAME request without ``kind``: respects
     risk, host, category/hidden and discarded, before pagination; it does not
-    change when ``kind`` is set or cleared) -> ``kind`` -> D12 order. The
+    change when ``kind`` is set or cleared) -> ``kind`` -> sort order. The
     last return value is every discarded row passing the request filters
     (``category``/``include_hidden`` and ``kind`` included), regardless of
     ``include_discarded``: that is the ``discarded_count`` population.
-    ``exclude_kinds`` is the internal plugin-reader exclusion (D20/J3c2): it
+    ``exclude_kinds`` is the internal plugin-reader exclusion: it
     drops rows BEFORE the page is cut, alongside the ``kind`` filter, and both
     counters ignore it (it must never change ``kind_counts``).
 
@@ -2526,7 +2680,7 @@ def _endpoint_data_light(row: Any) -> dict[str, Any]:
         "category": row.category,
         "host_source": row.host_source,
         "bundle_offset": row.bundle_offset,
-        # D20 trio as stored (NULL in old-format rows; the old view path
+        # Evidence trio as stored (NULL in old-format rows; the old view path
         # re-derives both and overwrites them). ``first_run_id`` is deliberately
         # NOT here: it feeds ``first_run_ordinal`` at build time only and is
         # never published by /map nor /tree.

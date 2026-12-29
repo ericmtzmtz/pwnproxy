@@ -899,3 +899,11 @@ export function crumbDisplayLabel(
   if (!node || node.level !== "category") return crumb.label;
   return categoryWords(node.category || node.label);
 }
+
+/** The LLM label line of one branch card: the trimmed ``llm_label`` the
+ *  server sent, or ``null`` when the branch has none yet (the normal case
+ *  until an LLM run labels it — the card then paints exactly as before). */
+export function llmLabelText(node: { llm_label?: string | null }): string | null {
+  const label = node.llm_label?.trim();
+  return label ? label : null;
+}

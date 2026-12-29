@@ -337,12 +337,14 @@ class TestProxyNotRunningAndFailingRestarts:
 
             def __init__(self) -> None:
                 self.running = True
+                self.active = True
                 self.restarts = 0
 
             async def stop(self) -> None:
                 self.running = False
+                self.active = False
 
-            async def restart(self, config, db_path=None, scope=None, scope_json=None) -> None:
+            async def restart(self, config, db_path=None, scope_json=None) -> None:
                 self.restarts += 1
                 raise RuntimeError("address already in use")
 

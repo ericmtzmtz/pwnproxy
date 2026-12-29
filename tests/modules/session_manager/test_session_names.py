@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,7 @@ from pwnproxy.services.session.names import (
     removable_session_path,
     validate_session_name,
 )
+from pwnproxy.services.session.paths import comparable_path
 from pwnproxy.services.session.storage import TokenStorage
 
 #: Names that must never become a folder for a new session.
@@ -468,6 +470,120 @@ class TestOddButExistingSession:
     def test_the_name_rules_would_refuse_it_as_a_new_name(self):
         with pytest.raises(ValueError):
             validate_session_name("s" * 120)
+
+
+class TestExtendedLengthPrefixComparison:
+    """A resolved path with the Windows `\\\\?\\` prefix names the same folder.
+
+    `Path.resolve()` on Windows can return the extended-length form for one
+    side and the plain form for the other while the folder is being created;
+    the guards must still find the direct child and still refuse everything
+    else. The prefixed side is injected here, never left to the environment.
+    """
+
+    @staticmethod
+    def _prefixed_resolve(
+        real_resolve: Callable[[Path, bool], Path], prefixed: Callable[[Path], bool]
+    ) -> Callable[[Path, bool], Path]:
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict)
+            if prefixed(self):
+                return Path("\\\\?\\" + str(resolved))
+            return resolved
+
+        return fake_resolve
+
+    @pytest.mark.parametrize("prefixed_side", ["root", "child"])
+    def test_existing_session_path_finds_the_child_when_resolution_carries_the_prefix(
+        self, workspace, monkeypatch, prefixed_side
+    ):
+        root, _sibling = workspace
+        folder = root / "alpha"
+        folder.mkdir()
+        plain = folder.resolve()
+        monkeypatch.setattr(
+            Path,
+            "resolve",
+            self._prefixed_resolve(
+                Path.resolve,
+                (lambda p: p == root)
+                if prefixed_side == "root"
+                else (lambda p: p.name == "alpha"),
+            ),
+        )
+
+        returned = existing_session_path("alpha")
+
+        assert (
+            returned.name,
+            comparable_path(returned),
+            str(root.resolve()).startswith("\\\\?\\"),
+            str(folder.resolve()).startswith("\\\\?\\"),
+        ) == ("alpha", plain, prefixed_side == "root", prefixed_side == "child")
+
+    def test_existing_session_path_still_refuses_a_missing_folder_with_the_prefix(
+        self, workspace, monkeypatch
+    ):
+        root, _sibling = workspace
+        monkeypatch.setattr(
+            Path, "resolve", self._prefixed_resolve(Path.resolve, lambda p: p == root)
+        )
+        with pytest.raises(ValueError) as exc:
+            existing_session_path("missing")
+        assert (
+            str(exc.value),
+            str(root.resolve()).startswith("\\\\?\\"),
+        ) == ("Session 'missing' not found", True)
+
+    @pytest.mark.parametrize("prefixed_side", ["root", "child"])
+    def test_removable_session_path_accepts_the_child_when_resolution_carries_the_prefix(
+        self, workspace, monkeypatch, prefixed_side
+    ):
+        root, _sibling = workspace
+        folder = root / "alpha"
+        folder.mkdir()
+        plain = folder.resolve()
+        monkeypatch.setattr(
+            Path,
+            "resolve",
+            self._prefixed_resolve(
+                Path.resolve,
+                (lambda p: p == root)
+                if prefixed_side == "root"
+                else (lambda p: p.name == "alpha"),
+            ),
+        )
+
+        returned = removable_session_path(folder)
+
+        assert (
+            returned.name,
+            comparable_path(returned),
+            str(root.resolve()).startswith("\\\\?\\"),
+            str(folder.resolve()).startswith("\\\\?\\"),
+        ) == ("alpha", plain, prefixed_side == "root", prefixed_side == "child")
+
+    @pytest.mark.parametrize("probe", ["root", "parent", "nested"])
+    def test_removable_session_path_still_refuses_anything_else_with_the_prefix(
+        self, workspace, monkeypatch, probe
+    ):
+        root, _sibling = workspace
+        (root / "alpha").mkdir()
+        (root / "alpha" / "inner").mkdir()
+        path = {
+            "root": root,
+            "parent": root.parent,
+            "nested": root / "alpha" / "inner",
+        }[probe]
+        monkeypatch.setattr(
+            Path, "resolve", self._prefixed_resolve(Path.resolve, lambda p: p == root)
+        )
+        with pytest.raises(ValueError) as exc:
+            removable_session_path(path)
+        assert (
+            "Refusing to delete" in str(exc.value),
+            str(root.resolve()).startswith("\\\\?\\"),
+        ) == (True, True)
 
 
 class TestRemovableSessionPathDefence:

@@ -161,7 +161,7 @@ class TestTriggerContract:
         assert (response.status_code, response.json()["detail"]) == (
             400,
             "Unknown scanner(s): ['unknown']. Available: "
-            "['command-injection', 'header-pollution', 'hpp', 'jwt', 'lfi', 'sqli', 'ssrf', 'xss', 'xxe']",
+            "['authorization-matrix', 'command-injection', 'cors', 'header-pollution', 'hpp', 'jwt', 'lfi', 'sqli', 'ssrf', 'xss', 'xxe']",
         )
 
     def test_trigger_nonexistent_flow(self, test_app):

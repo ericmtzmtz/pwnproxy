@@ -3,9 +3,10 @@
 Handles two roles:
 1. **Passive**: receives ``crawler.feed`` events (proxy flow dicts) over a
    TcpBridge, extracts URLs, persists new ones to ``discovered_urls``.
-2. **Active**: on ``crawl.start`` messages, runs a BFS crawl from seeds
-   using the ``CrawlEngine``, publishing ``crawler.flow`` and ``crawl.*``
-   events back to the main process.
+2. **Active**: on ``crawl.start`` messages arriving over stdin (the control
+   channel; the TCP feed only carries ``crawler.feed``), runs a BFS crawl
+   from seeds using the ``CrawlEngine``, publishing ``crawler.flow`` and
+   ``crawl.*`` events back to the main process.
 
 The actual strategy logic lives in ``strategies/{passive,active,directory}.py``,
 job lifecycle sequences in ``lifecycle.py``, and event publishing in ``events.py``.
@@ -45,6 +46,7 @@ from pwnproxy.services.session.target_policy import (
     build_target_blocked_message,
 )
 from pwnproxy.shared.bus.transports.tcp_bridge import TcpBridgeClient, TcpBridgeServer
+from pwnproxy.shared.parent_channel import ParentChannel
 
 # Backward-compatible re-exports for tests that import from this module.
 BruteforceConfig = BruteforceStartConfig
@@ -57,7 +59,6 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="pwnproxy crawler worker")
     parser.add_argument("--db-path", required=True, help="Path to crawler.db SQLite file")
     parser.add_argument("--feed-port", type=int, required=True, help="Port of the main-process feed bridge")
-    parser.add_argument("--scope-json", default=None, help="JSON-encoded ScopeConfig")
     parser.add_argument("--ssl-insecure", action="store_true", default=False,
                         help="Disable TLS verification for active fetches")
     return parser.parse_args()
@@ -71,8 +72,11 @@ class CrawlerWorker:
         self._storage: DiscoveredURLStorage | None = None
         self._job_storage: JobStorage | None = None
         self._lifecycle_obj: JobLifecycle | None = None
-        scope_data = json.loads(args.scope_json) if args.scope_json else None
-        self._scope = ScopeConfig(scope_data)
+        # Replaced by the first ParentChannel message in start(), before the
+        # bridge or the feed open (design D3).
+        self._scope = ScopeConfig()
+        self._parent_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
         self._feed_client = TcpBridgeClient(
             host="127.0.0.1",
             port=args.feed_port,
@@ -95,6 +99,15 @@ class CrawlerWorker:
         return getattr(self, "_lifecycle_obj", None)
 
     async def start(self) -> None:
+        channel = ParentChannel()
+        first = await channel.first()
+        if first is None:
+            # stdin ended before the first line: exit without announcing.
+            self._stop_event.set()
+            return
+        _topic, data = first  # always "scope.updated"
+        self._scope = ScopeConfig(data)
+
         engine = create_async_engine(f"sqlite+aiosqlite:///{self._db_path}", echo=False)
         self._storage = DiscoveredURLStorage(engine)
         await self._storage.create_table()
@@ -110,9 +123,14 @@ class CrawlerWorker:
         print(f"EVENT_PORT={self._bridge.port}", flush=True)
 
         await self._feed_client.start()
+        self._parent_task = asyncio.create_task(self._watch_parent(channel))
         self._running = True
         logger.info("Crawler worker started (scope in=%d out=%d enabled=%s)",
                     len(self._scope.in_scope), len(self._scope.out_of_scope), self._scope.enabled)
+
+    async def _watch_parent(self, channel: ParentChannel) -> None:
+        await channel.run(self._on_parent_message)
+        asyncio.create_task(self.stop())  # end of stdin = "terminate" (D3)
 
     async def stop(self) -> None:
         self._running = False
@@ -124,10 +142,24 @@ class CrawlerWorker:
             self._state["active_task"] = None
         await self._feed_client.stop()
         await self._bridge.stop()
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
 
     # ── Feed event dispatcher ────────────────────────────────────────
+    # The TCP feed only carries "crawler.feed" (main -> worker flows).
+    # Control orders arrive over stdin via ParentChannel (see below).
 
     def _on_feed_event(self, topic: str, data: dict) -> None:
+        if topic != "crawler.feed" or not isinstance(data, dict):
+            return
+        if not self._running:
+            return
+        asyncio.create_task(self._run_passive(data))
+
+    # ── Parent (stdin) dispatcher ────────────────────────────────────
+
+    def _on_parent_message(self, topic: str, data: dict) -> None:
         if topic == "scope.updated" and isinstance(data, dict):
             new_scope = ScopeConfig(data)
             if self._scope is not None:
@@ -158,11 +190,6 @@ class CrawlerWorker:
         if topic == "bruteforce.stop" and isinstance(data, dict):
             self._handle_bruteforce_stop(data)
             return
-        if topic != "crawler.feed" or not isinstance(data, dict):
-            return
-        if not self._running:
-            return
-        asyncio.create_task(self._run_passive(data))
 
     async def _run_passive(self, data: dict) -> None:
         if self._storage and self._events:
@@ -392,7 +419,9 @@ async def main() -> None:
         signal.signal(signal.SIGINT, lambda s, f: _shutdown())
 
     await worker.start()
-    await asyncio.Event().wait()
+    if not worker._running:
+        return  # stdin ended before the first message: exit unannounced
+    await worker._stop_event.wait()
 
 
 if __name__ == "__main__":

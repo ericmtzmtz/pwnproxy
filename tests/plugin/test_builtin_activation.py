@@ -6,7 +6,7 @@ declares ``enabled_by_default=False``; an installed package is never on by
 default, whatever its metadata claims. The user's entry always wins. These
 tests pin the rule itself (``enabled_by_default`` / ``record_enabled``), the
 metadata field position, and its consumers with a built-in that ships off. The
-tree now carries three of them (``hpp``, ``header-pollution`` and ``jwt``); the
+tree now carries four of them (``cors``, ``hpp``, ``header-pollution`` and ``jwt``); the
 rule-level tests still write their own off built-ins to a temporary scanners
 folder so they never depend on the tree's list.
 """
