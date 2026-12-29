@@ -1,0 +1,385 @@
+"""Run one already-claimed turn: orchestrator, then specialist loops (C2).
+
+:func:`run_turn` owns everything between "this turn was claimed" and "the
+turn's results are applied to the board": deciding whether the orchestrator
+runs at all, running the specialist loops it dispatches (bounded by
+``max_parallel_tasks``), re-checking that a person has not closed a task
+underneath a running loop, applying each ``LoopResult`` (C2 tasks 4.3/4.4)
+and adding up the turn's cost. It does NOT claim or finish the turn row,
+check the brake, or enqueue follow-up turns -- the worker
+(:mod:`~pwnproxy.services.pwnagent.worker`) does those.
+
+The orchestrator is skipped only when the whole turn is automatic resume
+work: trigger ``approval_decided``/``human_message``, at least one task to
+resume, and every fresh human message answering a specialist's question
+(one carrying a ``task_id``). Anything else is new business only the
+orchestrator can judge.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from pwnproxy.ai.llm.models import LLMResponse
+from pwnproxy.services.hunt.sanitize import sanitize_text, sanitize_value
+from pwnproxy.services.hunt.service import HuntApprovalConflict
+from pwnproxy.services.pwnagent.contracts import role_to_hunt_role
+from pwnproxy.services.pwnagent.loop import (
+    LoopLimits,
+    LoopOutcome,
+    LoopProgress,
+    LoopResult,
+    SpecialistLoop,
+)
+from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps, run_orchestrator_turn
+from pwnproxy.services.pwnagent.resume import APPROVAL_QUEUE_BUSY_SUMMARY, TaskToRun, scan_tasks_to_run
+from pwnproxy.services.pwnagent.service import PwnAgentService, PwnAgentTaskNotFound
+from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
+
+logger = logging.getLogger(__name__)
+
+#: Cap on a turn error string, same criterion as B1/B3 results.
+MAX_ERROR_CHARS = 200
+
+
+@dataclass(frozen=True)
+class TurnRunResult:
+    """What one claimed turn did, for the worker to finish and brake-check it."""
+
+    failed: bool
+    error: str | None  # <=200 chars, same criterion as B1/B3
+    cost_usd: float | None
+    cost_unknown_calls: int
+    model: str | None  # last model that answered (orchestrator or loop)
+    any_task_ended: bool  # >=1 applied LoopResult DONE or BLOCKED this turn
+    # Task ids whose DONE/BLOCKED this turn actually applied -- the worker
+    # enqueues one task_result turn per finished task (task 3.4 step 6).
+    ended_task_ids: tuple[str, ...] = ()
+
+
+class _CostAccumulator:
+    """Known-cost sum where ``None`` never reads as free (see LLMResponse)."""
+
+    def __init__(self) -> None:
+        self.known_usd: float | None = None
+        self.unknown_calls = 0
+        self.model: str | None = None
+
+    def add_response(self, response: LLMResponse) -> None:
+        self.add(response.cost_usd, 1 if response.cost_usd is None else 0, response.model)
+
+    def add(self, cost_usd: float | None, unknown_calls: int, model: str | None) -> None:
+        if cost_usd is not None:
+            self.known_usd = cost_usd if self.known_usd is None else self.known_usd + cost_usd
+        self.unknown_calls += unknown_calls
+        if model:
+            self.model = model
+
+
+def _truncate_error(error: str | None) -> str | None:
+    if error is None:
+        return None
+    return sanitize_text(error)[:MAX_ERROR_CHARS]
+
+
+async def _fresh_human_messages(
+    service: PwnAgentService,
+    *,
+    run_id: str,
+    trigger: str,
+    trigger_ref: str | None,
+    turn_id: int | None,
+) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
+    """Human messages this turn must account for, plus the run's message index.
+
+    "Fresh" means posted at or after the turn row was created (coalescing
+    may have grouped several human messages into one queued turn), plus the
+    trigger message itself: ``post_human_message`` inserts the message and
+    enqueues in one transaction, so the trigger message can share the
+    turn's timestamp exactly. Without a *turn_id* (direct callers/tests),
+    freshness falls back to "from the trigger message on".
+    """
+    messages = (await service.list_messages(run_id=run_id, limit=1000)).item["messages"]
+    by_id: dict[int, dict[str, Any]] = {int(m["id"]): m for m in messages}
+    fresh: dict[int, dict[str, Any]] = {}
+    if turn_id is not None:
+        created_at = str((await service.get_turn(turn_id)).item["created_at"])
+        for message in messages:
+            if message["author_kind"] == "human" and str(message["ts"]) >= created_at:
+                fresh[int(message["id"])] = message
+    if trigger == "human_message" and trigger_ref:
+        try:
+            ref_id = int(trigger_ref)
+        except ValueError:
+            ref_id = None
+        if ref_id is not None:
+            if turn_id is None:
+                for message in messages:
+                    if message["author_kind"] == "human" and int(message["id"]) >= ref_id:
+                        fresh[int(message["id"])] = message
+            ref_message = by_id.get(ref_id)
+            if ref_message is not None:
+                fresh[ref_id] = ref_message
+    return list(fresh.values()), by_id
+
+
+def _answers_task_question(message: dict[str, Any], by_id: Mapping[int, dict[str, Any]]) -> bool:
+    """True when *message* replies to a ``question`` carrying a ``task_id``."""
+    parent_id = message.get("in_reply_to")
+    if parent_id is None:
+        return False
+    parent = by_id.get(int(parent_id))
+    return parent is not None and parent["kind"] == "question" and parent.get("task_id") is not None
+
+
+def _make_on_progress(
+    deps: OrchestratorDeps,
+    run_id: str,
+    to_run: TaskToRun,
+    last_seen: dict[str, int],
+):
+    """One ``on_progress`` callback closing over one task's identity."""
+
+    async def _on_progress(progress: LoopProgress) -> None:
+        try:
+            delta = progress.request_calls - last_seen.get(progress.task_id, 0)
+            last_seen[progress.task_id] = progress.request_calls
+            if delta > 0 and to_run.host:
+                await deps.hunt.add_client_event(
+                    run_id,
+                    role=role_to_hunt_role(progress.role),
+                    event_type="progress",
+                    target_host=to_run.host,
+                    request_count=delta,
+                )
+            await deps.pwnagent.post_message(
+                run_id,
+                author_kind="agent",
+                author=progress.role,
+                kind="progress",
+                body=f"step {progress.step}: {', '.join(progress.tools)}",
+                task_id=progress.task_id,
+            )
+        except Exception:
+            logger.warning("on_progress failed for task %s", progress.task_id, exc_info=True)
+
+    return _on_progress
+
+
+async def _apply_result(
+    deps: OrchestratorDeps, run_id: str, to_run: TaskToRun, result: LoopResult, task_item: dict[str, Any]
+) -> bool:
+    """Apply one still-current ``LoopResult``; True if it ended the task."""
+    service = deps.pwnagent
+    role = to_run.role
+    outcome = result.outcome
+    if outcome is LoopOutcome.DONE:
+        await service.patch_task(to_run.task_id, status="done", summary=result.summary)
+        await service.post_message(
+            run_id,
+            author_kind="agent",
+            author=role,
+            kind="text",
+            body=result.summary or "",
+            task_id=to_run.task_id,
+        )
+        return True
+    if outcome is LoopOutcome.BLOCKED:
+        await service.patch_task(to_run.task_id, status="blocked", summary=result.reason)
+        await service.post_message(
+            run_id,
+            author_kind="system",
+            author=role,
+            kind="text",
+            body=f"{role}: blocked — {result.reason or ''}",
+            task_id=to_run.task_id,
+        )
+        return True
+    if outcome is LoopOutcome.NEEDS_APPROVAL:
+        pending_call = result.pending_call
+        if pending_call is None:
+            logger.error("task %s paused for approval without a pending call", to_run.task_id)
+            return False
+        sanitized_arguments = sanitize_value(dict(pending_call.arguments))
+        action = {
+            "method": pending_call.name,
+            "host": to_run.host,
+            "route_template": sanitize_text(json.dumps(sanitized_arguments, sort_keys=True, default=str))[:200],
+            "reason": task_item.get("question") or "specialist requested a sensitive tool",
+        }
+        try:
+            approval = await deps.hunt.create_approval(run_id, action=action)
+        except HuntApprovalConflict:
+            await service.patch_task(
+                to_run.task_id, status="blocked", summary=APPROVAL_QUEUE_BUSY_SUMMARY
+            )
+            return False
+        await service.post_message(
+            run_id,
+            author_kind="agent",
+            author=role,
+            kind="question",
+            body=f"Needs approval: {pending_call.name} on {to_run.host or 'unknown host'}",
+            payload={
+                "approval_id": approval.item["id"],
+                "task_id": to_run.task_id,
+                "tool": pending_call.name,
+                "arguments": sanitized_arguments,
+            },
+            task_id=to_run.task_id,
+        )
+        await service.patch_task(to_run.task_id, status="awaiting_human")
+        return False
+    # NEEDS_HUMAN
+    await service.post_message(
+        run_id,
+        author_kind="agent",
+        author=role,
+        kind="question",
+        body=result.question or "",
+        task_id=to_run.task_id,
+    )
+    await service.patch_task(to_run.task_id, status="awaiting_human")
+    return False
+
+
+async def run_turn(
+    deps: OrchestratorDeps,
+    llm: AgentLLM,
+    *,
+    run_id: str,
+    trigger: str,
+    trigger_ref: str | None,
+    limits: LoopLimits,
+    max_parallel_tasks: int,
+    registry: Mapping[str, ToolDefinition] | None = None,
+    turn_id: int | None = None,
+) -> TurnRunResult:
+    """Run the orchestrator (unless skippable) and every task to resume.
+
+    Args:
+        deps: Board service, hunt service, role catalog and scope.
+        llm: The (already metered, when the worker wraps it) model client.
+        run_id: The run this claimed turn belongs to.
+        trigger: The turn row's trigger (drives the orchestrator-skip rule).
+        trigger_ref: The turn row's trigger reference (message/approval/task).
+        limits: Per-task loop stops for every specialist loop this turn.
+        max_parallel_tasks: How many loops may run at once (the semaphore
+            bounds concurrency, never how many tasks run this turn); also
+            reported to the orchestrator digest as the capacity ceiling.
+        registry: The closed tool registry for the loops; ``None`` builds
+            loops with an empty registry (only ``finish_task`` synthesized).
+        turn_id: The claimed turn's id, when the caller has it -- used to
+            define which human messages are "fresh" for the skip rule.
+    """
+    service = deps.pwnagent
+    cost = _CostAccumulator()
+
+    scan = await scan_tasks_to_run(service, deps.hunt, run_id=run_id)
+    skip_orchestrator = False
+    if trigger in ("approval_decided", "human_message") and scan:
+        fresh, by_id = await _fresh_human_messages(
+            service, run_id=run_id, trigger=trigger, trigger_ref=trigger_ref, turn_id=turn_id
+        )
+        skip_orchestrator = all(_answers_task_question(message, by_id) for message in fresh)
+
+    if not skip_orchestrator:
+        orchestrator_result = await run_orchestrator_turn(
+            deps,
+            llm,
+            run_id=run_id,
+            trigger=trigger,
+            trigger_ref=trigger_ref,
+            max_parallel_tasks=max_parallel_tasks,
+        )
+        for response in orchestrator_result.responses:
+            cost.add_response(response)
+        if orchestrator_result.failed:
+            return TurnRunResult(
+                failed=True,
+                error=_truncate_error(orchestrator_result.error),
+                cost_usd=cost.known_usd,
+                cost_unknown_calls=cost.unknown_calls,
+                model=cost.model,
+                any_task_ended=False,
+            )
+        # The orchestrator may have changed the board: re-scan, never reuse.
+        scan = await scan_tasks_to_run(service, deps.hunt, run_id=run_id)
+
+    semaphore = asyncio.Semaphore(max(1, max_parallel_tasks))
+    last_seen: dict[str, int] = {to_run.task_id: 0 for to_run in scan}
+
+    async def _run_one(to_run: TaskToRun) -> tuple[TaskToRun, LoopResult, dict[str, Any]] | None:
+        async with semaphore:
+            try:
+                current = (await service.get_task(to_run.task_id)).item
+            except PwnAgentTaskNotFound:
+                logger.warning("task %s vanished before its loop could start; skipping", to_run.task_id)
+                return None
+            if current["status"] != "in_progress":
+                logger.info(
+                    "task %s is %s, no longer in_progress before its loop started; skipping",
+                    to_run.task_id,
+                    current["status"],
+                )
+                return None
+            loop = SpecialistLoop(
+                service=service,
+                agents=deps.agents,
+                scope=deps.scope,
+                llm=llm,
+                registry=registry or {},
+                limits=limits,
+                on_progress=_make_on_progress(deps, run_id, to_run, last_seen),
+            )
+            try:
+                result = await loop.run(to_run.task_id, resume=to_run.resume)
+            except (PwnAgentTaskNotFound, ValueError):
+                logger.error("loop for task %s could not start; skipping", to_run.task_id, exc_info=True)
+                return None
+            after = (await service.get_task(to_run.task_id)).item
+            if after["status"] != "in_progress":
+                logger.info(
+                    "dropped stale loop result for task %s: already %s",
+                    to_run.task_id,
+                    after["status"],
+                )
+                return to_run, result, after
+            return to_run, result, after
+
+    outcomes = await asyncio.gather(*(_run_one(to_run) for to_run in scan))
+
+    ended_task_ids: list[str] = []
+    for entry in outcomes:
+        if entry is None:
+            continue
+        to_run, result, task_item = entry
+        # The spend happened even when the result is dropped as stale.
+        cost.add(result.cost_usd, result.cost_unknown_calls, result.model)
+        if task_item["status"] != "in_progress":
+            continue
+        try:
+            ended = await _apply_result(deps, run_id, to_run, result, task_item)
+        except Exception:
+            logger.error("could not apply loop result for task %s", to_run.task_id, exc_info=True)
+            continue
+        if ended:
+            ended_task_ids.append(to_run.task_id)
+
+    return TurnRunResult(
+        failed=False,
+        error=None,
+        cost_usd=cost.known_usd,
+        cost_unknown_calls=cost.unknown_calls,
+        model=cost.model,
+        any_task_ended=bool(ended_task_ids),
+        ended_task_ids=tuple(ended_task_ids),
+    )
+
+
+__all__ = ["MAX_ERROR_CHARS", "TurnRunResult", "run_turn"]

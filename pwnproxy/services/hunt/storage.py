@@ -109,11 +109,20 @@ class HuntChainCandidateORM(HuntBase):
     hypothesis: Mapped[str] = mapped_column(Text, default="")
     #: JSON array of flow ids ONLY — never flow content (D2, D8).
     evidence_flow_ids: Mapped[str] = mapped_column(Text, default="[]")
-    #: Reference to a finding id; optional, never validated against pwnproxy's
-    #: own findings table (Q3: the finding may come from outside the proxy).
+    #: Reference to a finding id; nullable while a candidate is proposed/
+    #: testing, but D20 requires it (pointing at a local finding with CVSS
+    #: already assigned) to reach ``confirmed``.
     outcome_finding_id: Mapped[str | None] = mapped_column(
         String(64), nullable=True, default=None
     )
+    #: Triage annotation (D18): one of ``will_pay`` / ``gray_area`` /
+    #: ``likely_na`` once the triage role has judged the candidate; ``None``
+    #: until then. Confirmation requires a confirmable verdict.
+    triage_verdict: Mapped[str | None] = mapped_column(
+        String(20), nullable=True, default=None
+    )
+    #: Free-text triage reasoning (D18), capped at the REST/tool layer.
+    triage_note: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
 
 class HuntApprovalORM(HuntBase):

@@ -19,12 +19,11 @@ Four tables (``openspec/changes/pwnagent/design.md`` D11):
 - ``agent_versions`` — append-only snapshot history, one row per version bump
   (:meth:`AgentsStorage.bump_version`).
 
-Known gap (tracked for a future lot — ``openspec/changes/pwnagent`` section
-D6/D13, the real tools registry): ``agent_tools.tool`` is a free-form string
-today. There is no ``pwnproxy/services/pwnagent/tools.py`` registry yet to
-validate it against, so a typo in a tool name is silently accepted. The save
-path that will enforce that (``PUT /api/v1/agents/{key}``) is out of scope for
-this lot too.
+``agent_tools.tool`` is a free-form string at THIS layer (the storage
+cannot know which tools exist); the REST save path
+(``PUT /api/v1/agents/{key}/tools``, D6/D13) validates every name against
+the real registry in ``pwnproxy/services/pwnagent/tools.py`` before it
+ever reaches :meth:`AgentsStorage.set_tool`.
 """
 
 from __future__ import annotations
@@ -44,6 +43,13 @@ from pwnproxy.shared.config_dir import config_dir
 
 logger = logging.getLogger(__name__)
 
+#: Sentinel for "argument not passed" where ``None`` is a real value
+#: (:meth:`AgentsStorage.update_agent`'s ``model``: clear it vs leave it).
+#: The REST layer forwards this exact object when a PUT body omits
+#: ``model`` -- identity is the contract, so there is precisely one.
+UNSET: Any = object()
+_UNSET: Any = UNSET
+
 #: Decision for one role's use of one tool. Enforced in Python at the one
 #: write path (:meth:`AgentsStorage.set_tool`); there is no SQL-level
 #: constraint, matching the rest of this codebase's SQLite tables.
@@ -58,6 +64,7 @@ DEFAULT_TOOL_MODE: ToolMode = "deny"
 
 __all__ = [
     "DEFAULT_TOOL_MODE",
+    "UNSET",
     "VALID_TOOL_MODES",
     "AgentNotFoundError",
     "AgentORM",
@@ -332,6 +339,47 @@ class AgentsStorage:
             )
             await session.commit()
 
+    async def update_agent(
+        self,
+        key: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        system_prompt: str | None = None,
+        model: Any = _UNSET,
+        enabled: bool | None = None,
+    ) -> AgentRecord:
+        """Apply the given field edits to role *key* and return the fresh row.
+
+        The REST ``PUT /api/v1/agents/{key}`` edit path (D13): only the
+        fields passed change; ``model=None`` explicitly stores ``NULL``
+        again (the ``[ai]`` default), while leaving *model* at its default
+        leaves the stored value untouched. Does NOT bump the version: the
+        caller calls :meth:`bump_version` right after, so the snapshot it
+        records reflects this edit.
+
+        Raises:
+            AgentNotFoundError: No role is stored under *key*.
+        """
+        await self.create_table()
+        async with self._factory() as session:
+            row = await session.get(AgentORM, key)
+            if row is None:
+                raise AgentNotFoundError(key)
+            if name is not None:
+                row.name = name
+            if description is not None:
+                row.description = description
+            if system_prompt is not None:
+                row.system_prompt = system_prompt
+            if model is not _UNSET:
+                row.model = model
+            if enabled is not None:
+                row.enabled = enabled
+            row.updated_at = _utc_now_iso()
+            await session.commit()
+            return _agent_to_record(row)
+
     # -- agent_tools ------------------------------------------------------
 
     async def set_tool(self, agent_key: str, tool: str, mode: ToolMode) -> None:
@@ -389,16 +437,21 @@ class AgentsStorage:
         *,
         enabled: bool = True,
         position: int = 0,
-    ) -> None:
-        """Attach one skill snippet to *agent_key*. Best effort — a role can have zero."""
+    ) -> AgentSkillRecord:
+        """Attach one skill snippet to *agent_key* and return the created row.
+
+        Best effort — a role can have zero. The created record (with its
+        assigned id) is what the REST ``POST .../skills`` route answers.
+        """
         await self.create_table()
         async with self._factory() as session:
-            session.add(
-                AgentSkillORM(
-                    agent_key=agent_key, name=name, content=content, enabled=enabled, position=position
-                )
+            row = AgentSkillORM(
+                agent_key=agent_key, name=name, content=content, enabled=enabled, position=position
             )
+            session.add(row)
             await session.commit()
+            await session.refresh(row)
+            return _skill_to_record(row)
 
     async def list_skills(self, agent_key: str, *, enabled_only: bool = False) -> list[AgentSkillRecord]:
         """Return *agent_key*'s skills, ordered by ``position``."""
@@ -413,6 +466,51 @@ class AgentsStorage:
                 stmt = stmt.where(AgentSkillORM.enabled.is_(True))
             rows = (await session.execute(stmt)).scalars().all()
             return [_skill_to_record(row) for row in rows]
+
+    async def update_skill(
+        self,
+        agent_key: str,
+        skill_id: int,
+        *,
+        name: str | None = None,
+        content: str | None = None,
+        enabled: bool | None = None,
+        position: int | None = None,
+    ) -> AgentSkillRecord | None:
+        """Edit one skill of *agent_key*; ``None`` when that skill is not its.
+
+        The REST ``PUT .../skills/{id}`` edit path (D13): only the fields
+        passed change. A skill id belonging to another role (or unknown)
+        answers ``None`` exactly like a missing one -- the caller cannot
+        tell them apart, by design.
+        """
+        await self.create_table()
+        async with self._factory() as session:
+            row = await session.get(AgentSkillORM, skill_id)
+            if row is None or row.agent_key != agent_key:
+                return None
+            if name is not None:
+                row.name = name
+            if content is not None:
+                row.content = content
+            if enabled is not None:
+                row.enabled = enabled
+            if position is not None:
+                row.position = position
+            await session.commit()
+            await session.refresh(row)
+            return _skill_to_record(row)
+
+    async def delete_skill(self, agent_key: str, skill_id: int) -> bool:
+        """Delete one skill of *agent_key*; ``False`` when that skill is not its."""
+        await self.create_table()
+        async with self._factory() as session:
+            row = await session.get(AgentSkillORM, skill_id)
+            if row is None or row.agent_key != agent_key:
+                return False
+            await session.delete(row)
+            await session.commit()
+            return True
 
     # -- agent_versions (task 6.4) -----------------------------------------
 

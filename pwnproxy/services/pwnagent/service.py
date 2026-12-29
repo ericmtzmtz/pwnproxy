@@ -861,6 +861,22 @@ class PwnAgentService:
                 raise PwnAgentTurnNotFound(TURN_NOT_FOUND_DETAIL)
             return PwnAgentChange(item=_turn_item(row))
 
+    async def list_turns(self, run_id: str) -> PwnAgentChange:
+        """Turns of one run, oldest first (the REST ``GET /turns`` read, D13).
+
+        A pure read: it does not validate *run_id* against ``hunt_runs``
+        (same contract as :meth:`list_tasks`); the REST layer checks the
+        run exists before calling it.
+        """
+        async with self._factory() as session:
+            result = await session.execute(
+                select(HuntTurnORM)
+                .where(HuntTurnORM.run_id == run_id)
+                .order_by(HuntTurnORM.id.asc())
+            )
+            rows = list(result.scalars().all())
+        return PwnAgentChange(item={"turns": [_turn_item(row) for row in rows]})
+
     # -- turn cancellation (stop primitives, D4) ----------------------------
 
     async def cancel_queued_turn(self, run_id: str) -> PwnAgentChange | None:
@@ -1030,6 +1046,7 @@ class PwnAgentService:
         status: str | None = None,
         summary: str | None = None,
         agent_state: dict[str, Any] | None = None,
+        priority: int | None = None,
     ) -> PwnAgentChange:
         """Transition a task and/or update its summary/paused state (D3, D5 ``close_task``).
 
@@ -1037,7 +1054,7 @@ class PwnAgentService:
         the same UPDATE: a terminal task has no loop left to resume.
 
         Raises:
-            ValueError: None of *status*/*summary*/*agent_state* was given.
+            ValueError: None of *status*/*summary*/*agent_state*/*priority* was given.
             PwnAgentTaskNotFound: Unknown task id (404).
             InvalidTaskTransition: The task is ALREADY terminal -- raised for
                 ANY write, not only a ``status`` change -- or *status* is not
@@ -1057,13 +1074,14 @@ class PwnAgentService:
                 that hook's own transaction and this one (see the module
                 docstring's "Guarding against a terminal run" section).
 
-        A call carrying ONLY *agent_state* (no *status*, no *summary*) is
-        the specialist loop's checkpoint (B3/D7): it writes no hunt event.
-        Any *status* or *summary* change in the call keeps the mirrored
-        event described in the module docstring's mapping table.
+        A call carrying ONLY *agent_state* (no *status*, no *summary*, no
+        *priority*) is the specialist loop's checkpoint (B3/D7): it writes
+        no hunt event. Any *status*, *summary* or *priority* change in the
+        call keeps the mirrored event described in the module docstring's
+        mapping table.
         """
-        if status is None and summary is None and agent_state is None:
-            raise ValueError("patch_task requires at least one of status/summary/agent_state")
+        if status is None and summary is None and agent_state is None and priority is None:
+            raise ValueError("patch_task requires at least one of status/summary/agent_state/priority")
         sanitized_summary = sanitize_text(summary) if summary else None
         _check_field_size("summary", sanitized_summary)
         dumped_agent_state = _dumps(sanitize_value(agent_state)) if agent_state is not None else None
@@ -1089,6 +1107,8 @@ class PwnAgentService:
                     row.closed_at = utc_now_iso()
             if sanitized_summary is not None:
                 row.summary = sanitized_summary
+            if priority is not None:
+                row.priority = priority
             if dumped_agent_state is not None:
                 row.agent_state = dumped_agent_state
             if new_status in TERMINAL_TASK_STATES:
@@ -1099,7 +1119,7 @@ class PwnAgentService:
                 row.agent_state = None
             row.updated_at = utc_now_iso()
             await session.commit()
-        if status is None and summary is None:
+        if status is None and summary is None and priority is None:
             # Agent-state-only save (the specialist loop's per-step checkpoint,
             # B3/D7): not a board change a human or another agent needs to see
             # in hunt's trace log, and it happens after every step -- neither
@@ -1114,7 +1134,7 @@ class PwnAgentService:
                 payload={"task_id": task_id, "status": row.status, "agent_role": row.role},
             )
         change = PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
-        if status is not None or summary is not None:
+        if status is not None or summary is not None or priority is not None:
             await self._notify("task", change)
         return change
 

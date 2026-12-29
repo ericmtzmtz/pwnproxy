@@ -18,6 +18,12 @@ from pwnproxy.services.hunt import hooks
 from pwnproxy.services.hunt import service as service_module
 from pwnproxy.services.hunt.contracts import InvalidCandidateTransition
 from pwnproxy.services.hunt.service import (
+    EVIDENCE_EMPTY_DETAIL,
+    OUTCOME_FINDING_MISSING_CVSS_DETAIL,
+    OUTCOME_FINDING_REQUIRED_DETAIL,
+    TRIAGE_LIKELY_NA_DETAIL,
+    TRIAGE_MISSING_DETAIL,
+    CandidateConfirmationBlocked,
     HuntApprovalConflict,
     HuntApprovalNotFound,
     HuntCandidateNotFound,
@@ -69,10 +75,17 @@ def frozen_clock(monkeypatch):
     return clock
 
 
-async def _make_service(tmp_path) -> tuple[HuntService, object]:
+async def _make_service(
+    tmp_path, flow_exists=None, finding_cvss_is_set=None
+) -> tuple[HuntService, object]:
     engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'hunt.db').as_posix()}")
     await HuntStorage(engine).create_table()
-    return HuntService(engine), engine
+    return (
+        HuntService(
+            engine, flow_exists=flow_exists, finding_cvss_is_set=finding_cvss_is_set
+        ),
+        engine,
+    )
 
 
 async def _backdate_started_at(engine, run_id: str, iso: str) -> None:
@@ -603,10 +616,18 @@ class TestChainCandidates:
             await engine.dispose()
 
     @pytest.mark.asyncio
-    async def test_proposed_to_testing_then_confirmed_with_optional_outcome(
+    async def test_proposed_to_testing_then_confirmed_with_outcome_finding(
         self, tmp_path, frozen_clock
     ):
-        service, engine = await _make_service(tmp_path)
+        # D18+D20: confirmation needs recorded evidence, a confirmable
+        # triage verdict AND a linked finding with CVSS already assigned;
+        # this happy path records all three before confirming (see
+        # TestConfirmationGates for the blocked cases). The finding is
+        # linked in the very call that confirms it.
+        service, engine = await _make_service(
+            tmp_path,
+            finding_cvss_is_set=_session_finding_cvss_is_set({"F-1": True}),
+        )
         try:
             run_id = (await service.create_run()).item["id"]
             candidate_id = (
@@ -616,8 +637,10 @@ class TestChainCandidates:
                     write_endpoint=WRITE_ENDPOINT,
                     read_endpoint=READ_ENDPOINT,
                     hypothesis="h",
+                    evidence_flow_ids=[1],
                 )
             ).item["id"]
+            await service.triage_candidate(run_id, candidate_id, verdict="will_pay", note="pays")
             testing = await service.update_candidate(run_id, candidate_id, status="testing")
             assert testing.item["status"] == "testing"
             confirmed = await service.update_candidate(
@@ -631,9 +654,14 @@ class TestChainCandidates:
             await engine.dispose()
 
     @pytest.mark.asyncio
-    async def test_outcome_finding_id_is_optional_on_confirm(self, tmp_path, frozen_clock):
-        """Q3: never required, may stay absent (evidence can live outside pwnproxy)."""
-        service, engine = await _make_service(tmp_path)
+    async def test_outcome_finding_id_is_required_on_confirm(self, tmp_path, frozen_clock):
+        """D20 replaces Q3: confirming WITHOUT any linked outcome finding is
+        blocked even when evidence and triage both clear — and the candidate
+        stays in ``testing`` with no outcome linked."""
+        service, engine = await _make_service(
+            tmp_path,
+            finding_cvss_is_set=_session_finding_cvss_is_set({"F-1": True}),
+        )
         try:
             run_id = (await service.create_run()).item["id"]
             candidate_id = (
@@ -643,13 +671,18 @@ class TestChainCandidates:
                     write_endpoint=WRITE_ENDPOINT,
                     read_endpoint=READ_ENDPOINT,
                     hypothesis="h",
+                    evidence_flow_ids=[1],
                 )
             ).item["id"]
+            await service.triage_candidate(run_id, candidate_id, verdict="gray_area")
             await service.update_candidate(run_id, candidate_id, status="testing")
-            confirmed = await service.update_candidate(
-                run_id, candidate_id, status="confirmed"
-            )
-            assert confirmed.item["outcome_finding_id"] is None
+            with pytest.raises(CandidateConfirmationBlocked) as excinfo:
+                await service.update_candidate(run_id, candidate_id, status="confirmed")
+            assert str(excinfo.value) == OUTCOME_FINDING_REQUIRED_DETAIL
+            listed = await service.list_candidates(run_id)
+            assert [
+                (c["status"], c["outcome_finding_id"]) for c in listed.item["candidates"]
+            ] == [("testing", None)]
         finally:
             await engine.dispose()
 
@@ -770,6 +803,334 @@ class TestChainCandidates:
             await service.update_candidate(run_id, testing_id, status="testing")
             change = await service.list_candidates(run_id, status="proposed")
             assert [c["id"] for c in change.item["candidates"]] == [proposed_id]
+        finally:
+            await engine.dispose()
+
+
+# ── Confirmation gates (D18: evidence flows + triage verdict; D20: finding+CVSS) ──
+
+
+def _session_flow_exists(session_flow_ids):
+    """``flow_exists`` double: the ids THIS session's traffic store holds.
+
+    An id outside the set stands in for a flow of another session (or one
+    that never existed) — the gate must reject it identically.
+    """
+
+    async def _exists(flow_id: int) -> bool:
+        return flow_id in session_flow_ids
+
+    return _exists
+
+
+def _session_finding_cvss_is_set(findings):
+    """``finding_cvss_is_set`` double (D20), keyed by finding id string.
+
+    ``True``/``False`` say whether that finding exists in THIS session with
+    its CVSS already assigned or not; an id absent from the mapping stands
+    in for a finding that does not exist here at all (answered ``None``) —
+    the gate must reject it exactly like a nonexistent evidence flow.
+    """
+
+    async def _is_set(finding_id: str) -> bool | None:
+        return findings.get(finding_id)
+
+    return _is_set
+
+
+async def _testing_candidate(service, run_id, evidence_flow_ids, outcome_finding_id=None):
+    candidate_id = (
+        await service.create_candidate(
+            run_id,
+            shared_key="k",
+            write_endpoint=WRITE_ENDPOINT,
+            read_endpoint=READ_ENDPOINT,
+            hypothesis="h",
+            evidence_flow_ids=evidence_flow_ids,
+        )
+    ).item["id"]
+    await service.update_candidate(
+        run_id, candidate_id, status="testing", outcome_finding_id=outcome_finding_id
+    )
+    return candidate_id
+
+
+class TestConfirmationGates:
+    """D18+D20: ``testing -> confirmed`` needs (a) non-empty evidence flows
+    that exist in THIS session, (b) a confirmable triage verdict and (c) a
+    linked outcome finding of THIS session with its CVSS already assigned.
+    The finding gate (D20) replaces Q3's exemption: a finding living
+    outside pwnproxy no longer confirms anything."""
+
+    @pytest.mark.asyncio
+    async def test_empty_evidence_is_blocked_even_with_triage(self, tmp_path, frozen_clock):
+        service, engine = await _make_service(tmp_path, flow_exists=_session_flow_exists({1}))
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(service, run_id, [])
+            await service.triage_candidate(run_id, candidate_id, verdict="will_pay")
+            with pytest.raises(CandidateConfirmationBlocked) as excinfo:
+                await service.update_candidate(run_id, candidate_id, status="confirmed")
+            assert str(excinfo.value) == EVIDENCE_EMPTY_DETAIL
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_evidence_from_another_session_is_blocked(self, tmp_path, frozen_clock):
+        service, engine = await _make_service(tmp_path, flow_exists=_session_flow_exists({1, 2}))
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(service, run_id, [1, 3])
+            await service.triage_candidate(run_id, candidate_id, verdict="will_pay")
+            with pytest.raises(CandidateConfirmationBlocked) as excinfo:
+                await service.update_candidate(run_id, candidate_id, status="confirmed")
+            assert str(excinfo.value) == (
+                "Cannot confirm candidate: evidence flow 3 does not exist in this session"
+            )
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_missing_triage_verdict_is_blocked(self, tmp_path, frozen_clock):
+        service, engine = await _make_service(tmp_path, flow_exists=_session_flow_exists({1}))
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(service, run_id, [1])
+            with pytest.raises(CandidateConfirmationBlocked) as excinfo:
+                await service.update_candidate(run_id, candidate_id, status="confirmed")
+            assert str(excinfo.value) == TRIAGE_MISSING_DETAIL
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_likely_na_verdict_is_blocked(self, tmp_path, frozen_clock):
+        service, engine = await _make_service(tmp_path, flow_exists=_session_flow_exists({1}))
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(service, run_id, [1])
+            await service.triage_candidate(run_id, candidate_id, verdict="likely_na")
+            with pytest.raises(CandidateConfirmationBlocked) as excinfo:
+                await service.update_candidate(run_id, candidate_id, status="confirmed")
+            assert str(excinfo.value) == TRIAGE_LIKELY_NA_DETAIL
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("verdict", ["will_pay", "gray_area"])
+    async def test_valid_evidence_and_confirmable_verdict_confirms(
+        self, tmp_path, frozen_clock, verdict
+    ):
+        service, engine = await _make_service(
+            tmp_path,
+            flow_exists=_session_flow_exists({1, 2}),
+            finding_cvss_is_set=_session_finding_cvss_is_set({"F-1": True}),
+        )
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(
+                service, run_id, [1, 2], outcome_finding_id="F-1"
+            )
+            await service.triage_candidate(run_id, candidate_id, verdict=verdict)
+            confirmed = await service.update_candidate(
+                run_id, candidate_id, status="confirmed"
+            )
+            assert (
+                confirmed.item["status"],
+                confirmed.item["triage_verdict"],
+                confirmed.item["outcome_finding_id"],
+            ) == ("confirmed", verdict, "F-1")
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_missing_outcome_finding_is_blocked(self, tmp_path, frozen_clock):
+        """D20: evidence + triage clear, but no outcome finding is linked
+        (neither stored nor incoming) — confirmation is blocked and the
+        candidate stays in ``testing``."""
+        service, engine = await _make_service(
+            tmp_path,
+            flow_exists=_session_flow_exists({1}),
+            finding_cvss_is_set=_session_finding_cvss_is_set({"F-1": True}),
+        )
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(service, run_id, [1])
+            await service.triage_candidate(run_id, candidate_id, verdict="will_pay")
+            with pytest.raises(CandidateConfirmationBlocked) as excinfo:
+                await service.update_candidate(run_id, candidate_id, status="confirmed")
+            assert str(excinfo.value) == OUTCOME_FINDING_REQUIRED_DETAIL
+            listed = await service.list_candidates(run_id)
+            assert [c["status"] for c in listed.item["candidates"]] == ["testing"]
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_outcome_finding_without_cvss_is_blocked(self, tmp_path, frozen_clock):
+        """D20: the linked finding exists in this session but nobody has
+        assigned its CVSS yet — blocked until ``set_finding_cvss`` runs."""
+        service, engine = await _make_service(
+            tmp_path,
+            flow_exists=_session_flow_exists({1}),
+            finding_cvss_is_set=_session_finding_cvss_is_set({"F-1": False}),
+        )
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(
+                service, run_id, [1], outcome_finding_id="F-1"
+            )
+            await service.triage_candidate(run_id, candidate_id, verdict="will_pay")
+            with pytest.raises(CandidateConfirmationBlocked) as excinfo:
+                await service.update_candidate(run_id, candidate_id, status="confirmed")
+            assert str(excinfo.value) == OUTCOME_FINDING_MISSING_CVSS_DETAIL
+            listed = await service.list_candidates(run_id)
+            assert [c["status"] for c in listed.item["candidates"]] == ["testing"]
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_outcome_finding_with_cvss_confirms(self, tmp_path, frozen_clock):
+        """D20 happy path: the stored outcome finding already carries its
+        CVSS, so confirming without re-linking succeeds."""
+        service, engine = await _make_service(
+            tmp_path,
+            flow_exists=_session_flow_exists({1}),
+            finding_cvss_is_set=_session_finding_cvss_is_set({"F-1": True}),
+        )
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(
+                service, run_id, [1], outcome_finding_id="F-1"
+            )
+            await service.triage_candidate(run_id, candidate_id, verdict="gray_area")
+            confirmed = await service.update_candidate(
+                run_id, candidate_id, status="confirmed"
+            )
+            assert (confirmed.item["status"], confirmed.item["outcome_finding_id"]) == (
+                "confirmed",
+                "F-1",
+            )
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_confirm_linking_outcome_in_same_call_confirms(
+        self, tmp_path, frozen_clock
+    ):
+        """D20 effective-id trap: no outcome was stored beforehand; the
+        finding linked BY the confirming call itself (incoming
+        ``outcome_finding_id``, CVSS already assigned) must count — the
+        gates run before the row is updated, so reading only the stored
+        row would wrongly block this."""
+        service, engine = await _make_service(
+            tmp_path,
+            flow_exists=_session_flow_exists({1}),
+            finding_cvss_is_set=_session_finding_cvss_is_set({"F-9": True}),
+        )
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(service, run_id, [1])
+            await service.triage_candidate(run_id, candidate_id, verdict="will_pay")
+            confirmed = await service.update_candidate(
+                run_id, candidate_id, status="confirmed", outcome_finding_id="F-9"
+            )
+            assert (confirmed.item["status"], confirmed.item["outcome_finding_id"]) == (
+                "confirmed",
+                "F-9",
+            )
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_unknown_outcome_finding_is_blocked(self, tmp_path, frozen_clock):
+        """D20: an outcome id that resolves to NO finding of this session is
+        rejected exactly like a nonexistent evidence flow — ``409`` naming
+        the id, not a silent pass."""
+        service, engine = await _make_service(
+            tmp_path,
+            flow_exists=_session_flow_exists({1}),
+            finding_cvss_is_set=_session_finding_cvss_is_set({}),
+        )
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(service, run_id, [1])
+            await service.triage_candidate(run_id, candidate_id, verdict="will_pay")
+            with pytest.raises(CandidateConfirmationBlocked) as excinfo:
+                await service.update_candidate(
+                    run_id, candidate_id, status="confirmed", outcome_finding_id="ghost-1"
+                )
+            assert str(excinfo.value) == (
+                "Cannot confirm candidate: outcome finding ghost-1 "
+                "does not exist in this session"
+            )
+            listed = await service.list_candidates(run_id)
+            assert [
+                (c["status"], c["outcome_finding_id"]) for c in listed.item["candidates"]
+            ] == [("testing", None)]
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_rejected_needs_no_evidence_or_triage(self, tmp_path, frozen_clock):
+        """The gates guard only ``confirmed``: rejecting stays unconditional."""
+        service, engine = await _make_service(tmp_path)
+        try:
+            run_id = (await service.create_run()).item["id"]
+            candidate_id = await _testing_candidate(service, run_id, [])
+            rejected = await service.update_candidate(
+                run_id, candidate_id, status="rejected"
+            )
+            assert rejected.item["status"] == "rejected"
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_triage_records_fields_without_changing_status(
+        self, tmp_path, frozen_clock
+    ):
+        service, engine = await _make_service(tmp_path)
+        try:
+            run_id = (await service.create_run()).item["id"]
+            created = await service.create_candidate(
+                run_id,
+                shared_key="k",
+                write_endpoint=WRITE_ENDPOINT,
+                read_endpoint=READ_ENDPOINT,
+                hypothesis="h",
+            )
+            assert (created.item["triage_verdict"], created.item["triage_note"]) == (
+                None,
+                None,
+            )
+            triaged = await service.triage_candidate(
+                run_id, created.item["id"], verdict="gray_area", note="worth a look"
+            )
+            assert (
+                triaged.item["status"],
+                triaged.item["triage_verdict"],
+                triaged.item["triage_note"],
+            ) == ("proposed", "gray_area", "worth a look")
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_triage_unknown_or_foreign_candidate_is_404(self, tmp_path, frozen_clock):
+        service, engine = await _make_service(tmp_path)
+        try:
+            run_a = (await service.create_run()).item["id"]
+            run_b = (await service.create_run()).item["id"]
+            candidate_id = (
+                await service.create_candidate(
+                    run_a,
+                    shared_key="k",
+                    write_endpoint=WRITE_ENDPOINT,
+                    read_endpoint=READ_ENDPOINT,
+                    hypothesis="h",
+                )
+            ).item["id"]
+            with pytest.raises(HuntCandidateNotFound):
+                await service.triage_candidate(run_a, 999_999, verdict="will_pay")
+            with pytest.raises(HuntCandidateNotFound):
+                await service.triage_candidate(run_b, candidate_id, verdict="will_pay")
         finally:
             await engine.dispose()
 

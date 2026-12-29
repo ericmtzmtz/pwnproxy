@@ -16,7 +16,13 @@ from pwnproxy.services.hunt import service as hunt_service_module
 from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntApprovalORM, HuntStorage
 from pwnproxy.services.pwnagent import service as pwnagent_service_module
-from pwnproxy.services.pwnagent.brake import BrakeStatus, brake_status, engage_brake
+from pwnproxy.services.pwnagent.brake import (
+    BrakeStatus,
+    SuggestStopResult,
+    brake_status,
+    engage_brake,
+    record_suggest_stop,
+)
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
 from pwnproxy.services.pwnagent.service import PwnAgentService
 from pwnproxy.services.pwnagent.storage import PwnAgentStorage
@@ -439,5 +445,170 @@ class TestEngageTextUnknownCost:
             await _run_one_turn(service, run_id, cost=5.0, cost_unknown_calls=0)
             change = await engage_brake(service, await brake_status(engine, run_id, config), run_id)
             assert "known cost" not in change.item["body"]
+        finally:
+            await engine.dispose()
+
+
+# ── suggest_stop measure (D19): the orchestrator's own judgement ─────────────
+
+
+async def _messages_of(service: PwnAgentService, run_id: str) -> list[dict]:
+    return (await service.list_messages(run_id=run_id)).item["messages"]
+
+
+class TestSuggestStopBrake:
+    @pytest.mark.asyncio
+    async def test_first_suggestion_posts_a_marker_and_engages_nothing(self, tmp_path, frozen_clock):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            result = await record_suggest_stop(service, run_id, "same 404 three turns in a row")
+            messages = await _messages_of(service, run_id)
+            assert result == SuggestStopResult(
+                engaged=False,
+                consecutive=False,
+                question_id=None,
+                marker_id=messages[0]["id"],
+                previous_reason=None,
+            )
+            assert (
+                messages[0]["author_kind"],
+                messages[0]["author"],
+                messages[0]["kind"],
+                messages[0]["payload"],
+                messages[0]["body"],
+            ) == (
+                "agent",
+                "orchestrator",
+                "text",
+                {"suggest_stop": "same 404 three turns in a row"},
+                "Stop suggestion recorded (1 of 2): a second consecutive suggest_stop "
+                "action is required before a human is asked to decide. "
+                "Reason: same 404 three turns in a row",
+            )
+            status = await brake_status(engine, run_id, _config())
+            assert (status.engaged, status.question_id, status.due) == (False, None, None)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_second_consecutive_suggestion_engages_the_brake(self, tmp_path, frozen_clock):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await record_suggest_stop(service, run_id, "first: nothing answered")
+            result = await record_suggest_stop(service, run_id, "second: still nothing")
+            messages = await _messages_of(service, run_id)
+            questions = [m for m in messages if m["kind"] == "question"]
+            assert result == SuggestStopResult(
+                engaged=True,
+                consecutive=True,
+                question_id=questions[0]["id"],
+                marker_id=None,
+                previous_reason="first: nothing answered",
+            )
+            assert (
+                questions[0]["author_kind"],
+                questions[0]["author"],
+                questions[0]["payload"],
+                questions[0]["body"],
+            ) == (
+                "system",
+                "system",
+                {"brake": "suggest_stop"},
+                "Brake: the orchestrator suggested stopping this run twice in a row "
+                'with no other action in between. First suggestion: "first: nothing answered". '
+                'Second suggestion: "second: still nothing". '
+                "Reply to this question to continue the run.",
+            )
+            status = await brake_status(engine, run_id, _config())
+            assert (status.engaged, status.question_id, status.due) == (True, questions[0]["id"], None)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_an_intervening_normal_action_resets_the_count(self, tmp_path, frozen_clock):
+        """Suggest, then an ordinary orchestrator action (a note), then suggest
+        again: the second suggestion counts as a FIRST, not a consecutive one."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await record_suggest_stop(service, run_id, "stuck")
+            await service.post_message(
+                run_id, author_kind="agent", author="orchestrator", kind="text", body="trying another host"
+            )
+            result = await record_suggest_stop(service, run_id, "still stuck")
+            messages = await _messages_of(service, run_id)
+            assert (result.engaged, result.consecutive, result.previous_reason) == (False, False, None)
+            assert [m["kind"] for m in messages] == ["text", "text", "text"]
+            assert messages[2]["payload"] == {"suggest_stop": "still stuck"}
+            assert (await brake_status(engine, run_id, _config())).engaged is False
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_an_intervening_created_task_resets_the_count(self, tmp_path, frozen_clock):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await record_suggest_stop(service, run_id, "stuck")
+            await service.create_task(
+                run_id, title="new angle", role="api-audit", created_by="agent:orchestrator"
+            )
+            result = await record_suggest_stop(service, run_id, "still stuck")
+            assert (result.engaged, result.consecutive, result.previous_reason) == (False, False, None)
+            assert [m for m in await _messages_of(service, run_id) if m["kind"] == "question"] == []
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_human_answer_makes_the_next_suggestion_a_first(self, tmp_path, frozen_clock):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await record_suggest_stop(service, run_id, "first")
+            engaged = await record_suggest_stop(service, run_id, "second")
+            await service.post_human_message(
+                run_id, participant="eric", text="keep going", in_reply_to=engaged.question_id
+            )
+            result = await record_suggest_stop(service, run_id, "third attempt")
+            assert (result.engaged, result.consecutive, result.previous_reason) == (False, False, None)
+            assert result.marker_id is not None
+            assert (await brake_status(engine, run_id, _config())).engaged is False
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_suggestion_while_already_engaged_posts_nothing_new(
+        self, tmp_path, frozen_clock
+    ):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await record_suggest_stop(service, run_id, "first")
+            engaged = await record_suggest_stop(service, run_id, "second")
+            again = await record_suggest_stop(service, run_id, "third")
+            messages = await _messages_of(service, run_id)
+            assert again == SuggestStopResult(
+                engaged=True,
+                consecutive=False,
+                question_id=engaged.question_id,
+                marker_id=None,
+                previous_reason=None,
+            )
+            assert len([m for m in messages if m["kind"] == "question"]) == 1
+            assert len([m for m in messages if m.get("payload") and "suggest_stop" in m["payload"]]) == 1
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_engage_brake_refuses_a_suggest_stop_due(self, tmp_path, frozen_clock):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            stale = BrakeStatus(
+                engaged=False,
+                question_id=None,
+                due="suggest_stop",
+                spent_usd=0.0,
+                cost_limit_usd=5.0,
+                turns_without_human=0,
+            )
+            with pytest.raises(ValueError, match="suggest_stop"):
+                await engage_brake(service, stale, run_id)
+            assert await _messages_of(service, run_id) == []
         finally:
             await engine.dispose()

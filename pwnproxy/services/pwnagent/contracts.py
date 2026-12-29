@@ -168,7 +168,8 @@ class MessageKind(str, enum.Enum):
 
 # ── Orchestrator action vocabulary (D5; names only, no parsing logic here) ──
 
-#: The seven actions one orchestrator turn may emit (D5). Parsing an LLM's
+#: The eight actions one orchestrator turn may emit (D5, plus
+#: ``suggest_stop`` from D19). Parsing an LLM's
 #: tool call into one of these, and running its effects, belongs to the
 #: orchestrator/turn-loop lot (``tasks.md`` sections 3-4) -- out of scope
 #: here. Named individually (not only as a frozenset) so that later code can
@@ -180,8 +181,9 @@ ACTION_PRESENT = "present"
 ACTION_UPDATE_CANDIDATE = "update_candidate"
 ACTION_CLOSE_TASK = "close_task"
 ACTION_NOTE = "note"
+ACTION_SUGGEST_STOP = "suggest_stop"
 
-#: Membership set for the names above (D5).
+#: Membership set for the names above (D5/D19).
 ACTION_NAMES: frozenset[str] = frozenset(
     {
         ACTION_CREATE_TASK,
@@ -191,6 +193,7 @@ ACTION_NAMES: frozenset[str] = frozenset(
         ACTION_UPDATE_CANDIDATE,
         ACTION_CLOSE_TASK,
         ACTION_NOTE,
+        ACTION_SUGGEST_STOP,
     }
 )
 
