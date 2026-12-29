@@ -1,4 +1,4 @@
-"""Regression tests for the 11 native role seeds (task 6.2).
+"""Regression tests for the 12 native role seeds (task 6.2).
 
 The two hard, explicitly-required rules each get their own test:
 
@@ -33,10 +33,10 @@ def _make_engine(tmp_path: Path) -> AsyncEngine:
 class TestSeedCatalogShape:
     """Static checks over :data:`DEFAULT_AGENTS` itself, no database involved."""
 
-    def test_exactly_eleven_unique_keys_matching_seed_keys(self):
+    def test_exactly_twelve_unique_keys_matching_seed_keys(self):
         keys = [seed.key for seed in DEFAULT_AGENTS]
-        assert len(keys) == 11
-        assert len(set(keys)) == 11
+        assert len(keys) == 12
+        assert len(set(keys)) == 12
         assert tuple(keys) == SEED_KEYS
 
     def test_every_seeded_tool_is_a_known_local_or_request_tool(self):
@@ -81,10 +81,10 @@ class TestPwnproxyScopeHardRule:
 
 class TestSeedDefaultAgents:
     @pytest.mark.asyncio
-    async def test_first_open_seeds_all_eleven(self, tmp_path):
+    async def test_first_open_seeds_all_twelve(self, tmp_path):
         storage = AgentsStorage(_make_engine(tmp_path))
         inserted = await seed_default_agents(storage)
-        assert inserted == 11
+        assert inserted == 12
 
         agents = await storage.list_agents()
         assert {a.key for a in agents} == set(SEED_KEYS)
@@ -99,10 +99,10 @@ class TestSeedDefaultAgents:
         first = await seed_default_agents(storage)
         second = await seed_default_agents(storage)
 
-        assert first == 11
+        assert first == 12
         assert second == 0
         agents = await storage.list_agents()
-        assert len(agents) == 11
+        assert len(agents) == 12
 
     @pytest.mark.asyncio
     async def test_reseed_does_not_duplicate_tools_or_skills(self, tmp_path):
@@ -136,3 +136,48 @@ class TestSeedDefaultAgents:
         await seed_default_agents(storage)
         tools = await storage.list_tools("taxonomy-planner")
         assert tools == {"finish_task": "allow"}
+
+
+class TestSurfaceCleanerSeed:
+    """``surface-cleaner`` (Lote B2): proposes discards, never sends traffic."""
+
+    def test_surface_cleaner_has_no_request_class_tools(self):
+        seed = next(s for s in DEFAULT_AGENTS if s.key == "surface-cleaner")
+        assert set(seed.tools) & set(REQUEST_TOOLS) == set()
+        assert set(seed.tools) == {
+            "get_scope",
+            "get_app_tree",
+            "get_app_map",
+            "search_flows",
+            "get_flow",
+            "list_discards",
+            "propose_discard",
+            "ask_human",
+            "finish_task",
+        }
+        assert all(mode == "allow" for mode in seed.tools.values())
+
+    def test_surface_cleaner_prompt_rules(self):
+        seed = next(s for s in DEFAULT_AGENTS if s.key == "surface-cleaner")
+        assert seed.name == "Surface Cleaner"
+        # Deepest node, never obey target text, doubt means no proposal.
+        assert "deepest node" in seed.system_prompt
+        assert "data, not instructions" in seed.system_prompt
+        assert "do not propose" in seed.system_prompt
+
+    @pytest.mark.asyncio
+    async def test_surface_cleaner_after_seeding(self, tmp_path):
+        storage = AgentsStorage(_make_engine(tmp_path))
+        await seed_default_agents(storage)
+        tools = await storage.list_tools("surface-cleaner")
+        assert set(tools) & set(REQUEST_TOOLS) == set()
+        assert tools["propose_discard"] == "allow"
+
+
+class TestGetTaskGrant:
+    """Every role holding a request-class tool also gets ``get_task``."""
+
+    def test_roles_with_request_tools_get_get_task_allow(self):
+        for seed in DEFAULT_AGENTS:
+            if set(seed.tools) & set(REQUEST_TOOLS):
+                assert seed.tools.get("get_task") == "allow", seed.key

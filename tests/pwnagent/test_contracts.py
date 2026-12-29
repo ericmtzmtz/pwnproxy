@@ -60,6 +60,7 @@ _EXPECTED_ROLE_MAPPING: dict[str, str] = {
     "triage-finder": "scorer",
     "pentest-report": "reporter",
     "taxonomy-planner": "scorer",
+    "surface-cleaner": "discovery",
 }
 
 
