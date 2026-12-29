@@ -74,7 +74,9 @@ class TestCrawlRepublishGate:
     async def test_in_scope_crawl_flow_is_delivered(self):
         channels = await self._persist(IN_SCOPE_URL, FlowFilter(ScopeConfig(SCOPE_ON)))
 
-        assert channels == ["flow_stored", "done"]
+        # ``flow`` is the channel scanner plugins consume (the delivery that was
+        # missing); ``done`` stays for its own consumers.
+        assert channels == ["flow_stored", "done", "flow"]
 
     @pytest.mark.asyncio
     async def test_out_of_scope_crawl_flow_is_not_delivered(self):

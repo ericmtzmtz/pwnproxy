@@ -24,6 +24,7 @@ from pwnproxy.services.session.names import (
     new_session_path,
     removable_session_path,
 )
+from pwnproxy.services.session.paths import comparable_path
 from pwnproxy.services.session.scope_match import (
     matches_in_scope,
     matches_out_of_scope,
@@ -374,6 +375,7 @@ class SessionManager:
         self._pending_module_state: dict | None = None
         self._crawler_engine = None
         self._cartographer_engine: AsyncEngine | None = None
+        self._hunt_engine: AsyncEngine | None = None
         self._on_scope_change: Callable | None = None
 
     def set_scope_change_handler(self, handler: Callable) -> None:
@@ -629,7 +631,9 @@ class SessionManager:
             return
         previous_name, previous_path = previous
         with contextlib.suppress(OSError):
-            if Path(previous_path).resolve() == Path(new_path).resolve():
+            if comparable_path(Path(previous_path).resolve()) == comparable_path(
+                Path(new_path).resolve()
+            ):
                 return
         backups = getattr(self, "_backups", None)
         if backups is not None:
@@ -1179,6 +1183,7 @@ class SessionManager:
         self.task_store = None
         self._crawler_engine = None
         self._cartographer_engine = None
+        self._hunt_engine = None
         self._active_name = None
         self._active_path = SESSIONS_ROOT / "default"
         self._unsaved = False
@@ -1269,6 +1274,11 @@ class SessionManager:
             await flush_route_tests()
             await self._cartographer_engine.dispose()
             self._cartographer_engine = None
+        if self._hunt_engine is not None:
+            # Hunt run tracking: same rule as cartographer above — a disposed
+            # engine must never reopen the old session's hunt.db.
+            await self._hunt_engine.dispose()
+            self._hunt_engine = None
 
     async def _point_engines(self, session_path: Path) -> None:
         """Point every session engine (and the task store) at *session_path*.
@@ -1353,6 +1363,27 @@ class SessionManager:
         # their own metadata; ``tested_since`` is seeded once, here.
         await create_route_test_tables(self._cartographer_engine)
 
+        # Hunt run tracking keeps its own per-session database too (D1/D9):
+        # an external agent client's runs, events, chain candidates and
+        # approvals. Same dispose-then-recreate rule as cartographer above.
+        hunt_db = session_path / "hunt.db"
+        hunt_url = f"sqlite+aiosqlite:///{hunt_db.absolute()}"
+        if self._hunt_engine is not None:
+            await self._hunt_engine.dispose()
+            self._hunt_engine = None
+        self._hunt_engine = create_async_engine(hunt_url, echo=False)
+        from pwnproxy.services.hunt.storage import HuntStorage
+
+        await HuntStorage(self._hunt_engine).create_table()
+
+        # pwnagent (tasks/messages/turns/participants, task 2.4) is an
+        # additive pass over the SAME hunt.db / same engine -- not a
+        # separate database, so it follows the active session for free
+        # once its tables exist here.
+        from pwnproxy.services.pwnagent.storage import PwnAgentStorage
+
+        await PwnAgentStorage(self._hunt_engine).create_table()
+
         self._engines_path = session_path
 
     async def _write_last_session(self, name: str) -> None:
@@ -1397,3 +1428,8 @@ class SessionManager:
         """Per-session cartographer engine (``cartographer.db``), or ``None``
         before the first session is pointed."""
         return self._cartographer_engine
+
+    def get_hunt_engine(self) -> AsyncEngine | None:
+        """Per-session hunt-tracking engine (``hunt.db``), or ``None``
+        before the first session is pointed (D1/D9)."""
+        return self._hunt_engine

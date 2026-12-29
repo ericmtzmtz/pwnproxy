@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 
 from pwnproxy.shared.bus.topics import QoSClass
 
@@ -49,13 +50,24 @@ class QoSClassifiedQueue:
         item = await qq.get()       # blocks until available
     """
 
-    def __init__(self, qos: QoSClass, maxsize: int | None = None):
+    def __init__(
+        self,
+        qos: QoSClass,
+        maxsize: int | None = None,
+        *,
+        label: str = "",
+        on_drop: Callable[[int], None] | None = None,
+    ):
         self.qos = qos
         self._maxsize = maxsize or DEFAULT_MAXSIZE[qos]
         self._queue: asyncio.Queue[tuple[str, dict]] = asyncio.Queue(maxsize=self._maxsize)
         self._retry_buffer: list[tuple[str, dict, float, int]] = []  # (topic, data, next_retry, attempts)
         self._dropped = 0
         self._coalesced = 0
+        # Who consumes this queue (a scanner name in the plugin loader), so a
+        # full-queue warning says which subscriber lost the events.
+        self._label = label
+        self._on_drop = on_drop
 
     @property
     def maxsize(self) -> int:
@@ -77,6 +89,28 @@ class QoSClassifiedQueue:
     @property
     def coalesced(self) -> int:
         return self._coalesced
+
+    def set_label(self, label: str) -> None:
+        self._label = label
+
+    def set_on_drop(self, on_drop: Callable[[int], None] | None) -> None:
+        self._on_drop = on_drop
+
+    def _record_drop(self, count: int = 1) -> None:
+        """Increase the drop counter and notify the subscriber's own counter.
+
+        The callback runs inside ``put_nowait`` on the producer's path, so a
+        broken callback must never break publishing.
+        """
+        self._dropped += count
+        if self._on_drop is not None:
+            try:
+                self._on_drop(count)
+            except Exception:
+                logger.debug("drop callback failed", exc_info=True)
+
+    def _subscriber_label(self) -> str:
+        return self._label or "unlabelled subscriber"
 
     def put_nowait(self, topic: str, data: dict) -> bool:
         """Enqueue event. Returns True if enqueued, False if dropped.
@@ -133,11 +167,13 @@ class QoSClassifiedQueue:
             self._queue.put_nowait((topic, data))
             return True
         except asyncio.QueueFull:
-            self._dropped += 1
+            self._record_drop()
             if self._dropped % 50 == 1:  # log periodically, not every drop
                 logger.warning(
-                    "QoS BEST_EFFORT queue full, dropped %d events (qsize=%d/%d)",
-                    self._dropped, self._queue.qsize(), self._maxsize,
+                    "QoS BEST_EFFORT queue full for subscriber %s on topic %s: "
+                    "dropped %d events (qsize=%d/%d)",
+                    self._subscriber_label(), topic, self._dropped,
+                    self._queue.qsize(), self._maxsize,
                 )
             return False
 
@@ -150,7 +186,7 @@ class QoSClassifiedQueue:
                 self._queue.put_nowait((topic, data))
                 return True
             except asyncio.QueueFull:
-                self._dropped += 1
+                self._record_drop()
                 return False
 
         # Scan queue for existing entry with same key and replace
@@ -174,13 +210,14 @@ class QoSClassifiedQueue:
                 self._queue.put_nowait((t, d))
             except asyncio.QueueFull:
                 overflow = True
-                self._dropped += 1
+                self._record_drop()
                 break
 
         if overflow:
             logger.warning(
-                "QoS IMPORTANT coalesce queue overflow after rebuild, dropped %d events",
-                self._dropped,
+                "QoS IMPORTANT coalesce queue overflow for subscriber %s on topic %s "
+                "after rebuild, dropped %d events",
+                self._subscriber_label(), topic, self._dropped,
             )
 
         return True  # The new event was accepted (replaced or added)
@@ -198,14 +235,17 @@ class QoSClassifiedQueue:
                 # Hard limit: drop oldest retry entries (should never happen)
                 dropped = self._retry_buffer[:16]
                 self._retry_buffer = self._retry_buffer[16:]
-                self._dropped += len(dropped)
+                self._record_drop(len(dropped))
                 logger.error(
-                    "QoS CRITICAL retry buffer exceeded 32, dropped %d (this should never happen)",
-                    len(dropped),
+                    "QoS CRITICAL retry buffer exceeded 32 for subscriber %s on topic %s, "
+                    "dropped %d (this should never happen)",
+                    self._subscriber_label(), topic, len(dropped),
                 )
             else:
                 logger.info(
-                    "QoS CRITICAL queue full, queued for retry (buffer=%d, qsize=%d/%d)",
+                    "QoS CRITICAL queue full for subscriber %s on topic %s, queued for retry "
+                    "(buffer=%d, qsize=%d/%d)",
+                    self._subscriber_label(), topic,
                     len(self._retry_buffer), self._queue.qsize(), self._maxsize,
                 )
             return True  # Producer never sees failure
@@ -221,10 +261,10 @@ class QoSClassifiedQueue:
         still_pending: list[tuple[str, dict, float, int]] = []
         for topic, data, _next_retry, attempts in self._retry_buffer:
             if attempts >= _MAX_RETRIES:
-                self._dropped += 1
+                self._record_drop()
                 logger.warning(
-                    "QoS CRITICAL event %s dropped after %d retries",
-                    topic, attempts,
+                    "QoS CRITICAL event %s dropped after %d retries for subscriber %s",
+                    topic, attempts, self._subscriber_label(),
                 )
                 continue
             delay = _RETRY_DELAYS[min(attempts, len(_RETRY_DELAYS) - 1)]

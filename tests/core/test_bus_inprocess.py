@@ -191,3 +191,19 @@ class TestNoSubscribers:
         await bus.publish("flow", "x")
 
         assert bus.subscriber_count("flow") == 0
+
+
+class TestDropMetrics:
+    @pytest.mark.asyncio
+    async def test_subscribe_forwards_label_and_drop_callback(self, bus):
+        """A subscriber can label its queue and observe every dropped event."""
+        dropped: list[int] = []
+        iterator = bus.subscribe("flow", label="sqli", on_drop=dropped.append)
+        try:
+            # BEST_EFFORT holds 64; nothing consumes while publishing.
+            for index in range(67):
+                await bus.publish("flow", index)
+        finally:
+            await iterator.aclose()
+
+        assert dropped == [1, 1, 1]

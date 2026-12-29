@@ -98,6 +98,7 @@ from pwnproxy.services.session.names import (
     RESTORE_TEMP_PREFIX,
     validate_session_name,
 )
+from pwnproxy.services.session.paths import comparable_path
 from pwnproxy.shared.config_dir import CONFIG_FILE_NAME, backup_dir, config_dir, config_path
 
 logger = logging.getLogger(__name__)
@@ -292,7 +293,7 @@ def backup_location_problem(root: Path | None = None) -> str | None:
     """
     candidate = Path(root) if root is not None else backup_dir()
     try:
-        resolved_candidate = candidate.resolve()
+        resolved_candidate = comparable_path(candidate.resolve())
     except OSError:
         resolved_candidate = candidate
     for label, folder in (
@@ -300,7 +301,7 @@ def backup_location_problem(root: Path | None = None) -> str | None:
         ("sessions folder", _sessions_root()),
     ):
         try:
-            resolved_folder = Path(folder).resolve()
+            resolved_folder = comparable_path(Path(folder).resolve())
         except OSError:
             continue
         if resolved_candidate == resolved_folder:
@@ -371,8 +372,8 @@ def _checked_backup_session_name(session_name: str, root: Path | None = None) ->
     base = root if root is not None else backup_root()
     sessions_dir = _sessions_backup_dir(base)
     try:
-        resolved_parent = sessions_dir.resolve()
-        resolved = (sessions_dir / session_name).resolve()
+        resolved_parent = comparable_path(sessions_dir.resolve())
+        resolved = comparable_path((sessions_dir / session_name).resolve())
     except OSError as exc:
         raise BackupRestoreError(
             f"Session '{session_name}' is not a valid backup folder name: {exc}"
@@ -903,11 +904,13 @@ def removable_restore_temp(path: Path, sessions_root: Path) -> Path:
         resolved = Path(path).resolve()
     except OSError as exc:
         raise BackupRestoreError(f"refusing to remove '{path}': it cannot be resolved") from exc
+    comparable_root = comparable_path(resolved_root)
+    comparable = comparable_path(resolved)
     if (
-        resolved == resolved_root
-        or resolved.parent != resolved_root
-        or not resolved.name.startswith(RESTORE_TEMP_PREFIX)
-        or not resolved.is_dir()
+        comparable == comparable_root
+        or comparable.parent != comparable_root
+        or not comparable.name.startswith(RESTORE_TEMP_PREFIX)
+        or not comparable.is_dir()
         or is_link(Path(path))
     ):
         raise BackupRestoreError(

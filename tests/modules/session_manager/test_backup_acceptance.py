@@ -62,6 +62,7 @@ async def _dispose(mgr: SessionManager) -> None:
         mgr.get_scanner_engine(),
         mgr.get_crawler_engine(),
         mgr.get_cartographer_engine(),
+        mgr.get_hunt_engine(),
     ):
         if engine is not None:
             await engine.dispose()

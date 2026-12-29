@@ -1,4 +1,5 @@
 """LLM settings: [ai] section in ~/.pwnproxy/config.toml + PWNPROXY_AI_* env overrides."""
+import math
 import os
 import tomllib
 from pathlib import Path
@@ -79,6 +80,13 @@ class ProviderSettings(BaseModel):
     api_key: str | None = None
     base_url: str | None = None
     reasoning_effort: str | None = None
+    #: USD charged per million input tokens for the configured model, used
+    #: to price a call only when the provider reports no cost of its own
+    #: (OpenRouter ``usage.cost`` wins; Ollama is always free). ``None``
+    #: means "unknown price", never free.
+    input_price_per_mtok: float | None = None
+    #: USD charged per million output tokens; see ``input_price_per_mtok``.
+    output_price_per_mtok: float | None = None
 
     @model_validator(mode="after")
     def _normalize_reasoning_effort(self) -> "ProviderSettings":
@@ -86,6 +94,34 @@ class ProviderSettings(BaseModel):
         self.model, self.reasoning_effort = resolve_model_and_effort(
             self.model, self.reasoning_effort
         )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_token_prices(self) -> "ProviderSettings":
+        """Require both per-million-token prices together, finite and >= 0.
+
+        One price on its own would silently price half a call at zero, so
+        it is a config error, as are negative, infinite and NaN values
+        (pydantic lets those floats through by default). Zero is allowed:
+        it is an explicit "this model costs nothing" statement.
+        """
+        in_price = self.input_price_per_mtok
+        out_price = self.output_price_per_mtok
+        if (in_price is None) != (out_price is None):
+            only = "input_price_per_mtok" if in_price is not None else "output_price_per_mtok"
+            raise LLMConfigError(
+                "input_price_per_mtok and output_price_per_mtok must be set "
+                f"together (USD per million tokens); only {only} is set"
+            )
+        for field, value in (
+            ("input_price_per_mtok", in_price),
+            ("output_price_per_mtok", out_price),
+        ):
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise LLMConfigError(
+                    f"{field} must be a finite, non-negative "
+                    f"USD-per-million-tokens price; got {value!r}"
+                )
         return self
 
 
@@ -130,18 +166,24 @@ def load_llm_config(config_dir: Path | None = None) -> LLMSettings:
             base_url=(env.get("PWNPROXY_AI_OLLAMA_BASE_URL") or _section(data, "ollama").get("base_url") or "http://127.0.0.1:11434"),
             api_key=None,
             reasoning_effort=_section(data, "ollama").get("reasoning_effort"),
+            input_price_per_mtok=_section(data, "ollama").get("input_price_per_mtok"),
+            output_price_per_mtok=_section(data, "ollama").get("output_price_per_mtok"),
         ),
         openai=ProviderSettings(
             model=(_section(data, "openai").get("model") or "gpt-4o-mini"),
             api_key=(env.get("PWNPROXY_AI_OPENAI_API_KEY") or env.get("OPENAI_API_KEY") or _section(data, "openai").get("api_key")),
             base_url=(_section(data, "openai").get("base_url")),
             reasoning_effort=_section(data, "openai").get("reasoning_effort"),
+            input_price_per_mtok=_section(data, "openai").get("input_price_per_mtok"),
+            output_price_per_mtok=_section(data, "openai").get("output_price_per_mtok"),
         ),
         anthropic=ProviderSettings(
             model=(_section(data, "anthropic").get("model") or "claude-3-5-haiku-latest"),
             api_key=(env.get("PWNPROXY_AI_ANTHROPIC_API_KEY") or env.get("ANTHROPIC_API_KEY") or _section(data, "anthropic").get("api_key")),
             base_url=(_section(data, "anthropic").get("base_url")),
             reasoning_effort=_section(data, "anthropic").get("reasoning_effort"),
+            input_price_per_mtok=_section(data, "anthropic").get("input_price_per_mtok"),
+            output_price_per_mtok=_section(data, "anthropic").get("output_price_per_mtok"),
         ),
     )
     settings.validate_providers()

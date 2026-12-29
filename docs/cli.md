@@ -155,7 +155,7 @@ pwnproxy findings --scanner sqli --limit 20
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--scanner`, `-s` | `all` | Filter by scanner: `sqli`, `xss`, `lfi`, `xxe`, `ssrf` |
+| `--scanner`, `-s` | `all` | Filter by scanner name (free text; the names present in the database are listed, e.g. `sqli`, `xss`, `lfi`, `xxe`, `ssrf`, `command-injection`, `hpp`, `header-pollution`, `jwt`, `cors`, `authorization-matrix`) |
 | `--limit`, `-n` | `20` | Max findings to show |
 
 ## pwnproxy session
@@ -238,7 +238,7 @@ pwnproxy scan url https://example.com --output sarif --output-file report.sarif
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--scanners`, `-s` | all active | Comma-separated scanner filter. Built-in names: `sqli`, `xss`, `lfi`, `xxe`, `ssrf`, `command-injection`; installed plugins use their plugin name (`pwnproxy plugin list`) |
+| `--scanners`, `-s` | all active | Comma-separated scanner filter. Built-in names: `sqli`, `xss`, `lfi`, `xxe`, `ssrf`, `command-injection`, `hpp`, `header-pollution`, `jwt`, `cors`, `authorization-matrix` (the last five ship off); installed plugins use their plugin name (`pwnproxy plugin list`) |
 | `--timeout`, `-t` | `60` | Scan timeout per URL in seconds |
 | `--output`, `-o` | `json` | Output format: `json`, `sarif`, `html`, `pdf` |
 | `--output-file`, `-f` | stdout | Write output to file |
@@ -597,6 +597,112 @@ a secret: an action uses a credential the plugin already stores.
 on stderr, e.g. the `403` of a secret written with an `agent` token), when the API cannot be reached
 (`Cannot reach the pwnproxy API (…) — is it running?`), or when an argument is not `KEY=VALUE` or does
 not parse to the declared type.
+
+## pwnproxy identity
+
+The test identities the `authorization-matrix` scanner replays with: the built-in anonymous identity
+plus up to four authenticated ones. They are the `identities` collection of that plugin's
+configuration contract, so these five verbs are a façade over the same routes `pwnproxy plugin config`
+and `pwnproxy plugin action` call — **the server decides**: hosts required, one credential header at
+least, the refresh recipe, the ceiling of four, the label that cannot change.
+
+```bash
+# An identity: at least one --host and one credential header
+pwnproxy identity add --label ana --role-note "tenant-a user" \
+  --host app.client.test --cookie "session=$ANA_COOKIE"
+
+# With a refresh recipe (its URL must point at a host the identity declares)
+pwnproxy identity add --label bia --host app.client.test \
+  --authorization "Bearer $BIA_TOKEN" \
+  --refresh-url https://app.client.test/token --refresh-extract token \
+  --refresh-body "grant_type=refresh_token&refresh_token=$BIA_REFRESH"
+
+# What is stored, and whether the set is enough to run a matrix job
+pwnproxy identity list
+
+# Complete an identity with another host, without re-entering its credentials
+pwnproxy identity add-host ana --host api.client.test
+
+# Create or complete identities from a versioned TOML file (credentials as ${VAR})
+pwnproxy identity import --file identities.toml --dry-run
+pwnproxy identity import --file identities.toml
+
+# Delete one: the label is the item id, and the anonymous identity is not an item
+pwnproxy identity remove ana
+```
+
+| Command | Route |
+|---|---|
+| `add --label L [--role-note T] [--host H]* [--cookie C]* [--authorization A] [--marker M]* [--refresh-method M] [--refresh-url U] [--refresh-body B] [--refresh-extract F]` | `POST /api/v1/plugins/authorization-matrix/collections/identities` |
+| `list` | `GET …/collections/identities` + `POST …/actions/validate_identities` |
+| `remove L` | `DELETE …/collections/identities/{L}` |
+| `add-host L --host H...` | `GET` the collection, fuse the hosts, `PATCH …/collections/identities/{L}` |
+| `import --file F [--dry-run]` | `POST …/actions/identities_import` with an **absolute** path |
+
+`pwnproxy identity add` prints two lines; the count and the host list are the server's (it stores the
+canonical host, so `APP.Client.Test:443` comes back as `app.client.test`):
+
+```text
+Identity 'ana' registered (1 of 4 authenticated identities in use).
+Hosts: app.client.test (credentials are sent nowhere else).
+```
+
+`--host`, `--cookie` and `--marker` repeat; repeated `--cookie` values become one header joined with
+`; `. Only the keys named on the command line travel, except `label`, `role_note` and `hosts`, which
+always do — an empty `hosts` is the plugin's own `422` (`Identity 'ana' declares no host…`), which is
+the message the operator needs.
+
+`pwnproxy identity list` prints one tab-separated line per authenticated identity — the columns of the
+plugin's own `IdentitySummary.render_line`: label, `state`, `credentials`, `refresh`, `markers`,
+`hosts`, `role` — and then the verdict:
+
+```text
+ana	state=active	credentials=yes	refresh=no	markers=0	hosts=app.client.test	role=tenant-a user
+bia	state=expired	credentials=yes	refresh=yes	markers=2	hosts=none	role=-
+ready: 3 identities, 2 authenticated.
+```
+
+- The anonymous identity always exists and is **not** an item of the collection, so it has no line;
+  the `identities` count of the closing line includes it.
+- A credential reads `yes`/`no` (what `credentials=` says), never its value: the API sends
+  `{"set": bool}` for a secret and the CLI reads only that flag.
+- Not ready prints the server's reason and **still exits `0`**:
+  `not ready: The matrix needs at least 2 identities: … No request was sent.` The same line answers
+  while the plugin is off: `not ready: plugin 'authorization-matrix' is not loaded`.
+
+`pwnproxy identity add-host` is a read-fuse-write: the contract has no "append to an array" verb, so
+the hosts the identity already declares are read from the collection, the new ones are appended
+without repeating an existing entry, and the whole list goes back in a partial `PATCH`. The line
+prints the list the server stored:
+
+```text
+Identity 'ana' may now be used on: app.client.test, api.client.test.
+```
+
+`pwnproxy identity import` takes a versioned TOML file: it declares hosts, markers and the refresh
+recipe and carries **no secret**, only `${VAR}` references. Those are resolved in the **API**
+process, not in this shell — the server's own note says so — and the path travels absolute because
+that process may run in another directory:
+
+```text
+Dry run: nothing was written.
+ana: created, hosts=app.client.test, variables=ANA_COOKIE
+bia: updated, hosts=none, variables=none
+environment: prod
+The ${VAR} references of the file were resolved from the environment of the API process, not from the client that called the action.
+/home/you/identities.toml: 2 identit(ies), 1 created, 1 updated.
+```
+
+The `environment:` line appears only when the file declares one, and the `Dry run:` header only with
+`--dry-run` (which sends `dry_run: true` and writes nothing).
+
+**Exit codes.** `0` success — `list` included, `ready` or `not ready`. `2` the identity configuration
+was refused: the API's `4xx`/`5xx` with its `detail` on stderr (`field: message` for a `422`, the
+token explanation for a `401`, `collection 'identities' is full (max 4 items)` for the fifth
+identity), and a usage error of the command itself (Click's own `2`: a missing `--label` or `--host`).
+`1` the API was not reached at all (`Cannot reach the pwnproxy API (…) — is it running?`) or the
+environment names an invalid base: nothing was decided. Like every other command, this family uses no
+code of its own.
 
 ## pwnproxy import burp
 

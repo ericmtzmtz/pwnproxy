@@ -405,8 +405,11 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/plugins
     {"name": "sqli", "source": "builtin", "package": "pwnproxy", "version": "0.3.0",
      "enabled": true, "error": null, "loaded": true, "category": "scanner",
      "description": "", "author": "pwnproxy", "consumes": ["flow"], "produces": ["finding"]},
-    {"name": "authorization-matrix", "source": "installed", "package": "pwnproxy-pro",
-     "version": "2.0.0", "enabled": false, "error": null, "loaded": false,
+    {"name": "cors", "source": "builtin", "package": "pwnproxy", "version": "0.2.0",
+     "enabled": false, "error": null, "loaded": false, "category": "scanner",
+     "description": "...", "author": "pwnproxy", "consumes": ["flow"], "produces": ["finding"]},
+    {"name": "my-plugin", "source": "installed", "package": "pwnproxy-scanner-my-plugin",
+     "version": "0.1.0", "enabled": false, "error": null, "loaded": false,
      "category": "scanner", "description": "...", "author": "...",
      "consumes": ["flow"], "produces": ["finding"]}
   ],
@@ -1708,6 +1711,20 @@ Same target policy as the crawler: `POST /api/v1/bruteforce/start` answers `409`
 with that reason instead of "idle". `crawl_allowed` / `crawl_blocked_reason` gate the crawler and
 the bruteforce. Per-URL verdicts stay per-request (the start endpoints list the offending URLs in the `422`).
 
+`GET /api/v1/workers` also publishes `dropped_flows`, the cumulative flows that never reached a
+scanner because its bounded BEST_EFFORT `flow` queue (64 slots) was full:
+
+```json
+{
+  "dropped_flows": {"sqli": 120, "xss": 4}
+}
+```
+
+The map is `{scanner: dropped_count}` and only lists scanners that dropped at least one flow since
+the process started. The count is per scanner, so it is kept across toggling the plugin off and on.
+The queue warning in the log is logged periodically (every 50 drops) and names the scanner:
+`QoS BEST_EFFORT queue full for subscriber <scanner> on topic flow: dropped N events ...`.
+
 Every refusal — API-side before the job exists, worker-side on re-verification, or a running job stopped
 because a live `scope.updated` closed the gate — publishes `crawl.blocked` on `/ws/events`:
 
@@ -1717,6 +1734,256 @@ because a live `scope.updated` closed the gate — publishes `crawl.blocked` on 
 
 A job stopped mid-run by the policy ends terminal `failed` with the policy sentence as its error (never a
 generic "cancelled"), and no extra `crawl.failed` follows it.
+
+## Hunt run tracking
+
+Thirteen routes under `/api/v1/hunt` let an **external agent client** (an orchestrator driving its
+own `discovery`/`checker`/`scorer`/`chain_builder`/`impact`/`reporter` stages — the Hunt Agents MCP
+tools are one such client, but anything can be) log its own work against the active session as a
+**hunt run**, independent of pwnproxy's own scan/crawl jobs. Storage is the session's `hunt.db`,
+created once alongside the session (same lifecycle as `cartographer.db`); every route needs an
+active session (`409` with none) and the engine (`503` if somehow missing).
+
+Error order is the same as the sibling cartographer-discards routes: body `422` → session/engine
+`409`/`503` → scope `403` → not-found `404` → conflict `409`. A malformed body always loses first,
+even against a missing session or the wrong token scope.
+
+### Runs
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/hunt/runs \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"model_policy": {"name": "claude"}, "host_request_budget": 500}'
+```
+
+```json
+{
+  "id": "a1b2c3d4",
+  "status": "running",
+  "started_at": "2026-12-29T10:00:00+00:00",
+  "ended_at": null,
+  "model_policy": {"name": "claude"},
+  "host_request_budget": 500,
+  "summary": null,
+  "last_event_id": null
+}
+```
+
+An empty body (`{}`) is legal: `model_policy` defaults to `{}`, `host_request_budget` to `null`
+(no declared ceiling — see [Budget](#budget-declared-not-enforced) below).
+
+- `GET /runs?status=&limit=&offset=` — newest first, envelope `{runs, total}`. `limit` is `1..500`
+  (default `50`), `offset` `>= 0`. `status` is a **plain equality filter, not vocabulary-checked**:
+  an unrecognized value just answers an empty page, never `400`/`422`.
+- `GET /runs/{run_id}` — `404` if the run is not in the active session (including a run that
+  belongs to a *different* session — a session switch never leaks another session's runs).
+- `POST /runs/{run_id}/close` — body `{"status": "completed" | "failed" | "stopped_on_proof",
+  "summary"?: "<= 4 KB"}`. `summary` is written here and **only** here. Cancels the run's pending
+  approval, if any, in the same transaction. `409` if the run is already terminal.
+
+### Status machine
+
+```
+running ──┬──> awaiting_approval ──┬──> running (decision applied, either way)
+          │                        ├──> completed / failed / stopped_on_proof
+          ├──> completed / failed / stopped_on_proof
+          └──> abandoned  (only from running — see the stale sweep below)
+```
+
+`completed`/`failed`/`stopped_on_proof`/`abandoned` are **terminal**: any further write on a
+terminal run is `409`. A run past `HUNT_STALE_MINUTES` (60) with no activity — the newest of
+`started_at`, its last event, its last approval request or its last approval decision — is
+abandoned **lazily**: the sweep runs as a side effect of the next read of that session's runs, not
+on a timer, so a run can sit stale for longer than 60 minutes if nobody reads it, and is
+immediately abandoned on the next `GET /runs`/`GET /runs/{run_id}` after that. The resulting
+`run_abandoned` client-visible event is published like any other (see
+[Live events](#live-events-hunt-event) below) even though the request that triggered the sweep was
+a plain read.
+
+### Client events
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/hunt/runs/$RUN_ID/events \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"role": "checker", "event_type": "progress", "target_host": "api.target.test", "request_count": 3}'
+```
+
+```json
+{
+  "id": 7,
+  "run_id": "a1b2c3d4",
+  "ts": "2026-12-29T10:05:00+00:00",
+  "role": "checker",
+  "event_type": "progress",
+  "target_host": "api.target.test",
+  "payload": null,
+  "model_used": null,
+  "request_count": 3
+}
+```
+
+An event is a **pure append-only log entry — it never transitions the run's status**, no matter
+its `event_type` (even `stopped_on_proof`, which is also a *run* status reachable only through
+`POST .../close`). `role` and `event_type` are each a fixed vocabulary; anything outside them is
+`422` from FastAPI's own shape validation, no extra code involved:
+
+| `role` | `event_type` |
+|---|---|
+| `orchestrator`, `discovery`, `checker`, `scorer`, `chain_builder`, `impact`, `reporter` | `started`, `progress`, `budget_spent`, `finding_candidate`, `discarded`, `stopped_on_proof`, `error` |
+
+`role: "system"` and the event types the server reserves for its own announcements
+(`awaiting_approval`, `approval_decided`, `chain_proposed`, `chain_updated`, `run_closed`,
+`run_abandoned`) are **not** in those vocabularies — a client posting one is `422`, same mechanism.
+`payload` is a free-form object (`<= 8 KB`); `request_count > 0` **requires** `target_host` (`422`
+otherwise) and only feeds the [declared budget](#budget-declared-not-enforced) — pwnproxy never
+measures or enforces it against real traffic. `409` if the run is already terminal.
+
+```bash
+curl "http://127.0.0.1:17171/api/v1/hunt/events?after_id=0&limit=100" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+`GET /events?after_id=&run_id=&limit=` is the **session-wide** event cursor — deliberately the
+only events-listing route, so a client following several runs at once still only needs one
+monotonic cursor (ids are ascending across every run of the session). `after_id` defaults to `0`,
+`limit` is `1..500` (default `100`). `run_id` optionally narrows to one run (`404` if it is not in
+the active session). This route also carries every server-reserved event type above, so it is the
+only way to learn `run_abandoned`, `chain_proposed`, `approval_decided`, etc.
+
+### Chain candidates
+
+Propose and track an IDOR/BOLA chain-building hypothesis: a write endpoint that returns an
+identifier and a read endpoint suspected of accepting the same one unchecked.
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/hunt/runs/$RUN_ID/candidates \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{
+    "shared_key": "urlId",
+    "write_endpoint": {"method": "POST", "host": "a.test", "route_template": "/orders"},
+    "read_endpoint": {"method": "GET", "host": "a.test", "route_template": "/orders/{id}"},
+    "hypothesis": "shared_id_key across tenants"
+  }'
+```
+
+```json
+{
+  "id": 1,
+  "run_id": "a1b2c3d4",
+  "created_at": "2026-12-29T10:06:00+00:00",
+  "updated_at": "2026-12-29T10:06:00+00:00",
+  "status": "proposed",
+  "shared_key": "urlId",
+  "write_endpoint": {"method": "POST", "host": "a.test", "route_template": "/orders"},
+  "read_endpoint": {"method": "GET", "host": "a.test", "route_template": "/orders/{id}"},
+  "hypothesis": "shared_id_key across tenants",
+  "evidence_flow_ids": [],
+  "outcome_finding_id": null
+}
+```
+
+`evidence_flow_ids` (pwnproxy's own captured flow ids) defaults to `[]` and is never validated
+against anything real. `GET /runs/{run_id}/candidates?status=` lists them (envelope
+`{candidates}`; `status` is the same unchecked plain filter as `GET /runs`).
+`PATCH /runs/{run_id}/candidates/{candidate_id}` transitions one — body `{"status": "...",
+"outcome_finding_id"?: "..."}`:
+
+| Current | Legal next |
+|---|---|
+| `proposed` | `testing`, `rejected` |
+| `testing` | `confirmed`, `rejected` |
+| `confirmed`, `rejected` | *(none — terminal)* |
+
+Any other move — `proposed` straight to `confirmed`, repeating the current status, or leaving
+`confirmed`/`rejected` — is `409`. `outcome_finding_id` is optional even on `confirmed`: the
+finding may live entirely outside pwnproxy. `404` if the run or the candidate id is unknown; `409`
+if the run itself is already terminal.
+
+### Approvals — "quien pide no decide"
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/hunt/runs/$RUN_ID/approvals \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"action": {"method": "DELETE", "host": "a.test", "route_template": "/accounts/{id}", "reason": "destructive action needs sign-off"}}'
+```
+
+Any token scope may **request** an approval — only **deciding** one is restricted. The run moves to
+`status: "awaiting_approval"` and a second pending request on the same run is `409` (one at a
+time). `GET /runs/{run_id}/approvals` lists them (envelope `{approvals}`); each row is
+`{id, run_id, action, status, requested_at, decided_at, decided_by, decision_reason}`, `status` one
+of `pending`, `approved`, `rejected`, `cancelled` (`cancelled` only when the run closes or is
+abandoned while still pending).
+
+```bash
+curl -X POST http://127.0.0.1:17171/api/v1/hunt/approvals/$APPROVAL_ID/decision \
+  -H "Authorization: Bearer $FULL_TOKEN" -H "Content-Type: application/json" \
+  -d '{"decision": "approved", "decision_reason": "scoped to the one account"}'
+```
+
+`POST /approvals/{approval_id}/decision` needs the **`full`** token scope
+(`Depends(require_scope("full"))`) — an `agent` token (the MCP server's own) gets the fixed `403`
+of [Status codes](#status-codes), which never names the missing scope. The run returns to
+`running` either way: approving and rejecting are both just a decision, never a veto that keeps the
+run paused. There is no MCP tool for this route by design — a client that requested an approval
+polls `GET .../approvals` or the session-wide `GET /events` (for the `approval_decided` event) to
+learn the outcome; there is no push for a client with no socket.
+
+### Budget (declared, not enforced)
+
+```bash
+curl http://127.0.0.1:17171/api/v1/hunt/runs/$RUN_ID/budget -H "Authorization: Bearer $TOKEN"
+```
+
+```json
+{
+  "run_id": "a1b2c3d4",
+  "budget": 500,
+  "hosts": [{"host": "api.target.test", "spent": 3, "over_budget": false}],
+  "total_spent": 3
+}
+```
+
+Built **only** from the `request_count`/`target_host` a client's own `POST .../events` calls
+declared — pwnproxy never measures or enforces this against real traffic (it is a client-honesty
+signal, not a rate limit). `host_request_budget` on the run (`null` = no declared ceiling) is what
+`over_budget` compares each host's `spent` against.
+
+### Field size caps
+
+Enforced by a dependency that re-parses the raw body before any other check runs, so a body over
+the cap is `422` even before a missing-session `409` or a wrong-scope `403`:
+
+| Field | Cap |
+|---|---|
+| `payload` (client event) | 8 KB |
+| `model_policy`, `summary` | 4 KB |
+| `hypothesis`, `action` (approval request) | 2 KB |
+| `decision_reason` | 1 KB |
+| `shared_key` | 256 B |
+| `write_endpoint`, `read_endpoint` | 512 B |
+| `model_used` | 128 B |
+| `target_host` | 253 B (DNS name ceiling) |
+
+### Live events: `hunt.event`
+
+Every mutating route publishes each `hunt_events` row its call produced on the bus channel
+`hunt.event` (`QoS: CRITICAL`) — including any `run_abandoned` row the lazy stale sweep produced as
+a side effect of an otherwise unrelated read. A failing bus is logged and the already-committed
+request still answers normally; the event is never lost, only its live delivery — `GET
+/events?after_id=` always has it.
+
+The room is `hunt:{session_id}`, over the generic `ws://127.0.0.1:17171/ws/rooms/{room_id}`
+endpoint documented in [WebSocket Events](#websocket-events). Envelope:
+
+```json
+{"type": "hunt.event", "session_id": "demo", "job_id": null, "data": {"session_id": "demo", "id": 7, "run_id": "a1b2c3d4", "ts": "...", "role": "checker", "event_type": "progress", "...": "..."}}
+```
+
+`data` is the exact `hunt_events` row (see [Client events](#client-events) above) plus
+`session_id`; its `id` (never `event_id`) is what a client's gap detection keys on. There is **no
+redelivery**: a client that suspects it missed a message (a reconnect, a gap in consecutive `id`s)
+recovers by polling `GET /events?after_id=<last id it saw>` — the same cursor it would use with no
+socket at all.
 
 ## Health
 

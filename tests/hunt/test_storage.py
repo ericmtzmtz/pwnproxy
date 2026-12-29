@@ -1,0 +1,177 @@
+"""Persistence contract tests for :mod:`pwnproxy.services.hunt.storage` (D1, D2, task 1.2/1.4).
+
+Covers: fresh-database creation (four tables + WAL), the additive migration
+over a pre-existing ``hunt_runs`` table missing columns, and the partial
+unique index on ``hunt_approvals`` — tested here directly through the ORM
+(bypassing :mod:`pwnproxy.services.hunt.service`'s own friendly pre-check) so
+that removing the index itself turns this test red, independent of the
+service's own guard (task 5.4 mutation list).
+"""
+
+from __future__ import annotations
+
+import pytest
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.sql import text
+
+from pwnproxy.services.hunt.storage import HuntApprovalORM, HuntRunORM, HuntStorage
+
+EXPECTED_TABLES = {
+    "hunt_runs",
+    "hunt_events",
+    "hunt_chain_candidates",
+    "hunt_approvals",
+}
+
+
+def _make_engine(tmp_path):
+    return create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'hunt.db').as_posix()}")
+
+
+class TestCreateTable:
+    @pytest.mark.asyncio
+    async def test_fresh_database_creates_four_tables_with_wal(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = HuntStorage(engine)
+        await storage.create_table()
+        async with engine.connect() as conn:
+            names = {
+                row[0]
+                for row in (
+                    await conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
+                ).fetchall()
+            }
+            journal = (await conn.execute(text("PRAGMA journal_mode"))).scalar()
+        assert names == EXPECTED_TABLES
+        assert journal == "wal"
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_create_table_is_idempotent(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = HuntStorage(engine)
+        await storage.create_table()
+        await storage.create_table()  # must not raise, must not duplicate anything
+        async with engine.connect() as conn:
+            names = {
+                row[0]
+                for row in (
+                    await conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
+                ).fetchall()
+            }
+        assert names == EXPECTED_TABLES
+        await engine.dispose()
+
+
+class TestAdditiveMigration:
+    @pytest.mark.asyncio
+    async def test_old_runs_table_migrates_and_keeps_rows_readable(self, tmp_path):
+        """A pre-existing ``hunt_runs`` WITHOUT ``host_request_budget``/``summary``
+        must be migrated with ``ALTER TABLE``, keeping the legacy row intact."""
+        engine = _make_engine(tmp_path)
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE hunt_runs (
+                        id VARCHAR(36) NOT NULL,
+                        status VARCHAR(20) NOT NULL DEFAULT 'running',
+                        started_at VARCHAR(40) NOT NULL DEFAULT '',
+                        ended_at VARCHAR(40),
+                        model_policy TEXT NOT NULL DEFAULT '{}',
+                        PRIMARY KEY (id)
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO hunt_runs (id, status, started_at) "
+                    "VALUES ('legacy-run', 'completed', '2026-01-01T00:00:00+00:00')"
+                )
+            )
+        storage = HuntStorage(engine)
+        await storage.create_table()
+
+        async with engine.connect() as conn:
+            columns = {
+                row[1]
+                for row in (await conn.execute(text("PRAGMA table_info(hunt_runs)"))).fetchall()
+            }
+        assert {"host_request_budget", "summary"} <= columns
+
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            legacy = await session.get(HuntRunORM, "legacy-run")
+            assert legacy is not None
+            assert legacy.status == "completed"
+            assert legacy.host_request_budget is None  # additive default (nullable)
+            assert legacy.summary is None
+
+            # And new runs save fine on the migrated table.
+            session.add(
+                HuntRunORM(
+                    id="new-run",
+                    status="running",
+                    started_at="2026-12-29T00:00:00+00:00",
+                    model_policy="{}",
+                )
+            )
+            await session.commit()
+            fresh = await session.get(HuntRunORM, "new-run")
+            assert fresh is not None
+        await engine.dispose()
+
+
+class TestApprovalsPartialUniqueIndex:
+    """D2/R3: ``UNIQUE(run_id) WHERE status='pending'`` at the raw DB level.
+
+    Inserts directly through the ORM, bypassing
+    :meth:`pwnproxy.services.hunt.service.HuntService.create_approval`'s own
+    ``SELECT``-based pre-check entirely, so this test only passes while the
+    index itself exists.
+    """
+
+    @pytest.mark.asyncio
+    async def test_second_pending_approval_for_same_run_violates_the_index(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = HuntStorage(engine)
+        await storage.create_table()
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        async with factory() as session:
+            async with session.begin():
+                session.add(
+                    HuntApprovalORM(run_id="run-1", action="{}", status="pending", requested_at="t1")
+                )
+                await session.flush()
+
+        with pytest.raises(IntegrityError):
+            async with factory() as session:
+                async with session.begin():
+                    session.add(
+                        HuntApprovalORM(
+                            run_id="run-1", action="{}", status="pending", requested_at="t2"
+                        )
+                    )
+                    await session.flush()
+
+        # Closed statuses are history: the same run_id may repeat there.
+        async with factory() as session:
+            async with session.begin():
+                session.add(
+                    HuntApprovalORM(
+                        run_id="run-1", action="{}", status="cancelled", requested_at="t3"
+                    )
+                )
+                await session.flush()
+
+        # A different run_id is an entirely separate key.
+        async with factory() as session:
+            async with session.begin():
+                session.add(
+                    HuntApprovalORM(run_id="run-2", action="{}", status="pending", requested_at="t4")
+                )
+                await session.flush()
+        await engine.dispose()

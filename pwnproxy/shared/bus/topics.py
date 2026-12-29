@@ -84,6 +84,14 @@ FINDING_STORED = "finding.stored"
 #: of the change, the plugin keeps the only store.
 PLUGIN_CONFIG_CHANGED = "plugin.config_changed"
 
+#: Hunt Agents session run tracking (D1-D12): a run was created, a client event
+#: was logged, a chain candidate was proposed/updated, an approval was
+#: requested/decided, or a run was closed/abandoned. Payload: the ``item``
+#: (run/event/candidate/approval, already sanitized) plus ``session_id`` and
+#: ``event_type``. Relayed on the ``hunt`` room, never the generic
+#: ``session:`` one (D5).
+HUNT_EVENT = "hunt.event"
+
 
 # ── QoS classification ─────────────────────────────────────────────
 # Every topic MUST have a QoS class. New topics added without one
@@ -107,6 +115,11 @@ TOPIC_QOS: dict[str, QoSClass] = {
     # An audit trail (who proposed/confirmed/rejected/revoked what): losing the
     # last change before a crash would lose the record of it.
     CARTOGRAPHER_DISCARDS_CHANGED: QoSClass.CRITICAL,
+    # An external agent client's run/approval registry (D5/D12): no coalesce
+    # key exists for it (_coalesce_key only merges *progress*/triage.updated,
+    # see qos.py), so IMPORTANT would drop it outright on a full queue instead
+    # of coalescing; CRITICAL retries in-memory and never fails the producer.
+    HUNT_EVENT:            QoSClass.CRITICAL,
     AUTOSCAN_STARTED:      QoSClass.IMPORTANT,
     AUTOSCAN_COMPLETED:    QoSClass.IMPORTANT,
     FINDING_STORED:        QoSClass.CRITICAL,

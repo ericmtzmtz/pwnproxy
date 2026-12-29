@@ -16,8 +16,13 @@ from pwnproxy.plugins.core.config_schema import validate_schema, validate_values
 
 
 def _defaults(schema) -> dict:
-    """The factory settings of ``schema`` as the write path would receive them."""
-    return {spec.key: spec.default for spec in schema.settings}
+    """The factory settings of ``schema`` as the write path would receive them.
+
+    A ``read_only`` setting is published but has no write: the core refuses any
+    value for it (``SchemaViolation(key, "read-only field")``), so its default
+    is not one of the values a write of the factory settings carries.
+    """
+    return {spec.key: spec.default for spec in schema.settings if not spec.read_only}
 
 
 def test_every_builtin_default_passes_its_own_schema():
@@ -27,13 +32,13 @@ def test_every_builtin_default_passes_its_own_schema():
         if record.source == SOURCE_BUILTIN and record.factory is not None
     ]
     # Never vacuous: the guard must see the tree's built-ins, not an empty catalog.
-    assert {"hpp", "header-pollution", "jwt"} <= {record.name for record in records}
+    assert {"cors", "hpp", "header-pollution", "jwt"} <= {record.name for record in records}
     publishing = {
         record.name
         for record in records
         if callable(getattr(record.factory(), "config_schema", None))
     }
-    assert {"hpp", "header-pollution", "jwt"} <= publishing
+    assert {"cors", "hpp", "header-pollution", "jwt"} <= publishing
 
     for record in records:
         plugin = record.factory()
