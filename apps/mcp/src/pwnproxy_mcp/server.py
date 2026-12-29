@@ -141,9 +141,30 @@ class MCPApiClient:
     async def close(self):
         await self._client.aclose()
 
+    def _refresh_agent_token(self) -> bool:
+        """Re-read the agent token and adopt it if it changed.
+
+        Returns ``True`` when a new token was installed in the client's default
+        headers (the token was rotated after this client was built), ``False``
+        when there is no token or it is the same one already in use.
+        """
+        token = read_agent_token()
+        if not token:
+            return False
+        wanted = f"Bearer {token}"
+        if self._client.headers.get("Authorization") == wanted:
+            return False
+        self._client.headers["Authorization"] = wanted
+        return True
+
     async def _request(self, method: str, path: str, **kwargs) -> Any:
         try:
             resp = await self._client.request(method, path, **kwargs)
+            if resp.status_code == 401 and self._refresh_agent_token():
+                # The token was rotated after this client was built: retry ONCE
+                # with the freshly read one. A second 401 falls through to the
+                # usual explanation, so a bad token never loops.
+                resp = await self._client.request(method, path, **kwargs)
             if resp.status_code == 204:
                 return {"ok": True}
             if resp.status_code == 401:
