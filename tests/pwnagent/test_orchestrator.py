@@ -10,9 +10,10 @@ or the network.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from pwnproxy.ai.llm.errors import LLMError
 from pwnproxy.ai.llm.models import LLMResponse
@@ -20,6 +21,10 @@ from pwnproxy.ai.llm.testing import FakeLLMClient
 from pwnproxy.services.agents.storage import AgentsStorage
 from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntStorage
+from pwnproxy.services.pwnagent import orchestrator as orchestrator_module
+from pwnproxy.services.pwnagent import service as pwnagent_service_module
+from pwnproxy.services.pwnagent.brake import brake_status
+from pwnproxy.services.pwnagent.config import PwnAgentConfig
 from pwnproxy.services.pwnagent.orchestrator import (
     DIGEST_MAX_BYTES,
     AppliedAction,
@@ -27,12 +32,13 @@ from pwnproxy.services.pwnagent.orchestrator import (
     OrchestratorDeps,
     OrchestratorTurnResult,
     RejectedAction,
+    _capacity_of,
     build_digest,
     collect_digest_inputs,
     run_orchestrator_turn,
 )
 from pwnproxy.services.pwnagent.service import PwnAgentService
-from pwnproxy.services.pwnagent.storage import PwnAgentStorage
+from pwnproxy.services.pwnagent.storage import HuntTaskORM, PwnAgentStorage
 from pwnproxy.services.session.manager import ScopeConfig
 
 SCOPE = ScopeConfig({"in_scope": ["*.example.com"], "out_of_scope": [], "enabled": True})
@@ -140,7 +146,17 @@ class TestDigestCollection:
             ]
             assert (parsed["messages"], sorted(parsed.keys())) == (
                 expected,
-                ["budget", "candidates", "messages", "pending_approvals", "run", "scope", "tasks", "trigger"],
+                [
+                    "budget",
+                    "candidates",
+                    "capacity",
+                    "messages",
+                    "pending_approvals",
+                    "run",
+                    "scope",
+                    "tasks",
+                    "trigger",
+                ],
             )
         finally:
             await env.close()
@@ -286,7 +302,17 @@ class TestDigestCollection:
             parsed = _digest_of(env, build_digest(inputs))
             assert (parsed["messages"], sorted(parsed.keys())) == (
                 [{"author": "person-1", "kind": "text", "body": body}],
-                ["budget", "candidates", "messages", "pending_approvals", "run", "scope", "tasks", "trigger"],
+                [
+                    "budget",
+                    "candidates",
+                    "capacity",
+                    "messages",
+                    "pending_approvals",
+                    "run",
+                    "scope",
+                    "tasks",
+                    "trigger",
+                ],
             )
         finally:
             await env.close()
@@ -1121,7 +1147,8 @@ class TestInvalidItemsAndLogging:
             result = await _turn(env, llm, run_id)
             messages = await _db_messages(env, run_id)
             expected_names = (
-                "ask_human, close_task, create_task, dispatch_task, note, present, update_candidate"
+                "ask_human, close_task, create_task, dispatch_task, note, present, "
+                "suggest_stop, update_candidate"
             )
             assert result == _expected_result(
                 reply,
@@ -1643,3 +1670,238 @@ class TestDigestSectionCaps:
             parsed["scope"]["omitted_in_scope"] + len(parsed["scope"]["in_scope"]),
             parsed["scope"]["omitted_out_of_scope"] + len(parsed["scope"]["out_of_scope"]),
         ) == (True, 90, 200, 200)
+
+
+# ── D19: idle-capacity observability in the digest ───────────────────────────
+
+
+class _CapacityClock:
+    """Deterministic ``utc_now_iso`` anchored to the real wall clock (the same
+    pattern as ``tests/pwnagent/test_brake.py``): each call returns base +
+    ``calls`` seconds, so task stamps written at a known offset age exactly."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self._base = datetime.now(UTC).replace(microsecond=0)
+
+    def __call__(self) -> str:
+        self.calls += 1
+        return (self._base + timedelta(seconds=self.calls)).isoformat()
+
+    def stamp(self, offset_seconds: int) -> str:
+        return (self._base + timedelta(seconds=offset_seconds)).isoformat()
+
+
+@pytest.fixture
+def capacity_clock(monkeypatch):
+    clock = _CapacityClock()
+    monkeypatch.setattr(pwnagent_service_module, "utc_now_iso", clock)
+    monkeypatch.setattr(orchestrator_module, "utc_now_iso", clock)
+    return clock
+
+
+async def _stamp_task(env: _Env, task_id: str, *, created_at: str | None = None, updated_at: str | None = None) -> None:
+    factory = async_sessionmaker(env.hunt_engine, expire_on_commit=False)
+    async with factory() as session:
+        row = await session.get(HuntTaskORM, task_id)
+        assert row is not None
+        if created_at is not None:
+            row.created_at = created_at
+        if updated_at is not None:
+            row.updated_at = updated_at
+        await session.commit()
+
+
+class TestCapacityOf:
+    """The pure counter behind ``digest["capacity"]`` (D19)."""
+
+    def test_zero_tasks(self):
+        assert _capacity_of((), "2026-12-29T01:00:00+00:00") == {
+            "queued": 0,
+            "running": 0,
+            "last_activity_seconds_ago": None,
+        }
+
+    def test_queued_without_running_is_the_bottleneck_shape(self):
+        tasks = (
+            {"status": "proposed", "created_at": "2026-12-29T00:58:00+00:00", "updated_at": "2026-12-29T00:58:00+00:00"},
+            {"status": "proposed", "created_at": "2026-12-29T00:59:30+00:00", "updated_at": "2026-12-29T00:59:30+00:00"},
+            {"status": "done", "created_at": "2026-12-29T00:00:00+00:00", "updated_at": "2026-12-29T00:30:00+00:00"},
+        )
+        assert _capacity_of(tasks, "2026-12-29T01:00:00+00:00") == {
+            "queued": 2,
+            "running": 0,
+            "last_activity_seconds_ago": 30,
+        }
+
+    def test_running_task_age_uses_its_last_update(self):
+        recent = (
+            {"status": "in_progress", "created_at": "2026-12-29T00:10:00+00:00", "updated_at": "2026-12-29T00:59:55+00:00"},
+        )
+        old = (
+            {"status": "in_progress", "created_at": "2026-12-29T00:10:00+00:00", "updated_at": "2026-12-29T00:11:00+00:00"},
+        )
+        assert _capacity_of(recent, "2026-12-29T01:00:00+00:00") == {
+            "queued": 0,
+            "running": 1,
+            "last_activity_seconds_ago": 5,
+        }
+        assert _capacity_of(old, "2026-12-29T01:00:00+00:00") == {
+            "queued": 0,
+            "running": 1,
+            "last_activity_seconds_ago": 2940,
+        }
+
+
+class TestDigestCapacity:
+    def test_capacity_renders_only_when_collected(self):
+        with_capacity = _pure_inputs(
+            capacity={"queued": 2, "running": 1, "last_activity_seconds_ago": 42}
+        )
+        without_capacity = _pure_inputs()
+        assert (
+            json.loads(build_digest(with_capacity))["capacity"],
+            "capacity" in json.loads(build_digest(without_capacity)),
+        ) == ({"queued": 2, "running": 1, "last_activity_seconds_ago": 42}, False)
+
+    @pytest.mark.asyncio
+    async def test_bottleneck_tasks_in_db(self, tmp_path, capacity_clock):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            for title in ("one", "two", "three"):
+                task = await _seed_task(env, run_id, title=title)
+                await _stamp_task(env, task["id"], created_at=capacity_clock.stamp(0), updated_at=capacity_clock.stamp(0))
+            inputs = await collect_digest_inputs(env.deps, run_id=run_id, trigger="manual", trigger_ref=None)
+            parsed = json.loads(build_digest(inputs))
+            # The capacity "now" is the collect's last clock call, so the age
+            # is exact: ticks consumed so far minus the stamp offset (0s).
+            assert parsed["capacity"] == {
+                "queued": 3,
+                "running": 0,
+                "last_activity_seconds_ago": capacity_clock.calls,
+            }
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_no_tasks_in_db(self, tmp_path, capacity_clock):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            inputs = await collect_digest_inputs(env.deps, run_id=run_id, trigger="manual", trigger_ref=None)
+            parsed = json.loads(build_digest(inputs))
+            assert parsed["capacity"] == {"queued": 0, "running": 0, "last_activity_seconds_ago": None}
+        finally:
+            await env.close()
+
+
+# ── D19: suggest_stop action ─────────────────────────────────────────────────
+
+
+async def _db_messages(env: _Env, run_id: str) -> list[dict]:
+    return (await env.pwnagent.list_messages(run_id=run_id)).item["messages"]
+
+
+class TestSuggestStopAction:
+    @pytest.mark.asyncio
+    async def test_first_suggestion_applies_without_engaging_the_brake(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm = FakeLLMClient([_actions_payload([{"action": "suggest_stop", "reason": "no progress"}])])
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result.applied == (AppliedAction(0, "suggest_stop", str(messages[0]["id"])),)
+            assert (result.rejected, result.failed, result.error) == ((), False, None)
+            assert (
+                messages[0]["kind"],
+                messages[0]["payload"],
+                "a second consecutive suggest_stop" in messages[0]["body"],
+            ) == ("text", {"suggest_stop": "no progress"}, True)
+            assert [m for m in messages if m["kind"] == "question"] == []
+            status = await brake_status(env.hunt_engine, run_id, PwnAgentConfig())
+            assert (status.engaged, status.question_id) == (False, None)
+            # The next digest tells the model a second consecutive suggestion
+            # is required (the marker body states it up front).
+            inputs = await collect_digest_inputs(env.deps, run_id=run_id, trigger="manual", trigger_ref=None)
+            digest_messages = json.loads(build_digest(inputs))["messages"]
+            assert "a second consecutive suggest_stop" in digest_messages[-1]["body"]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_second_consecutive_suggestion_engages_the_brake(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm = FakeLLMClient(
+                [
+                    _actions_payload([{"action": "suggest_stop", "reason": "first reason"}]),
+                    _actions_payload([{"action": "suggest_stop", "reason": "second reason"}]),
+                ]
+            )
+            await _turn(env, llm, run_id)
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            questions = [m for m in messages if m["kind"] == "question"]
+            assert result.applied == (AppliedAction(0, "suggest_stop", str(questions[0]["id"])),)
+            assert (
+                questions[0]["author_kind"],
+                questions[0]["author"],
+                questions[0]["payload"],
+                questions[0]["body"],
+            ) == (
+                "system",
+                "system",
+                {"brake": "suggest_stop"},
+                "Brake: the orchestrator suggested stopping this run twice in a row "
+                'with no other action in between. First suggestion: "first reason". '
+                'Second suggestion: "second reason". '
+                "Reply to this question to continue the run.",
+            )
+            status = await brake_status(env.hunt_engine, run_id, PwnAgentConfig())
+            assert (status.engaged, status.question_id, status.due) == (True, questions[0]["id"], None)
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_intervening_note_resets_the_count(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm = FakeLLMClient(
+                [
+                    _actions_payload([{"action": "suggest_stop", "reason": "stuck"}]),
+                    _actions_payload([{"action": "note", "text": "trying another angle"}]),
+                    _actions_payload([{"action": "suggest_stop", "reason": "still stuck"}]),
+                ]
+            )
+            await _turn(env, llm, run_id)
+            await _turn(env, llm, run_id)
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result.applied == (AppliedAction(0, "suggest_stop", str(messages[-1]["id"])),)
+            assert messages[-1]["payload"] == {"suggest_stop": "still stuck"}
+            assert [m for m in messages if m["kind"] == "question"] == []
+            status = await brake_status(env.hunt_engine, run_id, PwnAgentConfig())
+            assert (status.engaged, status.question_id) == (False, None)
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_missing_reason_is_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for([{"action": "suggest_stop"}])
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "suggest_stop", "invalid action: reason is required"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_messages(env, run_id) == []
+        finally:
+            await env.close()

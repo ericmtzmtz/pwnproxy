@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from pwnproxy.ai.llm.client import extract_json
@@ -37,6 +38,8 @@ from pwnproxy.services.agents.storage import AgentRecord, AgentSkillRecord, Agen
 from pwnproxy.services.hunt.contracts import InvalidCandidateTransition, transition_candidate
 from pwnproxy.services.hunt.sanitize import FieldTooLarge, normalize_host
 from pwnproxy.services.hunt.service import HuntCandidateNotFound, HuntRunTerminal, HuntService
+from pwnproxy.services.hunt.storage import utc_now_iso
+from pwnproxy.services.pwnagent.brake import record_suggest_stop
 from pwnproxy.services.pwnagent.contracts import (
     ACTION_NAMES,
     InvalidTaskTransition,
@@ -123,6 +126,7 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
     "update_candidate": frozenset({"action", "candidate_id", "status", "outcome_finding_id"}),
     "close_task": frozenset({"action", "task_id", "status", "summary"}),
     "note": frozenset({"action", "text"}),
+    "suggest_stop": frozenset({"action", "reason"}),
 }
 
 #: D3 byte caps (UTF-8), mirroring ``PwnAgentService._FIELD_LIMITS`` -- the
@@ -137,6 +141,7 @@ _TEXT_CAPS: dict[str, int] = {
     "expected": 2 * 1024,
     "summary": 8 * 1024,
     "body": 8 * 1024,
+    "reason": 2 * 1024,
 }
 
 _ACTIONS_GUIDANCE = """\
@@ -172,6 +177,10 @@ posts a question to the human; with "task_id" that task starts waiting.
 "done"|"discarded">, "summary": <optional, max 8192 bytes>} -- closes a task.
 - {"action": "note", "text": <required, max 8192 bytes>} -- posts a narration \
 message from you to the chat.
+- {"action": "suggest_stop", "reason": <required, max 2048 bytes>} -- tells \
+the run you believe it is no longer making progress. One suggestion alone \
+changes nothing: only a SECOND consecutive suggest_stop (no other action of \
+yours in between) asks a human to decide whether the run continues.
 
 Limits: at most 8 actions per turn and at most 3 of them "create_task". \
 Invalid actions are rejected one by one; the rest still run.\
@@ -215,8 +224,10 @@ class AppliedAction:
     ``index`` is the action's position in the model's list. ``ref`` is what
     the action produced or changed, by action: the new task id
     (``create_task``), the task id (``dispatch_task``, ``close_task``), the
-    new message id as a string (``ask_human``, ``present``, ``note``) or the
-    candidate id as a string (``update_candidate``).
+    new message id as a string (``ask_human``, ``present``, ``note``), the
+    candidate id as a string (``update_candidate``) or, for
+    ``suggest_stop``, the marker message id (first suggestion) or the brake
+    question id (second consecutive suggestion).
     """
 
     index: int
@@ -266,6 +277,9 @@ class DigestInputs:
     executor resolves ids and transition legality against the same lists,
     including candidates already terminal (whose update must read as an
     illegal transition, not as an unknown candidate).
+    ``capacity`` (D19) is the precomputed idle-capacity summary of those
+    tasks; ``None`` (the default, for inputs built by hand) renders no
+    ``capacity`` section at all.
     """
 
     run_id: str
@@ -281,6 +295,7 @@ class DigestInputs:
     messages: tuple[dict[str, Any], ...]
     candidates: tuple[dict[str, Any], ...]
     budget: dict[str, Any]
+    capacity: dict[str, Any] | None = None
 
 
 def _truncate(value: Any, max_chars: int) -> str:
@@ -396,6 +411,7 @@ async def collect_digest_inputs(
         messages=messages,
         candidates=candidates,
         budget=budget,
+        capacity=_capacity_of(tasks, utc_now_iso()),
     )
 
 
@@ -460,11 +476,62 @@ def _capped_budget(budget: dict[str, Any]) -> dict[str, Any]:
     return capped
 
 
+def _seconds_ago(now_iso: str, stamp: str | None) -> int | None:
+    """Whole seconds from *stamp* to *now_iso* (both ISO text), or ``None``
+    when either side does not parse. A stamp in the future (clock skew
+    between the writers) reads as 0, never negative."""
+    if not stamp:
+        return None
+    try:
+        then = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        now = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return max(0, int((now - then).total_seconds()))
+
+
+def _capacity_of(tasks: Sequence[dict[str, Any]], now_iso: str) -> dict[str, Any]:
+    """Idle-capacity summary of one run's tasks at *now_iso* (D19, pure).
+
+    ``queued`` counts ``proposed`` tasks (created, not yet claimed by a
+    specialist); ``running`` counts ``in_progress`` ones. ``last_activity``
+    is the newest stamp among every task's ``created_at`` and every running
+    task's ``updated_at`` -- the closest the tables come to "when a task was
+    last created or claimed", since there is no claimed-at column (a running
+    task's ``updated_at`` moves on every patch, so this reads as last
+    activity, not strictly the claim). ``queued > 0`` with ``running == 0``
+    and an old ``last_activity_seconds_ago`` is the idle-workers shape: work
+    waiting while nothing runs. Observability only: nothing dispatches or
+    brakes from this summary.
+    """
+    queued = 0
+    running = 0
+    stamps: list[str] = []
+    for task in tasks:
+        status = task.get("status")
+        if status == TaskStatus.PROPOSED.value:
+            queued += 1
+        elif status == TaskStatus.IN_PROGRESS.value:
+            running += 1
+            updated = task.get("updated_at")
+            if isinstance(updated, str) and updated:
+                stamps.append(updated)
+        created = task.get("created_at")
+        if isinstance(created, str) and created:
+            stamps.append(created)
+    return {
+        "queued": queued,
+        "running": running,
+        "last_activity_seconds_ago": _seconds_ago(now_iso, max(stamps) if stamps else None),
+    }
+
+
 def build_digest(inputs: DigestInputs) -> str:
     """Render the digest as one compact JSON object (pure, no IO).
 
     Shape: ``run``, ``scope``, ``trigger``, ``tasks``,
-    ``pending_approvals``, ``messages``, ``candidates``, ``budget`` --
+    ``pending_approvals``, ``messages``, ``candidates``, ``budget``,
+    ``capacity`` (only when ``inputs.capacity`` was collected, D19) --
     plus ``omitted_messages``/``omitted_tasks``/``omitted_candidates`` when
     trimming dropped rows. Task ids are the 8-character prefix the model
     can reference back; titles, summaries, message bodies and hypotheses
@@ -572,6 +639,8 @@ def build_digest(inputs: DigestInputs) -> str:
             "candidates": candidate_rows,
             "budget": budget_row,
         }
+        if inputs.capacity is not None:
+            digest["capacity"] = inputs.capacity
         if omitted_messages:
             digest["omitted_messages"] = omitted_messages
         if omitted_tasks:
@@ -1161,6 +1230,23 @@ async def _note(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
     ctx.applied.append(AppliedAction(index=index, action="note", ref=str(change.item["id"])))
 
 
+async def _suggest_stop(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    """Record the model's stop suggestion; the second consecutive one engages
+    the ``suggest_stop`` brake (D19, brake.py owns the mechanism and gate)."""
+    reason = _required_string(item, "reason")
+    _check_text_size("reason", reason)
+    try:
+        result = await record_suggest_stop(ctx.deps.pwnagent, ctx.run_id, reason)
+    except FieldTooLarge as exc:
+        raise _RejectAction(f"field too large: {exc.field}") from None
+    except (PwnAgentRunTerminal, HuntRunTerminal):
+        raise _RunClosed() from None
+    ref = result.question_id if result.question_id is not None else result.marker_id
+    ctx.applied.append(
+        AppliedAction(index=index, action="suggest_stop", ref=str(ref) if ref is not None else None)
+    )
+
+
 async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
     """Validate (closed schema first) and execute one action."""
     if not isinstance(item, dict):
@@ -1187,8 +1273,10 @@ async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
         await _update_candidate(ctx, index, item)
     elif name == "close_task":
         await _close_task(ctx, index, item)
-    else:  # "note" -- the only remaining member of ACTION_NAMES
+    elif name == "note":
         await _note(ctx, index, item)
+    else:  # "suggest_stop" -- the only remaining member of ACTION_NAMES
+        await _suggest_stop(ctx, index, item)
 
 
 async def run_orchestrator_turn(

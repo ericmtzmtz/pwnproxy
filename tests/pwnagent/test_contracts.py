@@ -164,6 +164,7 @@ class TestActionVocabulary:
                     "update_candidate",
                     "close_task",
                     "note",
+                    "suggest_stop",
                 }
             )
             == ACTION_NAMES
