@@ -3,9 +3,11 @@
 All notable changes to pwnproxy.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/).
-Versions are not yet tagged; this file tracks work since the hardening cycle.
+Versions are tagged; this file tracks work since the hardening cycle.
 
-## Unreleased (0.2.0-dev)
+## Unreleased
+
+## 0.2.0 (2026-12-28)
 
 ### Security
 
@@ -13,7 +15,7 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 
 ### Fixed
 
-- Web UI Repeater: "Copy as cURL (bash)" now prints readable responses: it adds --compressed instead of copying accept-encoding.
+- Web UI Repeater: "Copy as cURL (bash)" now prints readable responses: it adds `--compressed` instead of copying `accept-encoding`.
 
 ### JS Application Cartographer (PR #73, #75, #77, #82, #83)
 

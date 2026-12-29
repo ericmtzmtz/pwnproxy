@@ -26,7 +26,7 @@ def _get_version() -> str:
         from importlib.metadata import version
         return version("pwnproxy")
     except Exception:
-        return "0.1.0"
+        return "0.2.0"
 
 
 async def _check_port(host: str, port: int, timeout: float = 2.0) -> bool:

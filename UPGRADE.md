@@ -1,6 +1,6 @@
 # Upgrade Guide — Hardening Cycle
 
-Upgrading from pre-hardening to 0.2.0-dev (hardening cycle).
+Upgrading from pre-hardening to 0.2.0 (hardening cycle).
 
 ## Breaking Changes
 
