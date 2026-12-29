@@ -45,6 +45,12 @@ pwnproxy = "apps.terminal.cli:app"
 
 [tool.pytest.ini_options]
 addopts = "-m 'not live'"
+# If a single test stops making progress for this long, dump every thread's
+# stack and exit the process, so a future hang shows up in the CI log with a
+# traceback instead of burning the whole job timeout. 120s is far above the
+# slowest legitimate test (see --durations on the suite job).
+faulthandler_timeout = 120
+faulthandler_exit_on_timeout = true
 markers = [
     "golden: end-to-end golden workflow tests (deselect with '-m not golden')",
     "live: tests against real targets (bWAPP + real LLM API), opt-in, never in CI",
