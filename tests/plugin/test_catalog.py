@@ -25,12 +25,13 @@ from pwnproxy.plugins.core.catalog import (
 
 #: Built-in scanners shipped in ``pwnproxy/plugins/scanners``. Asserting the exact
 #: set on purpose: adding or losing one must be a deliberate change.
-#: ``authorization-matrix``, ``hpp``, ``header-pollution`` and ``jwt`` ship
-#: **disabled by default** (``enabled_by_default=False``): they are discovered and
-#: listed, but not loaded until the operator turns them on.
+#: ``authorization-matrix``, ``cors``, ``hpp``, ``header-pollution`` and ``jwt``
+#: ship **disabled by default** (``enabled_by_default=False``): they are discovered
+#: and listed, but not loaded until the operator turns them on.
 BUILTIN_NAMES = [
     "authorization-matrix",
     "command-injection",
+    "cors",
     "header-pollution",
     "hpp",
     "jwt",

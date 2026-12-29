@@ -24,12 +24,13 @@ from pwnproxy.shared.hooks import HookBus
 from pwnproxy.transport.rest.app import app
 
 #: Built-ins shipped in the tree, in the order the catalog sorts them.
-#: ``authorization-matrix``, ``hpp``, ``header-pollution`` and ``jwt`` ship disabled
-#: by default: listed with ``enabled=False``, never loaded until the operator turns
-#: them on.
+#: ``authorization-matrix``, ``cors``, ``hpp``, ``header-pollution`` and ``jwt``
+#: ship disabled by default: listed with ``enabled=False``, never loaded until the
+#: operator turns them on.
 BUILTIN_NAMES = [
     "authorization-matrix",
     "command-injection",
+    "cors",
     "header-pollution",
     "hpp",
     "jwt",
@@ -111,6 +112,7 @@ def test_catalog_is_served_with_the_obligatory_fields(make_client):
         for version, enabled, loaded in (
             ("0.2.0", False, False),  # authorization-matrix: disabled by default
             ("0.1.0", True, True),  # command-injection
+            ("0.2.0", False, False),  # cors: disabled by default
             ("0.2.0", False, False),  # header-pollution: disabled by default
             ("0.2.0", False, False),  # hpp: disabled by default
             ("0.2.0", False, False),  # jwt: disabled by default
@@ -141,6 +143,7 @@ def test_two_calls_return_the_same_order(make_client):
     assert first == second == [
         ("authorization-matrix", "builtin", False),
         ("command-injection", "builtin", True),
+        ("cors", "builtin", False),
         ("header-pollution", "builtin", False),
         ("hpp", "builtin", False),
         ("jwt", "builtin", False),
