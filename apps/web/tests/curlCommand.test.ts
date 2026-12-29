@@ -357,6 +357,140 @@ test("Content-Length is omitted when a body is present, kept when there is none"
   );
 });
 
+test("bash: lowercase accept-encoding is omitted and replaced by one --compressed", (t) => {
+  if (!BASH) { t.skip("bash is not available on this host"); return; }
+  const raw =
+    "GET /compressed HTTP/1.1\nHost: example.com\naccept-encoding: gzip, deflate, br\nX-Test: hello";
+  const { run } = bashArgvFor(raw);
+  assert.deepEqual(run.argv, [
+    "--globoff",
+    "--path-as-is",
+    "--compressed",
+    "-X",
+    "GET",
+    "http://example.com/compressed",
+    "-H",
+    "Host: example.com",
+    "-H",
+    "X-Test: hello",
+  ]);
+});
+
+test("bash: Accept-Encoding (capitalized name) is omitted and replaced by one --compressed", (t) => {
+  if (!BASH) { t.skip("bash is not available on this host"); return; }
+  const raw =
+    "GET /compressed HTTP/1.1\nHost: example.com\nAccept-Encoding: gzip\nX-Test: hello";
+  const { run } = bashArgvFor(raw);
+  assert.deepEqual(run.argv, [
+    "--globoff",
+    "--path-as-is",
+    "--compressed",
+    "-X",
+    "GET",
+    "http://example.com/compressed",
+    "-H",
+    "Host: example.com",
+    "-H",
+    "X-Test: hello",
+  ]);
+});
+
+test("bash: two Accept-Encoding lines are both omitted and --compressed appears once", (t) => {
+  if (!BASH) { t.skip("bash is not available on this host"); return; }
+  const raw =
+    "POST /compressed HTTP/1.1\nHost: example.com\naccept-encoding: gzip\n" +
+    "Accept-Encoding: br\nContent-Type: text/plain\n\nabc";
+  const { run } = bashArgvFor(raw);
+  assert.deepEqual(run.argv, [
+    "--globoff",
+    "--path-as-is",
+    "--compressed",
+    "-X",
+    "POST",
+    "http://example.com/compressed",
+    "-H",
+    "Host: example.com",
+    "-H",
+    "Content-Type: text/plain",
+    "--data-raw",
+    "abc",
+  ]);
+});
+
+test("bash: Accept-Encoding: identity is kept as-is and adds no --compressed", (t) => {
+  if (!BASH) { t.skip("bash is not available on this host"); return; }
+  const raw =
+    "GET /plain HTTP/1.1\nHost: example.com\nAccept-Encoding: identity\nX-Test: hello";
+  const { run } = bashArgvFor(raw);
+  assert.deepEqual(run.argv, [
+    "--globoff",
+    "--path-as-is",
+    "-X",
+    "GET",
+    "http://example.com/plain",
+    "-H",
+    "Host: example.com",
+    "-H",
+    "Accept-Encoding: identity",
+    "-H",
+    "X-Test: hello",
+  ]);
+});
+
+test("bash: two identity Accept-Encoding lines are both kept and add no --compressed", (t) => {
+  if (!BASH) { t.skip("bash is not available on this host"); return; }
+  const raw =
+    "GET /plain HTTP/1.1\nHost: example.com\naccept-encoding: identity\nAccept-Encoding: identity";
+  const { run } = bashArgvFor(raw);
+  assert.deepEqual(run.argv, [
+    "--globoff",
+    "--path-as-is",
+    "-X",
+    "GET",
+    "http://example.com/plain",
+    "-H",
+    "Host: example.com",
+    "-H",
+    "accept-encoding: identity",
+    "-H",
+    "Accept-Encoding: identity",
+  ]);
+});
+
+test("bash: identity plus another encoding is not all identity, so --compressed replaces both lines", (t) => {
+  if (!BASH) { t.skip("bash is not available on this host"); return; }
+  const raw =
+    "GET /compressed HTTP/1.1\nHost: example.com\nAccept-Encoding: identity\naccept-encoding: gzip";
+  const { run } = bashArgvFor(raw);
+  assert.deepEqual(run.argv, [
+    "--globoff",
+    "--path-as-is",
+    "--compressed",
+    "-X",
+    "GET",
+    "http://example.com/compressed",
+    "-H",
+    "Host: example.com",
+  ]);
+});
+
+test("bash: without Accept-Encoding the command is unchanged (no --compressed)", (t) => {
+  if (!BASH) { t.skip("bash is not available on this host"); return; }
+  const raw = "GET /plain HTTP/1.1\nHost: example.com\nX-Test: hello";
+  const { run } = bashArgvFor(raw);
+  assert.deepEqual(run.argv, [
+    "--globoff",
+    "--path-as-is",
+    "-X",
+    "GET",
+    "http://example.com/plain",
+    "-H",
+    "Host: example.com",
+    "-H",
+    "X-Test: hello",
+  ]);
+});
+
 test("an explicitly empty body emits no --data-raw", () => {
   const command = toCurlCommand("POST /s HTTP/1.1\nHost: example.com\nContent-Length: 0\n\n");
   assert.notEqual(command, null);
