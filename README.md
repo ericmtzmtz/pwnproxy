@@ -540,6 +540,14 @@ See:
 
 for agent-specific configuration and tool documentation.
 
+### Pairing with external knowledge
+
+pwnproxy deliberately does not ship a memory of past research: pair it with your own
+notes or knowledge base, kept outside the tool, where you archive publicly disclosed
+vulnerability reports and writeups. Search it by symptom or technique before a new
+session so you do not repeat research that is already done. Maintaining that base is
+the operator's (or the agent tooling's) job, not a pwnproxy feature.
+
 ## Architecture
 
 ```text

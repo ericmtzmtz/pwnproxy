@@ -1,6 +1,6 @@
 """REST surface of hunt run tracking (D1-D12): external agent clients' runs.
 
-Thirteen routes under ``/api/v1/hunt``, the full D7 contract, over the active
+Fourteen routes under ``/api/v1/hunt``, the full D7 contract, over the active
 session's ``hunt.db`` (:class:`~pwnproxy.services.hunt.service.HuntService`
 is the single mutation point; this module never touches the database
 directly):
@@ -12,7 +12,8 @@ directly):
 - ``GET /events?after_id=&run_id=&limit=``: the SESSION-WIDE event cursor
   (D5) — the only events listing route; there is no per-run version.
 - ``POST``/``GET``/``PATCH`` under ``.../candidates``: propose, list and
-  transition chain-building candidates.
+  transition chain-building candidates; ``PATCH .../candidates/{id}/triage``
+  records the D18 triage annotation (no status change).
 - ``POST``/``GET`` under ``.../approvals`` and
   ``POST /approvals/{approval_id}/decision``: request and decide a sensitive
   action (D4 — "quien pide no decide": deciding needs the ``full`` token
@@ -42,6 +43,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from email.message import Message
 from typing import Any, Literal
@@ -49,10 +51,13 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from pwnproxy.services.hunt.contracts import InvalidCandidateTransition
 from pwnproxy.services.hunt.sanitize import FieldTooLarge, check_field_size
 from pwnproxy.services.hunt.service import (
+    CandidateConfirmationBlocked,
     HuntApprovalConflict,
     HuntApprovalNotFound,
     HuntCandidateNotFound,
@@ -61,6 +66,7 @@ from pwnproxy.services.hunt.service import (
     HuntService,
 )
 from pwnproxy.shared.bus.topics import HUNT_EVENT
+from pwnproxy.shared.db import FlowRecord
 from pwnproxy.transport.rest.auth import require_scope
 from pwnproxy.transport.rest.cartographer import _resolve_session
 
@@ -175,6 +181,20 @@ class CandidateUpdateRequest(BaseModel):
     outcome_finding_id: str | None = None
 
 
+class CandidateTriageRequest(BaseModel):
+    """Body of ``PATCH /runs/{run_id}/candidates/{candidate_id}/triage`` (D18).
+
+    An annotation, not a transition: records the triage verdict (and optional
+    free-text note) the confirmation gate requires. Vocabulary membership is
+    checked here (``422``), mirroring :class:`CandidateUpdateRequest`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    verdict: Literal["will_pay", "gray_area", "likely_na"]
+    note: str | None = Field(default=None, max_length=4096)
+
+
 class ApprovalCreateRequest(BaseModel):
     """Body of ``POST /runs/{run_id}/approvals`` (D4, D7)."""
 
@@ -240,7 +260,36 @@ def _resolve_hunt_context(request: Request) -> _HuntContext:
     )
     if engine is None:
         raise HTTPException(status_code=503, detail=_NO_ENGINE_DETAIL)
-    return _HuntContext(service=HuntService(engine), session_name=session_name)
+    return _HuntContext(
+        service=HuntService(engine, flow_exists=_flow_exists_for(mgr)),
+        session_name=session_name,
+    )
+
+
+def _flow_exists_for(mgr: Any) -> Callable[[int], Awaitable[bool]] | None:
+    """D18 evidence gate: existence check against THIS session's traffic store.
+
+    Returns ``None`` when the session manager exposes no real traffic engine
+    (route-level tests with a stub manager): the service then enforces the
+    non-empty half of the gate only. A stub returning a non-engine (e.g. a
+    ``MagicMock`` attribute) is treated exactly like a missing one.
+    """
+    get_traffic_engine = getattr(mgr, "get_traffic_engine", None)
+    if not callable(get_traffic_engine):
+        return None
+    traffic_engine = get_traffic_engine()
+    if not isinstance(traffic_engine, AsyncEngine):
+        return None
+    factory = async_sessionmaker(traffic_engine, expire_on_commit=False)
+
+    async def _exists(flow_id: int) -> bool:
+        async with factory() as session:
+            found = await session.scalar(
+                select(FlowRecord.id).where(FlowRecord.id == flow_id)
+            )
+            return found is not None
+
+    return _exists
 
 
 def _scope_of(request: Request) -> str | None:
@@ -575,7 +624,10 @@ async def update_candidate(
     """Transition a chain candidate (D7).
 
     ``outcome_finding_id`` is optional even on ``confirmed`` (Q3): the
-    finding may live outside pwnproxy entirely.
+    finding may live outside pwnproxy entirely. Confirming is gated (D18):
+    the stored evidence flows must exist in this session and the triage
+    verdict must be ``will_pay``/``gray_area`` — otherwise ``409`` naming
+    the missing piece.
     """
     context = _resolve_hunt_context(request)
     try:
@@ -587,7 +639,38 @@ async def update_candidate(
         )
     except (HuntRunNotFound, HuntCandidateNotFound) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (HuntRunTerminal, InvalidCandidateTransition) as exc:
+    except (HuntRunTerminal, InvalidCandidateTransition, CandidateConfirmationBlocked) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _publish_hunt_events(request, session_id=context.session_name, events=change.events)
+    return change.item
+
+
+@router.patch("/runs/{run_id}/candidates/{candidate_id}/triage")
+async def triage_candidate(
+    request: Request,
+    run_id: str,
+    candidate_id: int,
+    body: CandidateTriageRequest,
+    _shape: None = Depends(_prevalidated_body(CandidateTriageRequest)),
+):
+    """Record the triage annotation of a chain candidate (D18).
+
+    Sets ``triage_verdict``/``triage_note`` only — ``status`` never changes
+    here. In the agent flow only the ``triage-finder`` role holds the
+    matching tool; the route itself follows the same session/scope rules as
+    the other candidate routes.
+    """
+    context = _resolve_hunt_context(request)
+    try:
+        change = await context.service.triage_candidate(
+            run_id,
+            candidate_id,
+            verdict=body.verdict,
+            note=body.note,
+        )
+    except (HuntRunNotFound, HuntCandidateNotFound) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HuntRunTerminal as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     _publish_hunt_events(request, session_id=context.session_name, events=change.events)
     return change.item

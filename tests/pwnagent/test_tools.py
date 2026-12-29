@@ -1,4 +1,4 @@
-"""Tests for the 21-tool registry (Lote B2).
+"""Tests for the 23-tool registry (Lote B2 + D18).
 
 Expected values come from the real REST contracts (routers in
 ``pwnproxy/transport/rest`` and the MCP builders they freeze): method, route,
@@ -37,6 +37,7 @@ from pwnproxy.services.pwnagent.tools import (
     MAX_CONTENT_BYTES,
     ProposeChainCandidateArgs,
     RepeaterSendArgs,
+    SetFindingCvssArgs,
     build_tool_registry,
 )
 from pwnproxy.services.session.manager import ScopeConfig
@@ -95,10 +96,10 @@ async def _run(registry, tool_name: str, **kwargs):
 
 
 class TestRegistryShape:
-    def test_exactly_the_21_tools_with_their_classes(self):
+    def test_exactly_the_23_tools_with_their_classes(self):
         registry = build_tool_registry(FakeApi(), sleep=_no_sleep)
         assert set(registry) == set(LOCAL_TOOLS) | set(REQUEST_TOOLS)
-        assert len(registry) == 21
+        assert len(registry) == 23
         for name in LOCAL_TOOLS:
             assert registry[name].tool_class == "local", name
         for name in REQUEST_TOOLS:
@@ -555,6 +556,127 @@ class TestLocalToolsFakeApi:
         assert "timestamp" not in body
         assert "request_data" not in body
         assert _json(result.content) == {"id": 9, "scanner": "xss"}
+
+
+class TestEvidenceGateTools:
+    """D18: ``triage_candidate`` annotations and ``set_finding_cvss`` calls."""
+
+    @pytest.mark.asyncio
+    async def test_triage_candidate_patches_the_run_scoped_route(self):
+        candidate = {
+            "id": 11,
+            "run_id": "run-1",
+            "status": "testing",
+            "shared_key": "urlId",
+            "write_endpoint": {"method": "POST", "host": "h.example", "route_template": "/w"},
+            "read_endpoint": {"method": "GET", "host": "h.example", "route_template": "/r"},
+            "hypothesis": "chain",
+            "evidence_flow_ids": [1, 2],
+            "outcome_finding_id": None,
+            "triage_verdict": "will_pay",
+            "triage_note": "BOLA pays here",
+        }
+        api = FakeApi().queue("PATCH", "/api/v1/hunt/runs/", ApiReply(200, candidate))
+        result = await _run(
+            _registry(api),
+            "triage_candidate",
+            candidate_id=11,
+            verdict="will_pay",
+            note="BOLA pays here",
+        )
+        assert result.ok is True
+        assert api.calls == [
+            (
+                "PATCH",
+                "/api/v1/hunt/runs/run-1/candidates/11/triage",
+                None,
+                {"verdict": "will_pay", "note": "BOLA pays here"},
+            )
+        ]
+        assert _json(result.content) == candidate
+
+    @pytest.mark.asyncio
+    async def test_triage_candidate_gate_error_comes_back_as_result(self):
+        api = FakeApi().queue(
+            "PATCH",
+            "/api/v1/hunt/runs/",
+            ApiReply(409, {"detail": "Cannot confirm candidate: triage_verdict is 'likely_na'; "
+                                     "only will_pay or gray_area may be confirmed"}),
+        )
+        result = await _run(
+            _registry(api), "update_chain_candidate", candidate_id=11, status="confirmed"
+        )
+        assert result.ok is False
+        assert _json(result.content) == {
+            "status": 409,
+            "detail": "Cannot confirm candidate: triage_verdict is 'likely_na'; "
+            "only will_pay or gray_area may be confirmed",
+        }
+
+    @pytest.mark.asyncio
+    async def test_set_finding_cvss_patches_and_projects_the_assessment(self):
+        vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+        api = FakeApi().queue(
+            "PATCH",
+            "/api/v1/findings/42/cvss",
+            ApiReply(
+                200,
+                {
+                    "ok": True,
+                    "finding": {
+                        "id": 42,
+                        "scanner": "sqli",
+                        "cvss_vector": vector,
+                        "cvss_score": 9.8,
+                        "cvss_severity": "critical",
+                    },
+                },
+            ),
+        )
+        result = await _run(
+            _registry(api),
+            "set_finding_cvss",
+            finding_id=42,
+            cvss_vector=vector,
+            cvss_score=9.8,
+        )
+        assert result.ok is True
+        assert api.calls == [
+            ("PATCH", "/api/v1/findings/42/cvss", None, {"cvss_vector": vector, "cvss_score": 9.8})
+        ]
+        assert _json(result.content) == {
+            "id": 42,
+            "cvss_vector": vector,
+            "cvss_score": 9.8,
+            "cvss_severity": "critical",
+        }
+
+    @pytest.mark.asyncio
+    async def test_set_finding_cvss_missing_finding_comes_back_as_result(self):
+        api = FakeApi().queue(
+            "PATCH", "/api/v1/findings/", ApiReply(404, {"detail": "Finding not found"})
+        )
+        result = await _run(
+            _registry(api),
+            "set_finding_cvss",
+            finding_id=999,
+            cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+            cvss_score=7.5,
+        )
+        assert result.ok is False
+        assert _json(result.content) == {"status": 404, "detail": "Finding not found"}
+
+    def test_set_finding_cvss_args_reject_bad_vector_and_score(self):
+        with pytest.raises(ValidationError):
+            SetFindingCvssArgs(
+                finding_id=42, cvss_vector="CVSS:2.0/AV:N", cvss_score=5.0
+            )
+        with pytest.raises(ValidationError):
+            SetFindingCvssArgs(
+                finding_id=42,
+                cvss_vector="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+                cvss_score=10.5,
+            )
 
 
 # ── Errors are results, not exceptions ───────────────────────────────────────

@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -50,8 +50,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from pwnproxy.services.hunt import hooks
 from pwnproxy.services.hunt.contracts import (
+    CONFIRMABLE_TRIAGE_VERDICTS,
     SYSTEM_ROLE,
     TERMINAL_STATES,
+    TRIAGE_VERDICTS,
     HuntStatus,
     InvalidHuntTransition,
     transition,
@@ -87,6 +89,20 @@ CANDIDATE_NOT_FOUND_DETAIL = "Chain candidate not found"
 APPROVAL_NOT_FOUND_DETAIL = "Approval not found"
 APPROVAL_ALREADY_PENDING_DETAIL = "A pending approval already exists for this run"
 APPROVAL_NOT_PENDING_DETAIL = "Approval is not pending"
+#: Confirmation-gate details (D18): fixed strings naming the missing piece,
+#: so the caller can fix it without guessing what was rejected.
+EVIDENCE_EMPTY_DETAIL = (
+    "Cannot confirm candidate: evidence_flow_ids is empty; "
+    "record at least one captured flow id from this session as evidence first"
+)
+TRIAGE_MISSING_DETAIL = (
+    "Cannot confirm candidate: triage_verdict is not set; "
+    "triage_candidate must record will_pay or gray_area first"
+)
+TRIAGE_LIKELY_NA_DETAIL = (
+    "Cannot confirm candidate: triage_verdict is 'likely_na'; "
+    "only will_pay or gray_area may be confirmed"
+)
 
 
 class HuntRunNotFound(LookupError):
@@ -107,6 +123,12 @@ class HuntApprovalNotFound(LookupError):
 
 class HuntApprovalConflict(Exception):
     """A pending approval already exists, or this one is no longer pending (409)."""
+
+
+class CandidateConfirmationBlocked(Exception):
+    """A ``testing -> confirmed`` transition failed the D18 evidence/triage
+    gates (409): no recorded evidence flow, an evidence flow that does not
+    exist in this session, or a missing/non-confirmable triage verdict."""
 
 
 def _rowcount(result: Any) -> int:
@@ -202,6 +224,8 @@ def _candidate_item(row: HuntChainCandidateORM) -> dict[str, Any]:
         "hypothesis": row.hypothesis,
         "evidence_flow_ids": _loads(row.evidence_flow_ids, []),
         "outcome_finding_id": row.outcome_finding_id,
+        "triage_verdict": row.triage_verdict,
+        "triage_note": row.triage_note,
     }
 
 
@@ -238,11 +262,23 @@ class HuntService:
 
     One instance per request, over the session's ``hunt.db`` engine — cheap
     to construct (holds only the engine and a session factory).
+
+    ``flow_exists`` (D18) answers whether a captured-flow id exists in THIS
+    session's traffic store; the REST layer wires it from the session's
+    traffic engine. ``None`` (direct service use/tests without a traffic
+    store) skips the existence half of the evidence gate — the non-empty
+    half still applies. The finding a candidate ends in is never checked
+    (Q3: it may live outside pwnproxy); only the evidence flows must be real.
     """
 
-    def __init__(self, engine: AsyncEngine) -> None:
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        flow_exists: Callable[[int], Awaitable[bool]] | None = None,
+    ) -> None:
         self._engine = engine
         self._factory = async_sessionmaker(engine, expire_on_commit=False)
+        self._flow_exists = flow_exists
 
     # -- internal helpers -----------------------------------------------------
 
@@ -692,6 +728,82 @@ class HuntService:
         envelope = {"candidates": [_candidate_item(row) for row in rows]}
         return HuntChange(item=envelope, events=sweep_events)
 
+    async def _check_confirmation_gates(self, row: HuntChainCandidateORM) -> None:
+        """D18 gates for ``testing -> confirmed``, read from the STORED row.
+
+        Evidence first: ``evidence_flow_ids`` must be non-empty and every id
+        must exist in this session (via the injected ``flow_exists``; skipped
+        only when no traffic store was wired). Then triage: ``triage_verdict``
+        must be confirmable (``will_pay`` / ``gray_area``). Raises
+        :class:`CandidateConfirmationBlocked` naming the missing piece.
+        """
+        stored = _loads(row.evidence_flow_ids, [])
+        flow_ids = [int(flow_id) for flow_id in stored] if isinstance(stored, list) else []
+        if not flow_ids:
+            raise CandidateConfirmationBlocked(EVIDENCE_EMPTY_DETAIL)
+        if self._flow_exists is not None:
+            for flow_id in flow_ids:
+                if not await self._flow_exists(flow_id):
+                    raise CandidateConfirmationBlocked(
+                        f"Cannot confirm candidate: evidence flow {flow_id} "
+                        "does not exist in this session"
+                    )
+        if row.triage_verdict is None:
+            raise CandidateConfirmationBlocked(TRIAGE_MISSING_DETAIL)
+        if row.triage_verdict not in CONFIRMABLE_TRIAGE_VERDICTS:
+            raise CandidateConfirmationBlocked(TRIAGE_LIKELY_NA_DETAIL)
+
+    async def triage_candidate(
+        self,
+        run_id: str,
+        candidate_id: int,
+        *,
+        verdict: str,
+        note: str | None = None,
+    ) -> HuntChange:
+        """Record the triage annotation of a candidate (D18). NOT a transition:
+        ``status`` is left untouched — this only sets ``triage_verdict`` /
+        ``triage_note`` so a later confirmation can clear the triage gate.
+
+        Raises:
+            HuntRunNotFound: Unknown run id (404).
+            HuntCandidateNotFound: Unknown candidate id, or it belongs to a
+                different run (404).
+            HuntRunTerminal: The run is already terminal (409).
+            ValueError: ``verdict`` is outside :data:`TRIAGE_VERDICTS`
+                (unreachable through the REST layer, which validates the
+                vocabulary as ``422`` first).
+        """
+        if verdict not in TRIAGE_VERDICTS:
+            raise ValueError(f"Unknown triage verdict {verdict!r}")
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            run = await self._get_run_row(session, run_id)
+            row = await session.get(HuntChainCandidateORM, candidate_id)
+            if row is None or row.run_id != run_id:
+                raise HuntCandidateNotFound(CANDIDATE_NOT_FOUND_DETAIL)
+            if run.status in TERMINAL_STATES:
+                raise HuntRunTerminal(RUN_TERMINAL_DETAIL)
+            row.triage_verdict = verdict
+            cleaned_note = sanitize_text(note) if note else None
+            row.triage_note = cleaned_note or None
+            row.updated_at = utc_now_iso()
+            await session.flush()
+            event_row = await self._insert_system_event(
+                session,
+                run_id=run_id,
+                event_type="chain_updated",
+                payload={
+                    "candidate_id": candidate_id,
+                    "status": row.status,
+                    "triage_verdict": verdict,
+                },
+            )
+            await session.commit()
+        candidate = _candidate_item(row)
+        event = _event_item(event_row)
+        return HuntChange(item=candidate, events=(event, *sweep_events))
+
     async def update_candidate(
         self,
         run_id: str,
@@ -703,7 +815,9 @@ class HuntService:
         """Transition a chain candidate (D7 ``PATCH .../candidates/{candidate_id}``).
 
         ``outcome_finding_id`` is OPTIONAL even on ``confirmed`` (Q3: the
-        finding may live outside pwnproxy entirely).
+        finding may live outside pwnproxy entirely). What is NOT optional
+        since D18 is the evidence/triage gates below: a finding may live
+        outside, but its replicable evidence flows must live inside.
 
         Raises:
             HuntRunNotFound: Unknown run id (404).
@@ -715,6 +829,10 @@ class HuntService:
                 :func:`pwnproxy.services.hunt.contracts.transition_candidate`
                 itself for an unknown ``status`` too, since no candidate
                 status has an unknown value among its legal next states.
+            CandidateConfirmationBlocked: ``status == "confirmed"`` but the
+                D18 gates failed — no recorded evidence flow, an evidence
+                flow that does not exist in this session, or a missing /
+                ``likely_na`` triage verdict (409).
         """
         sweep_events = await self._sweep_stale_runs()
         async with self._factory() as session:
@@ -725,6 +843,8 @@ class HuntService:
             if run.status in TERMINAL_STATES:
                 raise HuntRunTerminal(RUN_TERMINAL_DETAIL)
             transition_candidate(row.status, status)
+            if status == "confirmed":
+                await self._check_confirmation_gates(row)
             row.status = status
             row.updated_at = utc_now_iso()
             if outcome_finding_id is not None:

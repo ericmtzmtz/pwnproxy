@@ -60,7 +60,9 @@ LOCAL_TOOLS: tuple[str, ...] = (
     "propose_discard",
     "propose_chain_candidate",
     "update_chain_candidate",
+    "triage_candidate",
     "add_finding",
+    "set_finding_cvss",
     "ask_human",
     "finish_task",
 )
@@ -75,6 +77,14 @@ REQUEST_TOOLS: tuple[str, ...] = (
     "run_cartographer",
     "plugin_action",
 )
+
+#: D18 single-role tools: each is seeded ``allow`` for exactly one role —
+#: ``triage_candidate`` for ``triage-finder``, ``set_finding_cvss`` for
+#: ``exploit-validator`` — and for no other role, not even ``pwnproxy``
+#: (whose seed otherwise grants the full catalog). The triage/confirm split
+#: is the point: who judges a candidate may matter is never who confirms it
+#: or scores it. Regression-tested in ``tests/agents/test_seeds.py``.
+SINGLE_ROLE_TOOLS: tuple[str, ...] = ("triage_candidate", "set_finding_cvss")
 
 #: The 12 native role keys: D11's eleven, in D11's own listed order, plus
 #: ``surface-cleaner`` (added after D11, Lote B2).
@@ -149,7 +159,11 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "that specific request. You report what you tried and what you found, not just the "
             "parts that worked."
         ),
-        tools={tool: "allow" for tool in (*LOCAL_TOOLS, *REQUEST_TOOLS)},
+        tools={
+            tool: "allow"
+            for tool in (*LOCAL_TOOLS, *REQUEST_TOOLS)
+            if tool not in SINGLE_ROLE_TOOLS
+        },
     ),
     AgentSeed(
         key="pwnproxy-scope",
@@ -178,7 +192,10 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "kind of technology or surface you are dealing with, decide which technique applies, "
             "and test one vector at a time rather than guessing broadly. You record every "
             "attempt you make, not only the ones that found something, and you hand a candidate "
-            "off for validation instead of calling it confirmed yourself."
+            "off for validation instead of calling it confirmed yourself. Call "
+            "`get_app_tree` early, down to the host level across all categories of the session, "
+            "and report how the hosts group together in your summary, so later roles do not "
+            "have to rediscover that structure on their own."
         ),
         tools={
             "search_flows": "allow",
@@ -267,7 +284,14 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
         system_prompt=(
             "You look across the application map and the findings already on record for ways "
             "they combine: a weak authorization check in one place, a predictable identifier in "
-            "another, a field nobody validates somewhere else. You propose concrete chained "
+            "another, a field nobody validates somewhere else. Work across hosts, not only "
+            "inside one: call `get_app_tree` down to the host level in every category of the "
+            "session and compare `shared_id_keys`, cookies and authorization headers between "
+            "different hosts of the same application. Prioritize BOLA/IDOR candidates that "
+            "cross two or more hosts over otherwise similar single-host ones — a session or "
+            "identifier accepted on more than one host is the stronger impact signal, and "
+            "treating each host in isolation would miss it. Cite the tree nodes and flows on "
+            "both sides when you propose such a cross-host chain. You propose concrete chained "
             "candidates, each with the evidence that supports every step of the chain. You "
             "propose only — you never confirm a chain yourself and you never run a request that "
             "would execute it; that is another role's job once your candidate is reviewed."
@@ -306,6 +330,7 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "get_task": "allow",
             "get_scope": "allow",
             "add_finding": "allow",
+            "set_finding_cvss": "allow",
             "ask_human": "allow",
             "finish_task": "allow",
             "replay_flow": "allow",
@@ -333,6 +358,7 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "search_flows": "allow",
             "get_flow": "allow",
             "get_app_map": "allow",
+            "triage_candidate": "allow",
             "ask_human": "allow",
             "finish_task": "allow",
         },
@@ -450,6 +476,7 @@ __all__ = [
     "LOCAL_TOOLS",
     "REQUEST_TOOLS",
     "SEED_KEYS",
+    "SINGLE_ROLE_TOOLS",
     "AgentSeed",
     "seed_default_agents",
 ]

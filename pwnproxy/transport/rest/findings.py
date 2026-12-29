@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -66,6 +67,53 @@ class TriageFeedbackResponse(BaseModel):
 
     ok: bool = True
     finding: dict[str, Any] = Field(default_factory=dict)
+
+
+class FindingCvssUpdate(BaseModel):
+    """Body of ``PATCH /findings/{finding_id}/cvss`` (D18).
+
+    The score is NOT recomputed from the vector: the vector must carry a
+    ``CVSS:3.x/`` prefix and the score must lie in ``[0.0, 10.0]``; both are
+    stored exactly as sent and severity is derived from the score.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    cvss_vector: str = Field(min_length=1, max_length=512)
+    cvss_score: float = Field(ge=0.0, le=10.0)
+
+    @field_validator("cvss_vector")
+    @classmethod
+    def _valid_vector(cls, value: str) -> str:
+        """Reject anything that is not a CVSS v3 vector string (``422``)."""
+        if not re.match(r"^CVSS:3\.[01]/", value):
+            raise ValueError("cvss_vector must start with 'CVSS:3.0/' or 'CVSS:3.1/'")
+        return value
+
+
+class FindingCvssResponse(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    ok: bool = True
+    finding: dict[str, Any] = Field(default_factory=dict)
+
+
+def cvss_severity_for_score(score: float) -> str:
+    """CVSS 3.x qualitative rating band for a base score (D18).
+
+    Standard bands: ``0.0`` → ``none``, ``0.1-3.9`` → ``low``,
+    ``4.0-6.9`` → ``medium``, ``7.0-8.9`` → ``high``, ``9.0-10.0`` →
+    ``critical``. Range comparisons only — no CVSS formula is evaluated.
+    """
+    if score == 0.0:
+        return "none"
+    if score < 4.0:
+        return "low"
+    if score < 7.0:
+        return "medium"
+    if score < 9.0:
+        return "high"
+    return "critical"
 
 
 class FindingCreate(BaseModel):
@@ -315,6 +363,31 @@ async def triage_feedback(finding_id: int, payload: TriageFeedback, request: Req
                 hook_bus.publish("triage.updated", triage_payload)
             except Exception:
                 logger.debug("could not publish triage.updated", exc_info=True)
+    return {"ok": True, "finding": updated}
+
+
+@router.patch("/findings/{finding_id}/cvss", response_model=FindingCvssResponse)
+async def set_finding_cvss(finding_id: int, payload: FindingCvssUpdate, request: Request):
+    """Record the CVSS assessment of one finding (D18).
+
+    Body ``{"cvss_vector": str, "cvss_score": float}``: the vector must match
+    ``^CVSS:3\\.[01]/`` and the score must lie in ``[0.0, 10.0]`` (``422``
+    otherwise); both are stored as sent and ``cvss_severity`` is derived from
+    the score by :func:`cvss_severity_for_score`. ``404`` when the finding
+    does not exist. Mirrors ``/findings/{id}/feedback`` (same storage, same
+    ``{"ok", "finding"}`` response shape).
+    """
+    from pwnproxy.shared.findings.storage import FindingStorage
+
+    storage = FindingStorage(request.app.state.session_manager.get_scanner_engine())
+    updated = await storage.set_cvss(
+        finding_id,
+        cvss_vector=payload.cvss_vector,
+        cvss_score=payload.cvss_score,
+        cvss_severity=cvss_severity_for_score(payload.cvss_score),
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Finding not found")
     return {"ok": True, "finding": updated}
 
 

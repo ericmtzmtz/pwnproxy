@@ -74,8 +74,10 @@ CONFIGURATION_KEYS = (
 )
 
 #: Every column ``GET /api/v1/findings`` publishes for one stored finding, sorted.
+#: (``cvss_*`` joined with D18: present-but-unset until a validator scores one.)
 FINDING_COLUMNS = sorted((
-    "confidence", "evidence", "extra", "id", "last_seen", "method", "occurrences",
+    "confidence", "cvss_score", "cvss_severity", "cvss_vector", "evidence", "extra", "id",
+    "last_seen", "method", "occurrences",
     "param_location", "param_name", "payload", "request_data", "response_data", "scanner",
     "severity", "technique", "timestamp", "triage_method", "triage_reason", "triage_score",
     "triage_verdict", "url",
@@ -451,6 +453,9 @@ async def test_a_reflected_origin_finding_is_listed_by_the_core(lab, tmp_path, m
                 "triage_verdict": None,
                 "triage_method": None,
                 "triage_reason": None,
+                "cvss_vector": None,
+                "cvss_score": None,
+                "cvss_severity": None,
             }
         ],
         True,

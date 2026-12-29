@@ -21,6 +21,7 @@ from pwnproxy.services.agents.seeds import (
     LOCAL_TOOLS,
     REQUEST_TOOLS,
     SEED_KEYS,
+    SINGLE_ROLE_TOOLS,
     seed_default_agents,
 )
 from pwnproxy.services.agents.storage import VALID_TOOL_MODES, AgentsStorage
@@ -111,7 +112,8 @@ class TestSeedDefaultAgents:
         await seed_default_agents(storage)
         tools = await storage.list_tools("pwnproxy")
         skills = await storage.list_skills("taxonomy-planner")
-        assert set(tools) == set(LOCAL_TOOLS) | set(REQUEST_TOOLS)  # not doubled
+        # not doubled (D18: minus the two single-role tools, see below)
+        assert set(tools) == (set(LOCAL_TOOLS) | set(REQUEST_TOOLS)) - set(SINGLE_ROLE_TOOLS)
         assert len(skills) == 1  # not doubled
 
     @pytest.mark.asyncio
@@ -123,11 +125,13 @@ class TestSeedDefaultAgents:
         assert skills[0].content.strip()
 
     @pytest.mark.asyncio
-    async def test_pwnproxy_gets_the_full_tool_catalog_as_allow(self, tmp_path):
+    async def test_pwnproxy_gets_the_catalog_except_single_role_tools(self, tmp_path):
+        """D18: ``pwnproxy`` keeps the full catalog EXCEPT the two tools gated
+        to exactly one specialist role each (triage ≠ validation split)."""
         storage = AgentsStorage(_make_engine(tmp_path))
         await seed_default_agents(storage)
         tools = await storage.list_tools("pwnproxy")
-        assert set(tools) == set(LOCAL_TOOLS) | set(REQUEST_TOOLS)
+        assert set(tools) == (set(LOCAL_TOOLS) | set(REQUEST_TOOLS)) - set(SINGLE_ROLE_TOOLS)
         assert all(mode == "allow" for mode in tools.values())
 
     @pytest.mark.asyncio
@@ -172,6 +176,51 @@ class TestSurfaceCleanerSeed:
         tools = await storage.list_tools("surface-cleaner")
         assert set(tools) & set(REQUEST_TOOLS) == set()
         assert tools["propose_discard"] == "allow"
+
+
+class TestSingleRoleToolAllowlists:
+    """D18 hard rule, same pattern as ``TestPwnproxyScopeHardRule``:
+    ``triage_candidate`` is seeded for ``triage-finder`` ONLY and
+    ``set_finding_cvss`` for ``exploit-validator`` ONLY — absent (not merely
+    non-allow) from the other eleven seeds, ``pwnproxy`` included."""
+
+    def test_single_role_tools_are_local_tools(self):
+        assert set(SINGLE_ROLE_TOOLS) == {"triage_candidate", "set_finding_cvss"}
+        assert set(SINGLE_ROLE_TOOLS) <= set(LOCAL_TOOLS)
+
+    def test_triage_candidate_only_for_triage_finder(self):
+        for seed in DEFAULT_AGENTS:
+            if seed.key == "triage-finder":
+                assert seed.tools.get("triage_candidate") == "allow"
+            else:
+                assert "triage_candidate" not in seed.tools, seed.key
+
+    def test_set_finding_cvss_only_for_exploit_validator(self):
+        for seed in DEFAULT_AGENTS:
+            if seed.key == "exploit-validator":
+                assert seed.tools.get("set_finding_cvss") == "allow"
+            else:
+                assert "set_finding_cvss" not in seed.tools, seed.key
+
+    def test_triage_finder_still_has_no_write_tools(self):
+        seed = next(s for s in DEFAULT_AGENTS if s.key == "triage-finder")
+        assert "add_finding" not in seed.tools
+        assert set(seed.tools) & set(REQUEST_TOOLS) == set()
+
+    @pytest.mark.asyncio
+    async def test_single_role_tools_after_seeding_into_storage(self, tmp_path):
+        storage = AgentsStorage(_make_engine(tmp_path))
+        await seed_default_agents(storage)
+        for key in SEED_KEYS:
+            tools = await storage.list_tools(key)
+            if key == "triage-finder":
+                assert tools.get("triage_candidate") == "allow"
+            else:
+                assert "triage_candidate" not in tools, key
+            if key == "exploit-validator":
+                assert tools.get("set_finding_cvss") == "allow"
+            else:
+                assert "set_finding_cvss" not in tools, key
 
 
 class TestGetTaskGrant:

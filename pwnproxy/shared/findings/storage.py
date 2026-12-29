@@ -17,7 +17,7 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from sqlalchemy import JSON, Column, DateTime, Float, Index, Integer, String, Text, case, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -114,6 +114,12 @@ class FindingORM(Base):
     triage_verdict = Column(String(20), default=None)
     triage_method = Column(String(10), default=None)
     triage_reason = Column(String(255), default=None)
+    #: CVSS assessment recorded after validation (D18): vector and score as
+    #: assessed by the validator, severity derived from the score. All three
+    #: stay ``None`` until ``set_cvss`` runs.
+    cvss_vector = Column(String(512), default=None)
+    cvss_score = Column(Float, default=None)
+    cvss_severity = Column(String(20), default=None)
     #: sha256 identity of the logical finding (see ``fingerprint.py``).
     fingerprint = Column(String(64))
     #: How many times this logical finding has been seen.
@@ -190,6 +196,9 @@ def _migrate_findings_dedup(conn) -> None:
         ("triage_verdict", "VARCHAR(20)"),
         ("triage_method", "VARCHAR(10)"),
         ("triage_reason", "VARCHAR(255)"),
+        ("cvss_vector", "VARCHAR(512)"),
+        ("cvss_score", "FLOAT"),
+        ("cvss_severity", "VARCHAR(20)"),
     ):
         if column not in cols:
             conn.execute(text(f"ALTER TABLE findings ADD COLUMN {column} {ddl}"))
@@ -473,6 +482,46 @@ class FindingStorage:
                 finding_id=finding_id, verdict=verdict, method=method, score=score, reason=reason,
             ))
             await session.commit()
+            return self._row_dict(record)
+
+    async def set_cvss(
+        self,
+        finding_id: int,
+        *,
+        cvss_vector: str,
+        cvss_score: float,
+        cvss_severity: str,
+    ) -> dict | None:
+        """Record the CVSS assessment of one finding (D18). Returns the row.
+
+        The vector and score are stored exactly as assessed (the REST layer
+        owns format/range validation); ``cvss_severity`` is derived there.
+        ``None`` when no finding has that id.
+        """
+        from sqlalchemy import select
+
+        # The factory is built from an untyped engine, so it types as the
+        # sync Session; cast to the AsyncSession it actually constructs
+        # (class_=AsyncSession in __init__). The UPDATE goes through values()
+        # rather than imperative attribute assignment: FindingORM's Column
+        # attributes type as Column[...] (reportAttributeAccessIssue on write).
+        session = cast(AsyncSession, self._factory())
+        async with session:
+            result = await session.execute(select(FindingORM).where(FindingORM.id == finding_id))
+            record = result.scalar_one_or_none()
+            if record is None:
+                return None
+            await session.execute(
+                update(FindingORM)
+                .where(FindingORM.id == finding_id)
+                .values(
+                    cvss_vector=cvss_vector,
+                    cvss_score=cvss_score,
+                    cvss_severity=cvss_severity,
+                )
+            )
+            await session.commit()
+            await session.refresh(record)
             return self._row_dict(record)
 
     async def iter_all(self):
