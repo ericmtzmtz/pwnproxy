@@ -29,9 +29,16 @@ import logging
 from collections.abc import AsyncGenerator
 from typing import Any
 
-from pwnproxy.plugins.core.base import Finding, PluginMetadata, ScannerPlugin
+from pwnproxy.plugins.core.base import (
+    Finding,
+    PluginConfigSchema,
+    PluginMetadata,
+    ScannerPlugin,
+)
 from pwnproxy.plugins.scanners.authorization_matrix import PLUGIN_NAME, PLUGIN_VERSION, messages_matrix
+from pwnproxy.plugins.scanners.authorization_matrix.config import PLUGIN_SCHEMA
 from pwnproxy.plugins.scanners.authorization_matrix.identities.store import IdentityStore
+from pwnproxy.plugins.scanners.authorization_matrix.plugin_config import PluginConfiguration
 from pwnproxy.plugins.scanners.authorization_matrix.replay.identity_replayer import IdentityReplayer
 from pwnproxy.plugins.scanners.authorization_matrix.runner import MatrixRunner
 from pwnproxy.plugins.scanners.authorization_matrix.session import MatrixSession, MatrixSettings
@@ -78,6 +85,61 @@ class AuthorizationMatrixPlugin(ScannerPlugin):
     def runner(self) -> MatrixRunner | None:
         """The matrix of this plugin session (``None`` until ``on_load``)."""
         return self._runner
+
+    def config_schema(self) -> PluginConfigSchema:
+        """Return the configuration this plugin publishes to every channel.
+
+        Called by the core's configuration routes on an instance built by the catalog
+        factory - not loaded, and without a ``PluginContext`` - so it only returns the
+        module-level declaration and touches no store and no file. The other seven
+        methods of the contract delegate to
+        :class:`pwnproxy.plugins.scanners.authorization_matrix.plugin_config.\
+PluginConfiguration`.
+
+        Returns:
+            The single :data:`pwnproxy.plugins.scanners.authorization_matrix.config.\
+PLUGIN_SCHEMA` value object, which the core validates with ``validate_schema`` before
+            publishing it.
+        """
+        return PLUGIN_SCHEMA
+
+    def config_read(self) -> dict[str, Any]:
+        """Return the settings flat: ``environment`` plus the fixed anonymous identity."""
+        return self._configuration().config_read()
+
+    def config_write(self, values: dict[str, Any]) -> None:
+        """Persist the settings sent and apply them to the live session."""
+        self._configuration().config_write(values)
+
+    def collection_list(self, collection: str) -> list[dict[str, Any]]:
+        """Return the authenticated identities as flat items (no anonymous row)."""
+        return self._configuration().collection_list(collection)
+
+    def collection_create(self, collection: str, values: dict[str, Any]) -> dict[str, Any]:
+        """Store one new authenticated identity and return its item."""
+        return self._configuration().collection_create(collection, values)
+
+    def collection_update(
+        self, collection: str, item_id: str, values: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Write the fields sent onto ``item_id`` and return the item."""
+        return self._configuration().collection_update(collection, item_id, values)
+
+    def collection_delete(self, collection: str, item_id: str) -> None:
+        """Delete an authenticated identity; the anonymous one has no item."""
+        self._configuration().collection_delete(collection, item_id)
+
+    def run_action(self, action: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        """Run one declared action; none of them returns a credential."""
+        return self._configuration().run_action(action, parameters)
+
+    def _configuration(self) -> PluginConfiguration:
+        """Configuration over the open session, or over this unloaded instance."""
+        runner = self._runner
+        return PluginConfiguration(
+            session=self._session,
+            liveness=runner.liveness if runner is not None else None,
+        )
 
     async def on_load(self) -> None:
         """Resolve the settings, open the identity store and build the matrix.
