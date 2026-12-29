@@ -1592,16 +1592,6 @@
                 }
             }
         ],
-        "./pwnproxy/services/crawler/process.py": [
-            {
-                "code": "reportAttributeAccessIssue",
-                "range": {
-                    "startColumn": 28,
-                    "endColumn": 34,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./pwnproxy/services/crawler/republish.py": [
             {
                 "code": "reportGeneralTypeIssues",
@@ -1880,42 +1870,6 @@
                 "range": {
                     "startColumn": 8,
                     "endColumn": 15,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./pwnproxy/services/proxy/proxy_process.py": [
-            {
-                "code": "reportOptionalMemberAccess",
-                "range": {
-                    "startColumn": 56,
-                    "endColumn": 64,
-                    "lineCount": 1
-                }
-            }
-        ],
-        "./pwnproxy/services/proxy/proxy_worker.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 58,
-                    "endColumn": 75,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportOptionalMemberAccess",
-                "range": {
-                    "startColumn": 30,
-                    "endColumn": 39,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportOptionalMemberAccess",
-                "range": {
-                    "startColumn": 31,
-                    "endColumn": 34,
                     "lineCount": 1
                 }
             }

@@ -294,19 +294,10 @@ class StorageAddon:
                 flow_stored_payload["session_id"] = sid
             self.hook_bus.publish("flow_stored", flow_stored_payload)
             if self._auto_scan and self._active_scan_allowed(flow.url):
-                done_payload: dict = {
-                    "id": str(db_id),
-                    "method": flow.method,
-                    "url": flow.url,
-                    "request_headers": flow.request_headers,
-                    "request_body": flow.request_body,
-                    "status_code": flow.status_code,
-                    "response_headers": flow.response_headers,
-                    "response_body": flow.response_body,
-                    "duration_ms": flow.duration_ms,
-                    "tls": flow.tls,
-                    "error": flow.error,
-                }
+                # to_dict() decodes the bodies to text and carries the
+                # *_truncated flags; hand-building the payload sent the raw
+                # bytes, which the bridge then str()-ified to "b'...'".
+                done_payload: dict = {**flow.to_dict(), "id": str(db_id)}
                 if sid:
                     done_payload["session_id"] = sid
                 self.hook_bus.publish("done", done_payload)

@@ -422,6 +422,33 @@ class SessionManager:
         """
         return self.scope
 
+    def _reset_proxy_config(self, config: ProxyConfig | None = None) -> None:
+        """Reset ``proxy_config`` to a fresh config, keeping host and port.
+
+        The host/port requested at startup survive every reset — with or
+        without a session — instead of falling back to the defaults. When
+        ``config`` is given (a session's ``proxy.json``), it is the base
+        that gets its host/port overwritten by the requested ones.
+        """
+        current_host = self.proxy_config.host
+        current_port = self.proxy_config.port
+        self.proxy_config = config if config is not None else ProxyConfig()
+        self.proxy_config.host = current_host
+        self.proxy_config.port = current_port
+
+    def proxy_launch_params(self) -> tuple[str | None, str]:
+        """``(db_path, scope_json)`` to launch the proxy worker with.
+
+        The scope JSON always describes the scope in force — the empty
+        scope when there is no active session — so the worker's first
+        stdin line is valid either way. ``db_path`` is ``None`` without an
+        active session (the worker then captures nowhere).
+        """
+        scope_json = json.dumps(self.scope.to_dict())
+        if self._active_name is not None and self._active_path is not None:
+            return str(self._active_path / "traffic.db"), scope_json
+        return None, scope_json
+
     async def _apply_proxy_config(self, *, start_stopped: bool = False) -> None:
         """Restart the proxy subprocess on the state in force right now.
 
@@ -430,8 +457,8 @@ class SessionManager:
         not release it, so every operation that moves the folder
         (:meth:`rename_session`, :meth:`delete`) stops the worker first and
         brings it back here with the path and scope of the session that ended
-        up active — no db path and no scope when there is none, exactly as
-        the startup without a session hands ``proxy.start``.
+        up active — no db path and the empty scope when there is none,
+        exactly as the startup without a session hands ``proxy.start``.
 
         A proxy that was not running is never started (``start_stopped``
         says whether a stopped worker may be brought up — only the rename/
@@ -442,13 +469,9 @@ class SessionManager:
         """
         if not self._proxy_engine:
             return
-        if not getattr(self._proxy_engine, "running", False) and not start_stopped:
+        if not getattr(self._proxy_engine, "active", False) and not start_stopped:
             return
-        db_path = None
-        scope_json = None
-        if self._active_name and self._active_path:
-            db_path = str(self._active_path / "traffic.db")
-            scope_json = json.dumps(self.scope.to_dict())
+        db_path, scope_json = self.proxy_launch_params()
         try:
             if hasattr(self._proxy_engine, "restart"):
                 await self._proxy_engine.restart(self.proxy_config, db_path=db_path, scope_json=scope_json)
@@ -458,14 +481,15 @@ class SessionManager:
     async def _stop_proxy_for_folder_move(self) -> bool:
         """Stop the proxy subprocess before the session folder moves.
 
-        Returns whether the proxy was running, so the caller knows whether
-        :meth:`_apply_proxy_config` must bring it back afterwards (a proxy
-        that was off stays off). The stop failure is recorded and reported as
-        stopped: the move will then refuse on its own and the restore path
-        brings the proxy back with the intact folder.
+        Returns whether the proxy was active (running or still starting),
+        so the caller knows whether :meth:`_apply_proxy_config` must bring
+        it back afterwards (a proxy that was off stays off). The stop
+        failure is recorded and reported as stopped: the move will then
+        refuse on its own and the restore path brings the proxy back with
+        the intact folder.
         """
         engine = self._proxy_engine
-        if engine is None or not getattr(engine, "running", False):
+        if engine is None or not getattr(engine, "active", False):
             return False
         try:
             await engine.stop()
@@ -553,11 +577,7 @@ class SessionManager:
         self._active_path = path
         self._unsaved = False
         self.scope = scope
-        current_host = self.proxy_config.host
-        current_port = self.proxy_config.port
-        self.proxy_config = ProxyConfig()
-        self.proxy_config.host = current_host
-        self.proxy_config.port = current_port
+        self._reset_proxy_config()
         (path / "proxy.json").write_text(json.dumps(self.proxy_config.to_dict(), indent=2))
         await self._point_engines(path)
         await self._write_last_session(name)
@@ -722,16 +742,14 @@ class SessionManager:
         else:
             self.scope = ScopeConfig()
             
-        current_host = self.proxy_config.host
-        current_port = self.proxy_config.port
         proxy_file = path / "proxy.json"
-        if proxy_file.exists():
-            self.proxy_config = ProxyConfig(json.loads(proxy_file.read_text()))
-        else:
-            self.proxy_config = ProxyConfig()
-        self.proxy_config.host = current_host
-        self.proxy_config.port = current_port
-            
+        base_config = (
+            ProxyConfig(json.loads(proxy_file.read_text()))
+            if proxy_file.exists()
+            else ProxyConfig()
+        )
+        self._reset_proxy_config(base_config)
+
         modules_file = path / "modules.json"
         if modules_file.exists():
             state = json.loads(modules_file.read_text())
@@ -1140,7 +1158,7 @@ class SessionManager:
         self._active_path = SESSIONS_ROOT / "default"
         self._unsaved = False
         self.scope = ScopeConfig()
-        self.proxy_config = ProxyConfig()
+        self._reset_proxy_config()
         await self._notify_change()
 
     async def _leave_no_session(self) -> None:
@@ -1165,11 +1183,7 @@ class SessionManager:
         self._active_path = SESSIONS_ROOT / "default"
         self._unsaved = False
         self.scope = ScopeConfig()
-        current_host = self.proxy_config.host
-        current_port = self.proxy_config.port
-        self.proxy_config = ProxyConfig()
-        self.proxy_config.host = current_host
-        self.proxy_config.port = current_port
+        self._reset_proxy_config()
         # The engines go back to the process defaults — the place the
         # no-session start keeps them (the default traffic DB, the default
         # scanner DB and TokenStorage's default token DB).
@@ -1200,16 +1214,14 @@ class SessionManager:
             self.scope = ScopeConfig()
             
         # Preserve host/port from current config
-        current_host = self.proxy_config.host
-        current_port = self.proxy_config.port
         proxy_file = default / "proxy.json"
-        if proxy_file.exists():
-            self.proxy_config = ProxyConfig(json.loads(proxy_file.read_text()))
-        else:
-            self.proxy_config = ProxyConfig()
-        self.proxy_config.host = current_host
-        self.proxy_config.port = current_port
-            
+        base_config = (
+            ProxyConfig(json.loads(proxy_file.read_text()))
+            if proxy_file.exists()
+            else ProxyConfig()
+        )
+        self._reset_proxy_config(base_config)
+
         modules_file = default / "modules.json"
         if modules_file.exists():
             state = json.loads(modules_file.read_text())
