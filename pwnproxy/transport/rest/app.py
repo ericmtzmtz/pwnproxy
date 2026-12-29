@@ -15,6 +15,7 @@ from pwnproxy.transport.rest import (
     findings,
     flow_replay,
     health,
+    hunt,
     interceptor,
     intruder,
     oob,
@@ -106,6 +107,7 @@ app.include_router(reports)
 app.include_router(crawler)
 app.include_router(cartographer)
 app.include_router(cartographer_discards)
+app.include_router(hunt)
 app.include_router(proxy)
 app.include_router(oob)
 app.include_router(health)
