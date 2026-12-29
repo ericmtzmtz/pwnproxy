@@ -47,11 +47,18 @@ def scan_status_client(api_client):
         app.state.task_store = None
         app.state.crawler_process = None
         app.state.autoscan_tracker = None
+        app.state.plugin_loader = None
         return api_client(app)
 
     yield build
 
-    for attribute in ("session_manager", "task_store", "crawler_process", "autoscan_tracker"):
+    for attribute in (
+        "session_manager",
+        "task_store",
+        "crawler_process",
+        "autoscan_tracker",
+        "plugin_loader",
+    ):
         if hasattr(app.state, attribute):
             delattr(app.state, attribute)
 
@@ -105,6 +112,7 @@ class TestWorkersEndpointPublishesTheVerdict:
             "crawler_jobs": [],
             "autoscan": {"running": False, "active": None, "last": None},
             "proxy": {"running": False, "port": None, "capture_enabled": False},
+            "dropped_flows": {},
             **verdict,
             **crawl_verdict,
         }

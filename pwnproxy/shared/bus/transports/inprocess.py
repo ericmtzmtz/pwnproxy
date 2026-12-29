@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from pwnproxy.shared.bus import Envelope, MessageBus
@@ -41,9 +41,21 @@ class InProcessBus(MessageBus):
         for q in list(self._subscribers.get(topic, [])):
             q.put_nowait(topic, data)
 
-    def subscribe(self, topic: str) -> AsyncIterator[Envelope]:
+    def subscribe(
+        self,
+        topic: str,
+        *,
+        label: str = "",
+        on_drop: Callable[[int], None] | None = None,
+    ) -> AsyncIterator[Envelope]:
+        """Subscribe to ``topic``.
+
+        ``label`` names the subscriber in full-queue warnings (a scanner name
+        from the plugin loader); ``on_drop`` is called with the number of
+        events lost whenever this subscriber's queue is full.
+        """
         qos = HOOKBUS_QOS.get(topic, DEFAULT_QOS)
-        q: QoSClassifiedQueue = QoSClassifiedQueue(qos)
+        q: QoSClassifiedQueue = QoSClassifiedQueue(qos, label=label or topic, on_drop=on_drop)
         self._subscribers.setdefault(topic, []).append(q)
         return self._iter_queue(topic, q)
 
