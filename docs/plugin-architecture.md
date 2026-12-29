@@ -420,6 +420,18 @@ reason a setting that must not be changed by an agent is a secret or moves behin
 bound of the scope is in §3.2 and has not changed: an agent with a shell on the same machine reads
 `~/.pwnproxy/api-token` and gets `full`.
 
+#### 3.4.5 A dedicated CLI façade is not a fourth channel
+
+A plugin whose configuration an operator thinks about by name may get a façade of its own — today
+`pwnproxy identity` (`apps/terminal/cli/identity.py`) over the `identities` collection and the two
+actions of `authorization-matrix`. It is **not** a new consumption channel: same REST routes, same
+`full` token, same rules enforced by the plugin, same refusals printed verbatim. The façade exists
+for ergonomics — repeatable options, one option per field, a read-fuse-write where the contract has
+no "append to an array" verb — and it decides nothing: it reuses `plugin_config`'s client and
+timeout, sends only the keys the operator named, and exits on the CLI's 0/1/2 (no code of its own).
+Do not put a business rule in one of these: a rule that lives in a client is a rule the other
+clients do not have.
+
 ### 3.5 Raw wire transport bridge (`PluginContext.wire_client`)
 
 `PluginContext.wire_client` is a `PluginWireClient`

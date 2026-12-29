@@ -381,7 +381,10 @@ API (`/api/v1/plugins/{name}/schema`, `…/settings`, `…/collections/{collecti
 the Web UI, the MCP and the CLI (`pwnproxy plugin config`, `pwnproxy plugin action`) consume them
 without their own code. A field declared `secret` is write-only — reads say `set`/`unset`, never the
 value — and writing it needs the `full` token, so the MCP (`agent` scope) can configure a plugin but
-never read or write its credentials.
+never read or write its credentials. A configuration an operator thinks about by name may also get a
+short façade over those same routes — `pwnproxy identity` for the test identities of the
+`authorization-matrix` scanner (`add|list|remove|add-host|import`; see
+[`docs/cli.md`](docs/cli.md#pwnproxy-identity)).
 
 A watchdog tracks plugin failures and can automatically disable repeatedly failing plugins.
 
@@ -397,6 +400,7 @@ pwnproxy history
 pwnproxy findings
 pwnproxy scan url https://example.com
 pwnproxy plugin list
+pwnproxy identity list
 pwnproxy session list
 ```
 
