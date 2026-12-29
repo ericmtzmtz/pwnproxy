@@ -341,6 +341,47 @@ class TestWorkerE2E:
             assert found, "relay_flow immediately after start() must reach the worker"
 
     @pytest.mark.asyncio
+    async def test_scope_only_change_does_not_restart_worker(self):
+        """D10: start() with the same db_path/ssl_insecure and a new scope
+        pushes the scope over stdin instead of restarting the worker (the
+        old tuple compare respawned and killed the active crawl)."""
+        from pwnproxy.services.crawler.process import CrawlerProcess
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            db_path = str(Path(tmp) / "crawler.db")
+            cp = CrawlerProcess()
+            await cp.start(db_path=db_path, scope_json=json.dumps({"enabled": True, "in_scope": ["*://old.example/*"]}))
+            pid_before = cp.status()["pid"]
+            assert pid_before is not None
+            assert cp.send_to_worker("scope.updated", {"enabled": True, "in_scope": ["*://old.example/*"], "out_of_scope": []}) is True
+
+            await cp.start(db_path=db_path, scope_json=json.dumps({"enabled": True, "in_scope": ["*://new.example/*"]}))
+            assert cp.status()["pid"] == pid_before
+
+            # The new host is persisted only once the stdin scope has landed;
+            # only then relay the old host, which the new scope must reject.
+            assert cp.relay_flow(_make_flow(url="https://new.example/", body='<a href="/after">x</a>')) is True
+
+            engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", echo=False)
+            st = DiscoveredURLStorage(engine)
+            urls: list[str] = []
+            for _ in range(200):
+                rows = await st.list(limit=100)
+                urls = [r["url"] for r in rows]
+                if any(u.endswith("/after") for u in urls):
+                    break
+                await asyncio.sleep(0.05)
+            assert cp.relay_flow(_make_flow(url="https://old.example/", body='<a href="/before">x</a>')) is True
+            await asyncio.sleep(1.0)
+            urls = [r["url"] for r in await st.list(limit=100)]
+            await engine.dispose()
+            await cp.stop()
+            assert cp.send_to_worker("scope.updated", {}) is False
+
+            assert any(u.endswith("/after") for u in urls), f"new scope not applied live: {urls}"
+            assert not any(u.endswith("/before") for u in urls), f"old scope still in force: {urls}"
+
+    @pytest.mark.asyncio
     async def test_spawn_worker_and_feed_flow(self):
         """Spawn crawler worker, feed a response with links, verify row persisted."""
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -352,16 +393,20 @@ class TestWorkerE2E:
             await feed_server.start()
             feed_port = feed_server.port
 
-            # Spawn the actual crawler worker subprocess
+            # Spawn the actual crawler worker subprocess; the scope arrives
+            # as the first stdin line (control channel, design D3).
             import sys
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "pwnproxy.services.crawler.crawler_worker",
                 "--db-path", db_path,
                 "--feed-port", str(feed_port),
-                "--scope-json", scope_json,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            assert proc.stdin is not None
+            proc.stdin.write((json.dumps({"topic": "scope.updated", "data": json.loads(scope_json)}) + "\n").encode())
+            await proc.stdin.drain()
             # Read EVENT_PORT from worker
             assert proc.stdout is not None
             line = await asyncio.wait_for(proc.stdout.readline(), timeout=30)
@@ -432,9 +477,13 @@ class TestWorkerE2E:
                 sys.executable, "-m", "pwnproxy.services.crawler.crawler_worker",
                 "--db-path", str(Path(tmp) / "crawler.db"),
                 "--feed-port", str(feed_server.port),
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            assert proc.stdin is not None
+            proc.stdin.write(b'{"topic": "scope.updated", "data": {}}\n')
+            await proc.stdin.drain()
             assert proc.stdout is not None
             line = await asyncio.wait_for(proc.stdout.readline(), timeout=30)
             assert line.decode().startswith("EVENT_PORT=")
@@ -463,10 +512,13 @@ class TestWorkerE2E:
                 sys.executable, "-m", "pwnproxy.services.crawler.crawler_worker",
                 "--db-path", str(Path(tmp) / "crawler.db"),
                 "--feed-port", str(feed_server.port),
-                "--scope-json", scope_json,
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            assert proc.stdin is not None
+            proc.stdin.write((json.dumps({"topic": "scope.updated", "data": json.loads(scope_json)}) + "\n").encode())
+            await proc.stdin.drain()
             assert proc.stdout is not None
             line = await asyncio.wait_for(proc.stdout.readline(), timeout=30)
             assert line.decode().startswith("EVENT_PORT=")
@@ -489,10 +541,10 @@ class TestWorkerE2E:
 
 
 class TestScopeUpdatedEvent:
-    """Test that crawler worker handles scope.updated events for live scope sync."""
+    """Test that crawler worker handles scope.updated over stdin for live scope sync."""
 
     def test_scope_updated_replaces_scope(self):
-        """_on_feed_event('scope.updated', ...) replaces the worker's scope."""
+        """_on_parent_message('scope.updated', ...) replaces the worker's scope."""
         from argparse import Namespace
 
         from pwnproxy.services.crawler.crawler_worker import CrawlerWorker
@@ -500,13 +552,13 @@ class TestScopeUpdatedEvent:
         args = Namespace(
             db_path=":memory:",
             feed_port=0,
-            scope_json=json.dumps({"in_scope": ["https://old.com/*"], "enabled": True, "out_of_scope": []}),
             ssl_insecure=False,
         )
         worker = CrawlerWorker(args)
+        worker._scope = ScopeConfig({"in_scope": ["https://old.com/*"], "enabled": True, "out_of_scope": []})
         assert worker._scope.in_scope == ["https://old.com/*"]
 
-        worker._on_feed_event("scope.updated", {
+        worker._on_parent_message("scope.updated", {
             "in_scope": ["https://new.com/*"],
             "out_of_scope": ["https://ads.com/*"],
             "enabled": True,
@@ -523,14 +575,14 @@ class TestScopeUpdatedEvent:
         args = Namespace(
             db_path=":memory:",
             feed_port=0,
-            scope_json=json.dumps({"in_scope": ["https://old.com/*"], "enabled": True, "out_of_scope": []}),
             ssl_insecure=False,
         )
         worker = CrawlerWorker(args)
+        worker._scope = ScopeConfig({"in_scope": ["https://old.com/*"], "enabled": True, "out_of_scope": []})
         assert worker._scope.is_in_scope("https://old.com/page")
         assert not worker._scope.is_in_scope("https://new.com/page")
 
-        worker._on_feed_event("scope.updated", {
+        worker._on_parent_message("scope.updated", {
             "in_scope": ["https://new.com/*"],
             "out_of_scope": [],
             "enabled": True,
@@ -552,13 +604,13 @@ class TestScopeUpdatedEvent:
         args = Namespace(
             db_path=":memory:",
             feed_port=0,
-            scope_json=json.dumps({"in_scope": ["https://old.com/*"], "enabled": True, "out_of_scope": []}),
             ssl_insecure=False,
         )
         worker = CrawlerWorker(args)
+        worker._scope = ScopeConfig({"in_scope": ["https://old.com/*"], "enabled": True, "out_of_scope": []})
         original = worker._scope
 
-        worker._on_feed_event("scope.updated", {
+        worker._on_parent_message("scope.updated", {
             "in_scope": ["https://new.com/*"],
             "out_of_scope": ["https://ads.com/*"],
             "enabled": True,
