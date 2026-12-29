@@ -191,6 +191,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -963,6 +964,47 @@ class PwnAgentService:
             rows = list(result.scalars().all())
         messages = [_message_item(row) for row in rows]
         next_after_id = messages[-1]["id"] if messages else after_id
+        return PwnAgentChange(item={"messages": messages, "next_after_id": next_after_id})
+
+    async def list_recent_messages(
+        self,
+        run_id: str | None = None,
+        *,
+        limit: int = 20,
+        exclude_kinds: Collection[str] = (),
+    ) -> PwnAgentChange:
+        """The newest ``limit`` messages, oldest of the window first.
+
+        :meth:`list_messages` is a forward cursor (ascending from
+        ``after_id``); a caller that needs the LAST ``limit`` rows -- the
+        orchestrator's digest window -- would have to page the whole chat
+        through it. This read does that window in one ``ORDER BY id DESC``
+        query and reverses it back to ascending order.
+
+        Args:
+            run_id: Restrict to one run; ``None`` reads the whole session.
+            limit: Window size. ``0`` yields an empty window.
+            exclude_kinds: Message kinds left out of the window entirely
+                (the digest excludes ``progress`` lines); the window is
+                filled from the newest row backwards, so excluded rows
+                never crowd out older kept ones.
+
+        Raises:
+            ValueError: ``limit`` is negative.
+        """
+        if limit < 0:
+            raise ValueError("limit must not be negative")
+        async with self._factory() as session:
+            query = select(HuntMessageORM)
+            if run_id is not None:
+                query = query.where(HuntMessageORM.run_id == run_id)
+            if exclude_kinds:
+                query = query.where(HuntMessageORM.kind.notin_(tuple(exclude_kinds)))
+            query = query.order_by(HuntMessageORM.id.desc()).limit(limit)
+            result = await session.execute(query)
+            rows = list(reversed(list(result.scalars().all())))
+        messages = [_message_item(row) for row in rows]
+        next_after_id = messages[-1]["id"] if messages else 0
         return PwnAgentChange(item={"messages": messages, "next_after_id": next_after_id})
 
     # -- participants ---------------------------------------------------------
