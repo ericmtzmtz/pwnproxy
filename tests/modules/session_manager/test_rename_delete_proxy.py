@@ -91,8 +91,24 @@ def _fetch_via_proxy(proxy_port: int, target_port: int) -> None:
 
 
 def _check_listening(port: int) -> None:
-    with socket.create_connection(("127.0.0.1", port), timeout=3):
-        pass
+    """The worker accepts connections on *port*, retrying the restart race.
+
+    Same race as ``_fetch_via_proxy``: the worker can print its event port
+    before the master (re)binds the listen port, so right after a restart a
+    connection attempt can be refused for a short window. A single attempt
+    with no retry is what made this flaky on a slower CI runner (Linux,
+    shared CPU): it ran inside that window and never got a second try.
+    """
+    deadline = time.monotonic() + 20.0
+    last: OSError | None = None
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=3):
+                return
+        except OSError as exc:
+            last = exc
+            time.sleep(0.25)
+    raise AssertionError(f"the proxy never listened on {port}: {last}")
 
 
 def _flow_count(db_path: Path) -> int:

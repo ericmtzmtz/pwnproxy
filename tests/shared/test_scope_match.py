@@ -639,16 +639,22 @@ class TestPlatformNormCase:
     def test_compiled_with_one_platform_is_not_used_with_the_other(self, monkeypatch: pytest.MonkeyPatch):
         patterns = ("APP.ACME-1.EXAMPLE",)
         url = "https://app.acme-1.example/api"
-        windows = scope_match._out_of_scope_matcher(patterns, ntpath.normcase)
-        posix = scope_match._out_of_scope_matcher(patterns, posixpath.normcase)
+        # Captured before any patch: on POSIX, ``os.path`` IS ``posixpath``
+        # (the same module object), so patching ``os.path.normcase`` to the
+        # Windows function would leak into ``posixpath.normcase`` itself if
+        # it were re-read after that patch instead of reusing these.
+        real_windows_norm = ntpath.normcase
+        real_posix_norm = posixpath.normcase
+        windows = scope_match._out_of_scope_matcher(patterns, real_windows_norm)
+        posix = scope_match._out_of_scope_matcher(patterns, real_posix_norm)
         assert (
             windows is not None,
             posix is not None,
             windows is not posix,
         ) == (True, True, True)
-        _with_normcase(monkeypatch, ntpath.normcase)
+        _with_normcase(monkeypatch, real_windows_norm)
         first = scope_match.matches_out_of_scope(patterns, url)
-        _with_normcase(monkeypatch, posixpath.normcase)
+        _with_normcase(monkeypatch, real_posix_norm)
         second = scope_match.matches_out_of_scope(patterns, url)
         assert (first, second) == (True, False)
 
