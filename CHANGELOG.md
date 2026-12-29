@@ -11,6 +11,10 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 
 - Web UI Repeater: "Copy as cURL (bash)" could run commands or read local files when a command built from a hostile captured request was pasted into bash. Every value is now shell-quoted, it copies to the clipboard instead of overwriting the request, and it targets the same URL the Repeater sends to.
 
+### Fixed
+
+- Web UI Repeater: "Copy as cURL (bash)" now prints readable responses: it adds --compressed instead of copying accept-encoding.
+
 ### JS Application Cartographer (PR #73, #75, #77, #82, #83)
 
 #### Added
