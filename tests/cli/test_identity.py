@@ -21,6 +21,7 @@ URL and the request bodies are the ones the CLI really builds.
 from __future__ import annotations
 
 import importlib
+import inspect
 import json
 
 import httpx
@@ -517,11 +518,17 @@ def test_add_host_of_an_unknown_label_is_the_api_404(api):
 
 
 def test_add_host_without_a_host_is_a_usage_error_and_sends_nothing(api):
-    """A ``--host`` is the whole point of the verb: Click refuses it with its own ``2``."""
+    """A ``--host`` is the whole point of the verb: Click refuses it with its own ``2``.
+
+    The option name is asserted against the callback signature rather than the
+    rich-rendered usage text, which varies by terminal width/ANSI support across
+    platforms and CI.
+    """
     result = run("add-host", "ana")
 
     assert (result.exit_code, api.routes()) == (2, [])
-    assert "--host" in result.output
+    host_param = inspect.signature(cli.identity_add_host).parameters["host"]
+    assert "--host" in host_param.default.param_decls
 
 
 # ------------------------------------------------------------------------ import
