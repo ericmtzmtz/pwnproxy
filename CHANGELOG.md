@@ -27,6 +27,10 @@ Versions are not yet tagged; this file tracks work since the hardening cycle.
 - **Bridge lines up to 16 MiB, bad lines lose only themselves**: `TcpBridgeClient` reads with a 16 MiB limit; an over-limit, malformed or callback-failing line is dropped with a warning and the connection continues instead of discarding everything queued behind it. `TcpBridgeServer.stop()` closes client writers and waits at most 1 s for close.
 - **Concurrent starts/stops**: two starts at once converge on a single worker and listener, and a stop issued right after a start cancels that start cleanly instead of erroring or orphaning a process.
 
+### Security
+
+- Web UI Repeater: "Copy as cURL (bash)" could run commands or read local files when a command built from a hostile captured request was pasted into bash. Every value is now shell-quoted, it copies to the clipboard instead of overwriting the request, and it targets the same URL the Repeater sends to.
+
 ### JS Application Cartographer (PR #73, #75, #77, #82, #83)
 
 #### Added

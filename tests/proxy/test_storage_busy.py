@@ -325,14 +325,19 @@ class TestBusyDatabase:
             addon.response(_flow("http://x.test/late"))
             await addon.done()
             elapsed = time.monotonic() - started
+
+            # Still holding the lock: the background writer CANNOT have
+            # landed the row yet, so this is a real invariant, not a race.
+            # (It used to be checked after releasing the lock below, racing
+            # the still-running writer task that done() gave up waiting on
+            # but never cancelled -- flaky ~40% of the time standalone.)
+            assert elapsed < 1.0  # came back within its bound, did not hang
+            assert await _rows(engine) == []  # nothing saved while still locked
+            messages = [rec.getMessage() for rec in caplog.records]
+            assert any("still unsaved" in m for m in messages)
         finally:
             holder.release()
             holder.close()
-
-        assert elapsed < 1.0  # came back within its bound, did not hang
-        assert await _rows(engine) == []  # nothing saved within the bound
-        messages = [rec.getMessage() for rec in caplog.records]
-        assert any("still unsaved" in m for m in messages)
 
         # After the lock frees, the writer eventually stores it anyway.
         await asyncio.wait_for(addon.wait_until_idle(), timeout=10)

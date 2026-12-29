@@ -178,6 +178,7 @@ class TestCartographerToolDeclarations:
                 "limit": {"type": "integer"},
                 "offset": {"type": "integer"},
                 "run_id": {"type": "string"},
+                "tested": {"type": "boolean"},
             },
         }
 
@@ -214,6 +215,7 @@ class TestCartographerToolDeclarations:
             "limit": 100,
             "offset": 0,
             "run_id": "",
+            "tested": None,
         }
 
 
@@ -658,6 +660,7 @@ class TestGetAppTree:
                 "limit": {"type": "integer"},
                 "offset": {"type": "integer"},
                 "run_id": {"type": "string"},
+                "tested": {"type": "boolean"},
             },
         }
         assert list(inspect.signature(fn).parameters) == list(
@@ -678,6 +681,7 @@ class TestGetAppTree:
             "limit": 100,
             "offset": 0,
             "run_id": "",
+            "tested": None,
         }
 
     @pytest.mark.asyncio

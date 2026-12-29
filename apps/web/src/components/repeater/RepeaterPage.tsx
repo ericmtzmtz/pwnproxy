@@ -11,6 +11,7 @@ import type { HttpResponse } from "./ResponseViewer";
 import { RepeaterHistory } from "./RepeaterHistory";
 import { CommandPalette } from "./CommandPalette";
 import type { PaletteCommand } from "./CommandPalette";
+import { copyCurlToClipboard } from "./copyCurlToClipboard";
 
 interface TabWithResp {
   meta: RepeaterTab;
@@ -266,12 +267,8 @@ export function RepeaterPage() {
         { id: "toggle-history", label: "Toggle history", run: () => setShowHistory((p) => !p) },
         { id: "clear-request", label: "Clear request", run: () => updateRequest(activeTab.meta.id, "") },
         {
-          id: "copy-curl", label: "Copy as cURL",
-          run: () => {
-            const m = activeTab.meta.raw_request.trim().match(/^(\w+)\s+(\S+)/);
-            const url = m ? m[2] : "";
-            navigator.clipboard?.writeText(`curl '${url}'`);
-          },
+          id: "copy-curl", label: "Copy as cURL (bash)",
+          run: () => { void copyCurlToClipboard(activeTab.meta.raw_request); },
         },
         { id: "layout-split", label: "Layout: Split view", run: () => setLayout("split") },
         { id: "layout-request", label: "Layout: Maximize Request", run: () => setLayout("request") },
