@@ -395,3 +395,77 @@ class TestManagerWiring:
         finally:
             release.set()
             await _dispose_manager(mgr)
+
+
+class TestBackupLeftComparison:
+    """`SessionManager._note_backup_left` compares the two folders resolved.
+
+    `Path.resolve()` on Windows can spell the SAME folder with the `\\\\?\\`
+    extended-length prefix on one side only; that is not leaving a session and
+    must not schedule a `switch` copy. Another folder is still left as before.
+    """
+
+    @staticmethod
+    def _manager_with_recorder(
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> tuple[SessionManager, list[tuple[str, Path]]]:
+        left: list[tuple[str, Path]] = []
+        runner = AutoBackupRunner()
+        monkeypatch.setattr(
+            runner, "session_left", lambda path, name: left.append((name, path))
+        )
+        mgr = SessionManager.__new__(SessionManager)
+        mgr._backups = runner
+        return mgr, left
+
+    def test_the_same_folder_with_the_prefix_is_not_a_session_left(
+        self, home, monkeypatch
+    ):
+        sessions, _config, _backups = home
+        folder = _make_session(sessions, "alpha")
+        real_resolve = Path.resolve
+        returns: list[str] = []
+
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict)
+            if self != folder:
+                return resolved
+            if not returns:
+                prefixed = "\\\\?\\" + str(resolved)
+                returns.append(prefixed)
+                return Path(prefixed)
+            returns.append(str(resolved))
+            return resolved
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+        mgr, left = self._manager_with_recorder(monkeypatch)
+
+        mgr._note_backup_left(("alpha", folder), Path(str(folder)))
+
+        assert (
+            left,
+            [prefix.startswith("\\\\?\\") for prefix in returns],
+        ) == ([], [True, False])
+
+    def test_another_folder_is_still_reported_as_left(self, home, monkeypatch):
+        sessions, _config, _backups = home
+        alpha = _make_session(sessions, "alpha")
+        beta = _make_session(sessions, "beta")
+        real_resolve = Path.resolve
+
+        def fake_resolve(self: Path, strict: bool = False) -> Path:
+            resolved = real_resolve(self, strict)
+            if self == alpha:
+                return Path("\\\\?\\" + str(resolved))
+            return resolved
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
+        mgr, left = self._manager_with_recorder(monkeypatch)
+
+        mgr._note_backup_left(("alpha", alpha), beta)
+
+        assert (
+            left,
+            str(alpha.resolve()).startswith("\\\\?\\"),
+            str(beta.resolve()).startswith("\\\\?\\"),
+        ) == ([("alpha", alpha)], True, False)

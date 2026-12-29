@@ -258,8 +258,19 @@ class UnifiedLLMClient:
         *,
         workflow: str = "",
         operation: str = "",
+        agent: str = "",
         schema_retry: int = 0,
     ) -> LLMResponse:
+        """Run *request* through the provider chain and return the first answer.
+
+        ``workflow``, ``operation`` and ``agent`` (the role key that is
+        spending the call) only label the usage ledger rows: every attempt is
+        recorded with them, including the failed and the rate-limited ones.
+
+        Raises:
+            LLMTimeout: when the last provider tried ran out of time.
+            LLMUnavailable: when it failed, or when none is configured.
+        """
         last_error: Exception | None = None
         fallback_from: str = ""
         for name in self._chain:
@@ -268,14 +279,16 @@ class UnifiedLLMClient:
                 continue
             circuit = self.circuit.circuit_state(name)
             try:
-                resp = await self._try_provider(provider, name, request, workflow, operation, schema_retry, circuit)
+                resp = await self._try_provider(
+                    provider, name, request, workflow, operation, agent, schema_retry, circuit
+                )
                 self.circuit.record_success(name)
                 if self._ledger is not None:
                     await self._ledger.record_ok(
                         resp, self._summary(request),
                         workflow=workflow, operation=operation,
                         fallback_from=fallback_from, circuit_state=circuit,
-                        schema_retry=schema_retry,
+                        schema_retry=schema_retry, agent=agent,
                     )
                 return resp
             except (LLMTimeout, LLMUnavailable) as e:
@@ -290,7 +303,7 @@ class UnifiedLLMClient:
                         fallback_from=fallback_from,
                         fallback_to=self._next_candidate(name),
                         circuit_state=circuit,
-                        schema_retry=schema_retry,
+                        schema_retry=schema_retry, agent=agent,
                     )
                 fallback_from = name
         if last_error is not None:
@@ -299,7 +312,7 @@ class UnifiedLLMClient:
 
     async def _try_provider(
         self, provider, name: str, request: LLMRequest, workflow: str, operation: str,
-        schema_retry: int, circuit_state: str,
+        agent: str, schema_retry: int, circuit_state: str,
     ) -> LLMResponse:
         """Call one provider, retrying on transient rate-limit (429/5xx) with backoff."""
         attempt = 0
@@ -319,6 +332,7 @@ class UnifiedLLMClient:
                         workflow=workflow, operation=operation,
                         fallback_from="", fallback_to=name,
                         circuit_state=circuit_state, schema_retry=schema_retry,
+                        agent=agent,
                     )
                 await asyncio.sleep(wait)
 

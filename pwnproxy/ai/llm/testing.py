@@ -13,23 +13,40 @@ T = TypeVar("T", bound=BaseModel)
 class FakeLLMClient:
     """Scripted client. Queue holds str (ok), Exception (raise), or BaseModel (structured ok).
 
+    An ``LLMResponse`` in the queue is returned as is (same object), so a test
+    can script ``tool_calls``, ``cost_usd`` or ``provider_state``; any other
+    ``BaseModel`` becomes the JSON text of the answer.
+
     Records every request in .calls and every structured call in .structured_calls.
+    .call_kwargs runs parallel to .calls: for each one, the ``workflow``,
+    ``operation`` and ``agent`` it was called with (``""`` when omitted).
     """
 
     def __init__(self, queue: list | None = None):
         self.queue: list = list(queue or [])
         self.calls: list[LLMRequest] = []
+        self.call_kwargs: list[dict[str, str]] = []
         self.structured_calls: list[tuple[LLMRequest, type]] = []
 
     def push(self, item) -> "FakeLLMClient":
         self.queue.append(item)
         return self
 
-    async def generate(self, request: LLMRequest) -> LLMResponse:
+    async def generate(
+        self,
+        request: LLMRequest,
+        *,
+        workflow: str = "",
+        operation: str = "",
+        agent: str = "",
+    ) -> LLMResponse:
         self.calls.append(request)
+        self.call_kwargs.append({"workflow": workflow, "operation": operation, "agent": agent})
         item = self._next()
         if isinstance(item, BaseException):
             raise item
+        if isinstance(item, LLMResponse):
+            return item
         text = item if isinstance(item, str) else item.model_dump_json()
         return LLMResponse(text=text, provider="fake", model="fake-1")
 

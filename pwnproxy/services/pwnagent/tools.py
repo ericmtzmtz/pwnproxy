@@ -1,0 +1,1346 @@
+"""The closed registry of tools the specialist agents may call (D6).
+
+Every tool goes through :class:`~pwnproxy.services.pwnagent.api_client.AgentApi`
+to the same REST route the MCP server uses, because the scope and token
+gates live in the routers. This module never imports ``transport/`` or
+``apps/``: the MCP builders in ``apps/mcp`` are a parameter reference only,
+re-implemented here as small local builders.
+
+Contracts kept here:
+
+- HTTP errors are never exceptions: a ``4xx``/``5xx`` reply becomes
+  ``ToolResult(ok=False, ...)`` carrying the status and the detail (the
+  ``409`` scope refusal keeps its ready-to-read ``message``).
+- Every payload passes through ``sanitize_value`` before it becomes text,
+  whatever the route already redacts: ``GET /flows/{id}`` serves raw request
+  headers and bodies, and a task ``config`` can carry a raw request.
+- The loop above cuts tool results at 4096 bytes, so these answers fit in
+  3800 without ever splitting the JSON: bodies are truncated with a visible
+  marker, lists drop whole rows from the tail and say how many are missing
+  and with what ``offset`` (or ``page``) to continue.
+- Background tools poll until ``wait_s`` and answer inline afterwards; the
+  wait is a plain ``await`` chain (no spawned tasks), so cancelling the
+  caller leaves nothing behind.
+- Scan coverage keeps, per scanner, ``status``, ``findings_count`` (counted
+  from the returned findings list), ``requests_failed``,
+  ``points_truncated`` and ``error``/``skip_reason`` even when the findings
+  list itself has to be trimmed: an omitted or failed scanner is never
+  presented as clean.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from pwnproxy.services.hunt.sanitize import sanitize_value
+from pwnproxy.services.pwnagent.api_client import AgentApi, ApiReply
+from pwnproxy.services.pwnagent.tool_contract import (
+    AskHumanArgs,
+    FinishTaskArgs,
+    ToolContext,
+    ToolDefinition,
+    ToolResult,
+)
+
+#: Byte budget for one tool answer (the loop re-cuts at 4096).
+MAX_CONTENT_BYTES = 3800
+
+#: Task states after which polling stops (TaskStore canonical states).
+_TERMINAL_TASK_STATES = frozenset({"completed", "failed", "cancelled"})
+
+_Sleep = Callable[[float], Awaitable[None]]
+
+
+# ── Rendering: sanitize, fit, never split the JSON ───────────────────────────
+
+
+def _encode(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"))
+
+
+def _size(value: Any) -> int:
+    return len(_encode(value).encode("utf-8"))
+
+
+def _truncate_text(text: str, cap: int) -> str:
+    """Cut ``text`` to ``cap`` chars with a visible truncation marker."""
+    if len(text) <= cap:
+        return text
+    return text[:cap] + f"...[truncated {len(text) - cap} chars]"
+
+
+def _longest_string_path(node: Any, path: tuple[Any, ...] = ()) -> tuple[tuple[Any, ...], str] | None:
+    """Return the path and value of the longest string leaf over 40 chars."""
+    best: tuple[tuple[Any, ...], str] | None = None
+    if isinstance(node, str):
+        if len(node) > 40:
+            return (path, node)
+        return None
+    if isinstance(node, dict):
+        children = node.values()
+        keys = node.keys()
+    elif isinstance(node, list):
+        children = iter(node)
+        keys = range(len(node))
+    else:
+        return None
+    for key, child in zip(keys, children, strict=True):
+        found = _longest_string_path(child, (*path, key))
+        if found is not None and (best is None or len(found[1]) > len(best[1])):
+            best = found
+    return best
+
+
+def _set_path(node: Any, path: tuple[Any, ...], value: str) -> None:
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+
+
+def _largest_list(
+    node: Any, path: tuple[Any, ...] = ()
+) -> tuple[tuple[Any, ...], list[Any]] | None:
+    """Return the path and value of the largest list holding more than one item."""
+    best: tuple[tuple[Any, ...], list[Any]] | None = None
+    if isinstance(node, list):
+        if len(node) > 1 and all(
+            not (isinstance(item, dict) and "_omitted" in item) for item in node
+        ):
+            best = (path, node)
+        children = enumerate(node)
+    elif isinstance(node, dict):
+        children = iter(node.items())
+    else:
+        return None
+    for key, child in children:
+        found = _largest_list(child, (*path, key))
+        if found is not None and (best is None or _size(found[1]) > _size(best[1])):
+            best = found
+    return best
+
+
+def _get_path(node: Any, path: tuple[Any, ...]) -> Any:
+    for key in path:
+        node = node[key]
+    return node
+
+
+def _render(payload: Any) -> str:
+    """Sanitize ``payload`` and encode it as JSON fitting ``MAX_CONTENT_BYTES``.
+
+    Long strings are truncated with a visible marker first; if that is not
+    enough, whole rows drop from the tail of the largest list and a
+    ``{"_omitted": n}`` sentinel marks the cut in that list. The JSON text
+    itself is never split.
+    """
+    data = sanitize_value(payload)
+    if _size(data) <= MAX_CONTENT_BYTES:
+        return _encode(data)
+
+    for _ in range(200):
+        if _size(data) <= MAX_CONTENT_BYTES:
+            return _encode(data)
+        found = _longest_string_path(data)
+        if found is None:
+            break
+        path, text = found
+        keep = max(24, len(text) // 3)
+        _set_path(data, path, text[:keep] + f"...[truncated {len(text) - keep} chars]")
+
+    omitted_by_path: dict[tuple[Any, ...], int] = {}
+    while _size(data) > MAX_CONTENT_BYTES:
+        found = _largest_list(data)
+        if found is None:
+            break
+        path, rows = found
+        rows.pop()
+        omitted_by_path[path] = omitted_by_path.get(path, 0) + 1
+    for path, count in omitted_by_path.items():
+        _get_path(data, path).append({"_omitted": count})
+
+    if _size(data) <= MAX_CONTENT_BYTES:
+        return _encode(data)
+    preview = _encode(data)
+    while True:
+        fallback = {"truncated": True, "preview": preview[:3000]}
+        if _size(fallback) <= MAX_CONTENT_BYTES:
+            return _encode(fallback)
+        preview = preview[:2000]
+
+
+def _ok(payload: Any) -> ToolResult:
+    return ToolResult(ok=True, content=_render(payload))
+
+
+def _detail_of(data: Any) -> Any:
+    """Extract the readable detail of an error reply (input values dropped)."""
+    if isinstance(data, dict) and "detail" in data:
+        detail = data["detail"]
+        if isinstance(detail, list):
+            # FastAPI validation errors echo the offending input; project
+            # each entry to loc/msg/type so a planted secret never travels.
+            projected = []
+            for entry in detail:
+                if isinstance(entry, dict):
+                    projected.append(
+                        {
+                            "loc": entry.get("loc"),
+                            "msg": entry.get("msg"),
+                            "type": entry.get("type"),
+                        }
+                    )
+                else:
+                    projected.append(entry)
+            return projected
+        return detail
+    return data
+
+
+def _error(reply: ApiReply) -> ToolResult:
+    return ToolResult(
+        ok=False,
+        content=_render({"status": reply.status, "detail": _detail_of(reply.data)}),
+    )
+
+
+def _is_error(status: int) -> bool:
+    return not 200 <= status < 300
+
+
+def _trim_rows(
+    payload: dict[str, Any],
+    rows_key: str,
+    *,
+    offset: int,
+    paginated: bool = True,
+) -> dict[str, Any]:
+    """Drop whole trailing rows until ``payload`` fits, saying what is missing.
+
+    The returned payload is already sanitized; ``omitted`` counts the dropped
+    rows and, for paginated routes, ``next_offset`` says where to continue.
+    """
+    data = sanitize_value(payload)
+    rows = data.get(rows_key)
+    if not isinstance(rows, list):
+        return data
+    omitted = 0
+    while len(rows) > 1 and _size(data) > MAX_CONTENT_BYTES:
+        rows.pop()
+        omitted += 1
+        data["omitted"] = omitted
+        if paginated:
+            data["next_offset"] = offset + len(rows)
+    return data
+
+
+# ── Projections: only the fields the model can act on ────────────────────────
+
+
+def _pick(row: Mapping[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {key: row[key] for key in keys if key in row}
+
+
+def _scalar_fields(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep scalar and list-of-scalar fields (ids, hosts, counts, flags)."""
+    out: dict[str, Any] = {}
+    for key, value in row.items():
+        if isinstance(value, (str, int, float, bool)) or value is None or isinstance(value, list) and all(
+            isinstance(item, (str, int, float, bool)) or item is None for item in value
+        ):
+            out[key] = value
+    return out
+
+
+def _compact_flow(flow: Mapping[str, Any]) -> dict[str, Any]:
+    """One line per flow: enough to find it, never its bodies (MCP shape)."""
+    content_type = None
+    headers = flow.get("response_headers")
+    if isinstance(headers, dict):
+        for name, value in headers.items():
+            if isinstance(name, str) and name.lower() == "content-type":
+                content_type = value
+                break
+    body = flow.get("response_body")
+    return {
+        "id": flow.get("id"),
+        "method": flow.get("method"),
+        "url": flow.get("url"),
+        "status_code": flow.get("status_code"),
+        "content_type": content_type,
+        "response_length": len(body) if isinstance(body, (str, bytes)) else None,
+        "timestamp": flow.get("timestamp"),
+    }
+
+
+_ENDPOINT_KEYS = (
+    "kind",
+    "method",
+    "host",
+    "path_template",
+    "operation_key",
+    "source_asset",
+    "risk",
+    "body_keys",
+    "query_keys",
+    "required_gates",
+    "sink_tags",
+    "observed_statuses",
+    "hit_count",
+    "slice_snippet",
+    "semantic_notes",
+    "category",
+    "evidence",
+    "in_js",
+    "access_varies",
+    "host_source",
+    "candidate_hosts",
+    "tested",
+    "node",
+    "discard",
+)
+
+_FINDING_KEYS = (
+    "id",
+    "scanner",
+    "url",
+    "method",
+    "param_name",
+    "param_location",
+    "technique",
+    "severity",
+    "confidence",
+    "payload",
+    "evidence",
+    "timestamp",
+    "last_seen",
+    "occurrences",
+    "triage_score",
+    "triage_verdict",
+    "triage_reason",
+    "duplicate",
+)
+
+
+def _project_finding_row(row: Mapping[str, Any], *, text_cap: int = 240) -> dict[str, Any]:
+    out = _pick(row, _FINDING_KEYS)
+    for key in ("payload", "evidence"):
+        value = out.get(key)
+        if isinstance(value, str):
+            out[key] = _truncate_text(value, text_cap)
+    return out
+
+
+def _project_coverage(
+    coverage: Any, findings_counts: Mapping[str, int]
+) -> dict[str, Any]:
+    """Per-scanner coverage with the fields that prove (or deny) cleanliness."""
+    if not isinstance(coverage, dict):
+        return {}
+    out: dict[str, Any] = {}
+    seen: set[str] = set()
+    for name, report in coverage.items():
+        seen.add(str(name))
+        if isinstance(report, dict):
+            entry = _pick(
+                report,
+                (
+                    "status",
+                    "requests_sent",
+                    "requests_failed",
+                    "points_total",
+                    "points_truncated",
+                    "capped",
+                    "skip_reason",
+                    "error",
+                ),
+            )
+        else:
+            entry = {}
+        entry["findings_count"] = findings_counts.get(str(name), 0)
+        out[str(name)] = entry
+    for name, count in findings_counts.items():
+        if name not in seen:
+            out[name] = {"status": "unknown", "findings_count": count}
+    return out
+
+
+def _project_scan(data: Mapping[str, Any], scan_id: Any = None) -> dict[str, Any]:
+    findings = data.get("findings")
+    findings_list = findings if isinstance(findings, list) else []
+    counts: dict[str, int] = {}
+    for item in findings_list:
+        if isinstance(item, dict):
+            scanner = item.get("scanner")
+            if isinstance(scanner, str):
+                counts[scanner] = counts.get(scanner, 0) + 1
+    return {
+        "scan_id": scan_id if scan_id is not None else data.get("scan_id"),
+        "status": data.get("status"),
+        "url": data.get("url"),
+        "findings_count": data.get("findings_count"),
+        "findings": [
+            _project_finding_row(item, text_cap=160)
+            for item in findings_list
+            if isinstance(item, dict)
+        ],
+        "coverage": _project_coverage(data.get("coverage"), counts),
+        "error": data.get("error"),
+    }
+
+
+_TASK_CONFIG_KEYS = (
+    "url",
+    "scanners",
+    "detection_depth",
+    "evasion_level",
+    "method",
+    "source",
+    "flow_id",
+    "fetch_static_assets",
+    "use_llm",
+    "max_llm_slices",
+    "max_static_requests",
+)
+
+
+def _project_task(data: Mapping[str, Any]) -> dict[str, Any]:
+    out = _pick(
+        data,
+        ("id", "type", "status", "progress", "total", "error", "created_at", "completed_at"),
+    )
+    config = data.get("config")
+    if isinstance(config, dict):
+        out["config"] = _pick(config, _TASK_CONFIG_KEYS)
+    result = data.get("result")
+    if isinstance(result, dict) and ("findings" in result or "coverage" in result):
+        out["result"] = _project_scan(result)
+    elif result is not None:
+        out["result"] = result
+    return out
+
+
+_DISCARD_ITEM_KEYS = (
+    "id",
+    "host",
+    "path_prefix",
+    "node",
+    "reason",
+    "reason_label",
+    "detail",
+    "status",
+    "created_by",
+    "created_at",
+    "decided_by",
+    "decided_at",
+    "rows_at_decision",
+    "endpoint_count",
+    "shared_count",
+    "risk_counts",
+    "new_since_count",
+    "can_confirm",
+    "can_reject",
+    "can_revoke",
+)
+
+
+def _project_discard_item(item: Any) -> Any:
+    if isinstance(item, dict):
+        return _pick(item, _DISCARD_ITEM_KEYS)
+    return item
+
+
+def _project_candidate(data: Any) -> Any:
+    if not isinstance(data, dict):
+        return data
+    out = _scalar_fields(data)
+    for key in ("write_endpoint", "read_endpoint"):
+        value = data.get(key)
+        if isinstance(value, dict):
+            out[key] = _pick(value, ("method", "host", "route_template"))
+    return out
+
+
+# ── Argument models (one per tool, closed) ───────────────────────────────────
+
+
+class _Args(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SearchFlowsArgs(_Args):
+    host: str | None = Field(default=None, max_length=253, description="Hostname substring.")
+    path_contains: str | None = Field(default=None, max_length=512, description="Path/query substring.")
+    method: str | None = Field(default=None, max_length=16, description="Exact method, e.g. POST.")
+    status_code: int | None = Field(default=None, ge=100, le=599, description="Exact status code.")
+    limit: int = Field(default=25, ge=1, le=200, description="Max flows to return.")
+    offset: int = Field(default=0, ge=0, description="Flows to skip.")
+
+
+class GetFlowArgs(_Args):
+    flow_id: int = Field(ge=1, description="Captured flow id.")
+
+
+class GetAppMapArgs(_Args):
+    section: Literal["all", "summary", "endpoints", "ghost_fields", "chunks", "websockets", "boundaries"] = Field(
+        default="all", description="Map section to read."
+    )
+    risk: Literal["high", "medium", "low"] | None = Field(default=None, description="Risk filter.")
+    kind: str | None = Field(default=None, max_length=32, description="Endpoint kind filter.")
+    host: str | None = Field(default=None, max_length=253, description="Host filter.")
+    category: str | None = Field(default=None, max_length=64, description="Endpoint category filter.")
+    include_hidden: bool = Field(default=False, description="Include hidden categories.")
+    include_discarded: bool = Field(default=False, description="Include discarded rows.")
+    limit: int = Field(default=100, ge=1, le=1000, description="Max rows per section.")
+    offset: int = Field(default=0, ge=0, description="Rows to skip.")
+    run_id: str | None = Field(default=None, max_length=128, description="Explicit run id.")
+    tested: bool | None = Field(default=None, description="Only tested (true) or untested (false) rows.")
+
+
+class GetAppTreeArgs(_Args):
+    node: str | None = Field(default=None, max_length=4096, description="Opaque node id; absent = root.")
+    category: str | None = Field(default=None, max_length=64, description="Category filter.")
+    include_hidden: bool = Field(default=False, description="Include hidden categories.")
+    include_discarded: bool = Field(default=False, description="Include discarded rows.")
+    risk: Literal["high", "medium", "low"] | None = Field(default=None, description="Risk filter.")
+    kind: str | None = Field(default=None, max_length=32, description="Endpoint kind filter.")
+    host: str | None = Field(default=None, max_length=253, description="Host filter.")
+    limit: int = Field(default=100, ge=1, le=1000, description="Max children to return.")
+    offset: int = Field(default=0, ge=0, description="Children to skip.")
+    run_id: str | None = Field(default=None, max_length=128, description="Explicit run id.")
+    full: bool = Field(default=False, description="Expose full endpoint rows.")
+    tested: bool | None = Field(default=None, description="Only tested (true) or untested (false) rows.")
+
+
+class ListFindingsArgs(_Args):
+    scanner: str | None = Field(default=None, max_length=128, description="Only this scanner's findings.")
+    page: int = Field(default=1, ge=1, description="Page number.")
+    per_page: int = Field(default=20, ge=1, le=500, description="Findings per page.")
+    severity: str | None = Field(default=None, max_length=128, description="Comma-separated severities.")
+    verdict: Literal["true_positive", "false_positive", "uncertain"] | None = Field(
+        default=None, description="Triage verdict filter."
+    )
+
+
+class GetScanResultsArgs(_Args):
+    scan_id: str = Field(min_length=1, max_length=128, description="Scan id from trigger_scan.")
+
+
+class GetScopeArgs(_Args):
+    """No arguments: the scope is the active session's own."""
+
+
+class GetTaskArgs(_Args):
+    task_id: str = Field(min_length=1, max_length=128, description="Task id to read.")
+
+
+class PluginCollectionListArgs(_Args):
+    name: str = Field(min_length=1, max_length=128, description="Plugin name.")
+    collection: str = Field(min_length=1, max_length=128, description="Collection name.")
+
+
+class ListDiscardsArgs(_Args):
+    status: Literal["proposed", "active", "rejected", "revoked"] | None = Field(
+        default=None, description="Only this discard status."
+    )
+    limit: int = Field(default=50, ge=1, le=1000, description="Max discards to return.")
+    offset: int = Field(default=0, ge=0, description="Discards to skip.")
+
+
+_DISCARD_REASONS = (
+    "third_party_service",
+    "static_content",
+    "telemetry",
+    "framework_internal",
+    "dead_route",
+    "already_tested",
+    "out_of_program",
+    "other",
+)
+
+
+class ProposeDiscardArgs(_Args):
+    node: str = Field(min_length=1, max_length=4096, description="Opaque tree node id (deepest that fits).")
+    reason: Literal[
+        "third_party_service",
+        "static_content",
+        "telemetry",
+        "framework_internal",
+        "dead_route",
+        "already_tested",
+        "out_of_program",
+        "other",
+    ] = Field(description="Discard reason; 'other' requires detail.")
+    detail: str | None = Field(default=None, max_length=4096, description="Why this branch adds no value.")
+
+
+class EndpointRefArgs(_Args):
+    method: str = Field(min_length=1, max_length=16, description="HTTP method.")
+    host: str = Field(min_length=1, max_length=253, description="Endpoint host.")
+    route_template: str = Field(min_length=1, max_length=512, description="Route template.")
+
+
+class ProposeChainCandidateArgs(_Args):
+    shared_key: str = Field(min_length=1, max_length=512, description="Shared identifier key name.")
+    write_endpoint: EndpointRefArgs = Field(description="Endpoint that writes the shared key.")
+    read_endpoint: EndpointRefArgs = Field(description="Endpoint that reads the shared key.")
+    hypothesis: str = Field(min_length=1, max_length=4096, description="How the chain connects.")
+    evidence_flow_ids: list[int] = Field(
+        default_factory=list, max_length=50, description="Supporting flow ids."
+    )
+
+
+class UpdateChainCandidateArgs(_Args):
+    candidate_id: int = Field(ge=1, description="Candidate id.")
+    status: Literal["proposed", "testing", "confirmed", "rejected"] = Field(description="New status.")
+    outcome_finding_id: str | None = Field(
+        default=None, max_length=128, description="Finding id when confirmed."
+    )
+
+
+class AddFindingArgs(_Args):
+    scanner: str = Field(min_length=1, max_length=255, description="Plugin catalog name.")
+    url: str = Field(min_length=1, max_length=8192, description="Finding URL.")
+    method: str = Field(min_length=1, max_length=10, description="HTTP method.")
+    param_name: str = Field(min_length=1, max_length=255, description="Parameter name.")
+    param_location: str = Field(min_length=1, max_length=50, description="query, body, header…")
+    technique: str = Field(max_length=512, description="Detection technique.")
+    severity: Literal["low", "medium", "high", "critical"] = Field(description="Severity.")
+    confidence: Literal["tentative", "inferred", "confirmed"] = Field(description="Confidence.")
+    payload: str = Field(max_length=65536, description="Payload sent.")
+    evidence: str = Field(max_length=65536, description="Observed evidence.")
+    timestamp: str | None = Field(default=None, max_length=64, description="ISO timestamp.")
+    extra: dict[str, Any] = Field(default_factory=dict, description="Extra JSON fields.")
+    request_data: dict[str, Any] | None = Field(default=None, description="Triggering request JSON.")
+    response_data: dict[str, Any] | None = Field(default=None, description="Bounded response JSON.")
+
+
+class TriggerScanArgs(_Args):
+    url: str = Field(min_length=1, max_length=8192, description="Target URL to scan.")
+    scanners: str = Field(default="", max_length=512, description="Comma-separated scanners; empty = all enabled.")
+    detection_depth: Literal["fast", "standard", "deep", "hunt"] = Field(default="fast", description="Depth.")
+    evasion_level: Literal["none", "light", "aggressive"] = Field(default="none", description="Evasion level.")
+    method: str = Field(default="GET", max_length=10, description="Request method.")
+    body: str = Field(default="", max_length=65536, description="Request body.")
+    content_type: str = Field(default="", max_length=256, description="Body content type.")
+    cookies: str = Field(default="", max_length=8192, description="Cookie header value.")
+    headers: dict[str, str] | None = Field(default=None, description="Extra headers as JSON object.")
+
+
+class ReplayFlowArgs(_Args):
+    flow_id: int = Field(ge=1, description="Captured flow to re-send.")
+    method: str | None = Field(default=None, max_length=10, description="Override method.")
+    url: str | None = Field(default=None, max_length=8192, description="Override absolute URL.")
+    path: str | None = Field(default=None, max_length=4096, description="Override path (not with url).")
+    header_overrides: dict[str, str | None] | None = Field(
+        default=None, description="Headers to set; null removes one."
+    )
+    json_patch: dict[str, Any] | None = Field(default=None, description="JSON body patch (dotted keys nest).")
+    body: str | None = Field(default=None, max_length=65536, description="Literal body replacement.")
+    save_tab: bool = Field(default=False, description="Save the sent request as a Repeater tab.")
+    tab_name: str | None = Field(default=None, max_length=256, description="Tab name when saving.")
+    keep_content_length: bool = Field(default=False, description="Send the captured Content-Length as written.")
+
+
+class RepeaterSendArgs(_Args):
+    raw_request: str = Field(min_length=1, max_length=65536, description="Raw HTTP request text.")
+    keep_content_length: bool = Field(default=False, description="Send declared Content-Length as written.")
+
+
+class RunCartographerArgs(_Args):
+    fetch_static_assets: bool = Field(default=False, description="Fetch static assets over the network.")
+    use_llm: bool = Field(default=False, description="Use the LLM to slice bundles.")
+    max_llm_slices: int = Field(default=40, ge=1, le=200, description="Max LLM slices.")
+    max_static_requests: int = Field(default=35, ge=1, le=100, description="Max static fetches.")
+
+
+class PluginActionArgs(_Args):
+    name: str = Field(min_length=1, max_length=128, description="Plugin name.")
+    action: str = Field(min_length=1, max_length=128, description="Action name.")
+    parameters: dict[str, Any] = Field(default_factory=dict, description="Action parameters object.")
+
+
+# ── Polling shared by the background tools ───────────────────────────────────
+
+
+async def _poll_status(
+    fetch: Callable[[], Awaitable[ApiReply]],
+    *,
+    sleep: _Sleep,
+    wait_s: float,
+    poll_s: float,
+) -> tuple[str, ApiReply | None]:
+    """Poll ``fetch`` until a terminal status, an error, or ``wait_s`` runs out.
+
+    Returns ``(kind, last)`` with kind ``"done"``, ``"timeout"`` or
+    ``"error"``. The wait is a plain ``await`` chain: cancelling the caller
+    propagates out of ``sleep`` and leaves no task behind.
+    """
+    elapsed = 0.0
+    last: ApiReply | None = None
+    while elapsed < wait_s:
+        await sleep(poll_s)
+        elapsed += poll_s
+        last = await fetch()
+        if _is_error(last.status):
+            return ("error", last)
+        data = last.data if isinstance(last.data, dict) else {}
+        status = str(data.get("status") or "").lower()
+        if status in _TERMINAL_TASK_STATES:
+            return ("done", last)
+    return ("timeout", last)
+
+
+def _timeout_result(payload: dict[str, Any], *, wait_s: float) -> ToolResult:
+    payload["timed_out_after_s"] = wait_s
+    return _ok(payload)
+
+
+# ── The registry ─────────────────────────────────────────────────────────────
+
+
+def build_tool_registry(
+    api: AgentApi,
+    *,
+    wait_s: float = 90.0,
+    poll_s: float = 1.0,
+    sleep: _Sleep = asyncio.sleep,
+) -> dict[str, ToolDefinition]:
+    """Build the 21 specialist tools over ``api``.
+
+    Args:
+        api: The API client every tool calls (routes under ``/api/v1``).
+        wait_s: How long background tools poll before answering inline.
+        poll_s: Interval between polls.
+        sleep: Injectable sleep (tests pass a fake clock).
+
+    Returns:
+        ``{name: ToolDefinition}`` with the 16 local and 5 request tools of
+        D6, in the D6 order. ``ask_human``/``finish_task`` carry no handler:
+        the loop owns those two signals.
+    """
+
+    async def _call(
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        json_body: Any = None,
+    ) -> ApiReply:
+        return await api.call(method, path, params=params, json=json_body)
+
+    # ── local reads ──
+
+    async def search_flows(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = SearchFlowsArgs.model_validate(model)
+        params: dict[str, Any] = {"limit": args.limit, "offset": args.offset}
+        if args.host:
+            params["host"] = args.host
+        if args.path_contains:
+            params["path_contains"] = args.path_contains
+        if args.method:
+            params["method"] = args.method
+        if args.status_code is not None:
+            params["status_code"] = args.status_code
+        reply = await _call("GET", "/api/v1/flows", params=params)
+        if _is_error(reply.status):
+            return _error(reply)
+        rows = reply.data if isinstance(reply.data, list) else []
+        payload = {
+            "flows": [_compact_flow(row) for row in rows if isinstance(row, dict)],
+            "returned": len(rows),
+        }
+        trimmed = _trim_rows(payload, "flows", offset=args.offset)
+        trimmed["returned"] = len(trimmed["flows"])
+        return _ok(trimmed)
+
+    async def get_flow(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = GetFlowArgs.model_validate(model)
+        reply = await _call("GET", f"/api/v1/flows/{args.flow_id}")
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        payload = _pick(
+            data,
+            (
+                "id",
+                "method",
+                "url",
+                "status_code",
+                "timestamp",
+                "duration_ms",
+                "error",
+                "tls",
+                "comment_count",
+                "request_body_truncated",
+                "response_body_truncated",
+            ),
+        )
+        for source, target in (
+            ("request_headers", "request_headers"),
+            ("response_headers", "response_headers"),
+        ):
+            if isinstance(data.get(source), dict):
+                payload[target] = data[source]
+        for key in ("request_body", "response_body"):
+            value = data.get(key)
+            payload[key] = _truncate_text(value, 1200) if isinstance(value, str) else value
+        return _ok(payload)
+
+    async def get_app_map(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = GetAppMapArgs.model_validate(model)
+        params: dict[str, Any] = {
+            "section": args.section,
+            "limit": args.limit,
+            "offset": args.offset,
+        }
+        if args.risk:
+            params["risk"] = args.risk
+        if args.kind:
+            params["kind"] = args.kind
+        if args.host:
+            params["host"] = args.host
+        if args.category:
+            params["category"] = args.category
+        if args.include_hidden:
+            params["include_hidden"] = True
+        if args.include_discarded:
+            params["include_discarded"] = True
+        if args.run_id:
+            params["run_id"] = args.run_id
+        if args.tested is not None:
+            params["tested"] = args.tested
+        reply = await _call("GET", "/api/v1/cartographer/map", params=params)
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        payload: dict[str, Any] = {}
+        for key in (
+            "has_run",
+            "run_id",
+            "merged_run_ids",
+            "summary",
+            "category_counts",
+            "kind_counts",
+            "discarded_count",
+            "discarded_new_count",
+            "discarded_ghost_fields_count",
+            "tested_count",
+            "tested_since",
+            "tested_truncated",
+        ):
+            if key in data:
+                payload[key] = data[key]
+        endpoints = data.get("endpoints")
+        if isinstance(endpoints, list):
+            payload["endpoints"] = [
+                _pick(row, _ENDPOINT_KEYS) if isinstance(row, dict) else row for row in endpoints
+            ]
+        for key in ("ghost_fields", "chunks", "websockets", "boundaries"):
+            if isinstance(data.get(key), list):
+                payload[key] = data[key]
+        payload = _trim_rows(payload, "endpoints", offset=args.offset)
+        return _ok(payload)
+
+    async def get_app_tree(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = GetAppTreeArgs.model_validate(model)
+        params: dict[str, Any] = {"limit": args.limit, "offset": args.offset}
+        if args.node:
+            params["node"] = args.node
+        if args.category:
+            params["category"] = args.category
+        if args.risk:
+            params["risk"] = args.risk
+        if args.kind:
+            params["kind"] = args.kind
+        if args.host:
+            params["host"] = args.host
+        if args.include_hidden:
+            params["include_hidden"] = True
+        if args.include_discarded:
+            params["include_discarded"] = True
+        if args.run_id:
+            params["run_id"] = args.run_id
+        if args.full:
+            params["full"] = True
+        if args.tested is not None:
+            params["tested"] = args.tested
+        reply = await _call("GET", "/api/v1/cartographer/tree", params=params)
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        payload: dict[str, Any] = {}
+        for key in (
+            "has_run",
+            "run_id",
+            "node",
+            "total_children",
+            "total_endpoints",
+            "discarded_count",
+            "discarded_new_count",
+            "tested_count",
+            "tested_since",
+            "tested_truncated",
+            "category_counts",
+            "kind_counts",
+            "trail",
+        ):
+            if key in data:
+                payload[key] = data[key]
+        children = data.get("children")
+        if isinstance(children, list):
+            projected_children: list[Any] = []
+            for child in children:
+                if isinstance(child, dict):
+                    projected = _scalar_fields(child)
+                    if isinstance(child.get("tested"), dict):
+                        projected["tested"] = child["tested"]
+                    projected_children.append(projected)
+                else:
+                    projected_children.append(child)
+            payload["children"] = projected_children
+        endpoints = data.get("endpoints")
+        if isinstance(endpoints, list):
+            payload["endpoints"] = [
+                _pick(row, _ENDPOINT_KEYS) if isinstance(row, dict) else row for row in endpoints
+            ]
+        if isinstance(data.get("connections"), dict):
+            payload["connections"] = data["connections"]
+        payload = _trim_rows(payload, "children", offset=args.offset)
+        return _ok(payload)
+
+    async def list_findings(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = ListFindingsArgs.model_validate(model)
+        params: dict[str, Any] = {"page": args.page, "per_page": args.per_page}
+        if args.severity:
+            params["severity"] = args.severity
+        if args.verdict:
+            params["verdict"] = args.verdict
+        path = (
+            f"/api/v1/findings/{args.scanner}"
+            if args.scanner
+            else "/api/v1/findings"
+        )
+        reply = await _call("GET", path, params=params)
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        items = data.get("items")
+        payload: dict[str, Any] = {
+            "items": [
+                _project_finding_row(item)
+                for item in (items if isinstance(items, list) else [])
+                if isinstance(item, dict)
+            ],
+            "total": data.get("total"),
+            "page": data.get("page", args.page),
+            "per_page": data.get("per_page", args.per_page),
+        }
+        trimmed = _trim_rows(payload, "items", offset=(args.page - 1) * args.per_page)
+        # Findings paginate by page, not offset: translate the marker.
+        if "next_offset" in trimmed:
+            trimmed.pop("next_offset")
+            trimmed["next_page"] = args.page + 1
+        trimmed["returned"] = len(trimmed["items"])
+        return _ok(trimmed)
+
+    async def _scan_payload(scan_id: str) -> ToolResult:
+        reply = await _call("GET", f"/api/v1/scan/{scan_id}")
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        payload = _project_scan(data, scan_id)
+        return _ok(_trim_rows(payload, "findings", offset=0, paginated=False))
+
+    async def get_scan_results(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = GetScanResultsArgs.model_validate(model)
+        return await _scan_payload(args.scan_id)
+
+    async def get_task(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = GetTaskArgs.model_validate(model)
+        reply = await _call("GET", f"/api/v1/tasks/{args.task_id}")
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        return _ok(_project_task(data))
+
+    async def get_scope(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        reply = await _call("GET", "/api/v1/sessions/scope")
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        return _ok(
+            _pick(
+                data,
+                (
+                    "in_scope",
+                    "out_of_scope",
+                    "enabled",
+                    "active_scan_allowed",
+                    "active_scan_blocked_reason",
+                ),
+            )
+        )
+
+    async def plugin_collection_list(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = PluginCollectionListArgs.model_validate(model)
+        reply = await _call(
+            "GET", f"/api/v1/plugins/{args.name}/collections/{args.collection}"
+        )
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        items = data.get("items")
+        payload: dict[str, Any] = {
+            "plugin": data.get("plugin", args.name),
+            "collection": data.get("collection", args.collection),
+            "schema_version": data.get("schema_version"),
+            "max_items": data.get("max_items"),
+            "items": items if isinstance(items, list) else [],
+            "returned": len(items) if isinstance(items, list) else 0,
+        }
+        trimmed = _trim_rows(payload, "items", offset=0, paginated=False)
+        trimmed["returned"] = len(trimmed["items"])
+        return _ok(trimmed)
+
+    async def list_discards(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = ListDiscardsArgs.model_validate(model)
+        params: dict[str, Any] = {"limit": args.limit, "offset": args.offset}
+        if args.status:
+            params["status"] = args.status
+        reply = await _call("GET", "/api/v1/cartographer/discards", params=params)
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        items = data.get("items")
+        payload: dict[str, Any] = {
+            "total": data.get("total"),
+            "counts": data.get("counts"),
+            "items": [
+                _project_discard_item(item)
+                for item in (items if isinstance(items, list) else [])
+            ],
+            "returned": len(items) if isinstance(items, list) else 0,
+        }
+        trimmed = _trim_rows(payload, "items", offset=args.offset)
+        trimmed["returned"] = len(trimmed["items"])
+        return _ok(trimmed)
+
+    async def propose_discard(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = ProposeDiscardArgs.model_validate(model)
+        body: dict[str, Any] = {"node": args.node, "reason": args.reason}
+        if args.detail:
+            body["detail"] = args.detail
+        reply = await _call("POST", "/api/v1/cartographer/discards", json_body=body)
+        if _is_error(reply.status):
+            return _error(reply)
+        return _ok(_project_discard_item(reply.data))
+
+    async def propose_chain_candidate(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = ProposeChainCandidateArgs.model_validate(model)
+        body = {
+            "shared_key": args.shared_key,
+            "write_endpoint": args.write_endpoint.model_dump(),
+            "read_endpoint": args.read_endpoint.model_dump(),
+            "hypothesis": args.hypothesis,
+            "evidence_flow_ids": args.evidence_flow_ids,
+        }
+        reply = await _call(
+            "POST", f"/api/v1/hunt/runs/{ctx.run_id}/candidates", json_body=body
+        )
+        if _is_error(reply.status):
+            return _error(reply)
+        return _ok(_project_candidate(reply.data))
+
+    async def update_chain_candidate(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = UpdateChainCandidateArgs.model_validate(model)
+        body: dict[str, Any] = {"status": args.status}
+        if args.outcome_finding_id:
+            body["outcome_finding_id"] = args.outcome_finding_id
+        reply = await _call(
+            "PATCH",
+            f"/api/v1/hunt/runs/{ctx.run_id}/candidates/{args.candidate_id}",
+            json_body=body,
+        )
+        if _is_error(reply.status):
+            return _error(reply)
+        return _ok(_project_candidate(reply.data))
+
+    async def add_finding(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = AddFindingArgs.model_validate(model)
+        body: dict[str, Any] = {
+            "scanner": args.scanner,
+            "url": args.url,
+            "method": args.method,
+            "param_name": args.param_name,
+            "param_location": args.param_location,
+            "technique": args.technique,
+            "severity": args.severity,
+            "confidence": args.confidence,
+            "payload": args.payload,
+            "evidence": args.evidence,
+        }
+        if args.timestamp:
+            body["timestamp"] = args.timestamp
+        if args.extra:
+            body["extra"] = args.extra
+        if args.request_data is not None:
+            body["request_data"] = args.request_data
+        if args.response_data is not None:
+            body["response_data"] = args.response_data
+        reply = await _call("POST", "/api/v1/findings", json_body=body)
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        if "session_id" in data and len(data) <= 4:
+            # session_id is dropped on purpose: the model acts on the
+            # finding, not on which session stored it.
+            return _ok(_pick(data, ("id", "scanner", "duplicate")))
+        return _ok(_project_finding_row(data, text_cap=160))
+
+    # ── request tools (target-touching, budget-counted) ──
+
+    async def trigger_scan(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = TriggerScanArgs.model_validate(model)
+        params: dict[str, Any] = {"url": args.url, "method": args.method or "GET"}
+        if args.scanners:
+            params["scanners"] = args.scanners
+        if args.detection_depth:
+            params["detection_depth"] = args.detection_depth
+        if args.evasion_level:
+            params["evasion_level"] = args.evasion_level
+        if args.body:
+            params["body"] = args.body
+        if args.content_type:
+            params["content_type"] = args.content_type
+        if args.cookies:
+            params["cookies"] = args.cookies
+        if args.headers:
+            params["headers"] = json.dumps(args.headers)
+        reply = await _call("POST", "/api/v1/scan", params=params)
+        if _is_error(reply.status):
+            return _error(reply)
+        launched = reply.data if isinstance(reply.data, dict) else {}
+        scan_id = str(launched.get("scan_id") or launched.get("task_id") or "")
+        task_id = launched.get("task_id") or scan_id
+        kind, last = await _poll_status(
+            lambda: _call("GET", f"/api/v1/scan/{scan_id}"),
+            sleep=sleep,
+            wait_s=wait_s,
+            poll_s=poll_s,
+        )
+        if kind == "error" and last is not None:
+            return _error(last)
+        if kind == "done" and last is not None and isinstance(last.data, dict):
+            payload = _project_scan(last.data, scan_id)
+            return _ok(_trim_rows(payload, "findings", offset=0, paginated=False))
+        return _timeout_result(
+            {
+                "scan_id": scan_id,
+                "task_id": task_id,
+                "status": "running",
+                "follow_up": {"tool": "get_scan_results", "scan_id": scan_id},
+            },
+            wait_s=wait_s,
+        )
+
+    async def replay_flow(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = ReplayFlowArgs.model_validate(model)
+        body: dict[str, Any] = {"flow_id": args.flow_id}
+        for key, value in (
+            ("method", args.method),
+            ("url", args.url),
+            ("path", args.path),
+            ("header_overrides", args.header_overrides),
+            ("json_patch", args.json_patch),
+            ("body", args.body),
+            ("tab_name", args.tab_name),
+        ):
+            if value is not None:
+                body[key] = value
+        if args.save_tab:
+            body["save_tab"] = True
+        if args.keep_content_length:
+            body["keep_content_length"] = True
+        reply = await _call("POST", "/api/v1/repeater/replay-flow", json_body=body)
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        payload = _pick(
+            data,
+            ("task_id", "status_code", "body_truncated", "elapsed_ms", "url_sent", "method_sent"),
+        )
+        if isinstance(data.get("headers"), dict):
+            payload["headers"] = data["headers"]
+        response_body = data.get("body")
+        payload["body"] = (
+            _truncate_text(response_body, 1200) if isinstance(response_body, str) else response_body
+        )
+        return _ok(payload)
+
+    async def repeater_send(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = RepeaterSendArgs.model_validate(model)
+        # Standard mode only: no wire_mode, no tab_id are exposed here.
+        body: dict[str, Any] = {"raw_request": args.raw_request}
+        if args.keep_content_length:
+            body["keep_content_length"] = True
+        reply = await _call("POST", "/api/v1/repeater/send", json_body=body)
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        payload = _pick(data, ("task_id", "status_code", "body_preview", "timing_ms", "dry_run"))
+        if isinstance(data.get("headers"), dict):
+            payload["headers"] = data["headers"]
+        return _ok(payload)
+
+    async def run_cartographer(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = RunCartographerArgs.model_validate(model)
+        # No extension_dir: that needs the full token (403 for agent).
+        body = {
+            "fetch_static_assets": args.fetch_static_assets,
+            "use_llm": args.use_llm,
+            "max_llm_slices": args.max_llm_slices,
+            "max_static_requests": args.max_static_requests,
+        }
+        reply = await _call("POST", "/api/v1/cartographer/run", json_body=body)
+        if _is_error(reply.status):
+            return _error(reply)
+        launched = reply.data if isinstance(reply.data, dict) else {}
+        task_id = str(launched.get("task_id") or "")
+        kind, last = await _poll_status(
+            lambda: _call("GET", f"/api/v1/tasks/{task_id}"),
+            sleep=sleep,
+            wait_s=wait_s,
+            poll_s=poll_s,
+        )
+        if kind == "error" and last is not None:
+            return _error(last)
+        if kind == "done" and last is not None and isinstance(last.data, dict):
+            return _ok(_project_task(last.data))
+        return _timeout_result(
+            {
+                "task_id": task_id,
+                "status": "running",
+                "follow_up": {"tool": "get_task", "task_id": task_id},
+            },
+            wait_s=wait_s,
+        )
+
+    async def plugin_action(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = PluginActionArgs.model_validate(model)
+        reply = await _call(
+            "POST",
+            f"/api/v1/plugins/{args.name}/actions/{args.action}",
+            json_body={"parameters": args.parameters},
+        )
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        task_id = data.get("task_id")
+        status = str(data.get("status") or "").lower()
+        if task_id and status not in _TERMINAL_TASK_STATES:
+            kind, last = await _poll_status(
+                lambda: _call("GET", f"/api/v1/tasks/{task_id}"),
+                sleep=sleep,
+                wait_s=wait_s,
+                poll_s=poll_s,
+            )
+            if kind == "error" and last is not None:
+                return _error(last)
+            if kind == "done" and last is not None and isinstance(last.data, dict):
+                payload = _project_task(last.data)
+                payload["plugin"] = data.get("plugin", args.name)
+                payload["action"] = data.get("action", args.action)
+                return _ok(payload)
+            return _timeout_result(
+                {
+                    "plugin": data.get("plugin", args.name),
+                    "action": data.get("action", args.action),
+                    "status": "running",
+                    "task_id": task_id,
+                    "follow_up": {"tool": "get_task", "task_id": task_id},
+                },
+                wait_s=wait_s,
+            )
+        return _ok(
+            {
+                "plugin": data.get("plugin", args.name),
+                "action": data.get("action", args.action),
+                "status": data.get("status"),
+                "task_id": task_id,
+                "result": data.get("result"),
+            }
+        )
+
+    def _local(name: str, description: str, args_model: type[BaseModel], handler: Any) -> ToolDefinition:
+        return ToolDefinition(
+            name=name,
+            description=description,
+            tool_class="local",
+            args_model=args_model,
+            handler=handler,
+        )
+
+    def _request(name: str, description: str, args_model: type[BaseModel], handler: Any) -> ToolDefinition:
+        return ToolDefinition(
+            name=name,
+            description=description,
+            tool_class="request",
+            args_model=args_model,
+            handler=handler,
+        )
+
+    definitions: list[ToolDefinition] = [
+        _local("search_flows", "Search captured flows by host, path, method or status. Compact rows, no bodies.", SearchFlowsArgs, search_flows),
+        _local("get_flow", "Read one captured flow: headers and bodies (sanitized, truncated).", GetFlowArgs, get_flow),
+        _local("get_app_map", "Read the cartographer map section of the active session.", GetAppMapArgs, get_app_map),
+        _local("get_app_tree", "Read one level of the application endpoint tree.", GetAppTreeArgs, get_app_tree),
+        _local("list_findings", "List stored findings, optionally for one scanner.", ListFindingsArgs, list_findings),
+        _local("get_scan_results", "Scan status, findings and per-scanner coverage.", GetScanResultsArgs, get_scan_results),
+        _local("get_task", "Read a background task by id (scan, cartographer, plugin action).", GetTaskArgs, get_task),
+        _local("get_scope", "Read the active session scope and whether active work is allowed.", GetScopeArgs, get_scope),
+        _local("plugin_collection_list", "List one declared collection of a plugin.", PluginCollectionListArgs, plugin_collection_list),
+        _local("list_discards", "List branch discards with statuses and counts.", ListDiscardsArgs, list_discards),
+        _local("propose_discard", "Propose discarding a tree branch. A person confirms; nothing is hidden yet.", ProposeDiscardArgs, propose_discard),
+        _local("propose_chain_candidate", "Propose a chained candidate in the current hunt run.", ProposeChainCandidateArgs, propose_chain_candidate),
+        _local("update_chain_candidate", "Move a chain candidate to a new status.", UpdateChainCandidateArgs, update_chain_candidate),
+        _local("add_finding", "Publish one finding (scanner must be in the plugin catalog).", AddFindingArgs, add_finding),
+        ToolDefinition(name="ask_human", description="Ask the human a question (loop signal).", tool_class="local", args_model=AskHumanArgs, handler=None),
+        ToolDefinition(name="finish_task", description="Finish the task with a summary (loop signal).", tool_class="local", args_model=FinishTaskArgs, handler=None),
+        _request("trigger_scan", "Scan a URL. Waits for completion unless wait_s runs out.", TriggerScanArgs, trigger_scan),
+        _request("replay_flow", "Re-send a captured flow with mutations. Reuses its session server-side.", ReplayFlowArgs, replay_flow),
+        _request("repeater_send", "Send a raw HTTP request (standard mode).", RepeaterSendArgs, repeater_send),
+        _request("run_cartographer", "Run the cartographer. Waits for completion unless wait_s runs out.", RunCartographerArgs, run_cartographer),
+        _request("plugin_action", "Run a plugin action. Long actions poll to completion.", PluginActionArgs, plugin_action),
+    ]
+    return {definition.name: definition for definition in definitions}
+
+
+__all__ = [
+    "MAX_CONTENT_BYTES",
+    "AddFindingArgs",
+    "EndpointRefArgs",
+    "GetAppMapArgs",
+    "GetAppTreeArgs",
+    "GetFlowArgs",
+    "GetScanResultsArgs",
+    "GetScopeArgs",
+    "GetTaskArgs",
+    "ListDiscardsArgs",
+    "ListFindingsArgs",
+    "PluginActionArgs",
+    "PluginCollectionListArgs",
+    "ProposeChainCandidateArgs",
+    "ProposeDiscardArgs",
+    "RepeaterSendArgs",
+    "ReplayFlowArgs",
+    "RunCartographerArgs",
+    "SearchFlowsArgs",
+    "TriggerScanArgs",
+    "UpdateChainCandidateArgs",
+    "build_tool_registry",
+]
