@@ -80,9 +80,17 @@ async def create_task(request: Request, body: TaskCreateRequest):
     verdict) before the row exists; other types keep their behaviour.
     """
     if body.type == "intruder":
+        from pwnproxy.services.intruder.generator import (
+            WordlistPathError,
+            resolve_wordlist_path,
+        )
         from pwnproxy.transport.rest.intruder import enforce_intruder_scope
 
         enforce_intruder_scope(request, str(body.config.get("raw_request", "")))
+        try:
+            resolve_wordlist_path(str(body.config.get("wordlist_path", "")))
+        except WordlistPathError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     store = _get_store(request)
     session_mgr = getattr(request.app.state, "session_manager", None)
     session_name = session_mgr.active_name if session_mgr else ""
@@ -274,12 +282,12 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
 
 
 async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: Request) -> None:
-    from pathlib import Path
-
     from pwnproxy.services.intruder.generator import (
         ClusterBombGenerator,
         SniperGenerator,
+        WordlistPathError,
         read_wordlist,
+        resolve_wordlist_path,
     )
     from pwnproxy.services.intruder.parser import parse_markers
     from pwnproxy.services.session.manager import ScopeConfig
@@ -309,7 +317,17 @@ async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: R
     concurrency = config.get("concurrency", 10)
 
     template, markers = parse_markers(raw_request)
-    wordlist = [w async for w in read_wordlist(str(Path(wordlist_path)))]
+    try:
+        resolved_wordlist = resolve_wordlist_path(wordlist_path)
+    except WordlistPathError as exc:
+        await store.update(task_id, status="failed", error=str(exc))
+        return
+    if not resolved_wordlist.is_file():
+        await store.update(
+            task_id, status="failed", error=f"Wordlist not found: {wordlist_path}"
+        )
+        return
+    wordlist = [w async for w in read_wordlist(str(resolved_wordlist))]
     if mode == "cluster_bomb":
         wordlists = [wordlist] * len(markers)
         gen = ClusterBombGenerator(template, markers, wordlists)

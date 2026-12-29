@@ -1,12 +1,11 @@
-"""Persistence and state transitions of the branch discards (D19, J2b).
+"""Persistence and state transitions of the branch discards.
 
 The pure rules (key from a tree node, published reasons, ``detail`` cleaning,
 who may do what, per-item counting) live in
 :mod:`pwnproxy.services.cartographer.discards`; this module is the only place
 that reads and writes the ``cartographer_discards`` table.
 
-Contract highlights (``openspec/changes/cartographer-signal-map/design.md``,
-D19 + «Aclaraciones para J2b»):
+Contract highlights:
 
 - **Write first, check after**: creating is an ``INSERT`` and, inside the same
   transaction, the checks that depend on other rows (active ancestor, a
@@ -95,7 +94,7 @@ class DiscardNotFound(LookupError):
 
 
 class DiscardConflict(Exception):
-    """A D19 conflict: 409 with ``detail = {reason, message, discard_id}``.
+    """A discard conflict: 409 with ``detail = {reason, message, discard_id}``.
 
     ``message`` is the fixed sentence the client shows verbatim; clients never
     translate ``reason``. ``discard_id`` is the live row / most specific active
@@ -193,7 +192,7 @@ def discard_item(
     counts: DiscardCounts,
     scope: str | None,
 ) -> dict[str, Any]:
-    """Published item of one discard row (same shape in every route, D19).
+    """Published item of one discard row (same shape in every route).
 
     ``can_confirm``/``can_reject``/``can_revoke`` come from
     :func:`~pwnproxy.services.cartographer.discards.allowed_actions` — the same
@@ -230,7 +229,7 @@ def discard_item(
 
 
 class DiscardStore:
-    """Discards of one session: list, create, decide and revoke (D19, J2b).
+    """Discards of one session: list, create, decide and revoke.
 
     One instance per request over the session's cartographer storage; the
     cached endpoint view (``storage.load_discard_view``) is shared with
@@ -367,14 +366,14 @@ class DiscardStore:
         detail: str,
         scope: str | None,
     ) -> DiscardChange:
-        """Create a discard for a branch that has rows (D19).
+        """Create a discard for a branch that has rows.
 
         An ``agent`` token creates a ``proposed`` row (all decision fields
         ``null``); a ``full`` token creates an ``active`` row with
         ``decided_by="user"``, ``decided_at``, ``decided_run_id`` (newest run)
         and ``rows_at_decision``.
 
-        Checks, in D19 order (each refusal leaves no row behind):
+        Checks, in contract order (each refusal leaves no row behind):
 
         1. the branch has no row at all in the cached view -> 404;
         2. ``INSERT``: the partial unique index turns a live key into
@@ -644,7 +643,7 @@ class DiscardStore:
         path_prefix: str,
         status: str,
     ) -> None:
-        """D19 conflict table, AFTER the INSERT and inside its transaction.
+        """Discard conflict table, AFTER the INSERT and inside its transaction.
 
         Order (first match wins): ``covered_by_active`` (most specific active
         ancestor), ``decided_by_user`` (agent only: the last row of this key
