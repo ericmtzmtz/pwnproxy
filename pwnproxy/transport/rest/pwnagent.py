@@ -1,0 +1,806 @@
+"""REST surface of pwnagent (D13): kick, state, chat, board, turns, stop.
+
+Eleven routes under ``/api/v1/pwnagent`` over the active session's
+``hunt.db`` -- the SAME engine hunt itself uses, so
+:class:`~pwnproxy.services.pwnagent.service.PwnAgentService` and
+:class:`~pwnproxy.services.hunt.service.HuntService` are built over one
+engine per request (:func:`_resolve_pwnagent_context`, mirroring
+``hunt.py``'s ``_HuntContext``). This module never touches the database
+directly; the two services are the single mutation points.
+
+Error order mirrors the sibling hunt routes (``hunt.py``): body ``422``
+-> session/engine ``409``/``503`` -> scope ``403`` -> not-found ``404``
+-> conflict ``409``. Reads accept any token; every write needs the
+``full`` token (``Depends(require_scope("full"))``), gated after the
+body-shape dependency so a malformed body still answers ``422`` first.
+
+Participant header (D10): ``X-PwnAgent-Participant: <id>`` is OPTIONAL
+cooperative attribution. When present it must name an existing
+participant (else ``422``) and an ``auditor`` participant is refused on
+writes (``403``); when absent the write proceeds and the author is the
+fixed ``"human"`` -- omitting the header skips the capability signal,
+never the token gate (D10 is explicit about this being v1 honesty, not
+cryptography).
+
+Publishing (D14): pwnagent has two live channels per committed change
+and both go out only after the service committed (persist first,
+publish after):
+
+1. the hunt mirror -- every ``hunt_events`` row in ``change.events``,
+   on the existing ``hunt.event`` topic (:func:`_publish_hunt_events`,
+   copied from ``hunt.py``);
+2. pwnagent's own topic (``pwnagent.message`` / ``.board`` / ``.turn`` /
+   ``.presence``) with the full ``item`` plus ``session_id`` -- wired as
+   the ``on_change`` listener the service is constructed with
+   (:func:`make_pwnagent_on_change`), the same builder the worker
+   wiring in ``apps/api/server.py`` uses, so REST and worker writes
+   publish identically. A participant join/leave has no topic of its
+   own in D14's four; it publishes on ``pwnagent.presence``
+   (best-effort presence telemetry), never on the chat topic.
+
+Kick's ``goal``/``title`` have no column of their own on ``hunt_runs``:
+when either is present it is posted as the run's first human chat
+message and the kickoff turn's ``trigger_ref`` points at it, so the
+orchestrator's digest reads the engagement goal from the chat itself.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from email.message import Message
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from pwnproxy.services.hunt.sanitize import FieldTooLarge
+from pwnproxy.services.hunt.service import HuntRunNotFound, HuntService
+from pwnproxy.services.pwnagent.brake import brake_status
+from pwnproxy.services.pwnagent.config import load_pwnagent_config
+from pwnproxy.services.pwnagent.contracts import InvalidTaskTransition
+from pwnproxy.services.pwnagent.service import (
+    RUN_TERMINAL_DETAIL,
+    ChangeKind,
+    ChangeListener,
+    PwnAgentChange,
+    PwnAgentMessageNotFound,
+    PwnAgentParticipantConflict,
+    PwnAgentRunTerminal,
+    PwnAgentService,
+    PwnAgentTaskNotFound,
+)
+from pwnproxy.services.session.manager import ScopeConfig
+from pwnproxy.services.session.target_policy import (
+    TARGET_SCOPE_OFF,
+    build_target_blocked_message,
+)
+from pwnproxy.shared.bus.topics import (
+    HUNT_EVENT,
+    PWN_AGENT_BOARD,
+    PWN_AGENT_MESSAGE,
+    PWN_AGENT_PRESENCE,
+    PWN_AGENT_TURN,
+)
+from pwnproxy.transport.rest.auth import require_scope
+from pwnproxy.transport.rest.cartographer import _resolve_session
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/v1/pwnagent", tags=["pwnagent"])
+
+_NO_ENGINE_DETAIL = "Pwnagent storage engine not available"
+_NO_ACTIVE_RUN_DETAIL = "No active pwnagent run — kick one first"
+_ACTIVE_RUN_EXISTS_DETAIL = "A pwnagent run is already active"
+_BRAKED_DETAIL = "Run is braked; answer the brake question in chat first"
+_UNKNOWN_PARTICIPANT_DETAIL = "Unknown X-PwnAgent-Participant"
+_AUDITOR_FORBIDDEN_DETAIL = "Participant capability does not allow writes"
+
+#: Cooperative attribution header (D10). Optional on every write.
+PARTICIPANT_HEADER = "X-PwnAgent-Participant"
+
+#: Fixed author when the participant header is absent (D10: skip the
+#: capability signal, keep the attribution honest about being unattributed).
+DEFAULT_AUTHOR = "human"
+
+#: Run statuses that count as "the active run" (D8/D13).
+_ACTIVE_STATUSES = ("running", "awaiting_approval")
+
+#: Every task status, for the state counts (D3 vocabulary, contracts.py).
+_TASK_STATUSES = ("proposed", "in_progress", "awaiting_human", "blocked", "done", "discarded")
+
+
+# ── Request bodies (D13) ─────────────────────────────────────────────────────
+
+
+class KickRequest(BaseModel):
+    """Body of ``POST /kick`` (D13). Both fields optional; either becomes
+    the run's first human message (see the module docstring)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    goal: str | None = Field(default=None, max_length=8192)
+    title: str | None = Field(default=None, max_length=8192)
+
+
+class ChatCreateRequest(BaseModel):
+    """Body of ``POST /chat`` (D8/D13): ``text`` 1..8 KB. ``run_id`` is an
+    optional explicit target; omitted means the active run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=8192)
+    in_reply_to: int | None = Field(default=None, ge=1)
+    run_id: str | None = Field(default=None, min_length=1)
+
+
+class BoardCreateRequest(BaseModel):
+    """Body of ``POST /board`` (D13). ``run_id`` omitted means the active run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=300)
+    role: str = Field(min_length=1)
+    run_id: str | None = Field(default=None, min_length=1)
+    host: str | None = Field(default=None, max_length=1024)
+    question: str | None = Field(default=None, max_length=2048)
+    budget: int | None = Field(default=None, ge=0, le=1_000_000_000)
+    priority: int = Field(default=50, ge=0)
+
+
+class BoardPatchRequest(BaseModel):
+    """Body of ``PATCH /board/{task_id}`` (D13): status and/or priority.
+
+    Vocabulary membership is checked here (``422``); whether the
+    transition is legal for the task's current status is the service's
+    job (``InvalidTaskTransition``, ``409``) -- the same division of
+    labor as hunt's candidates.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["proposed", "in_progress", "awaiting_human", "blocked", "done", "discarded"] | None = None
+    priority: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _check_something_to_patch(self) -> BoardPatchRequest:
+        """An empty patch is a body error (``422``), not a no-op ``200``."""
+        if self.status is None and self.priority is None:
+            raise ValueError("at least one of status/priority is required")
+        return self
+
+
+class TurnCreateRequest(BaseModel):
+    """Body of ``POST /turns`` (D13): manual trigger, idempotent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str = Field(min_length=1)
+    reason: str | None = Field(default=None, max_length=2048)
+
+
+class ParticipantCreateRequest(BaseModel):
+    """Body of ``POST /participants`` (D10/D13)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+
+
+# ── Publishing (D14): one builder, used by REST and by the worker wiring ────
+
+_TOPIC_BY_KIND: dict[ChangeKind, str] = {
+    "message": PWN_AGENT_MESSAGE,
+    "task": PWN_AGENT_BOARD,
+    "turn": PWN_AGENT_TURN,
+    # No participant topic in D14's four: presence is the honest home for
+    # a join (best-effort telemetry, never the never-drop chat channel).
+    "participant": PWN_AGENT_PRESENCE,
+}
+
+
+def make_pwnagent_on_change(
+    hook_bus: Any, session_name: str
+) -> Callable[[ChangeKind, PwnAgentChange], Awaitable[None]]:
+    """Build the ``on_change`` listener publishing pwnagent's own topics.
+
+    Shared by this module's per-request services and by the worker
+    wiring (``apps/api/server.py``): one mapping, one payload shape
+    (``{**change.item, "session_id": session_name}`` -- the session tag
+    is what ``RoomDispatcher._room_for`` keys the ``hunt:<session>``
+    room on). Delivery is best effort: the service already swallows a
+    listener failure, and this wrapper logs and swallows too, so a bus
+    outage can never fail a committed write.
+    """
+
+    async def _listener(kind: ChangeKind, change: PwnAgentChange) -> None:
+        if hook_bus is None:
+            return
+        try:
+            hook_bus.publish(_TOPIC_BY_KIND[kind], {**change.item, "session_id": session_name})
+        except Exception:
+            logger.warning("pwnagent %s change could not be published", kind, exc_info=True)
+
+    return _listener
+
+
+def _publish_hunt_events(
+    request: Request, *, session_id: str, events: tuple[dict[str, Any], ...]
+) -> None:
+    """Publish every mirrored ``hunt_events`` row on ``hunt.event`` (D5/D14).
+
+    Copied from ``hunt.py``'s helper of the same name (same contract:
+    best effort, logged, the committed answer stands).
+    """
+    bus = getattr(request.app.state, "hook_bus", None)
+    if bus is None:
+        return
+    for event in events:
+        try:
+            bus.publish(HUNT_EVENT, {"session_id": session_id, **event})
+        except Exception:
+            logger.warning("hunt.event could not be published", exc_info=True)
+
+
+# ── Shared dependencies (mirrors hunt.py) ────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class _PwnAgentContext:
+    """Resolved services of one pwnagent request (session/engine passed)."""
+
+    service: PwnAgentService
+    hunt: HuntService
+    session_name: str
+    engine: Any
+    manager: Any
+
+
+def _resolve_pwnagent_context(request: Request) -> _PwnAgentContext:
+    """Dependency/gate: active session + engine (``409``/``503``) and services.
+
+    Mirrors :func:`pwnproxy.transport.rest.hunt._resolve_hunt_context`:
+    the session's ``hunt.db`` engine first (pwnagent lives in the SAME
+    database/engine as hunt's own tables, D1), ``app.state.hunt_engine``
+    as the no-manager fallback for route-level tests. The pwnagent
+    service carries the D14 ``on_change`` listener so every committed
+    REST mutation also publishes its pwnagent topic, exactly like a
+    worker-driven one.
+
+    Raises:
+        HTTPException: ``409`` with no active session; ``503`` when the
+            hunt engine is missing.
+    """
+    mgr, session_name = _resolve_session(request)
+    get_engine = getattr(mgr, "get_hunt_engine", None) if mgr is not None else None
+    engine: Any = (
+        get_engine()
+        if callable(get_engine)
+        else getattr(request.app.state, "hunt_engine", None)
+    )
+    if engine is None:
+        raise HTTPException(status_code=503, detail=_NO_ENGINE_DETAIL)
+    bus = getattr(request.app.state, "hook_bus", None)
+    on_change: ChangeListener | None = (
+        make_pwnagent_on_change(bus, session_name) if bus is not None else None
+    )
+    return _PwnAgentContext(
+        service=PwnAgentService(engine, on_change=on_change),
+        hunt=HuntService(engine),
+        session_name=session_name,
+        engine=engine,
+        manager=mgr,
+    )
+
+
+async def _participant_for_write(
+    request: Request,
+    context: _PwnAgentContext = Depends(_resolve_pwnagent_context),
+) -> dict[str, Any] | None:
+    """Optional participant attribution gate for writes (D10).
+
+    Absent/blank header: ``None`` (the write proceeds as ``"human"``).
+    Present but unknown: ``422``. Known ``auditor``: ``403``. Runs after
+    the session/engine gate (it needs the context to look the
+    participant up) and before the token-scope dependency, so the
+    capability signal never masks the ``409``/``503`` tier.
+    """
+    header = request.headers.get(PARTICIPANT_HEADER)
+    if header is None or not header.strip():
+        return None
+    participants = (await context.service.list_participants()).item["participants"]
+    match = next((p for p in participants if p["id"] == header.strip()), None)
+    if match is None:
+        raise HTTPException(status_code=422, detail=_UNKNOWN_PARTICIPANT_DETAIL)
+    if match["cap"] == "auditor":
+        raise HTTPException(status_code=403, detail=_AUDITOR_FORBIDDEN_DETAIL)
+    return match
+
+
+def _author_of(participant: dict[str, Any] | None) -> str:
+    """The author string a write is attributed to (D10)."""
+    return str(participant["id"]) if participant is not None else DEFAULT_AUTHOR
+
+
+def _invalid_body_error(payload: Any) -> dict[str, Any]:
+    """FastAPI's ``model_attributes_type`` error for a non-object body."""
+    return {
+        "type": "model_attributes_type",
+        "loc": ("body",),
+        "msg": "Input should be a valid dictionary or object to extract fields from",
+        "input": payload,
+    }
+
+
+def _is_json_content_type(content_type: str | None) -> bool:
+    """Whether FastAPI would parse this body as JSON (same test it uses)."""
+    if not content_type:
+        return True
+    message = Message()
+    message["content-type"] = content_type
+    if message.get_content_maintype() != "application":
+        return False
+    subtype = message.get_content_subtype()
+    return subtype == "json" or subtype.endswith("+json")
+
+
+def _validate_model(data: Any, model: type[BaseModel]) -> None:
+    """Raise ``RequestValidationError`` unless *data* validates as *model*."""
+    if not isinstance(data, dict):
+        raise RequestValidationError([_invalid_body_error(data)])
+    try:
+        model.model_validate(data)
+    except ValidationError as exc:
+        raise RequestValidationError(
+            [
+                {**error, "loc": ("body", *error["loc"])}
+                for error in exc.errors(include_url=False)
+            ]
+        ) from None
+
+
+def _prevalidated_body(model: type[BaseModel]):
+    """Dependency: FastAPI's body ``422`` BEFORE the other dependencies run.
+
+    Mirrors ``hunt.py``'s helper of the same name: without this, a
+    ``Depends(require_scope("full"))`` would answer ``403`` for an agent
+    token before a malformed body's ``422``.
+    """
+
+    async def dependency(request: Request) -> None:
+        raw = await request.body()
+        if not raw:
+            raise RequestValidationError(
+                [
+                    {
+                        "type": "missing",
+                        "loc": ("body",),
+                        "msg": "Field required",
+                        "input": None,
+                    }
+                ]
+            )
+        if not _is_json_content_type(request.headers.get("content-type")):
+            raise RequestValidationError([_invalid_body_error(raw)])
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return  # FastAPI already answered 422 (json_invalid)
+        _validate_model(data, model)
+
+    return dependency
+
+
+def _prevalidated_optional_body(model: type[BaseModel]):
+    """Like :func:`_prevalidated_body`, but an absent body is fine (kick)."""
+
+    async def dependency(request: Request) -> None:
+        raw = await request.body()
+        if not raw:
+            return
+        if not _is_json_content_type(request.headers.get("content-type")):
+            return  # FastAPI answers 422 for the optional body itself
+        try:
+            data = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return
+        _validate_model(data, model)
+
+    return dependency
+
+
+def _kick_scope_gate(
+    context: _PwnAgentContext = Depends(_resolve_pwnagent_context),
+) -> None:
+    """Kick-only global scope gate (D15): ``409`` unless the scope is on
+    with at least one include rule -- the target policy's own verdict,
+    reworded by :func:`build_target_blocked_message`. A missing or
+    non-``ScopeConfig`` scope fails closed (off)."""
+    scope = getattr(context.manager, "scope", None) if context.manager is not None else None
+    gate = scope.target_gate_code() if isinstance(scope, ScopeConfig) else TARGET_SCOPE_OFF
+    if gate is not None:
+        raise HTTPException(
+            status_code=409, detail=build_target_blocked_message(gate, job="Pwnagent")
+        )
+
+
+async def _resolve_run(
+    context: _PwnAgentContext, run_id: str | None
+) -> tuple[str, tuple[dict[str, Any], ...]]:
+    """The run a run-scoped request acts on, plus any sweep events it raised.
+
+    An explicit *run_id* must exist in the active session
+    (:class:`HuntRunNotFound`, called out as ``404`` by the caller);
+    omitted means the newest active (``running``/``awaiting_approval``)
+    run, else ``409`` -- D8's "sin corrida activa" for chat and state.
+    """
+    if run_id is not None:
+        change = await context.hunt.get_run(run_id)
+        return run_id, change.events
+    listing = await context.hunt.list_runs(limit=100)
+    for run in listing.item["runs"]:
+        if run["status"] in _ACTIVE_STATUSES:
+            return str(run["id"]), listing.events
+    raise HTTPException(status_code=409, detail=_NO_ACTIVE_RUN_DETAIL)
+
+
+# ── Kick / state ─────────────────────────────────────────────────────────────
+
+
+@router.post("/kick", status_code=201)
+async def kick(
+    request: Request,
+    body: KickRequest | None = None,
+    _shape: None = Depends(_prevalidated_optional_body(KickRequest)),
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _gate: None = Depends(_kick_scope_gate),
+    _full: None = Depends(require_scope("full")),
+):
+    """Open a run through hunt's service and enqueue its kickoff turn (D13).
+
+    ``409`` when the scope gate is closed or a run is already active
+    (``running``/``awaiting_approval``). ``goal``/``title``, when given,
+    land as the first human chat message (see the module docstring).
+    """
+    context = _resolve_pwnagent_context(request)
+    listing = await context.hunt.list_runs(limit=100)
+    if any(run["status"] in _ACTIVE_STATUSES for run in listing.item["runs"]):
+        raise HTTPException(status_code=409, detail=_ACTIVE_RUN_EXISTS_DETAIL)
+    run_change = await context.hunt.create_run()
+    run_id = str(run_change.item["id"])
+    events: tuple[dict[str, Any], ...] = listing.events
+
+    trigger_ref: str | None = None
+    goal_text = "\n\n".join(part for part in (body.title if body else None, body.goal if body else None) if part)
+    if goal_text:
+        try:
+            message_change = await context.service.post_message(
+                run_id,
+                author_kind="human",
+                author=_author_of(_participant),
+                kind="text",
+                body=goal_text,
+            )
+        except FieldTooLarge as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        trigger_ref = str(message_change.item["id"])
+        events = (*events, *message_change.events)
+
+    turn_change = await context.service.enqueue_turn(
+        run_id, trigger="kickoff", trigger_ref=trigger_ref
+    )
+    _publish_hunt_events(
+        request, session_id=context.session_name, events=(*events, *turn_change.events)
+    )
+    return {"run": run_change.item, "turn": turn_change.item}
+
+
+@router.get("/state")
+async def state(request: Request, run_id: str | None = Query(default=None)):
+    """One run's snapshot for the Web tab (D13): run, task counts by
+    status, pending approvals, last message id and participants.
+    ``run_id`` omitted means the active run."""
+    context = _resolve_pwnagent_context(request)
+    try:
+        resolved_id, events = await _resolve_run(context, run_id)
+        approvals_change = await context.hunt.list_approvals(resolved_id)
+        # get_run's item is re-read through the same call _resolve_run made
+        # only when explicit; for state we need the item either way.
+        run_change = await context.hunt.get_run(resolved_id)
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    tasks = (await context.service.list_tasks(resolved_id)).item["tasks"]
+    counts = {status: 0 for status in _TASK_STATUSES}
+    for task in tasks:
+        if task["status"] in counts:
+            counts[task["status"]] += 1
+    recent = (await context.service.list_recent_messages(resolved_id, limit=1)).item["messages"]
+    participants = (await context.service.list_participants()).item["participants"]
+    _publish_hunt_events(
+        request,
+        session_id=context.session_name,
+        events=(*events, *approvals_change.events, *run_change.events),
+    )
+    return {
+        "run": run_change.item,
+        "counts": counts,
+        "pending_approvals": [
+            row for row in approvals_change.item["approvals"] if row["status"] == "pending"
+        ],
+        "last_message_id": recent[-1]["id"] if recent else None,
+        "participants": participants,
+    }
+
+
+# ── Chat (D8) ────────────────────────────────────────────────────────────────
+
+
+@router.get("/chat")
+async def list_chat(
+    request: Request,
+    after_id: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=200),
+    run_id: str | None = Query(default=None),
+):
+    """Chat cursor (D8): ``{data}`` ascending by id; ``run_id`` optional."""
+    context = _resolve_pwnagent_context(request)
+    events: tuple[dict[str, Any], ...] = ()
+    if run_id is not None:
+        try:
+            events = (await context.hunt.get_run(run_id)).events
+        except HuntRunNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+    change = await context.service.list_messages(run_id=run_id, after_id=after_id, limit=limit)
+    _publish_hunt_events(request, session_id=context.session_name, events=events)
+    return {"data": change.item["messages"]}
+
+
+@router.post("/chat", status_code=201)
+async def post_chat(
+    request: Request,
+    body: ChatCreateRequest,
+    _shape: None = Depends(_prevalidated_body(ChatCreateRequest)),
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _full: None = Depends(require_scope("full")),
+):
+    """Post a human message and enqueue its turn, in one transaction (D8).
+
+    ``409`` with no active run; ``404`` for an unknown run or
+    ``in_reply_to``. The message and (only when newly inserted) the turn
+    publish on their pwnagent topics through the service listener.
+    """
+    context = _resolve_pwnagent_context(request)
+    sweep_events: tuple[dict[str, Any], ...] = ()
+    if body.run_id is not None:
+        run_id = body.run_id
+    else:
+        run_id, sweep_events = await _resolve_run(context, None)
+    try:
+        result = await context.service.post_human_message(
+            run_id,
+            participant=_author_of(_participant),
+            text=body.text,
+            in_reply_to=body.in_reply_to,
+        )
+    except FieldTooLarge as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (HuntRunNotFound, PwnAgentMessageNotFound) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PwnAgentRunTerminal as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _publish_hunt_events(
+        request,
+        session_id=context.session_name,
+        events=(*sweep_events, *result.message.events, *result.turn.events),
+    )
+    return {"message": result.message.item, "turn": result.turn.item}
+
+
+# ── Board (D3) ───────────────────────────────────────────────────────────────
+
+
+@router.get("/board")
+async def list_board(
+    request: Request,
+    run_id: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+):
+    """Tasks of one run (D13): ``{data}``; ``run_id`` omitted = active run."""
+    context = _resolve_pwnagent_context(request)
+    try:
+        resolved_id, events = await _resolve_run(context, run_id)
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    change = await context.service.list_tasks(resolved_id, status=status)
+    _publish_hunt_events(request, session_id=context.session_name, events=events)
+    return {"data": change.item["tasks"]}
+
+
+@router.post("/board", status_code=201)
+async def create_board_task(
+    request: Request,
+    body: BoardCreateRequest,
+    _shape: None = Depends(_prevalidated_body(BoardCreateRequest)),
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _full: None = Depends(require_scope("full")),
+):
+    """Propose a board task, ``status: proposed`` (D13).
+
+    ``created_by`` is the participant header's id when present, else the
+    fixed ``"human"`` (D10 cooperative attribution; the service accepts
+    any free-form creator string).
+    """
+    context = _resolve_pwnagent_context(request)
+    sweep_events: tuple[dict[str, Any], ...] = ()
+    if body.run_id is not None:
+        run_id = body.run_id
+    else:
+        run_id, sweep_events = await _resolve_run(context, None)
+    try:
+        change = await context.service.create_task(
+            run_id,
+            title=body.title,
+            role=body.role,
+            created_by=_author_of(_participant),
+            host=body.host,
+            question=body.question,
+            budget=body.budget,
+            priority=body.priority,
+        )
+    except FieldTooLarge as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PwnAgentRunTerminal as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _publish_hunt_events(
+        request, session_id=context.session_name, events=(*sweep_events, *change.events)
+    )
+    return change.item
+
+
+@router.patch("/board/{task_id}")
+async def patch_board_task(
+    request: Request,
+    task_id: str,
+    body: BoardPatchRequest,
+    _shape: None = Depends(_prevalidated_body(BoardPatchRequest)),
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _full: None = Depends(require_scope("full")),
+):
+    """Transition and/or reprioritize a task (D13); illegal move ``409``."""
+    context = _resolve_pwnagent_context(request)
+    try:
+        change = await context.service.patch_task(
+            task_id, status=body.status, priority=body.priority
+        )
+    except PwnAgentTaskNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (InvalidTaskTransition, PwnAgentRunTerminal) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _publish_hunt_events(request, session_id=context.session_name, events=change.events)
+    return change.item
+
+
+# ── Turns (D4) ───────────────────────────────────────────────────────────────
+
+
+@router.post("/turns", status_code=202)
+async def enqueue_manual_turn(
+    request: Request,
+    body: TurnCreateRequest,
+    _shape: None = Depends(_prevalidated_body(TurnCreateRequest)),
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _full: None = Depends(require_scope("full")),
+):
+    """Enqueue a ``manual`` turn (D13): idempotent by coalescing.
+
+    ``409`` only when the run is terminal or braked: a brake is answered
+    in chat, not bypassed with "sigue" (D4/D15) -- so besides the
+    service's own terminal guard this route re-checks
+    :func:`~pwnproxy.services.pwnagent.brake.brake_status` (engaged, or
+    a limit merely due) before enqueueing.
+    """
+    context = _resolve_pwnagent_context(request)
+    try:
+        run_change = await context.hunt.get_run(body.run_id)
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if run_change.item["status"] not in _ACTIVE_STATUSES:
+        raise HTTPException(status_code=409, detail=RUN_TERMINAL_DETAIL)
+    status = await brake_status(context.engine, body.run_id, load_pwnagent_config())
+    if status.engaged or status.due is not None:
+        raise HTTPException(status_code=409, detail=_BRAKED_DETAIL)
+    try:
+        change = await context.service.enqueue_turn(
+            body.run_id, trigger="manual", trigger_ref=body.reason
+        )
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PwnAgentRunTerminal as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _publish_hunt_events(
+        request, session_id=context.session_name, events=(*run_change.events, *change.events)
+    )
+    return {"turn": change.item}
+
+
+@router.get("/turns")
+async def list_turns(
+    request: Request,
+    run_id: str | None = Query(default=None),
+):
+    """Turns of one run (D13): ``{data}``; ``run_id`` omitted = active run."""
+    context = _resolve_pwnagent_context(request)
+    try:
+        resolved_id, events = await _resolve_run(context, run_id)
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    change = await context.service.list_turns(resolved_id)
+    _publish_hunt_events(request, session_id=context.session_name, events=events)
+    return {"data": change.item["turns"]}
+
+
+@router.post("/runs/{run_id}/stop")
+async def stop_run(
+    request: Request,
+    run_id: str,
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _full: None = Depends(require_scope("full")),
+):
+    """Stop a run's pending work (D4): cancel its queued turn and flag
+    its running one for cooperative cancellation. The run itself stays
+    open (closing it is hunt's ``POST /runs/{id}/close``).
+
+    Answers ``{cancelled_queued, flagged_running}`` booleans: whether
+    each primitive actually found a turn to act on.
+    """
+    context = _resolve_pwnagent_context(request)
+    try:
+        run_change = await context.hunt.get_run(run_id)
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    cancelled = await context.service.cancel_queued_turn(run_id)
+    flagged = await context.service.request_turn_cancel(run_id)
+    events = (
+        *run_change.events,
+        *(cancelled.events if cancelled is not None else ()),
+        *(flagged.events if flagged is not None else ()),
+    )
+    _publish_hunt_events(request, session_id=context.session_name, events=events)
+    return {
+        "cancelled_queued": cancelled is not None,
+        "flagged_running": flagged is not None,
+    }
+
+
+# ── Participants (D10) ───────────────────────────────────────────────────────
+
+
+@router.post("/participants", status_code=201)
+async def create_participant(
+    request: Request,
+    body: ParticipantCreateRequest,
+    _shape: None = Depends(_prevalidated_body(ParticipantCreateRequest)),
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _full: None = Depends(require_scope("full")),
+):
+    """Add a session participant (D13): first is ``owner``, rest ``tester``;
+    a duplicate name is ``409``. Answers exactly ``{id, name, cap}``."""
+    context = _resolve_pwnagent_context(request)
+    try:
+        change = await context.service.create_participant(body.name)
+    except PwnAgentParticipantConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {
+        "id": change.item["id"],
+        "name": change.item["name"],
+        "cap": change.item["cap"],
+    }
