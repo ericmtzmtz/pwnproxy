@@ -36,7 +36,8 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import BaseModel
 from sqlalchemy import update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import sessionmaker
 from starlette.websockets import WebSocketState
 
 from pwnproxy.services.hunt.contracts import (
@@ -50,6 +51,8 @@ from pwnproxy.services.hunt.service import (
     APPROVAL_NOT_PENDING_DETAIL,
     CANDIDATE_NOT_FOUND_DETAIL,
     EVIDENCE_EMPTY_DETAIL,
+    OUTCOME_FINDING_MISSING_CVSS_DETAIL,
+    OUTCOME_FINDING_REQUIRED_DETAIL,
     RUN_NOT_FOUND_DETAIL,
     RUN_TERMINAL_DETAIL,
     TRIAGE_LIKELY_NA_DETAIL,
@@ -58,6 +61,7 @@ from pwnproxy.services.hunt.service import (
 from pwnproxy.services.hunt.storage import HuntRunORM, HuntStorage
 from pwnproxy.shared.api_token import SCOPE_AGENT, write_token
 from pwnproxy.shared.bus.topics import HUNT_EVENT, TOPIC_QOS
+from pwnproxy.shared.findings.storage import FindingORM, FindingStorage
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.transport.rest.app import app
 from pwnproxy.transport.rest.auth import FORBIDDEN_SCOPE_DETAIL, WWW_AUTHENTICATE
@@ -149,6 +153,51 @@ def _backdate_run(engine, run_id: str, *, minutes: int) -> None:
     asyncio.run(_update())
 
 
+CVSS_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+
+
+def _seed_finding(hunt_app, *, with_cvss: bool) -> str:
+    """One real finding in the session's findings store; returns its id as str.
+
+    With ``with_cvss`` the CVSS is assigned through the same storage writer
+    the ``PATCH /findings/{id}/cvss`` endpoint uses, so the D20 gate sees
+    exactly the state a validated finding carries.
+    """
+
+    async def _seed() -> int:
+        factory = sessionmaker(
+            hunt_app.findings_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with factory() as session:
+            row = FindingORM(
+                scanner="sqli",
+                url="https://a.test/item?id=1",
+                method="GET",
+                param_name="id",
+                param_location="query",
+                technique="error-based",
+                severity="high",
+                confidence="confirmed",
+                payload="' OR 1=1-- -",
+                evidence="SQL syntax error in the response body",
+            )
+            session.add(row)
+            await session.commit()
+            return row.id
+
+    finding_id = asyncio.run(_seed())
+    if with_cvss:
+        asyncio.run(
+            FindingStorage(hunt_app.findings_engine).set_cvss(
+                finding_id,
+                cvss_vector=CVSS_VECTOR,
+                cvss_score=9.8,
+                cvss_severity="critical",
+            )
+        )
+    return str(finding_id)
+
+
 class _RecordingBus:
     """Sync bus double that records every ``publish`` call (mirrors
     ``tests/api/test_cartographer_discards.py``)."""
@@ -186,19 +235,37 @@ class _FakeWebSocket:
 
 @pytest.fixture
 def hunt_app(api_client, tmp_path):
-    """The real API app over a fresh ``hunt.db`` of session ``demo``."""
+    """The real API app over a fresh ``hunt.db`` of session ``demo``.
+
+    The stub manager also hands out a real findings (scanner) engine, so the
+    D20 gate wired in the hunt REST layer resolves outcome findings against
+    an actual findings table instead of skipping its CVSS half.
+    """
     engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'hunt.db').as_posix()}")
     asyncio.run(HuntStorage(engine).create_table())
+    findings_engine = create_async_engine(
+        f"sqlite+aiosqlite:///{(tmp_path / 'scanner_results.db').as_posix()}"
+    )
+    asyncio.run(FindingStorage(findings_engine).create_table())
     sm = MagicMock()
     sm.has_active_session = True
     sm.active_name = "demo"
     sm.get_hunt_engine.return_value = engine
+    sm.get_scanner_engine.return_value = findings_engine
     hook_bus = HookBus()
     app.state.session_manager = sm
     app.state.hook_bus = hook_bus
     with api_client(app) as client:
-        yield SimpleNamespace(client=client, sm=sm, engine=engine, bus=hook_bus, tmp_path=tmp_path)
+        yield SimpleNamespace(
+            client=client,
+            sm=sm,
+            engine=engine,
+            findings_engine=findings_engine,
+            bus=hook_bus,
+            tmp_path=tmp_path,
+        )
     asyncio.run(engine.dispose())
+    asyncio.run(findings_engine.dispose())
     for attribute in ("session_manager", "hook_bus", "hunt_engine"):
         if hasattr(app.state, attribute):
             delattr(app.state, attribute)
@@ -549,9 +616,11 @@ class TestCandidates:
         )
 
     def test_legal_transition_chain(self, hunt_app):
-        # D18: confirming needs recorded evidence + a confirmable triage
-        # verdict first; the triage PATCH annotates without moving status.
+        # D18+D20: confirming needs recorded evidence, a confirmable triage
+        # verdict and a linked finding with CVSS assigned first; the triage
+        # PATCH annotates without moving status.
         client = hunt_app.client
+        finding_id = _seed_finding(hunt_app, with_cvss=True)
         run_id = _create_run(client)["id"]
         candidate_id = client.post(
             f"{BASE}/runs/{run_id}/candidates",
@@ -566,7 +635,7 @@ class TestCandidates:
         )
         confirmed = client.patch(
             f"{BASE}/runs/{run_id}/candidates/{candidate_id}",
-            json={"status": "confirmed", "outcome_finding_id": "finding-123"},
+            json={"status": "confirmed", "outcome_finding_id": finding_id},
         )
         assert (
             triaged.status_code,
@@ -577,7 +646,7 @@ class TestCandidates:
             confirmed.status_code,
             confirmed.json()["status"],
             confirmed.json()["outcome_finding_id"],
-        ) == (200, "will_pay", "proposed", 200, "testing", 200, "confirmed", "finding-123")
+        ) == (200, "will_pay", "proposed", 200, "testing", 200, "confirmed", finding_id)
 
     def test_proposed_to_confirmed_directly_is_conflict(self, hunt_app):
         client = hunt_app.client
@@ -594,6 +663,7 @@ class TestCandidates:
 
     def test_leaving_confirmed_is_conflict(self, hunt_app):
         client = hunt_app.client
+        finding_id = _seed_finding(hunt_app, with_cvss=True)
         run_id = _create_run(client)["id"]
         candidate_id = client.post(
             f"{BASE}/runs/{run_id}/candidates",
@@ -605,7 +675,8 @@ class TestCandidates:
         )
         client.patch(f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "testing"})
         client.patch(
-            f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "confirmed"}
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}",
+            json={"status": "confirmed", "outcome_finding_id": finding_id},
         )
         response = client.patch(
             f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "rejected"}
@@ -624,9 +695,9 @@ class TestCandidates:
             404, {"detail": CANDIDATE_NOT_FOUND_DETAIL},
         )
 
-    # ── D18 confirmation gates (evidence + triage) ──
+    # ── D18+D20 confirmation gates (evidence + triage + finding/CVSS) ──
 
-    def _testing_candidate(self, client, *, evidence_flow_ids, verdict=None):
+    def _testing_candidate(self, client, *, evidence_flow_ids, verdict=None, outcome_finding_id=None):
         run_id = _create_run(client)["id"]
         candidate_id = client.post(
             f"{BASE}/runs/{run_id}/candidates",
@@ -638,7 +709,8 @@ class TestCandidates:
                 json={"verdict": verdict},
             )
         client.patch(
-            f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "testing"}
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}",
+            json={"status": "testing", "outcome_finding_id": outcome_finding_id},
         )
         return run_id, candidate_id
 
@@ -674,6 +746,65 @@ class TestCandidates:
         )
         assert (response.status_code, response.json()) == (
             409, {"detail": TRIAGE_LIKELY_NA_DETAIL},
+        )
+
+    def test_confirm_without_outcome_finding_is_conflict(self, hunt_app):
+        client = hunt_app.client
+        run_id, candidate_id = self._testing_candidate(
+            client, evidence_flow_ids=[11], verdict="will_pay"
+        )
+        response = client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "confirmed"}
+        )
+        assert (response.status_code, response.json()) == (
+            409, {"detail": OUTCOME_FINDING_REQUIRED_DETAIL},
+        )
+
+    def test_confirm_with_finding_missing_cvss_is_conflict(self, hunt_app):
+        client = hunt_app.client
+        finding_id = _seed_finding(hunt_app, with_cvss=False)
+        run_id, candidate_id = self._testing_candidate(
+            client, evidence_flow_ids=[11], verdict="will_pay"
+        )
+        response = client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}",
+            json={"status": "confirmed", "outcome_finding_id": finding_id},
+        )
+        assert (response.status_code, response.json()) == (
+            409, {"detail": OUTCOME_FINDING_MISSING_CVSS_DETAIL},
+        )
+
+    def test_confirm_with_unknown_finding_is_conflict(self, hunt_app):
+        client = hunt_app.client
+        run_id, candidate_id = self._testing_candidate(
+            client, evidence_flow_ids=[11], verdict="will_pay"
+        )
+        response = client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}",
+            json={"status": "confirmed", "outcome_finding_id": "999999"},
+        )
+        assert (response.status_code, response.json()) == (
+            409,
+            {
+                "detail": "Cannot confirm candidate: outcome finding 999999 "
+                "does not exist in this session"
+            },
+        )
+
+    def test_confirm_with_finding_and_cvss_confirms(self, hunt_app):
+        client = hunt_app.client
+        finding_id = _seed_finding(hunt_app, with_cvss=True)
+        run_id, candidate_id = self._testing_candidate(
+            client,
+            evidence_flow_ids=[11],
+            verdict="will_pay",
+            outcome_finding_id=finding_id,
+        )
+        response = client.patch(
+            f"{BASE}/runs/{run_id}/candidates/{candidate_id}", json={"status": "confirmed"}
+        )
+        assert (response.status_code, response.json()["status"], response.json()["outcome_finding_id"]) == (
+            200, "confirmed", finding_id,
         )
 
     def test_triage_unknown_candidate_is_404(self, hunt_app):
