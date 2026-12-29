@@ -116,6 +116,23 @@ def identity_store_unavailable(path: str, reason: str) -> str:
     return f"The identity store at {path} is not usable ({reason})."
 
 
+def identity_hosts_unassigned(label: str) -> str:
+    """A stored identity predates the host rule and cannot be used yet."""
+    return (
+        f"Identity '{label}' was registered before hosts were required and declares none, so "
+        f"the matrix ignores it. Complete it with 'pwnproxy identity add-host {label} "
+        f"--host <host>'; nothing is sent with its credentials until then."
+    )
+
+
+def identity_dead(label: str) -> str:
+    """An identity stopped working and its cells become inconclusive."""
+    return (
+        f"Identity '{label}' is now expired: it answered 401/403 and its refresh recipe did not "
+        "bring it back. Its cells are inconclusive, not 'clean'."
+    )
+
+
 def identity_value_too_long(label: str, field: str, maximum: int) -> str:
     """One value or one list of an identity is above its declared limit.
 
