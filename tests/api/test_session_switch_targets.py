@@ -27,6 +27,7 @@ from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.services.crawler.republish import relay_crawler_event
 from pwnproxy.services.hunt.service import HuntRunNotFound, HuntService
+from pwnproxy.services.pwnagent.service import PwnAgentService, PwnAgentTaskNotFound
 from pwnproxy.services.session.manager import SessionManager
 from pwnproxy.services.session.storage import TokenStorage
 from pwnproxy.shared.db import FlowRecord
@@ -291,6 +292,105 @@ class TestHuntFollowsTheActiveSession:
             try:
                 listing_a = await HuntService(fresh_a_engine).list_runs()
                 assert [run["id"] for run in listing_a.item["runs"]] == [run_a]
+            finally:
+                await fresh_a_engine.dispose()
+        finally:
+            await _dispose_manager(mgr)
+
+
+class TestPwnAgentFollowsTheActiveSession:
+    """pwnagent task 2.4: its tables are an additive pass over the SAME
+    ``hunt.db`` hunt itself uses (task 2.2/2.4), so they follow the active
+    session for free once ``_point_engines`` creates them there (task 2.4's
+    one-line wiring) -- exactly like :class:`TestHuntFollowsTheActiveSession`
+    above, just one storage layer up.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_task_created_in_a_is_a_404_from_b_and_a_gets_no_new_row(
+        self, sessions_root, tmp_path
+    ):
+        mgr = await _make_manager(tmp_path)
+        try:
+            await mgr.create("A")
+            await mgr.create("B")
+            await mgr.load("A")
+            startup_engine = mgr.get_hunt_engine()
+            assert startup_engine is not None
+            run_a = (await HuntService(startup_engine).create_run()).item["id"]
+            task_a = (
+                await PwnAgentService(startup_engine).create_task(
+                    run_a,
+                    title="probe /export for IDOR",
+                    role="pentest-discovery",
+                    created_by="agent:orchestrator",
+                )
+            ).item["id"]
+
+            await mgr.load("B")
+            switched_engine = mgr.get_hunt_engine()
+            assert switched_engine is not None
+            assert switched_engine is not startup_engine
+            service_b = PwnAgentService(switched_engine)
+
+            # A's task does not exist from B's point of view.
+            with pytest.raises(PwnAgentTaskNotFound):
+                await service_b.get_task(task_a)
+
+            run_b = (await HuntService(switched_engine).create_run()).item["id"]
+            task_b = (
+                await service_b.create_task(
+                    run_b, title="b's own task", role="pentest-discovery", created_by="agent:orchestrator"
+                )
+            ).item["id"]
+            listing_b = await service_b.list_tasks(run_b)
+            assert [task["id"] for task in listing_b.item["tasks"]] == [task_b]
+
+            # A's own file, read independently, kept its task and got no new
+            # row from the create_task() issued while B was active.
+            fresh_a_engine = create_async_engine(
+                f"sqlite+aiosqlite:///{sessions_root / 'A' / 'hunt.db'}"
+            )
+            try:
+                listing_a = await PwnAgentService(fresh_a_engine).list_tasks(run_a)
+                assert [task["id"] for task in listing_a.item["tasks"]] == [task_a]
+            finally:
+                await fresh_a_engine.dispose()
+        finally:
+            await _dispose_manager(mgr)
+
+    @pytest.mark.asyncio
+    async def test_a_message_posted_in_a_is_invisible_from_b(self, sessions_root, tmp_path):
+        mgr = await _make_manager(tmp_path)
+        try:
+            await mgr.create("A")
+            await mgr.create("B")
+            await mgr.load("A")
+            startup_engine = mgr.get_hunt_engine()
+            assert startup_engine is not None
+            run_a = (await HuntService(startup_engine).create_run()).item["id"]
+            await PwnAgentService(startup_engine).post_message(
+                run_a, author_kind="human", author="eric", kind="text", body="only in A"
+            )
+
+            await mgr.load("B")
+            switched_engine = mgr.get_hunt_engine()
+            assert switched_engine is not None
+            service_b = PwnAgentService(switched_engine)
+            run_b = (await HuntService(switched_engine).create_run()).item["id"]
+            await service_b.post_message(
+                run_b, author_kind="human", author="eric", kind="text", body="only in B"
+            )
+
+            listing_b = await service_b.list_messages(run_id=run_b)
+            assert [m["body"] for m in listing_b.item["messages"]] == ["only in B"]
+
+            fresh_a_engine = create_async_engine(
+                f"sqlite+aiosqlite:///{sessions_root / 'A' / 'hunt.db'}"
+            )
+            try:
+                listing_a = await PwnAgentService(fresh_a_engine).list_messages(run_id=run_a)
+                assert [m["body"] for m in listing_a.item["messages"]] == ["only in A"]
             finally:
                 await fresh_a_engine.dispose()
         finally:
