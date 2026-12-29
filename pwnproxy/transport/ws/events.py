@@ -11,6 +11,7 @@ from pwnproxy.shared.bus.topics import (
     CARTOGRAPHER_COMPLETED,
     CARTOGRAPHER_DISCARDS_CHANGED,
     FINDING_STORED,
+    HUNT_EVENT,
     PLUGIN_CONFIG_CHANGED,
 )
 from pwnproxy.transport.rest.auth import authorize_websocket
@@ -106,6 +107,7 @@ class RoomDispatcher:
         "scan.coverage",
         CARTOGRAPHER_COMPLETED,
         CARTOGRAPHER_DISCARDS_CHANGED,
+        HUNT_EVENT,
         "autoscan.started",
         "autoscan.completed",
         "crawl.started",
@@ -131,6 +133,7 @@ class RoomDispatcher:
         "flow_stored": "traffic",
         FINDING_STORED: "findings",
         "triage.updated": "findings",
+        HUNT_EVENT: "hunt",
         "crawler.url": "traffic",
         "comment.created": "traffic",
         "comment.updated": "traffic",
@@ -511,7 +514,7 @@ async def ws_events(ws: WebSocket):
         pass
 
 
-_VALID_ROOM_PREFIXES = {"session", "traffic", "findings", "job"}
+_VALID_ROOM_PREFIXES = {"session", "traffic", "findings", "job", "hunt"}
 
 def _is_valid_room_id(room_id: str) -> bool:
     if ":" not in room_id:
@@ -538,11 +541,11 @@ async def ws_room(ws: WebSocket, room_id: str):
     if not _is_valid_room_id(room_id):
         await ws.close(code=4404)
         return
-    # Validate session exists for session/traffic/findings rooms using the live
-    # SessionManager instance (not the static disk list), and fail closed.
+    # Validate session exists for session/traffic/findings/hunt rooms using the
+    # live SessionManager instance (not the static disk list), and fail closed.
     if ":" in room_id:
         prefix, sid = room_id.split(":", 1)
-        if prefix in ("session", "traffic", "findings"):
+        if prefix in ("session", "traffic", "findings", "hunt"):
             sm = getattr(ws.app.state, "session_manager", None)
             if sm is None:
                 await ws.close(code=4403)
