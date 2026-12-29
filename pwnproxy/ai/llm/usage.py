@@ -38,6 +38,11 @@ class UsageRecordORM(UsageBase):
     circuit_state = Column(String(15), nullable=True)  # open, closed, half-open
     schema_retry = Column(Integer, default=0)
     success = Column(Boolean, default=True)
+    # Role key (pwnagent's agent catalog, design.md D11) that spent this call,
+    # e.g. "orchestrator" or "pwnproxy". Nullable — appended LAST so existing
+    # positional-index reads of this table (e.g. tests/ai/test_llm_telemetry.py)
+    # keep working unchanged against every column that came before it.
+    agent = Column(String(50), nullable=True)
 
 
 def default_ledger_engine() -> AsyncEngine:
@@ -61,7 +66,32 @@ class UsageLedger:
             if not self._ready:
                 async with self._engine.begin() as conn:
                     await conn.run_sync(UsageBase.metadata.create_all)
+                await self._additive_migration()
                 self._ready = True
+
+    async def _additive_migration(self) -> None:
+        """Add columns missing from a pre-existing ``ai_usage`` table.
+
+        ``create_all`` above only creates the table when it does not exist at
+        all; an older ``ai_usage.db`` that predates a new column (``agent``)
+        needs an explicit ``ALTER TABLE`` instead. Pattern shared with
+        ``pwnproxy/services/crawler/storage.py`` and
+        ``pwnproxy/services/cartographer/storage.py``: read the live column
+        names via ``pragma_table_info``, and add only what is missing. A
+        brand-new table (``create_all`` just made it) has every column
+        already, so ``existing`` is empty and nothing runs.
+        """
+        from sqlalchemy import text
+
+        async with self._engine.begin() as conn:
+            result = await conn.execute(text("SELECT name FROM pragma_table_info('ai_usage')"))
+            existing = {row[0] for row in result.fetchall()}
+            if not existing:
+                return
+            for column, ddl in (("agent", "TEXT"),):
+                if column not in existing:
+                    await conn.execute(text(f"ALTER TABLE ai_usage ADD COLUMN {column} {ddl}"))
+                    logger.info("Migrated ai_usage table: added %s column", column)
 
     async def record_ok(
         self,
@@ -72,6 +102,7 @@ class UsageLedger:
         fallback_from: str = "",
         circuit_state: str = "",
         schema_retry: int = 0,
+        agent: str = "",
     ) -> None:
         await self._ensure_table()
         from sqlalchemy.ext.asyncio import AsyncSession
@@ -92,6 +123,7 @@ class UsageLedger:
             circuit_state=circuit_state or None,
             schema_retry=schema_retry,
             success=True,
+            agent=agent or None,
         )
         async with factory() as session:
             session.add(row)
@@ -116,6 +148,7 @@ class UsageLedger:
         fallback_to: str = "",
         circuit_state: str = "",
         schema_retry: int = 0,
+        agent: str = "",
     ) -> None:
         await self._ensure_table()
         from sqlalchemy.ext.asyncio import AsyncSession
@@ -134,6 +167,7 @@ class UsageLedger:
             circuit_state=circuit_state or None,
             schema_retry=schema_retry,
             success=False,
+            agent=agent or None,
         )
         async with factory() as session:
             session.add(row)
