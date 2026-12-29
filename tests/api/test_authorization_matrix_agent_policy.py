@@ -309,6 +309,28 @@ def test_the_agent_can_write_the_environment_and_it_is_applied(isolated_home, ap
     )
 
 
+def test_the_agent_is_refused_the_mutating_stateful_probe(isolated_home, api_client):
+    """``probe_ghost_fields`` writes (D23): the core's scope gate stops an agent token
+    before the plugin ever runs, on the real loaded plugin and its real schema --
+    not only on the generic fake-plugin mechanism proven in
+    ``test_plugin_config.py::test_agent_cannot_run_an_action_that_requires_full``.
+    """
+    with _served(api_client, isolated_home, load_plugin=True) as api:
+        refused = api.agent.post(
+            f"{BASE}/actions/probe_ghost_fields", json={"parameters": {"dry_run": True}}
+        )
+
+    assert (
+        refused.status_code,
+        refused.json(),
+        refused.headers.get("www-authenticate"),
+    ) == (
+        403,
+        {"detail": FORBIDDEN_SCOPE_DETAIL},
+        WWW_AUTHENTICATE,
+    )
+
+
 def test_the_agent_imports_nothing_and_validates(isolated_home, tmp_path, api_client):
     file = tmp_path / "identities.toml"
     file.write_text(
