@@ -351,10 +351,12 @@ class TestBuildDigestPure:
         ) == (
             True,
             {"type": "human_message", "ref": "42", "text": "TRIGGER-TEXT-MARKER"},
-            200,
-            86,
-            [f"{i:08d}" for i in range(86, 90)] + open_ids,
-            [],
+            # New trimming order: messages drop only to the protected floor
+            # of 5, then every terminal task goes before any open one.
+            195,
+            90,
+            open_ids,
+            [{"author": "person-1", "kind": "text", "body": "m" * 300}] * 5,
         )
 
 
@@ -388,6 +390,9 @@ class TestPromptAndCallShape:
                 "Disabled Role" in system,
                 "DISABLED-ROLE-DESC-MARKER" in system,
                 "- api-audit (API Audit): checks APIs" in system,
+                "0..100" in system,
+                "lower" in system,
+                "omitted_in_scope" in system,
                 (request.json_mode, request.max_tokens, request.timeout_s, request.model),
                 llm.call_kwargs,
                 digest["run"],
@@ -406,6 +411,9 @@ class TestPromptAndCallShape:
                 False,
                 False,
                 False,
+                True,
+                True,
+                True,
                 True,
                 (True, 8192, 120, None),
                 [{"workflow": "pwnagent", "operation": "orchestrator_turn", "agent": "orchestrator"}],
@@ -445,7 +453,9 @@ async def _seed_task(env: _Env, run_id: str, *, role="api-audit", host=None, tit
         )
     ).item
     if status is not None and status != "proposed":
-        task = (await env.pwnagent.patch_task(task["id"], status=status)).item
+        task = (await env.pwnagent.patch_task(task["id"], status="in_progress")).item
+        if status != "in_progress":
+            task = (await env.pwnagent.patch_task(task["id"], status=status)).item
     return task
 
 
@@ -1292,3 +1302,344 @@ class TestRunClosedMidTurn:
             assert [message["body"] for message in messages] == ["one"]
         finally:
             await env.close()
+
+
+# ── Corrections round: dispatch gate, dispatched filter, priority, field names ──
+
+
+class TestDispatchOnlyProposed:
+    @pytest.mark.parametrize("status", ["awaiting_human", "blocked", "in_progress", "done"])
+    @pytest.mark.asyncio
+    async def test_dispatch_on_non_proposed_is_illegal_and_changes_nothing(self, tmp_path, status):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            seeded = await _seed_task(env, run_id, status=status)
+            llm, reply = _llm_for([{"action": "dispatch_task", "task_id": seeded["id"]}])
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "dispatch_task", "illegal task transition"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (await _db_tasks(env, run_id))[0]["status"] == status
+        finally:
+            await env.close()
+
+
+class TestDispatchedIdsFilter:
+    @pytest.mark.asyncio
+    async def test_dispatch_then_close_leaves_dispatched_empty(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            seeded = await _seed_task(env, run_id)
+            llm, reply = _llm_for(
+                [
+                    {"action": "dispatch_task", "task_id": seeded["id"][:8]},
+                    {"action": "close_task", "task_id": seeded["id"][:8], "status": "done", "summary": "finished"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(
+                    AppliedAction(0, "dispatch_task", seeded["id"]),
+                    AppliedAction(1, "close_task", seeded["id"]),
+                ),
+            )
+            assert (await _db_tasks(env, run_id))[0]["status"] == "done"
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_then_ask_human_leaves_dispatched_empty(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            seeded = await _seed_task(env, run_id)
+            llm, reply = _llm_for(
+                [
+                    {"action": "dispatch_task", "task_id": seeded["id"][:8]},
+                    {"action": "ask_human", "question": "which account?", "task_id": seeded["id"][:8]},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(
+                    AppliedAction(0, "dispatch_task", seeded["id"]),
+                    AppliedAction(1, "ask_human", str(messages[0]["id"])),
+                ),
+            )
+            assert (await _db_tasks(env, run_id))[0]["status"] == "awaiting_human"
+        finally:
+            await env.close()
+
+
+class TestPriorityRange:
+    @pytest.mark.parametrize("priority", [-1, 101, 10**30])
+    @pytest.mark.asyncio
+    async def test_out_of_range_priority_rejected_without_killing_the_turn(self, tmp_path, priority):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {"action": "create_task", "role": "api-audit", "title": "x", "priority": priority},
+                    {"action": "note", "text": "still here"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(1, "note", str(messages[0]["id"])),),
+                rejected=(
+                    RejectedAction(0, "create_task", "invalid action: priority must be between 0 and 100"),
+                ),
+            )
+            assert await _db_tasks(env, run_id) == []
+        finally:
+            await env.close()
+
+
+class TestUnknownFieldNameTruncation:
+    @pytest.mark.asyncio
+    async def test_long_unknown_field_name_is_cut_to_60_chars_in_the_reason(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for([{"action": "note", "text": "hi", "x" * 200: 1}])
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(0, "note", "invalid action: " + "x" * 60 + " unknown field"),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _rejection_details(env, run_id) == [
+                "orchestrator_rejected: note: invalid action: " + "x" * 60 + " unknown field"
+            ]
+        finally:
+            await env.close()
+
+
+# ── Corrections round: digest per-section caps (pure) ─────────────────────────
+
+
+def _pure_inputs(**overrides) -> DigestInputs:
+    base = {
+        "run_id": "run-1",
+        "run_status": "running",
+        "started_at": "2026-12-29T00:00:00+00:00",
+        "scope_in": ("*.example.com",),
+        "scope_out": (),
+        "trigger_type": "manual",
+        "trigger_ref": None,
+        "trigger_text": None,
+        "tasks": (),
+        "pending_approvals": (),
+        "messages": (),
+        "candidates": (),
+        "budget": {"run_id": "run-1", "budget": None, "hosts": [], "total_spent": 0},
+    }
+    base.update(overrides)
+    return DigestInputs(**base)
+
+
+def _pure_open_tasks(count: int) -> list[dict]:
+    return [
+        {
+            "id": f"{i:08d}-0000-4000-8000-000000000000",
+            "status": "proposed",
+            "role": "api-audit",
+            "host": "api.example.com",
+            "title": f"task-{i}-" + "t" * 90,
+            "summary": "s" * 200,
+            "priority": 10 + i,
+        }
+        for i in range(count)
+    ]
+
+
+def _pure_messages(count: int) -> list[dict]:
+    return [
+        {"author": "person-1", "kind": "text", "body": f"m{i:02d}:" + "y" * 290} for i in range(count)
+    ]
+
+
+class TestDigestSectionCaps:
+    def test_long_scope_patterns_do_not_blind_tasks_and_newest_messages(self):
+        scope_in = tuple(f"in-{i:03d}-" + "x" * 60 for i in range(200))
+        scope_out = tuple(f"out-{i:03d}-" + "y" * 60 for i in range(50))
+        inputs = _pure_inputs(
+            scope_in=scope_in,
+            scope_out=scope_out,
+            tasks=tuple(_pure_open_tasks(5)),
+            messages=tuple(_pure_messages(20)),
+        )
+        text = build_digest(inputs)
+        parsed = json.loads(text)
+        assert (
+            len(text.encode("utf-8")) <= DIGEST_MAX_BYTES,
+            [task["id"] for task in parsed["tasks"]],
+            [message["body"] for message in parsed["messages"]],
+            parsed["scope"]["in_scope"],
+            parsed["scope"]["omitted_in_scope"],
+            len(parsed["scope"]["out_of_scope"]),
+            parsed["scope"]["omitted_out_of_scope"],
+        ) == (
+            True,
+            [f"{i:08d}" for i in range(5)],
+            # Trimming stops as soon as the digest fits, above the floor of
+            # 5 protected messages: the 6 newest remain, which includes the
+            # 5 newest the contract guarantees.
+            [f"m{i:02d}:" + "y" * 290 for i in range(14, 20)],
+            list(scope_in[:14]),
+            186,
+            7,
+            43,
+        )
+
+    def test_many_candidates_do_not_displace_open_tasks_or_five_newest_messages(self):
+        candidates = tuple(
+            {
+                "id": i + 1,
+                "status": "proposed" if i % 2 == 0 else "testing",
+                "shared_key": f"k{i}",
+                "hypothesis": f"hyp-{i:02d}-" + "h" * 190,
+            }
+            for i in range(40)
+        )
+        inputs = _pure_inputs(
+            tasks=tuple(_pure_open_tasks(5)),
+            messages=tuple(_pure_messages(20)),
+            candidates=candidates,
+        )
+        text = build_digest(inputs)
+        parsed = json.loads(text)
+        assert (
+            len(text.encode("utf-8")) <= DIGEST_MAX_BYTES,
+            [task["id"] for task in parsed["tasks"]],
+            [message["body"] for message in parsed["messages"]],
+        ) == (
+            True,
+            [f"{i:08d}" for i in range(5)],
+            [f"m{i:02d}:" + "y" * 290 for i in range(15, 20)],
+        )
+
+    def test_budget_hosts_keep_only_top_10_by_spent_and_digest_fits(self):
+        hosts = [
+            {"host": f"h{i:03d}-" + "x" * 60 + ".example.com", "spent": i, "over_budget": False}
+            for i in range(100)
+        ]
+        inputs = _pure_inputs(
+            budget={"run_id": "run-1", "budget": None, "hosts": hosts, "total_spent": sum(range(100))},
+        )
+        text = build_digest(inputs)
+        parsed = json.loads(text)
+        assert (
+            len(text.encode("utf-8")) <= DIGEST_MAX_BYTES,
+            parsed["budget"]["omitted_hosts"],
+            [host["spent"] for host in parsed["budget"]["hosts"]],
+            [host["host"] for host in parsed["budget"]["hosts"]],
+        ) == (
+            True,
+            90,
+            list(range(99, 89, -1)),
+            [f"h{i:03d}-" + "x" * 60 + ".example.com" for i in range(99, 89, -1)],
+        )
+
+    def test_pending_approval_action_texts_are_truncated_to_200_chars(self):
+        action = {
+            "method": "replay_flow",
+            "host": "api.example.com",
+            "reason": "r" * 500,
+            "nested": {"text": "n" * 400},
+            "items": ["l" * 300],
+        }
+        inputs = _pure_inputs(pending_approvals=({"id": 7, "status": "pending", "action": action},))
+        parsed = json.loads(build_digest(inputs))
+        assert parsed["pending_approvals"] == [
+            {
+                "id": 7,
+                "action": {
+                    "method": "replay_flow",
+                    "host": "api.example.com",
+                    "reason": "r" * 200,
+                    "nested": {"text": "n" * 200},
+                    "items": ["l" * 200],
+                },
+                "host": "api.example.com",
+            }
+        ]
+
+    def test_everything_at_maximum_at_once_still_fits(self):
+        tasks = [
+            {
+                "id": f"{i:08d}-0000-4000-8000-000000000000",
+                "status": "done",
+                "role": "api-audit",
+                "host": "api.example.com",
+                "title": "t" * 100,
+                "summary": "s" * 200,
+                "priority": 50,
+            }
+            for i in range(90)
+        ] + _pure_open_tasks(10)
+        # _pure_open_tasks ids repeat the 0..9 range; shift the open block.
+        for offset, task in enumerate(tasks[90:]):
+            task["id"] = f"{90 + offset:08d}-0000-4000-8000-000000000000"
+        candidates = tuple(
+            {
+                "id": i + 1,
+                "status": "proposed" if i % 2 == 0 else "testing",
+                "shared_key": f"k{i}",
+                "hypothesis": "h" * 200,
+                "write_endpoint": {"method": "POST", "host": "api.example.com", "route_template": "/a"},
+                "read_endpoint": {"method": "GET", "host": "api.example.com", "route_template": "/b"},
+            }
+            for i in range(40)
+        )
+        hosts = [
+            {"host": f"h{i:03d}-" + "x" * 60 + ".example.com", "spent": i, "over_budget": False}
+            for i in range(100)
+        ]
+        approvals = tuple(
+            {
+                "id": i + 1,
+                "status": "pending",
+                "action": {
+                    "method": "replay_flow",
+                    "host": "api.example.com",
+                    "reason": "r" * 500,
+                    "nested": {"text": "n" * 500},
+                },
+            }
+            for i in range(3)
+        )
+        inputs = _pure_inputs(
+            scope_in=tuple(f"in-{i:03d}-" + "x" * 60 for i in range(200)),
+            scope_out=tuple(f"out-{i:03d}-" + "y" * 60 for i in range(200)),
+            trigger_type="human_message",
+            trigger_ref="42",
+            trigger_text="T" * 1000,
+            tasks=tuple(tasks),
+            pending_approvals=approvals,
+            messages=tuple(_pure_messages(20)),
+            candidates=candidates,
+            budget={"run_id": "run-1", "budget": None, "hosts": hosts, "total_spent": sum(range(100))},
+        )
+        text = build_digest(inputs)
+        parsed = json.loads(text)
+        assert (
+            len(text.encode("utf-8")) <= DIGEST_MAX_BYTES,
+            parsed["budget"]["omitted_hosts"],
+            parsed["scope"]["omitted_in_scope"] + len(parsed["scope"]["in_scope"]),
+            parsed["scope"]["omitted_out_of_scope"] + len(parsed["scope"]["out_of_scope"]),
+        ) == (True, 90, 200, 200)
