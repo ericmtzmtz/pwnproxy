@@ -112,12 +112,16 @@ class TestRunStatusTransitionMatrix:
 class TestCandidateStatusTransitionMatrix:
     """Every (current, next) pair of candidate status against the D7 table."""
 
+    # sorted(): CANDIDATE_STATUSES is a frozenset, whose iteration order
+    # depends on the process hash seed. Without sorting, each xdist worker
+    # collects these parameters in a different order and pytest aborts with
+    # "Different tests were collected between gw0 and gw1".
     @pytest.mark.parametrize(
         ("current", "next_status"),
         [
             (current, next_status)
             for current, next_status in itertools.product(
-                CANDIDATE_STATUSES, CANDIDATE_STATUSES
+                sorted(CANDIDATE_STATUSES), sorted(CANDIDATE_STATUSES)
             )
             if next_status in _EXPECTED_CANDIDATE_TRANSITIONS[current]
         ],
@@ -130,7 +134,7 @@ class TestCandidateStatusTransitionMatrix:
         [
             (current, next_status)
             for current, next_status in itertools.product(
-                CANDIDATE_STATUSES, CANDIDATE_STATUSES
+                sorted(CANDIDATE_STATUSES), sorted(CANDIDATE_STATUSES)
             )
             if next_status not in _EXPECTED_CANDIDATE_TRANSITIONS[current]
         ],

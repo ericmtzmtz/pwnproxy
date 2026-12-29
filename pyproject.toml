@@ -39,6 +39,7 @@ pytest = "^9.0"
 pytest-asyncio = "^1.3"
 httpx = ">=0.28,<0.30"
 basedpyright = "^1.40.3"
+pytest-xdist = "^3.9.0"
 
 [tool.poetry.scripts]
 pwnproxy = "apps.terminal.cli:app"
