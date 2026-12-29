@@ -7,6 +7,11 @@ Versions are tagged; this file tracks work since the hardening cycle.
 
 ## Unreleased
 
+### Cartographer folder labels from the LLM (28-dic-2026)
+
+#### Added
+- **Short names for the map branches**: with the LLM enabled (`use_llm`), each cartographer run sends the configured provider the routes of every host — already redacted — to name each tree branch with a short one-line label (at most 60 characters, control characters stripped). The label travels as `llm_label` next to the syntactic `label` in the REST tree, MCP `get_app_tree` and the Web map, never replaces it, and is `null` until a run labels the branch; reading never calls the provider. Each run spends up to 40 extra provider calls: in-scope hosts are labeled first, related hosts next and third parties last; confirmed discards are never sent; a host that fails is retried on the next run and three client errors in a row stop the pass without touching the saved run. Labels are cached per host, branch, model and prompt version.
+
 ### Proxy Start Truth (28-dic-2026)
 
 #### Added
