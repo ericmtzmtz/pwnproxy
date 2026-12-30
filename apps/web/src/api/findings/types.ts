@@ -10,8 +10,9 @@ export interface ResponseData {
   status: number;
   headers: Record<string, string>;
   body: string | null;
-  body_truncated: boolean;
-  length: number;
+  // Optional: authorization-matrix may send only `status` by design (privacy: no raw response content in the finding).
+  body_truncated?: boolean;
+  length?: number;
 }
 
 export type TriageVerdict = "true_positive" | "false_positive" | "uncertain";

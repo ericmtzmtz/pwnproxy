@@ -5,6 +5,8 @@ import { createTab } from "@/api/repeater/calls";
 import { buildScanTargetQuery } from "@/utils/scanTarget";
 import type { Finding, ResponseData } from "@/api/findings/types";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
+import { formatBytes } from "@/utils/formatBytes";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 
 interface FindingsTableProps {
   findings: Finding[];
@@ -80,16 +82,10 @@ function toast(severity: string, message: string) {
   window.dispatchEvent(new CustomEvent("pwnproxy-toast", { detail: { title, message, severity } }));
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes.toLocaleString("en-US")} bytes`;
-}
-
 /** The response that triggered the finding: status and size on the summary, body on demand. */
 function ResponseBlock({ response }: { response: ResponseData }) {
   const { status, body, body_truncated, length } = response;
-  if (body === null || body === "") {
+  if (body == null || body === "") {
     return (
       <div class="text-xs text-neutral-400">
         <span class="font-semibold text-neutral-300">Response:</span>{" "}
@@ -279,6 +275,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                   </td>
                 </tr>
                 {isOpen && (
+                  <ErrorBoundary key={`${key}-detail-boundary`} findingId={f.id}>
                   <tr key={`${key}-detail`} class="bg-neutral-900">
                     <td colspan={8} class="px-6 py-3">
                       <div class="space-y-2">
@@ -434,6 +431,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                       </div>
                     </td>
                   </tr>
+                  </ErrorBoundary>
                 )}
               </Fragment>
             );
