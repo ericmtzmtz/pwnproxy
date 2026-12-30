@@ -1895,9 +1895,14 @@ against anything real. `GET /runs/{run_id}/candidates?status=` lists them (envel
 | `confirmed`, `rejected` | *(none — terminal)* |
 
 Any other move — `proposed` straight to `confirmed`, repeating the current status, or leaving
-`confirmed`/`rejected` — is `409`. `outcome_finding_id` is optional even on `confirmed`: the
-finding may live entirely outside pwnproxy. `404` if the run or the candidate id is unknown; `409`
-if the run itself is already terminal.
+`confirmed`/`rejected` — is `409`. Confirming additionally passes the evidence, triage and CVSS
+gates (pwnagent design D18/D20): `evidence_flow_ids` must be non-empty and every flow must exist
+in the session, the triage verdict must be `will_pay`/`gray_area`, and an **effective**
+`outcome_finding_id` (the one in this same `PATCH` if given, otherwise the stored one) must
+reference a stored finding **with a CVSS score already assigned** — a missing, unknown or
+CVSS-less outcome is `409` naming the exact gap. `outcome_finding_id` stays optional on every
+non-`confirmed` move. `404` if the run or the candidate id is unknown; `409` if the run itself
+is already terminal.
 
 ### Approvals — "quien pide no decide"
 
@@ -1926,7 +1931,21 @@ of [Status codes](#status-codes), which never names the missing scope. The run r
 `running` either way: approving and rejecting are both just a decision, never a veto that keeps the
 run paused. There is no MCP tool for this route by design — a client that requested an approval
 polls `GET .../approvals` or the session-wide `GET /events` (for the `approval_decided` event) to
-learn the outcome; there is no push for a client with no socket.
+learn the outcome; there is no push for a client with no socket. An unknown approval id is
+`404`; deciding one that is no longer `pending` is `409`.
+
+**pwnagent reuses this route.** When a specialist tool runs in `ask` mode (see
+[PwnAgent](#pwnagent-the-in-process-agent-harness)), the loop pauses instead of executing: the
+approval is created through the hunt service inside the process (never through this HTTP route),
+the run moves to `awaiting_approval`, the task to `awaiting_human`, and a `question` chat message
+carries `{approval_id, task_id, tool, arguments}` (arguments sanitized) in its payload — that
+payload is the **only** approval↔task link; the `approval_id` is not stored in the task's
+`agent_state`. Deciding here (token `full`, "quien pide no decide") publishes `approval_decided`
+and enqueues an `approval_decided` turn that resumes the loop from `agent_state`: approved runs
+the tool, rejected answers the model `rejected by human`. Only one approval may be `pending` per
+run: a second loop reaching `ask` while one is live saves its state and goes `blocked` with
+`summary = 'approval queue busy'` — no second approval, no `question` — until the decided turn
+resumes it and it asks again.
 
 ### Budget (declared, not enforced)
 
@@ -1984,6 +2003,139 @@ endpoint documented in [WebSocket Events](#websocket-events). Envelope:
 redelivery**: a client that suspects it missed a message (a reconnect, a gap in consecutive `id`s)
 recovers by polling `GET /events?after_id=<last id it saw>` — the same cursor it would use with no
 socket at all.
+
+## PwnAgent (the in-process agent harness)
+
+Eleven routes under `/api/v1/pwnagent` drive pwnagent, the LLM operator that lives **inside**
+the process: an orchestrator turn reads a digest of the run and emits validated actions, and
+specialist roles execute them as tasks on a board. Storage is the **same session `hunt.db` and
+engine as [Hunt run tracking](#hunt-run-tracking)** — pwnagent adds its own tables
+(`hunt_tasks`, `hunt_messages`, `hunt_turns`, `hunt_participants`) to that database, never a
+second store — so every route needs an active session (`409` with none) and the engine (`503`
+if somehow missing), and a run created here is an ordinary hunt run (close it through
+`POST /api/v1/hunt/runs/{id}/close`). Error order mirrors hunt: body `422` → session/engine
+`409`/`503` → scope `403` → not-found `404` → conflict `409`. Reads accept any token; **every
+write needs the `full` token**, gated after the body-shape check so a malformed body still
+answers `422` first.
+
+Writes also accept the optional `X-PwnAgent-Participant: <id>` header (cooperative attribution,
+not cryptography — there is one shared `full` token in v1): absent or blank, the write proceeds
+attributed to the fixed author `"human"`; present but unknown, `422`; a participant whose cap
+is `auditor` is refused on writes with `403`. Omitting the header skips the capability signal,
+never the token gate.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `POST /kick` | `{goal?, title?}` (body itself optional) | `201 {run, turn}` |
+| `GET /state?run_id=` | — | `200 {run, counts, pending_approvals, last_message_id, participants}` |
+| `GET /chat?after_id=&limit=&run_id=` | — | `200 {data: [message]}` |
+| `POST /chat` | `{text, in_reply_to?, run_id?}` | `201 {message, turn}` |
+| `GET /board?run_id=&status=` | — | `200 {data: [task]}` |
+| `POST /board` | `{title, role, run_id?, host?, question?, budget?, priority?}` | `201 task` |
+| `PATCH /board/{task_id}` | `{status?, priority?}` (at least one) | `200 task` |
+| `POST /turns` | `{run_id, reason?}` | `202 {turn}` |
+| `GET /turns?run_id=` | — | `200 {data: [turn]}` |
+| `POST /runs/{run_id}/stop` | — | `200 {cancelled_queued, flagged_running}` |
+| `POST /participants` | `{name}` | `201 {id, name, cap}` |
+
+Details that are part of the contract:
+
+- **`POST /kick`** creates the run through the hunt **service** (it is not a second public
+  run-creation route next to `POST /api/v1/hunt/runs`). `409` when the target-policy scope gate
+  is closed (scope off or no include rules) or when a run is already active (`running` /
+  `awaiting_approval`). `goal`/`title` have no column of their own: when either is present they
+  are posted, joined by a blank line, as the run's first human chat message, and the kickoff
+  turn's `trigger_ref` points at that message, so the orchestrator reads the engagement goal
+  from the chat itself.
+- **`GET /state` and the other run-scoped reads** take an optional `run_id`; omitted means the
+  newest active run (`409` when there is none, "kick one first"). An explicit unknown `run_id`
+  is `404` — a run from another session never leaks. `counts` always carries all six task
+  statuses (`proposed`, `in_progress`, `awaiting_human`, `blocked`, `done`, `discarded`), even
+  at zero. `pending_approvals` is the run's approvals still `pending` (same row shape as hunt's).
+- **`GET /chat`** is the session-wide chat cursor: ascending by message `id`, `after_id`
+  defaults to `0`, `limit` is `1..200` (default `100`), and `run_id` optionally narrows to one
+  run. A message is `{id, run_id, ts, author_kind, author, kind, body, payload, in_reply_to,
+  task_id}`; `kind` is `text`, `question`, `card`, `progress` or `system`. A client that
+  suspects a gap recovers by re-reading from its last seen `id` — nothing is lost, the cursor
+  is the database.
+- **`POST /chat`** (`text` 1..8192 chars) posts the human message and enqueues its
+  `human_message` turn in one step; `201 {message, turn}`. `409` with no active run (kick
+  first) or a terminal run; `404` for an unknown `run_id` or `in_reply_to`. Answering a
+  `question` with `in_reply_to` is also what resumes a task paused on that question.
+- **`POST /board`** proposes a task in `proposed` (`title` ≤ 300, `question` ≤ 2048, `budget`
+  `0..1000000000` request calls or `null`, `priority` ≥ 0 default `50`). **`PATCH
+  /board/{task_id}`** moves `status` and/or `priority`: an out-of-vocabulary status or an empty
+  patch is `422`; an illegal transition (or a terminal run) is `409`; an unknown task is `404`.
+  A task row is `{id, run_id, title, role, role_version, host, question, hypothesis, request,
+  expected, budget, status, priority, parent_id, created_by, created_at, updated_at, closed_at,
+  summary, agent_state}`.
+- **`POST /turns`** enqueues a `manual` turn and is **idempotent**: if a `queued` turn already
+  exists for the run, that same turn is returned (`202 {turn}`) instead of creating a second
+  one. `409` only when the run is terminal or **braked** (cost/turns run brake engaged or due):
+  a brake is answered in chat, not bypassed with "sigue".
+- **`POST /runs/{run_id}/stop`** cancels the queued turn and flags the running one for
+  cooperative cancellation; the run itself stays open (closing it is hunt's close route). The
+  answer says whether each primitive actually found a turn: `{cancelled_queued, flagged_running}`.
+- **`POST /participants`** (`name` 1..120 chars): the first participant of a session is
+  `owner`, the rest `tester`; a duplicate name is `409`. The answer is exactly `{id, name, cap}`.
+
+### Live events: `pwnagent.*` channels and the `hunt:<session>` room
+
+Every committed pwnagent change publishes **after** the write commits (persist first, publish
+after — a failing bus is logged and the answer stands) on its own topic, and every mirrored
+`hunt_events` row also goes out on the existing `hunt.event` channel as in
+[Hunt](#live-events-hunt-event):
+
+| Channel | QoS | Payload |
+|---|---|---|
+| `pwnagent.message` | `CRITICAL` (never dropped) | the full message row, plus `session_id` |
+| `pwnagent.board` | `IMPORTANT` | the full task row, plus `session_id` |
+| `pwnagent.turn` | `IMPORTANT` | the full turn row, plus `session_id` |
+| `pwnagent.presence` | `BEST_EFFORT` | participant join/leave telemetry, plus `session_id` |
+
+All four ride the room `hunt:{session_id}` over the generic
+`ws://127.0.0.1:17171/ws/rooms/{room_id}` endpoint (see [WebSocket Events](#websocket-events)):
+the room envelope is `{type, session_id, job_id, data}` with `type` the channel name and `data`
+the payload above. Participant joins/leaves publish on `pwnagent.presence` — there is no
+separate participant topic. Nothing here is the source of truth: on a reconnect or a gap in
+ids, re-read `GET /chat?after_id=<last id>` (and `GET /state`/`GET /board`/`GET /turns` for the
+board and turns) instead of trusting the socket.
+
+### Role catalog (`agents.db`)
+
+Eight routes under `/api/v1/agents` manage the native roles pwnagent runs. Unlike the routes
+above, the catalog is **global** (`<config_dir>/agents.db`, not per-session) and there is **no
+session gate**: reads accept any token, writes need `full`. Error order: body `422` (a malformed
+body beats the scope error) → scope `403` → `404` unknown role/skill → `409` skill-count cap /
+`422` unknown tool.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/v1/agents` | — | `200 {data: [{key, name, enabled, model, version, tools_count}]}` |
+| `GET /api/v1/agents/{key}` | — | `200 {...agent, skills, tools}` |
+| `PUT /api/v1/agents/{key}` | `{name?, description?, system_prompt?, model?, enabled?}` | `200` refreshed detail, version bumped |
+| `GET /api/v1/agents/{key}/versions` | — | `200 {data: [{version, created_at, created_by}]}` |
+| `POST /api/v1/agents/{key}/skills` | `{name, content, position?}` | `201` skill |
+| `PUT /api/v1/agents/{key}/skills/{skill_id}` | `{name?, content?, enabled?, position?}` | `200` skill |
+| `DELETE /api/v1/agents/{key}/skills/{skill_id}` | — | `204` |
+| `PUT /api/v1/agents/{key}/tools` | `[{tool, mode}]` | `200 {key, tools}` |
+
+- A role detail is `{key, name, description, system_prompt, model, enabled, version, updated_at,
+  skills, tools}`; a skill is `{id, agent_key, name, content, enabled, position}`; `tools` is a
+  `{tool: mode}` map of the grants actually stored (`allow`/`ask`/`deny`, no defaults filled in).
+- **`PUT /{key}` is the only route that bumps `version`** (after applying the edit, so the
+  snapshot in `GET /{key}/versions` records the new state); skill and tool edits do not bump.
+  Every field is optional and only the ones sent change. `model` absent leaves the pin alone;
+  `model: ""` (or `null`) clears it back to the `[ai]` default (`null` stored); any other value
+  must be `provider/model[#effort]` with no whitespace (`422` otherwise). `system_prompt` is
+  capped at 32 KB of UTF-8. Unknown body fields are `422`. An unknown key is `404`
+  (`No agent with key '<key>'`).
+- Skills: at most **10 per role** (`409` past the cap) and at most **16 KB** of UTF-8 content
+  each (`422`). An unknown skill id is `404` (`Skill not found`).
+- **`PUT /{key}/tools`** writes one grant per entry (`422` with `Unknown tool: '<name>'` when a
+  tool is not in the real tool registry — the admin surface (scope, proxy, tokens, deletes) is
+  not in that registry, so it can never be granted), unknown key `404`. The answer's `tools` is
+  the stored `{tool: mode}` map with the entries applied.
 
 ## Health
 
