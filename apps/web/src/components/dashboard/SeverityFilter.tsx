@@ -34,6 +34,8 @@ export function SeverityFilter({ selected, onChange }: SeverityFilterProps) {
         return (
           <button
             key={pill.label}
+            type="button"
+            aria-pressed={isActive ? "true" : "false"}
             onClick={() => onChange(pill.value)}
             class={`${base} ${activeStyle}`}
           >

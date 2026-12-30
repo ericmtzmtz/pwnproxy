@@ -1,10 +1,11 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
+import { ApiRequestError } from "@/api/requestError";
 import type { FlowRecord } from "./types";
 
 export async function listFlows(limit = 50, offset = 0): Promise<FlowRecord[]> {
   const res = await apiFetch(`${API_BASE}/flows?limit=${limit}&offset=${offset}`);
-  if (!res.ok) throw new Error(`Failed to list flows: ${res.statusText}`);
+  if (!res.ok) throw new ApiRequestError(res.status, `Failed to list flows: HTTP ${res.status}`);
   return res.json();
 }
 
