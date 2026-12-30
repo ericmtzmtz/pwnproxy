@@ -1,10 +1,11 @@
 import inspect
+import types
 from pathlib import Path
 
 from typer.testing import CliRunner
 
 from apps.terminal.cli import app
-from apps.terminal.cli.start import start, startup_panel_lines
+from apps.terminal.cli.start import _set_cli_proxy_config, start, startup_panel_lines
 
 runner = CliRunner()
 
@@ -121,3 +122,51 @@ def test_panel_without_a_token_prints_the_bare_web_ui_url():
         "[cyan]Upstream:[/] socks5://127.0.0.1:9050",
         "[dim]Press Ctrl+C to stop[/]",
     ]
+
+
+def test_panel_says_proxy_not_started_and_shows_its_error():
+    lines = startup_panel_lines(
+        session_name="pentest",
+        host="127.0.0.1",
+        proxy_port=17170,
+        api_port=17171,
+        web_port=17172,
+        proxy_running=False,
+        proxy_last_error="Port 17170 is already in use on 127.0.0.1.",
+    )
+
+    assert lines == [
+        "[green]Session:[/] pentest",
+        "[yellow]Proxy    →[/] [yellow]not started[/]",
+        "[red]Proxy error:[/] Port 17170 is already in use on 127.0.0.1.",
+        "[green]API      →[/] [bold]http://127.0.0.1:17171[/]",
+        "[green]API Docs →[/] [bold]http://127.0.0.1:17171/docs[/]",
+        "[green]Web UI   →[/] [bold]http://127.0.0.1:17172/[/]",
+        "[dim]Press Ctrl+C to stop[/]",
+    ]
+    assert not any("http://127.0.0.1:17170" in line for line in lines)
+
+
+def test_panel_not_started_without_error_omits_the_error_line():
+    lines = startup_panel_lines(
+        session_name=None,
+        host="127.0.0.1",
+        proxy_port=17170,
+        api_port=17171,
+        proxy_running=False,
+    )
+
+    assert "[yellow]Proxy    →[/] [yellow]not started[/]" in lines
+    assert not any("Proxy error" in line for line in lines)
+    assert not any("17170" in line for line in lines)
+
+
+def test_cli_proxy_config_sets_upstream_only_when_given():
+    config = types.SimpleNamespace(host="saved-host", port=1, upstream="saved-upstream")
+    manager = types.SimpleNamespace(proxy_config=config)
+
+    _set_cli_proxy_config(manager, "127.0.0.1", 17170, None)
+    assert (config.host, config.port, config.upstream) == ("127.0.0.1", 17170, "saved-upstream")
+
+    _set_cli_proxy_config(manager, "0.0.0.0", 17171, "http://127.0.0.1:9999")
+    assert (config.host, config.port, config.upstream) == ("0.0.0.0", 17171, "http://127.0.0.1:9999")

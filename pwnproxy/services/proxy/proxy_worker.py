@@ -3,7 +3,8 @@
 Control arrives on stdin as JSON lines (see
 :class:`~pwnproxy.shared.parent_channel.ParentChannel`): the first line is
 always ``scope.updated`` with the scope in force, read before anything is
-opened; later lines replace the scope live, and the end of stdin means
+opened; later lines replace the scope or the capture switch
+(``capture.updated``) live, and the end of stdin means
 "finish" (the pending flows are stored by mitmproxy's ``done`` hook before
 this process exits).
 
@@ -45,7 +46,12 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--listen-port", type=int, default=DEFAULT_PROXY_PORT)
     p.add_argument("--ssl-insecure", action="store_true", default=False)
     p.add_argument("--upstream", default=None)
-    p.add_argument("--capture-enabled", action="store_true", default=True)
+    p.add_argument(
+        "--capture-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="capture traffic (use --no-capture-enabled to disable)",
+    )
     p.add_argument("--db-path", default=None)
     p.add_argument("--confdir", default="~/.mitmproxy")
     args = p.parse_args()
@@ -110,6 +116,10 @@ class ProxyWorker:
         self._scope_config: ScopeConfig | None = None
         self._flow_filter: FlowFilter | None = None
         self._apply_scope({})
+        assert self._flow_filter is not None
+        self._flow_filter.set_capture_enabled(
+            bool(getattr(args, "capture_enabled", True))
+        )
         self._stop_requested = False
         self._stop_started = False
         self._announced = False
@@ -131,6 +141,9 @@ class ProxyWorker:
     def _on_parent_message(self, topic: str, data: dict) -> None:
         if topic == "scope.updated":
             self._apply_scope(data)
+        elif topic == "capture.updated":
+            if self._flow_filter is not None:
+                self._flow_filter.set_capture_enabled(bool(data.get("enabled", True)))
         else:
             logger.debug("Ignoring parent message topic %r", topic)
 

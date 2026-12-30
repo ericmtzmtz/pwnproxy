@@ -248,6 +248,88 @@ class TestWorkerRelayGate:
             await harness.stop()
 
 
+class TestWorkerRelayResponseChannel:
+    """Item 5: in subprocess mode ``proxy.flow`` must also surface ``response``.
+
+    The embedded engine publishes ``response`` from HookRelayAddon; the worker
+    relay is the only place the subprocess path can produce it, and both
+    SessionConsumer (hook_bus ``response``) and ``/ws/traffic`` read it.
+    """
+
+    @pytest.mark.asyncio
+    async def test_proxy_flow_publishes_response_once(self, monkeypatch):
+        monkeypatch.delenv("PWNPROXY_AUTO_SCAN", raising=False)
+        harness = RelayHarness(ScopeConfig(SCOPE_ON))
+        response_queue = harness.hook_bus.register("response")
+        await harness.start()
+        try:
+            harness.deliver(IN_SCOPE_URL)
+            flow = response_queue.get_nowait()
+            assert (flow.url, flow.session_id) == (IN_SCOPE_URL, "JuiceShop")
+            await _wait_for(lambda: harness.flow_scanner.seen == [IN_SCOPE_URL])
+
+            # The later proxy.done announces the stored row; it must not
+            # publish a second response for the same capture.
+            assert response_queue.qsize == 0
+            harness.deliver(IN_SCOPE_URL, topic="proxy.done")
+            await asyncio.sleep(0.2)
+            assert response_queue.qsize == 0
+        finally:
+            await harness.stop()
+
+    @pytest.mark.asyncio
+    async def test_response_is_published_even_when_scope_blocks_auto_scan(self, monkeypatch):
+        monkeypatch.delenv("PWNPROXY_AUTO_SCAN", raising=False)
+        harness = RelayHarness(ScopeConfig({"enabled": False, "in_scope": []}))
+        response_queue = harness.hook_bus.register("response")
+        await harness.start()
+        try:
+            harness.deliver(NOISE_URL)
+            flow = response_queue.get_nowait()
+            await asyncio.sleep(0.2)
+
+            assert (flow.url, harness.flow_scanner.seen) == (NOISE_URL, [])
+        finally:
+            await harness.stop()
+
+
+class TestEnvAutoScanOff:
+    """Item 1: PWNPROXY_AUTO_SCAN=false stores the flow, scans nothing."""
+
+    @pytest.mark.asyncio
+    async def test_relay_delivers_nothing_to_plugins_when_env_off(self, monkeypatch):
+        monkeypatch.setenv("PWNPROXY_AUTO_SCAN", "false")
+        harness = RelayHarness(ScopeConfig(SCOPE_ON))
+        stored = harness.hook_bus.register("flow_stored")
+        response_queue = harness.hook_bus.register("response")
+        await harness.start()
+        try:
+            harness.deliver(IN_SCOPE_URL)
+            harness.deliver(IN_SCOPE_URL, topic="proxy.done")
+            harness.deliver_stored(IN_SCOPE_URL)
+            await asyncio.sleep(0.3)
+
+            assert (harness.flow_scanner.seen, harness.done_scanner.seen) == ([], [])
+            # Storage/comms channels are unaffected: row announced, live
+            # response published, only the scan delivery is off.
+            assert stored.get_nowait()["url"] == IN_SCOPE_URL
+            assert response_queue.get_nowait().url == IN_SCOPE_URL
+        finally:
+            await harness.stop()
+
+    @pytest.mark.asyncio
+    async def test_relay_scans_when_env_on(self, monkeypatch):
+        monkeypatch.setenv("PWNPROXY_AUTO_SCAN", "true")
+        harness = RelayHarness(ScopeConfig(SCOPE_ON))
+        await harness.start()
+        try:
+            harness.deliver(IN_SCOPE_URL)
+            await _wait_for(lambda: harness.flow_scanner.seen == [IN_SCOPE_URL])
+            assert harness.flow_scanner.seen == [IN_SCOPE_URL]
+        finally:
+            await harness.stop()
+
+
 # ── Embedded proxy addons (HookRelayAddon + StorageAddon) ────────────────────
 
 
@@ -289,6 +371,42 @@ class TestEmbeddedAddonGate:
         relay.response(_mitm_flow(IN_SCOPE_URL))
 
         assert bus.channels() == ["response", "done", "flow"]
+
+    def test_env_auto_scan_off_publishes_response_but_not_scan_channels(self, monkeypatch):
+        monkeypatch.setenv("PWNPROXY_AUTO_SCAN", "false")
+        bus = RecordingHookBus()
+        relay = HookRelayAddon(bus, flow_filter=FlowFilter(ScopeConfig(SCOPE_ON)))
+
+        relay.response(_mitm_flow(IN_SCOPE_URL))
+
+        assert bus.channels() == ["response"]
+
+    @pytest.mark.asyncio
+    async def test_env_auto_scan_off_stores_without_done(self, monkeypatch):
+        monkeypatch.setenv("PWNPROXY_AUTO_SCAN", "false")
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            engine = create_async_engine(f"sqlite+aiosqlite:///{Path(tmp) / 'traffic.db'}")
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            addon = StorageAddon(
+                engine,
+                hook_bus=RecordingHookBus(),
+                flow_filter=FlowFilter(ScopeConfig(SCOPE_ON)),
+            )
+            try:
+                addon.response(_mitm_flow(IN_SCOPE_URL))
+                await addon.wait_until_idle()
+
+                factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+                async with factory() as session:
+                    rows = (await session.execute(select(FlowRecord))).scalars().all()
+
+                assert ([row.url for row in rows], addon.hook_bus.channels()) == (
+                    [IN_SCOPE_URL],
+                    ["flow_stored"],
+                )
+            finally:
+                await engine.dispose()
 
     @pytest.mark.asyncio
     async def test_done_payload_carries_readable_bodies_and_truncated_flags(self):

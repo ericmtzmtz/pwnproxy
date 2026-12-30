@@ -1,12 +1,18 @@
+import asyncio
 import json
+import types
 from unittest.mock import AsyncMock, MagicMock
 
+import mitmproxy.connection as conn
 import pytest
+from mitmproxy import http
 
+from pwnproxy.services.proxy.interceptor.addon import InterceptorAddon
 from pwnproxy.services.session.manager import (
     ScopeConfig,
 )
 from pwnproxy.shared.bus.topics import SCOPE_UPDATED
+from pwnproxy.shared.flow_filter import FlowFilter
 from pwnproxy.transport.rest.app import app
 
 
@@ -204,6 +210,38 @@ class TestScopeAPI:
             "scope.updated",
             {"in_scope": ["https://burp.example/*"], "out_of_scope": [], "enabled": True},
         )
+
+    def test_update_scope_rewires_interceptor_with_a_real_flow_filter(self, scope_client):
+        """Item 7: push_scope must hand the addon a FlowFilter (.allow),
+        never a lambda — the addon calls ``self._flow_filter.allow(url)``."""
+        manager = app.state.session_manager
+        manager.flow_filter = None
+        manager.get_scope = lambda: manager.scope
+        queue: asyncio.Queue = asyncio.Queue()
+        addon = InterceptorAddon(queue)
+        addon.set_enabled(True)
+        app.state.interceptor_controller = types.SimpleNamespace(_addon=addon)
+
+        resp = scope_client.put(
+            "/api/v1/sessions/scope",
+            json={"in_scope": ["https://target.com/*"], "enabled": True},
+        )
+        assert resp.status_code == 200
+        assert isinstance(addon._flow_filter, FlowFilter)
+
+        def _mitm_flow(url: str):
+            client = conn.Client(peername=("127.0.0.1", 1234), sockname=("1.2.3.4", 5678))
+            server = conn.Server(peername=("93.184.216.34", 443), address=("93.184.216.34", 443))
+            flow = http.HTTPFlow(client, server)
+            flow.request = http.Request.make("GET", url)
+            flow.response = http.Response.make(200, b"ok", {"content-type": "text/plain"})
+            return flow
+
+        # In scope: intercepted, no AttributeError. Out of scope: skipped.
+        addon.request(_mitm_flow("https://target.com/path"))
+        assert (addon.pending_count(), queue.qsize()) == (1, 1)
+        addon.request(_mitm_flow("https://other.example/path"))
+        assert (addon.pending_count(), queue.qsize()) == (1, 1)
 
     def test_update_scope_sends_to_crawler(self, scope_client):
         """scope.updated is sent to crawler subprocess via feed bridge."""

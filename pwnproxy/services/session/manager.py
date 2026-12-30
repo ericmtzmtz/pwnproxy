@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Callable, Iterable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -366,6 +367,10 @@ class SessionManager:
 
         self.scope = ScopeConfig()
         self.proxy_config = ProxyConfig()
+        #: Main-process FlowFilter wired at boot (see cli/start.py): the
+        #: live holder REST endpoints toggle/hot-swap. Untyped on purpose:
+        #: FlowFilter imports ScopeConfig from this module.
+        self.flow_filter: Any = None
         self.task_store: TaskStore | None = None
 
         self._plugin_loader: any | None = None
@@ -767,6 +772,35 @@ class SessionManager:
         await self._notify_change()
         self._note_backup_open(path)
         self._note_backup_left(previous, path)
+
+    async def _use_default_session(self) -> None:
+        """Activate ``default`` and read its saved scope/proxy config.
+
+        Boot lands here when there is no last session to restore (or the
+        user asked for no restore). Pointing the engines is not enough:
+        :meth:`load` also reads ``scope.json``/``proxy.json``, and skipping
+        that read here silently dropped a saved scope rule. The folder may
+        not exist yet — ``_point_engines`` creates it — so there is no
+        scope to read in that case, same as :meth:`load` on a fresh folder.
+        Host/port requested at startup survive, exactly as in :meth:`load`.
+        """
+        self._active_name = DEFAULT_SESSION_NAME
+        self._active_path = SESSIONS_ROOT / DEFAULT_SESSION_NAME
+        await self._point_engines(self._active_path)
+
+        scope_file = self._active_path / "scope.json"
+        if scope_file.exists():
+            self.scope = ScopeConfig(json.loads(scope_file.read_text()))
+        else:
+            self.scope = ScopeConfig()
+
+        proxy_file = self._active_path / "proxy.json"
+        base_config = (
+            ProxyConfig(json.loads(proxy_file.read_text()))
+            if proxy_file.exists()
+            else ProxyConfig()
+        )
+        self._reset_proxy_config(base_config)
 
     @staticmethod
     async def delete_session(name: str, *, backup: bool = True) -> Path:

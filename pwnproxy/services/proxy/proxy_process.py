@@ -23,9 +23,10 @@ from pwnproxy.shared.worker_process import WorkerProcess, WorkerStartError
 
 logger = logging.getLogger(__name__)
 
-#: (host, port, ssl_insecure, upstream, db_path): the parameters a restart
-#: would change. Re-starting with the same tuple only re-sends the scope.
-_LaunchParams = tuple[str, int, bool, str | None, str | None]
+#: (host, port, ssl_insecure, upstream, db_path, capture_enabled): the
+#: parameters a restart would change. Re-starting with the same tuple only
+#: re-sends the scope.
+_LaunchParams = tuple[str, int, bool, str | None, str | None, bool]
 
 
 def _parse_scope_json(scope_json: str | None) -> dict | None:
@@ -104,6 +105,8 @@ class ProxyProcess:
             args.append("--ssl-insecure")
         if config.upstream:
             args.extend(["--upstream", config.upstream])
+        if not config.capture_enabled:
+            args.append("--no-capture-enabled")
         if db_path:
             args.extend(["--db-path", db_path])
         return args
@@ -153,6 +156,18 @@ class ProxyProcess:
             return
         worker.send("scope.updated", data)
 
+    def send_capture_update(self, enabled: bool) -> bool:
+        """Send a live capture on/off order to the worker over stdin.
+
+        Returns ``False`` when there is no live worker to receive it (the
+        state still lands in ``proxy_config`` and is passed as a worker
+        argument on the next start).
+        """
+        worker = self._worker
+        if worker is None:
+            return False
+        return worker.send("capture.updated", {"enabled": bool(enabled)})
+
     # -- internals (callers hold the lock) ---------------------------------
 
     async def _start_locked(
@@ -167,6 +182,7 @@ class ProxyProcess:
             config.ssl_insecure,
             config.upstream,
             db_path,
+            config.capture_enabled,
         )
         if self.active and self._last_params == params:
             await self.send_scope_update(scope_json or "{}")

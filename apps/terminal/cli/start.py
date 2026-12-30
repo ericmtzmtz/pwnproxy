@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.console import Console
@@ -50,6 +51,21 @@ def _web_ui_url(token: str | None, web_port: int = DEFAULT_WEB_PORT) -> str:
     return f"{url}#token={token}" if token else url
 
 
+def _set_cli_proxy_config(session_manager: Any, host: str, proxy_port: int, upstream: str | None) -> None:
+    """Apply the CLI host/port/upstream onto ``session_manager.proxy_config``.
+
+    Host/port always come from the CLI; upstream only when one was given,
+    so an omitted ``--upstream`` never clobbers the value a session saved
+    in its ``proxy.json``. Applied before the session operations and again
+    after them, because ``load()``/``_use_default_session()`` reset the
+    config from the session files (keeping only host/port).
+    """
+    session_manager.proxy_config.host = host
+    session_manager.proxy_config.port = proxy_port
+    if upstream is not None:
+        session_manager.proxy_config.upstream = upstream
+
+
 def startup_panel_lines(
     *,
     session_name: str | None,
@@ -62,6 +78,8 @@ def startup_panel_lines(
     env_token: bool = False,
     upstream: str | None = None,
     dashboard: bool = False,
+    proxy_running: bool = True,
+    proxy_last_error: str | None = None,
 ) -> list[str]:
     """Build the lines of the startup panel.
 
@@ -87,16 +105,28 @@ def startup_panel_lines(
             file, so the fragment is omitted).
         upstream: Upstream proxy URL, when one was given.
         dashboard: Whether the TUI was launched.
+        proxy_running: Whether the proxy worker is actually up. When
+            ``False`` the panel says so instead of printing its address as
+            if it were ready (callers that do not know pass the default).
+        proxy_last_error: Sentence of the last failed start, shown under
+            the not-started line when there is one.
 
     Returns:
         Rich-markup lines, ready for ``Panel("\\n".join(...))``.
     """
-    lines = [
-        f"[green]Session:[/] {session_name or '[dim](none)[/]'}",
-        f"[green]Proxy    →[/] [bold]http://{host}:{proxy_port}[/]",
-        f"[green]API      →[/] [bold]http://{host}:{api_port}[/]",
-        f"[green]API Docs →[/] [bold]http://{host}:{api_port}/docs[/]",
-    ]
+    lines = [f"[green]Session:[/] {session_name or '[dim](none)[/]'}"]
+    if proxy_running:
+        lines.append(f"[green]Proxy    →[/] [bold]http://{host}:{proxy_port}[/]")
+    else:
+        lines.append("[yellow]Proxy    →[/] [yellow]not started[/]")
+        if proxy_last_error:
+            lines.append(f"[red]Proxy error:[/] {escape(proxy_last_error)}")
+    lines.extend(
+        [
+            f"[green]API      →[/] [bold]http://{host}:{api_port}[/]",
+            f"[green]API Docs →[/] [bold]http://{host}:{api_port}/docs[/]",
+        ]
+    )
     if api_token_path is not None:
         lines.append(f"[green]API token →[/] [dim]{api_token_path}[/]")
     if env_token:
@@ -282,15 +312,19 @@ def start(
             hook_bus.publish(SCOPE_UPDATED, scope_dict)
 
         session_manager.set_scope_change_handler(_on_scope_change)
-        # Override proxy host/port with CLI values BEFORE any session ops
-        session_manager.proxy_config.host = host
-        session_manager.proxy_config.port = proxy_port
+        # Override proxy host/port/upstream with CLI values BEFORE any
+        # session ops (re-applied after them: load() resets the config
+        # from the session files, keeping only host/port).
+        _set_cli_proxy_config(session_manager, host, proxy_port, upstream)
 
         # Dynamic scope filter using FlowFilter, stays in sync with session scope.
         # ``scope_provider`` makes every decision read the scope in force: the
         # REST API replaces ``session_manager.scope`` on each change, and this
         # filter is what gates the auto-scan delivery below.
         flow_filter = FlowFilter(session_manager.scope, scope_provider=session_manager.get_scope)
+        # REST endpoints reach this same instance for the live capture
+        # toggle and for the interceptor scope re-wire.
+        session_manager.flow_filter = flow_filter
 
         proxy = ProxyProcess()
         session_manager.set_proxy_engine(proxy)
@@ -307,15 +341,9 @@ def start(
 
         # ── Session operations ──
         async def _use_default_session() -> None:
-            # Read the sessions root from the manager module at call time: a
-            # local copy of the path would drift from SESSIONS_ROOT.
-            from pwnproxy.services.session import manager as session_manager_module
-
-            session_manager._active_name = session_manager_module.DEFAULT_SESSION_NAME
-            session_manager._active_path = (
-                session_manager_module.SESSIONS_ROOT / session_manager_module.DEFAULT_SESSION_NAME
-            )
-            await session_manager._point_engines(session_manager._active_path)
+            # The manager owns the default-session activation, saved
+            # scope/proxy config included (see SessionManager).
+            await session_manager._use_default_session()
 
         prompted = False
         chosen: str | None = None
@@ -352,6 +380,14 @@ def start(
             # traceback.
             console.print(f"[red]{exc}[/]")
             raise typer.Exit(1) from exc
+
+        # load()/default activation reset proxy_config from the session
+        # files (host/port survive, upstream does not): put the CLI
+        # values back so --upstream reaches the worker arguments.
+        _set_cli_proxy_config(session_manager, host, proxy_port, upstream)
+        # The main-process filter was built before the session config was
+        # read; sync its capture switch with the config now in force.
+        flow_filter.set_capture_enabled(bool(session_manager.proxy_config.capture_enabled))
 
         if session_manager.active_name is None:
             from pwnproxy.services.session.backup import no_sessions_notice
@@ -520,6 +556,8 @@ def start(
             env_token=bool((os.environ.get(TOKEN_ENV) or "").strip()),
             upstream=upstream,
             dashboard=dashboard_task is not None,
+            proxy_running=proxy.running,
+            proxy_last_error=proxy.last_error,
         )
         err_console.print(Panel("\n".join(panel_lines), title="[bold]pwnproxy[/]"))
 
