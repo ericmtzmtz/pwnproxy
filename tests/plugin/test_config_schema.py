@@ -607,6 +607,45 @@ class TestRenderValues:
 
         assert render_values(fields, None) == {"signing_key": {"set": False}}
 
+    def test_an_invalid_stored_value_is_repaired_to_the_declared_default(self):
+        fields = [
+            FieldSpec(key="environment", type="enum", choices=["lab", "staging"], default="lab")
+        ]
+
+        assert render_values(fields, {"environment": "production"}) == {
+            "environment": {
+                "value": "lab",
+                "warning": (
+                    "Stored value is invalid (value is not one of the declared "
+                    "choices); showing the declared default."
+                ),
+            }
+        }
+
+    def test_an_invalid_stored_value_without_a_default_is_warning_only(self):
+        fields = [FieldSpec(key="retries", type="integer", minimum=0, maximum=5)]
+
+        assert render_values(fields, {"retries": 99}) == {
+            "retries": {
+                "warning": (
+                    "Stored value is invalid (value is above the maximum 5); "
+                    "no declared default to show."
+                )
+            }
+        }
+
+    def test_a_valid_read_only_or_immutable_value_is_not_repaired(self):
+        """Write-side rules (read-only, immutable) do not invalidate a read."""
+        fields = [
+            FieldSpec(key="status", type="enum", choices=["active", "failing"], read_only=True),
+            FieldSpec(key="name", type="string", immutable=True),
+        ]
+
+        assert render_values(fields, {"status": "active", "name": "app"}) == {
+            "status": {"value": "active"},
+            "name": {"value": "app"},
+        }
+
 
 class TestScopeHelpers:
     # @escenario plugin-config/alcance-full-para-secretos/agent-no-escribe-un-secreto
