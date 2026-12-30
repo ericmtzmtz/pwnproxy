@@ -319,9 +319,9 @@ async def import_burp(request: Request, body: BurpImportRequest):
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}") from e
 
-    from apps.terminal.cli.import_cmd import _parse_burp_scope
+    from pwnproxy.services.session.burp_import import parse_burp_scope
 
-    raw = _parse_burp_scope(data)
+    raw = parse_burp_scope(data)
     if raw is None:
         return {"status": "ok", "imported": 0, "detail": "No scope found"}
 

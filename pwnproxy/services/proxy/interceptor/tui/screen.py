@@ -5,13 +5,13 @@ from textual.containers import Container, Horizontal, Vertical
 from textual.screen import ModalScreen, Screen
 from textual.widgets import Button, Header, Input, Label, Static, TextArea
 
-from apps.terminal.tui.interceptor_widget import InterceptorWidget
 from pwnproxy.services.intruder.tui.screen import IntruderScreen
 from pwnproxy.services.proxy.interceptor.controller import (
     FlowSnapshot,
     InterceptorController,
 )
 from pwnproxy.services.proxy.interceptor.diff import compute_full_diff
+from pwnproxy.services.proxy.interceptor.tui.interceptor_widget import InterceptorWidget
 from pwnproxy.shared.models import Flow
 
 MAX_TUI_BODY = 102_400  # 100 KB display cap

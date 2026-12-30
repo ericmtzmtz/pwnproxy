@@ -1,4 +1,4 @@
-"""Monotonicity of cartographer re-runs — Bug A (Eric field report, khealth).
+"""Monotonicity of cartographer re-runs — Bug A (Eric field report, synthetic example session).
 
 Re-running any phase must NEVER destroy previously stored information: every
 read coalesces the runs of a session by stable entity keys and field-level
