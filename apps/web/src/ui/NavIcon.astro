@@ -1,0 +1,13 @@
+---
+import { iconElements, svgAttrs } from "@/navigation/icons";
+
+export interface Props {
+  name: string;
+}
+
+const elements = iconElements(Astro.props.name);
+---
+
+<svg {...svgAttrs}>
+  {elements.map(({ tag: Tag, attrs }) => <Tag {...attrs} />)}
+</svg>

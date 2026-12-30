@@ -1,7 +1,7 @@
 ---
 import ThemeToggle from "@/ui/ThemeToggle.astro";
 import { DASHBOARD_ITEM, NAV_GROUPS, NAV_ITEMS, activeHrefFor, groupHeadingId } from "@/navigation/nav.ts";
-import { NAV_ICONS } from "@/navigation/icons.ts";
+import NavIcon from "@/ui/NavIcon.astro";
 
 export interface Props {
   current: string;
@@ -11,14 +11,6 @@ export interface Props {
 const { current, open } = Astro.props;
 const activeHref = activeHrefFor(current);
 const settings = NAV_ITEMS.find((item) => item.href === "/settings")!;
-
-function iconMarkup(icon: string): string {
-  const elements = NAV_ICONS[icon];
-  if (!elements) return "";
-  return elements
-    .map((el) => `<${el.tag} ${Object.entries(el.attrs).map(([k, v]) => `${k}="${v}"`).join(" ")} />`)
-    .join("");
-}
 
 function linkClass(href: string): string {
   return `flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors ${
@@ -47,7 +39,7 @@ function linkClass(href: string): string {
       <li>
         <a href={DASHBOARD_ITEM.href} class={linkClass(DASHBOARD_ITEM.href)} aria-current={activeHref === DASHBOARD_ITEM.href ? "page" : undefined}>
           <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true" set:html={iconMarkup(DASHBOARD_ITEM.icon)} />
+            <NavIcon name={DASHBOARD_ITEM.icon} />
           </span>
           {DASHBOARD_ITEM.label}
         </a>
@@ -62,7 +54,7 @@ function linkClass(href: string): string {
             <li>
               <a href={item.href} class={linkClass(item.href)} aria-current={activeHref === item.href ? "page" : undefined}>
                 <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true" set:html={iconMarkup(item.icon)} />
+                  <NavIcon name={item.icon} />
                 </span>
                 {item.label}
                 {item.badgeId && (
@@ -79,7 +71,7 @@ function linkClass(href: string): string {
   <div class="shrink-0 border-t border-neutral-800 px-2 pt-2">
     <a href={settings.href} class={linkClass(settings.href)} aria-current={activeHref === settings.href ? "page" : undefined}>
       <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true" set:html={iconMarkup(settings.icon)} />
+        <NavIcon name={settings.icon} />
       </span>
       {settings.label}
     </a>

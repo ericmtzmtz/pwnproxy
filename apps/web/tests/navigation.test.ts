@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   DASHBOARD_ITEM,
@@ -42,7 +43,7 @@ test("groups and order are exact", () => {
 });
 
 test("every page has a nav entry (roles maps to PwnAgent)", () => {
-  const pagesDir = new URL("../src/pages", import.meta.url).pathname.replace(/^\//, "");
+  const pagesDir = fileURLToPath(new URL("../src/pages", import.meta.url));
   const routes: string[] = [];
   const walk = (dir: string, prefix: string) => {
     for (const entry of readdirSync(dir)) {
