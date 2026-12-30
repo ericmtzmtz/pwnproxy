@@ -14,6 +14,9 @@ import json
 
 import pytest
 
+from pwnproxy.plugins.core.config_schema import PluginValidationError
+from pwnproxy.plugins.scanners.authorization_matrix import messages_stateful as messages
+from pwnproxy.plugins.scanners.authorization_matrix.plugin import AuthorizationMatrixPlugin
 from pwnproxy.plugins.scanners.authorization_matrix.stateful_shadow_routes import probe_shadow_routes
 
 from ._stateful_fakes import (
@@ -179,3 +182,15 @@ async def test_the_summary_carries_counts_hosts_and_names_only():
         ["dry_run", "findings_emitted", "requests_sent", "routes_probed", "skipped_out_of_scope"],
         False,
     )
+
+
+async def test_the_stateful_actions_refuse_without_a_session():
+    """The wiring: a never-loaded instance (the kind the catalog builds to read
+    configuration, with no context and no open store) refuses in words, before
+    touching any session window."""
+    plugin = AuthorizationMatrixPlugin()
+
+    with pytest.raises(PluginValidationError) as error:
+        await plugin.run_action("probe_shadow_routes", {})
+
+    assert (error.value.field, error.value.message) == ("session", messages.stateful_session_required())

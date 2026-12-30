@@ -121,8 +121,8 @@ async def _log_scan_to_db(
 
     The row ``status`` mirrors the coverage ``status``: ``"ran"`` (or absent,
     for legacy dicts) becomes ``"completed"``, ``"skipped"`` and ``"failed"``
-    are stored verbatim, together with ``requests_sent`` / ``skip_reason`` /
-    ``error`` (glass-box reporting).
+    are stored verbatim, together with ``requests_sent`` / ``requests_failed``
+    / ``skip_reason`` / ``error`` (glass-box reporting).
 
     Args:
         flow: The scanned flow (its id/url/method identify the row).
@@ -163,6 +163,7 @@ async def _log_scan_to_db(
                     truncated=int(entry.get("points_truncated", 0)),
                     truncated_points=json.dumps(points) if points else None,
                     requests_sent=int(entry.get("requests_sent", 0) or 0),
+                    requests_failed=int(entry.get("requests_failed", 0) or 0),
                     skip_reason=entry.get("skip_reason"),
                     error=entry.get("error"),
                 )

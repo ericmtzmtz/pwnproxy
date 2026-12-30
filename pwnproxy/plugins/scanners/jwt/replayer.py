@@ -1,13 +1,22 @@
-"""The JWT replayer: one captured request, one slot substituted.
+"""The JWT replayer: one captured request, one token value, every copy substituted.
 
 Subclassing ``RequestReplayer`` is the contract: the core keeps the client, the
 timeouts and the rate limit, and this module overrides **only** the documented hook
 ``_build_request``. Before every replay the detector leaves a
 :class:`~pwnproxy.plugins.scanners.jwt.forge.ForgePlan` on the replayer
 (:meth:`JwtReplayer.forge`) and the hook rebuilds the captured request with that
-slot replaced - **baseline** (as captured), **drop** (the header removed, the cookie
+slot substituted - **baseline** (as captured), **drop** (the header removed, the cookie
 pair removed, the JSON field or query value set to ``""``) or **replace** (the slot
 carries the forged token; the header keeps its scheme, e.g. ``Bearer``).
+
+The same captured value may ride in several places at once while being tested
+once (see ``tokens``: one value, one slot). Substituting only the tested slot
+would leave the other copies carrying the valid token, so a server that
+accepts any of them would answer the without-token control with the leftover
+copy - and the slot would be skipped as if the endpoint needed no token at
+all. Drop and replace therefore transform **every** remaining copy of the
+slot's token (other headers, cookie pairs, query parameters, body fields) the
+same way; a request where nothing of the token remains is returned untouched.
 
 **The token travels in the plan, not in the payload**: the payload of a token holds
 the operator's claims and ``replay``'s payload string is registered by the core, so
@@ -29,7 +38,7 @@ from typing import Any
 import httpx
 
 from pwnproxy.plugins.scanners.jwt.forge import BASELINE, DROP, REPLACE, ForgePlan
-from pwnproxy.plugins.scanners.jwt.tokens import TokenSlot
+from pwnproxy.plugins.scanners.jwt.tokens import TOKEN_HEADERS, TokenSlot, _percent_decode
 from pwnproxy.shared.scan.params import InjectionPoint, _delete_header
 from pwnproxy.shared.scan.replayer import RequestReplayer
 from pwnproxy.shared.scan.urls import netloc_of, path_of
@@ -134,17 +143,146 @@ def _apply_plan(point: InjectionPoint, plan: ForgePlan) -> httpx.Request:
             content=_captured_body(point),
         )
     if plan.action == DROP:
-        return _dropped_request(point, plan.slot)
+        return _transform_all_token_copies(
+            _dropped_request(point, plan.slot), plan.slot.token, None
+        )
     if plan.action == REPLACE:
         if not plan.token:
             raise JwtReplayError("a replace plan arrived without a token")
-        return _replaced_request(point, plan.slot, plan.token)
+        return _transform_all_token_copies(
+            _replaced_request(point, plan.slot, plan.token), plan.slot.token, plan.token
+        )
     raise JwtReplayError(f"unknown plan action '{plan.action}'")
 
 
 def _captured_body(point: InjectionPoint) -> bytes | None:
     """The captured body as bytes (``None`` when the flow had none)."""
     return point.original_body.encode("utf-8") if point.original_body else None
+
+
+def _transform_all_token_copies(
+    request: httpx.Request, token: str, replacement: str | None
+) -> httpx.Request:
+    """Drop or replace every remaining copy of ``token`` in ``request``.
+
+    The plan's slot is already transformed by the caller; this pass sweeps the
+    rest of the request (other headers, cookie pairs, query parameters, body
+    fields) for the same captured value, so no leftover copy can authenticate
+    a control or a probe. ``replacement is None`` is the without-token control
+    (copies are emptied or removed); otherwise every copy carries the forged
+    ``replacement``. When nothing of the token remains, the request is
+    returned untouched.
+    """
+    if not token:
+        return request
+    headers = dict(request.headers)
+    url = str(request.url)
+    new_headers = _headers_with_token_copies(headers, token, replacement)
+    new_url = _url_with_token_copies(url, token, replacement)
+    new_body, body_changed = _body_with_token_copies(request.content, token, replacement)
+    if new_headers == headers and new_url == url and not body_changed:
+        return request
+    if body_changed:
+        _delete_header(new_headers, "content-length")
+    return httpx.Request(request.method, new_url, headers=new_headers, content=new_body or None)
+
+
+def _headers_with_token_copies(
+    headers: dict[str, str], token: str, replacement: str | None
+) -> dict[str, str]:
+    """Every header with the token copies dropped or replaced."""
+    transformed: dict[str, str] = {}
+    for name, value in headers.items():
+        if name.lower() == "cookie":
+            cookie = _cookie_with_token_copies(value, token, replacement)
+            if cookie is not None:
+                transformed[name] = cookie
+        elif token not in value:
+            transformed[name] = value
+        elif replacement is not None:
+            transformed[name] = value.replace(token, replacement)
+        elif name.lower() in TOKEN_HEADERS or value.strip() == token:
+            continue  # a credential header with no token left is dropped whole
+        else:
+            cleaned = " ".join(value.replace(token, "").split())
+            if cleaned and cleaned.lower() not in ("bearer", "basic", "token"):
+                transformed[name] = cleaned
+    return transformed
+
+
+def _cookie_with_token_copies(
+    value: str, token: str, replacement: str | None
+) -> str | None:
+    """The cookie header with the token copies dropped or replaced (``None`` when empty)."""
+    kept: list[str] = []
+    for pair_name, pair_value in _cookie_pairs(value):
+        if pair_value == token:
+            if replacement is not None:
+                kept.append(f"{pair_name}={replacement}")
+        elif token in pair_value:
+            new_value = pair_value.replace(token, replacement or "")
+            if replacement is not None or new_value:
+                kept.append(f"{pair_name}={new_value}")
+        else:
+            kept.append(f"{pair_name}={pair_value}")
+    return "; ".join(kept) if kept else None
+
+
+def _url_with_token_copies(url: str, token: str, replacement: str | None) -> str:
+    """The URL with every query copy of the token dropped or replaced."""
+    head, separator, rest = url.partition("?")
+    if not separator:
+        return url
+    query, fragment_separator, fragment = rest.partition("#")
+    chunks: list[str] = []
+    for chunk in query.split("&"):
+        name, equals, value = chunk.partition("=")
+        decoded = _percent_decode(value) if equals else ""
+        if decoded == token:
+            chunks.append(f"{name}={replacement or ''}")
+        elif token in decoded:
+            chunks.append(f"{name}={decoded.replace(token, replacement or '')}")
+        else:
+            chunks.append(chunk)
+    rebuilt = f"{head}?{'&'.join(chunks)}"
+    if fragment_separator:
+        rebuilt = f"{rebuilt}#{fragment}"
+    return rebuilt
+
+
+def _body_with_token_copies(
+    body: bytes, token: str, replacement: str | None
+) -> tuple[bytes, bool]:
+    """The body with the token copies dropped or replaced, and whether it changed."""
+    if not body or token.encode("utf-8") not in body:
+        return body, False
+    try:
+        document = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        replaced = body.replace(token.encode("utf-8"), (replacement or "").encode("utf-8"))
+        return replaced, replaced != body
+    transformed = _json_with_token_copies(document, token, replacement)
+    if transformed == document:
+        return body, False
+    return json.dumps(transformed, separators=(",", ":"), ensure_ascii=False).encode("utf-8"), True
+
+
+def _json_with_token_copies(node: Any, token: str, replacement: str | None) -> Any:
+    """A JSON value with every string copy of the token dropped or replaced."""
+    if isinstance(node, str):
+        if node == token:
+            return replacement or ""
+        if token in node:
+            return node.replace(token, replacement or "")
+        return node
+    if isinstance(node, list):
+        return [_json_with_token_copies(item, token, replacement) for item in node]
+    if isinstance(node, dict):
+        return {
+            key: _json_with_token_copies(value, token, replacement)
+            for key, value in node.items()
+        }
+    return node
 
 
 def _dropped_request(point: InjectionPoint, slot: TokenSlot) -> httpx.Request:

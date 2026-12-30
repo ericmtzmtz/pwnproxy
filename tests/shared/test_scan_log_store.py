@@ -58,22 +58,23 @@ class TestFreshDatabase:
                 scanner_name="xss", status="completed",
                 duration_ms=12.5, finding_count=2,
                 truncated=1, truncated_points=json.dumps(points),
+                requests_sent=5, requests_failed=2,
             )
             await store.dispose()
 
         asyncio.run(run())
 
-        assert _columns(db)[-5:] == [
+        assert _columns(db)[-6:] == [
             "truncated", "truncated_points",
-            "requests_sent", "skip_reason", "error",
+            "requests_sent", "requests_failed", "skip_reason", "error",
         ]
         rows = _rows(db)
         assert len(rows) == 1
         assert rows[0]["scanner_name"] == "xss"
         assert rows[0]["truncated"] == 1
         assert json.loads(rows[0]["truncated_points"]) == points
-        # Glass-box columns default on a plain insert.
-        assert (rows[0]["requests_sent"], rows[0]["skip_reason"], rows[0]["error"]) == (0, None, None)
+        # Glass-box columns round-trip what the caller recorded.
+        assert (rows[0]["requests_sent"], rows[0]["requests_failed"], rows[0]["skip_reason"], rows[0]["error"]) == (5, 2, None, None)
 
     def test_defaults_when_truncation_not_given(self, tmp_path):
         db = str(tmp_path / "scan.db")
@@ -90,6 +91,7 @@ class TestFreshDatabase:
         asyncio.run(run())
         row = _rows(db)[0]
         assert (row["truncated"], row["truncated_points"], row["finding_count"]) == (0, None, 0)
+        assert (row["requests_sent"], row["requests_failed"], row["skip_reason"], row["error"]) == (0, 0, None, None)
 
 
 class TestPreExistingDatabase:
@@ -113,6 +115,7 @@ class TestPreExistingDatabase:
                 scanner_name="lfi", status="completed",
                 duration_ms=3.0, finding_count=1,
                 truncated=1, truncated_points=json.dumps(points),
+                requests_failed=3,
             )
             await store.dispose()
 
@@ -120,16 +123,18 @@ class TestPreExistingDatabase:
 
         # The ALTER leaves the new columns at the end; the pre-existing row gets
         # the column defaults (NOT NULL DEFAULT 0 -> 0, nullable text -> NULL).
-        assert _columns(db)[-5:] == [
+        assert _columns(db)[-6:] == [
             "truncated", "truncated_points",
-            "requests_sent", "skip_reason", "error",
+            "requests_sent", "requests_failed", "skip_reason", "error",
         ]
         rows = _rows(db)
         assert [r["flow_id"] for r in rows] == ["old", "f2"]
         assert rows[0]["truncated"] == 0
         assert rows[0]["truncated_points"] is None
+        assert rows[0]["requests_failed"] == 0
         assert rows[1]["truncated"] == 1
         assert json.loads(rows[1]["truncated_points"]) == points
+        assert rows[1]["requests_failed"] == 3
 
     def test_create_table_is_idempotent_on_updated_database(self, tmp_path):
         db = str(tmp_path / "scan.db")
