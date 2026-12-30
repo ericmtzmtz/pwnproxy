@@ -602,6 +602,16 @@ function clampValue(value: number, lo: number, hi: number): number {
   return Math.min(Math.max(value, lo), hi);
 }
 
+/** Per-side room kept free around the target, in px. The page passes the
+ *  same `CHROME_INSETS` the fit uses, so an automatic placement never puts
+ *  a card under the floating chrome (the top band is the taller side). */
+export interface ViewInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
 /**
  * The pan that shows `targetId` with the least movement ("where it is placed
  * alone"): the card ALWAYS lands fully visible with 16 px of margin (plus an
@@ -609,35 +619,40 @@ function clampValue(value: number, lo: number, hi: number): number {
  * daughters join, but only if the enlarged box still fits; then its mother,
  * the same way. The current pan is clamped into the feasible interval, so a
  * card that is already visible does not move.
+ *
+ * `insets` replaces the symmetric `margin` with per-side room (the chrome
+ * band on top, the legend and zoom on the bottom, 16 px on the sides); the
+ * default stays the old symmetric margin.
  */
 export function ensureVisibleOffset(
   layout: TreeLayout,
   targetId: string,
   viewport: ViewportSize,
   current: PanOffset,
-  options?: { zoom?: number; margin?: number; gutter?: number },
+  options?: { zoom?: number; margin?: number; gutter?: number; insets?: ViewInsets },
 ): PanOffset {
   const target = layout.byId.get(targetId);
   if (!target) return current;
   const zoom = options?.zoom ?? 1;
   const pad = options?.margin ?? 16;
   const gutter = options?.gutter ?? 0;
+  const insets: ViewInsets = options?.insets ?? { top: pad, right: pad, bottom: pad, left: pad };
 
   const panFor = (x0: number, y0: number, x1: number, y1: number, pan: PanOffset): PanOffset => {
     const bw = (x1 - x0) * zoom;
     const bh = (y1 - y0) * zoom;
-    const loX = pad - x0 * zoom;
-    const hiX = viewport.width - pad - x1 * zoom;
-    const loY = pad - y0 * zoom;
-    const hiY = viewport.height - pad - y1 * zoom;
+    const loX = insets.left - x0 * zoom;
+    const hiX = viewport.width - insets.right - x1 * zoom;
+    const loY = insets.top - y0 * zoom;
+    const hiY = viewport.height - insets.bottom - y1 * zoom;
     return {
-      x: bw <= viewport.width - pad * 2 ? clampValue(pan.x, loX, hiX) : loX,
-      y: bh <= viewport.height - pad * 2 ? clampValue(pan.y, loY, hiY) : loY,
+      x: bw <= viewport.width - insets.left - insets.right ? clampValue(pan.x, loX, hiX) : loX,
+      y: bh <= viewport.height - insets.top - insets.bottom ? clampValue(pan.y, loY, hiY) : loY,
     };
   };
   const fits = (x0: number, y0: number, x1: number, y1: number): boolean =>
-    (x1 - x0) * zoom <= viewport.width - pad * 2 &&
-    (y1 - y0) * zoom <= viewport.height - pad * 2;
+    (x1 - x0) * zoom <= viewport.width - insets.left - insets.right &&
+    (y1 - y0) * zoom <= viewport.height - insets.top - insets.bottom;
 
   // Stage 1: the card alone, always fully visible with its margin.
   let box = [target.x, target.y, target.x + target.width + gutter, target.y + target.height];

@@ -31,6 +31,7 @@ import type {
   TreeLayout,
   ViewportSize,
 } from "../src/components/cartographer/map/treeLayout.ts";
+import { CHROME_INSETS, fitTransform } from "../src/components/cartographer/map/overlayState.ts";
 
 /* ---------- helpers ---------- */
 
@@ -939,4 +940,67 @@ test("zoom scales the box and the gutter reserves room for the channel", () => {
     height: target.height,
   };
   assertRectVisible(box, withGutter, 1, vp);
+});
+
+/* ---------- ensureVisibleOffset with the chrome insets ---------- */
+
+test("insets: the target stops at the chrome band (top and bottom), not at the 16 px margin", () => {
+  // The regression this pins: after the opening fit (which reserves
+  // CHROME_INSETS) the ensure pass used a symmetric margin of 16 and pulled
+  // the card back under the floating crumbs and search.
+  const vp: ViewportSize = { width: 1000, height: 800 };
+  const layout = layoutTree(treeWithTarget(6), null);
+  const target = layout.byId.get("target");
+  assert.ok(target);
+  // A pan far below: the card is above the fold, so the pan clamps to its
+  // feasible top edge — exactly what the margin/insets decide.
+  const withMargin = ensureVisibleOffset(layout, "target", vp, { x: 0, y: -5000 });
+  const withInsets = ensureVisibleOffset(layout, "target", vp, { x: 0, y: -5000 }, {
+    insets: CHROME_INSETS,
+  });
+  assert.equal(target.y + withMargin.y, 16);
+  assert.equal(target.y + withInsets.y, CHROME_INSETS.top);
+  // Left and right are the chrome's own 16 px: the horizontal pan is the same.
+  assert.equal(withInsets.x, withMargin.x);
+
+  // The same for the bottom: a card below the fold stops at the bottom band.
+  const below = layoutTree(treeWithTarget(40), null);
+  const far = below.byId.get("target");
+  const mother = below.byId.get("h2");
+  assert.ok(far && mother);
+  const down = ensureVisibleOffset(below, "target", vp, { x: 0, y: 0 }, { insets: CHROME_INSETS });
+  const lowest = Math.max(far.y + far.height, mother.y + mother.height);
+  assert.equal(lowest + down.y, vp.height - CHROME_INSETS.bottom);
+  const margin = ensureVisibleOffset(below, "target", vp, { x: 0, y: 0 });
+  assert.equal(lowest + margin.y, vp.height - 16);
+});
+
+test("insets: ensuring from the opening fit leaves every card clear of the top band", () => {
+  // fitTransform frames the tree with CHROME_INSETS; the ensure pass that
+  // follows for the focused node must not move the first row up into it.
+  const vp: ViewportSize = { width: 1000, height: 800 };
+  const layout = layoutTree(treeWithTarget(6), null);
+  const fit = fitTransform(vp.width, vp.height, layout.width, layout.height, {
+    minZoom: 0.8,
+    maxZoom: 1,
+  });
+  const fitted = { zoom: fit.zoom, x: fit.x, y: fit.y };
+  const session = layout.byId.get("session");
+  assert.ok(session);
+  const after = ensureVisibleOffset(layout, "session", vp, fitted, {
+    zoom: fit.zoom,
+    insets: CHROME_INSETS,
+  });
+  const firstTop = session.y * fit.zoom + after.y;
+  assert.ok(
+    firstTop >= CHROME_INSETS.top - 1e-6,
+    `first card top ${firstTop} is under the chrome band (${CHROME_INSETS.top})`,
+  );
+  // It did not drag the tree away from the fit either.
+  assert.deepEqual(after, { x: fit.x, y: fit.y });
+  // The margin-only call allows the top edge as high as its 16 px margin.
+  const old = ensureVisibleOffset(layout, "session", vp, { x: fit.x, y: -5000 }, {
+    zoom: fit.zoom,
+  });
+  assert.equal(session.y * fit.zoom + old.y, 16);
 });

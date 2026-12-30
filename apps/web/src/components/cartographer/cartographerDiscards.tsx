@@ -53,7 +53,7 @@ export function DiscardedNotice({
   const headline = count === 0 ? `No ${plural}` : `${count} ${count === 1 ? singular : plural}`;
   const since = count > 0 ? newSinceText(newCount) : null;
   return (
-    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-800 px-3 py-2 text-xs text-neutral-400">
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-800 px-4 py-1.5 text-xs text-neutral-400">
       <span>
         {headline}
         {since && <span class="ml-1.5">· {since}</span>}
@@ -90,7 +90,7 @@ export interface MapNoticesProps {
 function TestedNotesNotice({ notes }: { notes: string[] }) {
   if (notes.length === 0) return null;
   return (
-    <div class="border-b border-neutral-800 px-3 py-2 text-xs text-neutral-400">
+    <div class="border-b border-neutral-800 px-4 py-1.5 text-xs text-neutral-400">
       {notes.map((note) => (
         <p key={note}>{note}</p>
       ))}
@@ -180,28 +180,24 @@ export function PendingDiscardsNotice({ count, onJump }: { count: number | null;
   const one = count === 1;
   return (
     <div
-      class="rounded-md border border-warning-800 bg-warning-900/20 px-3 py-2 text-xs text-warning-300"
+      class="flex h-8 items-center gap-3 border-b border-warning-800 bg-warning-900/20 px-4 text-xs text-warning-300"
       role="status"
     >
-      <p>
+      <p class="min-w-0 truncate">
         {count} discard{one ? "" : "s"} proposed by an agent {one ? "is" : "are"} waiting for your decision
       </p>
       {onJump && (
-        <p class="mt-1">
-          <button
-            type="button"
-            class="rounded border border-warning-700 bg-neutral-950 px-2 py-1 text-[11px] font-semibold text-warning-200 hover:bg-warning-900/40 focus-visible:outline-2 focus-visible:outline-primary-200"
-            onClick={onJump}
-          >
-            Show next proposal
-          </button>
-        </p>
+        <button
+          type="button"
+          class="flex-none rounded border border-warning-700 bg-neutral-950 px-2 py-1 text-[11px] font-semibold text-warning-200 hover:bg-warning-900/40 focus-visible:outline-2 focus-visible:outline-primary-200"
+          onClick={onJump}
+        >
+          Show next proposal
+        </button>
       )}
-      <p class="mt-1">
-        <code class="rounded bg-neutral-950 px-1.5 py-0.5 font-mono text-[11px] text-neutral-200">
-          pwnproxy cartographer discards list --status proposed
-        </code>
-      </p>
+      <code class="hidden rounded bg-neutral-950 px-1.5 py-0.5 font-mono text-[11px] text-neutral-200 xl:inline">
+        pwnproxy cartographer discards list --status proposed
+      </code>
     </div>
   );
 }
