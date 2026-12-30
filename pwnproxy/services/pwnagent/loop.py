@@ -43,7 +43,11 @@ The full text is also scanned before truncation
 instruction-injection patterns; a hit adds a ``content_flags`` attribute to
 the opening tag and a warning banner INSIDE the wrapper, so the warning
 itself stays target data. Detection is best-effort and advisory: flagged
-content is still shown, never silently dropped or rewritten.
+content is still shown, never withheld. The invisible-Unicode and bidi
+families are additionally neutralized after detection (each character
+replaced by a visible ``[U+XXXX]`` marker, see
+:func:`pwnproxy.services.pwnagent.content_guard.strip_hidden_chars`); every
+other flagged family is left exactly as received.
 Loop-generated errors, human rejections and human answers are NOT wrapped:
 they did not come from the target.
 """
@@ -75,7 +79,7 @@ from pwnproxy.ai.llm.models import (
 )
 from pwnproxy.services.agents.resolution import resolve_agent_model
 from pwnproxy.services.hunt.sanitize import sanitize_text, sanitize_value
-from pwnproxy.services.pwnagent.content_guard import scan_content_flags
+from pwnproxy.services.pwnagent.content_guard import scan_content_flags, strip_hidden_chars
 from pwnproxy.services.pwnagent.tool_contract import (
     AskHumanArgs,
     FinishTaskArgs,
@@ -343,9 +347,15 @@ def _wrap_tool_output(tool_name: str, content: str) -> str:
     hit the banner goes inside the wrapper, ahead of the already-truncated
     text, and the opening tag gains a ``content_flags`` attribute. Clean
     content keeps the exact legacy format (no attribute, no banner).
+
+    Flags are computed on the original content first; only then are the
+    invisible-Unicode and bidi characters replaced by visible ``[U+XXXX]``
+    markers (the other flagged families stay exactly as received), so
+    detection still reports families the neutralization has just removed.
     """
     flags = scan_content_flags(content)
     text = sanitize_text(content)
+    text = strip_hidden_chars(text)
     text = _CLOSING_TAG_RE.sub(_CLOSING_TAG_REPLACEMENT, text)
     text = _truncate_tool_text(text)
     if not flags:

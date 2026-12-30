@@ -552,6 +552,18 @@ UI) or into the free-form `model_policy` object (at most 4 KB) sent when creatin
 (`POST /runs`); those two text slots are the intended hook, and pwnproxy itself stays unaware
 of any private knowledge base.
 
+pwnagent additionally neutralizes two deceptive-text families in tool output before it reaches a
+model: invisible Unicode characters and bidirectional override controls are replaced in place by
+visible `[U+XXXX]` markers naming the removed codepoint, never silently deleted. Hidden CSS,
+injection phrases, mixed-script homoglyphs and decoy-shaped credentials are left unmodified and
+flagged (`content_flags`), so the model treats them as untrusted target data and verifies them
+independently. Separately, an operator may optionally connect their own external knowledge base —
+notes or findings from earlier runs, for example — to a pwnagent run through those same two
+free-text hooks (the editable per-role `system_prompt` and the per-run `model_policy` field; see
+`openspec/changes/pwnagent/design.md`, D21). That is an advanced, optional integration:
+pwnagent ships with and requires no such base, and any instance the maintainers run themselves is
+private and not part of this repository.
+
 ## Architecture
 
 ```text

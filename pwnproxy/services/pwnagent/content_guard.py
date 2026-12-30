@@ -14,8 +14,14 @@ prompt: ...") and try to steer the agent from inside what should be data.
 :func:`scan_content_flags` is the detection half: it names which of those
 pattern families appear in a text so the caller can warn the model
 (the loop prepends a banner and a ``content_flags`` attribute, both INSIDE
-the ``<tool_output>`` wrapper). It only ever reports flags; it never removes,
-rewrites or withholds content.
+the ``<tool_output>`` wrapper). Detection alone never removes or withholds
+content. The one exception is :func:`strip_hidden_chars`, which neutralizes
+only the two families that are invisible by design -- the invisible
+formatting characters and the bidirectional controls -- replacing each
+occurrence with a visible ``[U+XXXX]`` marker naming the removed codepoint,
+never a silent deletion. Every other flagged family is left exactly as
+received: touching it blindly could destroy legitimate content, so it stays
+detection-plus-warning only.
 
 Best effort, not a promise of everything (same stance as
 :mod:`pwnproxy.services.hunt.sanitize` for outgoing secrets): CSS is matched
@@ -209,6 +215,29 @@ def _has_possible_decoy(text: str) -> bool:
         any(marker in run.upper() for marker in _DECOY_MARKERS)
         for run in _DECOY_KEY_SHAPE_RE.findall(text)
     )
+
+
+# ── neutralization (invisible_unicode + bidi_override only) ───────────────────
+
+#: Translation table for :func:`strip_hidden_chars`: each invisible or bidi
+#: character maps to a visible marker naming its codepoint, e.g. ``[U+200B]``.
+_STRIP_TRANSLATION: dict[int, str] = {
+    ord(char): f"[U+{ord(char):04X}]" for char in (*_INVISIBLE_CHARS, *_BIDI_CHARS)
+}
+
+
+def strip_hidden_chars(text: str) -> str:
+    """Replace every invisible/bidi character in *text* with a visible marker.
+
+    Each character from the invisible-formatting and bidirectional-control
+    lists above becomes a ``[U+XXXX]`` marker naming its codepoint (a
+    zero-width space, for instance, becomes ``[U+200B]``) -- never a silent
+    deletion, so the result shows visibly that something was removed at that
+    exact point. Those two families are invisible by design, so neutralizing
+    them costs no legitimate visible information; all other text, including
+    the other flagged families, is returned unchanged.
+    """
+    return text.translate(_STRIP_TRANSLATION)
 
 
 def scan_content_flags(text: str) -> list[str]:
