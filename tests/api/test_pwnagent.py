@@ -207,6 +207,12 @@ class TestKickAndState:
             [("human", "human", "text", "Shop audit\n\nAssess the test shop")],
         )
 
+    def test_kick_run_origin_is_pwnagent(self, pwnagent_app):
+        kicked = _kick(pwnagent_app.client)
+        assert kicked["run"]["origin"] == "pwnagent"
+        state = pwnagent_app.client.get(f"{BASE}/state").json()
+        assert state["run"]["origin"] == "pwnagent"
+
     def test_kick_without_body(self, pwnagent_app):
         response = pwnagent_app.client.post(f"{BASE}/kick")
         assert response.status_code == 201, response.text

@@ -57,6 +57,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from pwnproxy.services.hunt.contracts import HuntRunOrigin
 from pwnproxy.services.hunt.sanitize import FieldTooLarge
 from pwnproxy.services.hunt.service import HuntRunNotFound, HuntService
 from pwnproxy.services.pwnagent.brake import brake_status
@@ -469,7 +470,7 @@ async def kick(
     listing = await context.hunt.list_runs(limit=100)
     if any(run["status"] in _ACTIVE_STATUSES for run in listing.item["runs"]):
         raise HTTPException(status_code=409, detail=_ACTIVE_RUN_EXISTS_DETAIL)
-    run_change = await context.hunt.create_run()
+    run_change = await context.hunt.create_run(origin=HuntRunOrigin.PWNAGENT)
     run_id = str(run_change.item["id"])
     events: tuple[dict[str, Any], ...] = listing.events
 
