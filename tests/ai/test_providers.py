@@ -106,8 +106,46 @@ class TestOpenAIProvider:
     @pytest.mark.asyncio
     async def test_400_maps_to_unavailable(self):
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(400))) as http:
-            with pytest.raises(LLMUnavailable):
+            with pytest.raises(LLMUnavailable) as ei:
                 await OpenAIProvider(api_key="k").generate(_req(), http)
+            # No error body: the message stays the bare status line.
+            assert str(ei.value) == "HTTP 400 from openai"
+
+    @pytest.mark.asyncio
+    async def test_400_message_carries_sanitized_provider_excerpt(self):
+        # The provider's own error text is what makes a 400 diagnosable
+        # (unsupported response_format here) and lets callers react to it;
+        # it must arrive truncated and with secrets redacted, never whole.
+        provider_message = (
+            "response_format json_object is not supported for this model; "
+            "api_key=sk-live-SECRETVALUE; " + "x" * 400
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, json={"error": {"message": provider_message}})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            with pytest.raises(LLMUnavailable) as ei:
+                await OpenAIProvider(api_key="k").generate(_req(json_mode=True), http)
+
+        excerpt = (
+            "response_format json_object is not supported for this model; "
+            "api_key=[REDACTED]; " + "x" * 400
+        )[:300]
+        assert str(ei.value) == f"HTTP 400 from openai: {excerpt}"
+        assert "SECRETVALUE" not in str(ei.value)
+
+    @pytest.mark.asyncio
+    async def test_400_message_carries_plain_text_error_body(self):
+        # A non-JSON error body falls back to the raw text (still sanitized
+        # and capped), not to a bare status.
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, text="bad request: unknown model")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            with pytest.raises(LLMUnavailable) as ei:
+                await OpenAIProvider(api_key="k").generate(_req(), http)
+            assert str(ei.value) == "HTTP 400 from openai: bad request: unknown model"
 
 
 class TestAnthropicProvider:

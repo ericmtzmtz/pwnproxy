@@ -55,10 +55,10 @@ function PluginRow({
           <p class={`text-sm font-medium ${plugin.enabled ? "text-neutral-200" : "text-neutral-400"}`}>
             {plugin.name}
           </p>
-          <p class="text-[11px] text-neutral-500">{pluginOrigin(plugin)}</p>
+          <p class="text-[11px] text-muted-500">{pluginOrigin(plugin)}</p>
           <p class={`mt-0.5 text-[11px] font-medium ${pluginStatusClass(plugin)}`}>{pluginStatus(plugin)}</p>
           {plugin.description ? (
-            <p class="mt-1 text-[11px] text-neutral-500">{plugin.description}</p>
+            <p class="mt-1 text-[11px] text-muted-500">{plugin.description}</p>
           ) : null}
           {broken && plugin.error ? (
             <p
@@ -191,7 +191,7 @@ export function PluginsSection() {
       ) : null}
 
       <div class="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-        <p class="max-w-prose text-xs text-neutral-500">
+        <p class="max-w-prose text-xs text-muted-500">
           Scanner plugins found on this machine, built-in and installed. Activation is machine-wide
           and survives sessions; each plugin publishes the settings, lists and actions it accepts.
         </p>
@@ -207,7 +207,7 @@ export function PluginsSection() {
             <p class="mt-0.5 break-words text-[11px] text-neutral-400">{error}</p>
           </div>
         ) : plugins.length === 0 ? (
-          <p class="py-8 text-center text-sm text-neutral-600">
+          <p class="py-8 text-center text-sm text-muted-600">
             {loaded ? "No plugins discovered" : "Loading plugins…"}
           </p>
         ) : (

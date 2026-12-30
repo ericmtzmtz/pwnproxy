@@ -250,7 +250,14 @@ class TestCreateTable:
                     await conn.execute(text("PRAGMA table_info(cartographer_runs)"))
                 ).fetchall()
             }
-        assert {"llm_status", "llm_note", "bundles_truncated", "rules_version"} <= columns
+        assert {
+            "llm_status",
+            "llm_note",
+            "bundles_truncated",
+            "rules_version",
+            "slices_per_asset_capped",
+            "link_table_slices_demoted",
+        } <= columns
 
         # Legacy row survived and reads back through the new schema.
         latest = await storage.get_latest_run()
@@ -259,6 +266,8 @@ class TestCreateTable:
         assert latest.llm_status == "skipped"  # additive default
         assert latest.bundles_truncated == 0
         assert latest.rules_version == ""  # legacy run has no rules version
+        assert latest.slices_per_asset_capped == 0  # additive default
+        assert latest.link_table_slices_demoted == 0
 
         # And new runs save fine on the migrated table.
         await storage.save_run(_sample_summary(run_id="run-new"))
@@ -344,6 +353,31 @@ class TestSaveAndGetMap:
         assert result["websockets"][0]["inband_actions"] == ["subscribe", "presence.ping"]
         assert len(result["boundaries"]) == 2
         assert result["boundaries"][0]["war_exposed"] is True
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_semantic_slice_counters_round_trip_through_run_summary(self, tmp_path):
+        # The semantic pass counters live on the run summary (model + ORM +
+        # row mapping): what service.run writes is what get_latest_run and
+        # the map summary (the REST payload) read back.
+        engine = _make_engine(tmp_path)
+        storage = CartographerStorage(engine)
+        await storage.create_table()
+        summary = _sample_summary(
+            slices_per_asset_capped=3,
+            link_table_slices_demoted=2,
+        )
+        await storage.save_run(summary)
+
+        latest = await storage.get_latest_run()
+        assert latest is not None
+        assert (latest.slices_per_asset_capped, latest.link_table_slices_demoted) == (3, 2)
+        result = await storage.get_map()
+        assert result["summary"] == summary.to_dict()
+        assert {
+            "slices_per_asset_capped": result["summary"]["slices_per_asset_capped"],
+            "link_table_slices_demoted": result["summary"]["link_table_slices_demoted"],
+        } == {"slices_per_asset_capped": 3, "link_table_slices_demoted": 2}
         await engine.dispose()
 
     @pytest.mark.asyncio

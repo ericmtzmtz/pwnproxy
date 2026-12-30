@@ -5,6 +5,8 @@ import { createTab } from "@/api/repeater/calls";
 import { buildScanTargetQuery } from "@/utils/scanTarget";
 import type { Finding, ResponseData } from "@/api/findings/types";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
+import { formatBytes } from "@/utils/formatBytes";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 
 interface FindingsTableProps {
   findings: Finding[];
@@ -34,7 +36,7 @@ function truncateUrl(url: string, max = 50): string {
 
 const triageBadge: Record<string, string> = {
   true_positive: "bg-green-900/40 text-green-400",
-  false_positive: "bg-neutral-800 text-neutral-500 line-through",
+  false_positive: "bg-neutral-800 text-muted-500 line-through",
   uncertain: "bg-yellow-900/40 text-yellow-400",
 };
 
@@ -47,7 +49,7 @@ const confidenceBadge: Record<string, string> = {
 function TriageCell({ f }: { f: Finding }) {
   if (!f.triage_verdict) {
     return (
-      <span class="inline-flex items-center gap-1.5 text-[11px] text-neutral-600">
+      <span class="inline-flex items-center gap-1.5 text-[11px] text-muted-600">
         <span class={`rounded px-1 py-0.5 font-semibold ${confidenceBadge[f.confidence] ?? "bg-neutral-800 text-neutral-400"}`}>
           {f.confidence}
         </span>
@@ -80,21 +82,15 @@ function toast(severity: string, message: string) {
   window.dispatchEvent(new CustomEvent("pwnproxy-toast", { detail: { title, message, severity } }));
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes.toLocaleString("en-US")} bytes`;
-}
-
 /** The response that triggered the finding: status and size on the summary, body on demand. */
 function ResponseBlock({ response }: { response: ResponseData }) {
   const { status, body, body_truncated, length } = response;
-  if (body === null || body === "") {
+  if (body == null || body === "") {
     return (
       <div class="text-xs text-neutral-400">
         <span class="font-semibold text-neutral-300">Response:</span>{" "}
         <span class="font-mono">{status}</span> · <span class="font-mono">{formatBytes(length)}</span> ·{" "}
-        <span class="text-neutral-500">No body</span>
+        <span class="text-muted-500">No body</span>
       </div>
     );
   }
@@ -111,7 +107,7 @@ function ResponseBlock({ response }: { response: ResponseData }) {
           tabIndex={0}
           class="max-h-64 overflow-auto rounded border border-neutral-800 bg-neutral-950 p-2"
         ><code>{body}</code></pre>
-        {body_truncated && <p class="text-neutral-500">Response body truncated</p>}
+        {body_truncated && <p class="text-muted-500">Response body truncated</p>}
       </div>
     </details>
   );
@@ -185,7 +181,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
 
   if (findings.length === 0) {
     return (
-      <div class="flex flex-col items-center justify-center rounded-lg border border-dashed border-neutral-800 py-12 text-neutral-600">
+      <div class="flex flex-col items-center justify-center rounded-lg border border-dashed border-neutral-800 py-12 text-muted-600">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="mb-3 h-10 w-10"><path d="M20 6 9 17l-5-5"/></svg>
         <p class="text-sm">No findings</p>
       </div>
@@ -269,7 +265,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                     {f.scanner}
                   </td>
                   <td class="px-3 py-2"><TriageCell f={f} /></td>
-                  <td class="whitespace-nowrap px-3 py-2 text-xs text-neutral-500">
+                  <td class="whitespace-nowrap px-3 py-2 text-xs text-muted-500">
                     {/* Repeated findings are dated by their latest sighting. */}
                     {(f.occurrences ?? 1) > 1 && f.last_seen ? (
                       <span title={formatTimestamp(f.last_seen)}>{formatDateTimeShort(f.last_seen)}</span>
@@ -279,6 +275,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                   </td>
                 </tr>
                 {isOpen && (
+                  <ErrorBoundary key={`${key}-detail-boundary`} findingId={f.id}>
                   <tr key={`${key}-detail`} class="bg-neutral-900">
                     <td colspan={8} class="px-6 py-3">
                       <div class="space-y-2">
@@ -304,9 +301,9 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                           <div class="text-xs text-neutral-400">
                             <span class="font-semibold text-neutral-300">Triage:</span>{" "}
                             <span class={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${triageBadge[f.triage_verdict] ?? ""}`}>{f.triage_verdict}</span>{" "}
-                            <span class="font-mono text-neutral-500">{typeof f.triage_score === "number" ? f.triage_score.toFixed(2) : "—"}</span>
-                            {f.triage_method && <span class="ml-1 text-neutral-600">via {f.triage_method}</span>}
-                            {f.triage_reason && <span class="ml-1 text-neutral-500">· {f.triage_reason}</span>}
+                            <span class="font-mono text-muted-500">{typeof f.triage_score === "number" ? f.triage_score.toFixed(2) : "—"}</span>
+                            {f.triage_method && <span class="ml-1 text-muted-600">via {f.triage_method}</span>}
+                            {f.triage_reason && <span class="ml-1 text-muted-500">· {f.triage_reason}</span>}
                           </div>
                         )}
                         <div class="flex items-center gap-2 pt-1">
@@ -434,6 +431,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                       </div>
                     </td>
                   </tr>
+                  </ErrorBoundary>
                 )}
               </Fragment>
             );

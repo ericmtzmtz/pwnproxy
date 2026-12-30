@@ -446,7 +446,7 @@ export function HuntPage() {
                   {runEvents.map((event) => (
                     <li key={event.id} class="rounded-md border border-neutral-800 px-3 py-1.5">
                       <p class="break-all text-xs text-neutral-300">{formatHuntEventLine(event)}</p>
-                      <p class="mt-0.5 text-[11px] text-neutral-500">{formatTimestamp(event.ts)}</p>
+                      <p class="mt-0.5 text-[11px] text-muted-500">{formatTimestamp(event.ts)}</p>
                     </li>
                   ))}
                 </ul>

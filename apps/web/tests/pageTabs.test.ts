@@ -42,12 +42,14 @@ test("filtersSignature changes with every applied field", () => {
   assert.notEqual(filtersSignature({ ...base, risk: "high" }), plain);
   assert.notEqual(filtersSignature({ ...base, host: "api.acme.example" }), plain);
   assert.notEqual(filtersSignature({ ...base, kind: "shadow" }), plain);
+  assert.notEqual(filtersSignature({ ...base, category: "static" }), plain);
   assert.notEqual(filtersSignature({ ...base, includeHidden: true }), plain);
   assert.notEqual(filtersSignature({ ...base, includeDiscarded: true }), plain);
   // Same values -> same signature. The page normalizes an empty draft to
   // `undefined` before applying, so "" and undefined are one filter set.
   assert.equal(filtersSignature({ ...base }), filtersSignature({ ...base, risk: undefined }));
   assert.equal(filtersSignature({ ...base, risk: "" }), filtersSignature({ ...base, risk: undefined }));
+  assert.equal(filtersSignature({ ...base, category: "" }), filtersSignature({ ...base, category: undefined }));
 });
 
 test("filtersSignature separates the tested filter's three states", () => {

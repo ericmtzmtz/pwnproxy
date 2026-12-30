@@ -433,6 +433,7 @@ class UniversalPluginLoader:
                 )
         else:
             # Legacy: use HookBus
+            queue = None
             try:
                 queue = self.hook_bus.register(channel_name)
                 set_drop_metrics = getattr(queue, "set_drop_metrics", None)
@@ -461,6 +462,13 @@ class UniversalPluginLoader:
                     channel_name,
                     type(e).__name__,
                 )
+            finally:
+                # A cancelled consumer (toggle off, unload, shutdown) must
+                # give its queue back, or every toggle leaks another dead
+                # queue on the channel — the InProcessBus branch unregisters
+                # in its iterator's ``finally``; this is the HookBus twin.
+                if queue is not None:
+                    self.hook_bus.unregister(channel_name, queue)
 
     async def _handle_flow(self, plugin: PwnPlugin, flow: Flow) -> AsyncGenerator[Any, None]:
         """Handle flow data - either through new on_flow() or legacy scan() method."""
@@ -1142,19 +1150,27 @@ class PluginLoader(UniversalPluginLoader):
         scanner that raises is isolated: the error is logged, recorded in the
         failure registry (surfaced as ``status="failed"`` coverage) and the
         remaining scanners still run.
+
+        Each plugin runs under its per-plugin flow lock — the same lock the
+        live consumer and ``trigger_flow`` take — so a one-shot scan never
+        executes a plugin's ``on_flow`` concurrently with live traffic, an
+        explicit trigger, or another scan. Different plugins hold different
+        locks and never block each other.
         """
         results: list[Finding] = []
         for plugin in self._plugins.values():
             if isinstance(plugin, ScannerPlugin):
-                try:
-                    if hasattr(plugin, "on_flow"):
-                        async for finding in plugin.on_flow(flow):
-                            if finding:
-                                results.append(finding)
-                except Exception as e:
-                    logger.error("Scan error for %s: %s", plugin.metadata.name, e)
-                    self.record_plugin_failure(
-                        plugin.metadata.name,
-                        f"Scanner failed during execution ({type(e).__name__})",
-                    )
+                name = _plugin_name(plugin)
+                async with self._flow_lock(name):
+                    try:
+                        if hasattr(plugin, "on_flow"):
+                            async for finding in plugin.on_flow(flow):
+                                if finding:
+                                    results.append(finding)
+                    except Exception as e:
+                        logger.error("Scan error for %s: %s", name, e)
+                        self.record_plugin_failure(
+                            name,
+                            f"Scanner failed during execution ({type(e).__name__})",
+                        )
         return results

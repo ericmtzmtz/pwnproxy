@@ -10,6 +10,7 @@ import mitmproxy.http
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from pwnproxy.shared.db import FlowRecord
+from pwnproxy.shared.flow_filter import auto_scan_enabled
 from pwnproxy.shared.models import Flow
 
 logger = logging.getLogger(__name__)
@@ -86,7 +87,7 @@ class StorageAddon:
         self._flow_filter = flow_filter
         self._session_name_fn = session_name_fn
         
-        self._auto_scan = _AUTO_SCAN
+        self._auto_scan = auto_scan_enabled()
         self.session_factory = async_sessionmaker(
             self.db_engine, class_=AsyncSession, expire_on_commit=False
         )
@@ -112,6 +113,8 @@ class StorageAddon:
         row and the ``flow_stored`` event are always emitted, so History and the
         live UI are unaffected by the scope being off.
         """
+        if not auto_scan_enabled():
+            return False
         if self._flow_filter is None:
             return True
         return self._flow_filter.allow_active_scan(url)

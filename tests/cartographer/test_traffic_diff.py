@@ -228,7 +228,9 @@ class TestShadowVsBlocked:
         )
         assert extract_operation_key("/v1/graphql", None) == ""
         assert (
-            extract_operation_key("/~backend/v3/sessions.signInWithAuthCode", None)
+            extract_operation_key(
+                "/~backend/v3/sessions.signInWithAuthCode", None, method="POST"
+            )
             == "signInWithAuthCode"
         )
         assert extract_operation_key("/assets/app.js", None) == ""
@@ -241,6 +243,28 @@ class TestShadowVsBlocked:
             )
             == "Chosen"
         )
+
+    def test_extract_operation_key_dot_rpc_requires_post_or_api_path(self):
+        # A dotted last segment alone used to mint an operation key for ANY
+        # request, so a static asset fetch (GET /assets/x.splinecode) posed
+        # as an RPC call named "splinecode". The dotted shape now requires a
+        # POST or an API-looking base path, and never fires under a static
+        # assets prefix.
+        cases = {
+            ("/assets/x.splinecode", "GET"): "",
+            ("/assets/x.splinecode", "POST"): "",
+            ("/assets/x.splinecode", ""): "",
+            ("/v3/sessions.signInWithAuthCode", "POST"): "signInWithAuthCode",
+            ("/v3/sessions.signInWithAuthCode", "GET"): "signInWithAuthCode",
+            ("/api/trpc/user.getUser", "GET"): "getUser",
+            ("/~backend/v3/sessions.signIn", ""): "signIn",
+            ("/foo/bar.baz", "GET"): "",
+            ("/foo/bar.baz", ""): "",
+            ("/foo/bar.baz", "POST"): "baz",
+        }
+        assert {
+            case: extract_operation_key(case[0], None, method=case[1]) for case in cases
+        } == cases
 
 
 class TestGhostFields:
@@ -630,6 +654,39 @@ class TestCatalogFlowHeaderHosts:
             )
             if forbidden in blob
         ] == []
+
+    @pytest.mark.asyncio
+    async def test_catalog_operation_key_uses_the_flow_method(self, tmp_path):
+        # The catalog builder must thread the flow's HTTP method into the
+        # extractor: the same dotted path mints an RPC key on POST and none
+        # on the GET that fetched a static asset.
+        engine = _make_engine(tmp_path)
+        await _init_db(engine)
+        await _seed(
+            engine,
+            [
+                {
+                    "method": "GET",
+                    "url": "https://app.acme.example/assets/x.splinecode",
+                    "request_headers": {},
+                    "status_code": 200,
+                },
+                {
+                    "method": "POST",
+                    "url": "https://app.acme.example/v3/sessions.signInWithAuthCode",
+                    "request_headers": _JSON_HEADERS,
+                    "request_body": _json_body({"code": "abc"}),
+                    "status_code": 200,
+                },
+            ],
+        )
+        catalog = await load_traffic_catalog_from_engine(engine)
+        await engine.dispose()
+
+        assert {flow.method: flow.operation_key for flow in catalog.flows} == {
+            "GET": "",
+            "POST": "signInWithAuthCode",
+        }
 
 
 class TestShadowWithResolvedHosts:

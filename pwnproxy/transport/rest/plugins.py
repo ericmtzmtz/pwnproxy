@@ -1,8 +1,11 @@
+import ipaddress
 import json
 import logging
+import socket
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,8 +17,10 @@ from pwnproxy.plugins.core.loader import (
     PluginNotFoundError,
     PluginUnavailableError,
 )
+from pwnproxy.shared.api_token import SCOPE_AGENT
 from pwnproxy.shared.scan.evasion import EvasionLevel
 from pwnproxy.shared.scan.stage import MANUAL_SCAN_DEPTHS
+from pwnproxy.transport.rest.auth import WWW_AUTHENTICATE
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +168,125 @@ async def toggle_plugin(name: str, request: Request):
     return {"status": status, "name": name}
 
 
-@router.post("/scan", response_model=ScanLaunchResponse)
+#: Link-local range (``169.254.0.0/16``) where cloud metadata services
+#: (AWS/GCP/Azure IMDS) answer. An ``agent`` token — the MCP's, driven by
+#: an LLM — must never be able to aim a scan at it: that would be SSRF
+#: toward cloud credentials whenever the process runs somewhere with
+#: access to that range. A ``full`` token (a person, via CLI/Web UI) is
+#: unrestricted: scanning there is their conscious decision.
+_LINK_LOCAL_NETWORK = ipaddress.ip_network("169.254.0.0/16")
+
+#: ``403`` detail of the agent-token link-local refusal below. Specific
+#: (not the generic scope body of ``require_scope``) because an ``agent``
+#: token *may* use this route — only this target class is refused, and
+#: the client needs to know why and what token would be allowed.
+AGENT_LINK_LOCAL_SCAN_DETAIL = (
+    "Scanning a target in the link-local range 169.254.0.0/16 requires a "
+    "token of scope 'full'; agent tokens must not reach cloud metadata services."
+)
+
+
+def _scope_of(request: Request) -> str | None:
+    """Token scope published by the auth middleware (``None`` fails closed)."""
+    return getattr(request.state, "scope", None)
+
+
+def _target_host(url: str) -> str | None:
+    """Host part of a scan ``url``, with or without a scheme.
+
+    ``urlparse`` gives the hostname for the usual ``scheme://host`` form
+    (userinfo and port included); a bare ``host[:port][/path]`` target has
+    no hostname there, so it is taken apart by hand.
+    """
+    parsed = urlparse(url.strip())
+    if parsed.hostname:
+        return parsed.hostname
+    bare = url.strip().split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    bare = bare.rpartition("@")[2]
+    if bare.startswith("["):
+        closing = bare.find("]")
+        return bare[1:closing] if closing > 0 else None
+    return bare.split(":", 1)[0].strip() or None
+
+
+def _is_link_local_address(value: str) -> bool:
+    """Whether ``value`` is an IPv4 address in ``169.254.0.0/16``.
+
+    An IPv4-mapped IPv6 address (``::ffff:169.254.169.254``) counts as its
+    mapped IPv4 address. A value that does not parse as an IP is not
+    link-local here — the DNS path in :func:`_target_is_link_local` gets
+    its chance to resolve it.
+    """
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return isinstance(address, ipaddress.IPv4Address) and address in _LINK_LOCAL_NETWORK
+
+
+def _target_is_link_local(url: str) -> bool:
+    """Whether ``url``'s host is, literally or after DNS, in ``169.254.0.0/16``.
+
+    A literal IP is compared directly, without DNS. A hostname is resolved
+    once with :func:`socket.getaddrinfo` and *every* returned address is
+    checked, so a name that resolves into the range (or merely has one
+    address there) is caught too. A resolution failure proves nothing
+    about the range and returns ``False``: the scan proceeds and surfaces
+    its own resolution error downstream, as it always has.
+    """
+    host = _target_host(url)
+    if not host:
+        return False
+    if _is_link_local_address(host):
+        return True
+    try:
+        addresses = socket.getaddrinfo(host, None)
+    except (OSError, UnicodeError):
+        return False
+    for _family, _type, _proto, _canonname, sockaddr in addresses:
+        if sockaddr and _is_link_local_address(str(sockaddr[0])):
+            return True
+    return False
+
+
+def _enforce_agent_link_local_target(request: Request, url: str) -> None:
+    """Refuse an ``agent``-token scan of a link-local target, before anything runs.
+
+    Only applies when the auth middleware resolved the token's scope to
+    ``agent`` (:data:`~pwnproxy.shared.api_token.SCOPE_AGENT`); ``full``
+    tokens (and requests with no published scope, e.g. direct calls in
+    tests) are unrestricted. This is a pre-launch check: it runs before
+    the task row exists and does not pin the resolution the scanner later
+    performs.
+
+    Raises:
+        HTTPException: ``403`` with :data:`AGENT_LINK_LOCAL_SCAN_DETAIL`
+            and the same ``WWW-Authenticate`` challenge as the auth layer.
+    """
+    if _scope_of(request) != SCOPE_AGENT:
+        return
+    if _target_is_link_local(url):
+        raise HTTPException(
+            status_code=403,
+            detail=AGENT_LINK_LOCAL_SCAN_DETAIL,
+            headers={"WWW-Authenticate": WWW_AUTHENTICATE},
+        )
+
+
+@router.post(
+    "/scan",
+    response_model=ScanLaunchResponse,
+    responses={
+        403: {
+            "description": (
+                "An agent-scope token asked to scan a target in the "
+                "link-local range 169.254.0.0/16 (literal or DNS-resolved)"
+            )
+        }
+    },
+)
 async def launch_scan(
     url: str,
     request: Request,
@@ -190,7 +313,16 @@ async def launch_scan(
     ``400`` with ``"each headers value must be a string"`` — both before
     creating the task. Omitted parameters keep their defaults (``fast`` and
     ``none``).
+
+    With a token of scope ``agent``, a target in the link-local range
+    ``169.254.0.0/16`` — written as a literal IP or as a domain that
+    resolves there — is refused ``403`` (see
+    :data:`AGENT_LINK_LOCAL_SCAN_DETAIL`) before any task exists, so the
+    scan loader is never built and no traffic is sent. A ``full`` token is
+    unrestricted.
     """
+    _enforce_agent_link_local_target(request, url)
+
     mgr = getattr(request.app.state, "session_manager", None)
     store = mgr.task_store if mgr is not None else getattr(request.app.state, "task_store", None)
     if store is None:
@@ -319,9 +451,9 @@ async def import_burp(request: Request, body: BurpImportRequest):
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}") from e
 
-    from apps.terminal.cli.import_cmd import _parse_burp_scope
+    from pwnproxy.services.session.burp_import import parse_burp_scope
 
-    raw = _parse_burp_scope(data)
+    raw = parse_burp_scope(data)
     if raw is None:
         return {"status": "ok", "imported": 0, "detail": "No scope found"}
 

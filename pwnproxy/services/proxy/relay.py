@@ -10,6 +10,15 @@ and ``done``) when :meth:`FlowFilter.allow_active_scan` says yes.
 Capture is *not* gated here. The worker persists to ``traffic.db`` and announces
 ``proxy.flow_stored``, which is relayed always: History and the live UI
 (``/ws/events``) keep working with the scope off, exactly as before.
+
+``proxy.flow`` (published by the worker's ``BridgeRelay`` when the response
+arrives) is also relayed as ``response`` on the HookBus — the channel the
+embedded engine's ``HookRelayAddon`` publishes and ``SessionConsumer`` /
+``/ws/traffic`` consume. ``proxy.done`` (published by the worker's
+``StorageAddon`` after the row lands) never re-publishes ``response``.
+
+``PWNPROXY_AUTO_SCAN=false`` gates the ``flow``/``done`` delivery exactly
+like the scope: the flow is stored and announced, no plugin sees it.
 """
 
 from __future__ import annotations
@@ -18,6 +27,7 @@ import asyncio
 import logging
 from typing import Any
 
+from pwnproxy.shared.flow_filter import auto_scan_enabled
 from pwnproxy.shared.models import Flow
 
 logger = logging.getLogger(__name__)
@@ -81,6 +91,14 @@ def relay_worker_event(
         flow = Flow.from_dict(data)
         if not flow.session_id and session_name:
             flow.session_id = session_name
+        if topic == "proxy.flow":
+            # Mirror HookRelayAddon.response in the embedded engine: the
+            # live ``response`` channel (SessionConsumer, /ws/traffic) is
+            # published regardless of the auto-scan gate below.
+            hook_bus.publish("response", flow)
+        if not auto_scan_enabled():
+            logger.debug("auto-scan disabled for %s (PWNPROXY_AUTO_SCAN=false)", flow.url)
+            return
         if flow_filter is not None and not flow_filter.allow_active_scan(flow.url):
             logger.debug(
                 "auto-scan blocked for %s (%s)",

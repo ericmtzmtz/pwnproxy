@@ -132,24 +132,25 @@ class InterceptorWidget(Vertical):
         if not flow_id and bid not in ("btn-iw-forward-all", "btn-iw-drop-all", "btn-interceptor-toggle"):
             return
 
-        if bid == "btn-iw-forward":
-            self._controller.forward(flow_id)
-            self._remove_row(flow_id)
-        elif bid == "btn-iw-drop":
-            self._controller.drop(flow_id)
-            self._remove_row(flow_id)
-        elif bid == "btn-iw-forward-all":
+        if bid == "btn-iw-forward-all":
             self._controller.forward_all()
             self._clear_table()
         elif bid == "btn-iw-drop-all":
             self._controller.drop_all()
             self._clear_table()
-        elif bid == "btn-iw-repeater":
-            self._open_repeater(flow_id)
-        elif bid == "btn-iw-intruder":
-            self._open_intruder(flow_id)
-        elif bid == "btn-iw-scan":
-            self._trigger_scan(flow_id)
+        elif flow_id is not None:
+            if bid == "btn-iw-forward":
+                self._controller.forward(flow_id)
+                self._remove_row(flow_id)
+            elif bid == "btn-iw-drop":
+                self._controller.drop(flow_id)
+                self._remove_row(flow_id)
+            elif bid == "btn-iw-repeater":
+                self._open_repeater(flow_id)
+            elif bid == "btn-iw-intruder":
+                self._open_intruder(flow_id)
+            elif bid == "btn-iw-scan":
+                self._trigger_scan(flow_id)
 
     def _clear_table(self) -> None:
         table = self.query_one("#interceptor-table", DataTable)

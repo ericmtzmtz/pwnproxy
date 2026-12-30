@@ -26,6 +26,7 @@ import httpx
 
 from pwnproxy.shared.api_client import (
     TOKEN_HELP,
+    api_error_message,
     auth_error_message,
     create_api_client,
     websocket_error_message,
@@ -43,6 +44,7 @@ __all__ = [
     "DEFAULT_TIMEOUT",
     "TOKEN_HELP",
     "api_base_url",
+    "api_error_message",
     "auth_error_message",
     "create_client",
     "websocket_error_message",

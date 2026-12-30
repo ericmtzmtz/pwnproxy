@@ -48,7 +48,7 @@ export function CommandPalette({ commands, onClose }: CommandPaletteProps) {
         onClick={(e) => e.stopPropagation()}
       >
         <div class="flex items-center gap-2 border-b border-neutral-800 px-3 py-2.5">
-          <svg class="h-4 w-4 text-neutral-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <svg class="h-4 w-4 text-muted-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           <input
             ref={inputRef}
             value={query}
@@ -60,12 +60,12 @@ export function CommandPalette({ commands, onClose }: CommandPaletteProps) {
               else if (e.key === "Escape") { onClose(); }
             }}
             placeholder="Search commands…"
-            class="w-full bg-transparent text-sm text-neutral-100 outline-none placeholder:text-neutral-600"
+            class="w-full bg-transparent text-sm text-neutral-100 outline-none placeholder:text-muted-600"
           />
         </div>
         <div class="max-h-80 overflow-y-auto py-1">
           {filtered.length === 0 ? (
-            <div class="px-4 py-6 text-center text-xs text-neutral-600">No commands match "{query}"</div>
+            <div class="px-4 py-6 text-center text-xs text-muted-600">No commands match "{query}"</div>
           ) : (
             filtered.map((cmd, i) => (
               <button
@@ -77,12 +77,12 @@ export function CommandPalette({ commands, onClose }: CommandPaletteProps) {
                 }`}
               >
                 <span>{cmd.label}</span>
-                {cmd.hint && <span class="text-[10px] text-neutral-600">{cmd.hint}</span>}
+                {cmd.hint && <span class="text-[10px] text-muted-600">{cmd.hint}</span>}
               </button>
             ))
           )}
         </div>
-        <div class="flex items-center gap-3 border-t border-neutral-800 px-4 py-1.5 text-[10px] text-neutral-600">
+        <div class="flex items-center gap-3 border-t border-neutral-800 px-4 py-1.5 text-[10px] text-muted-600">
           <span>↑↓ navigate</span>
           <span>↵ select</span>
           <span>esc close</span>

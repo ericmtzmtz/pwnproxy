@@ -11,7 +11,7 @@ All scanners consume flows from the message bus, extract injection points (query
 | **SQLi** | Error-based (5 DBMS), Boolean-blind (4-round), Time-based blind | Query, Form, JSON, Cookies, Headers | DBMS fingerprinting, 3-level confidence, depth-aware escalation |
 | **XSS** | Reflected (probe + canary + context analysis), Stored (canary DB) | Query, Form, JSON, Cookies, Headers | 7 reflection contexts, stored XSS across requests |
 | **LFI** | Content-based (OS file signatures) | Query, Form, JSON, Cookies, Headers | OS fingerprinting, PHP wrappers, null byte |
-| **XXE** | Error-based, XInclude bypass, JSON mutation, OOB callback | Query, Form, JSON, Cookies, Headers | XML/JSON filtering, DOCTYPE bypass, OOB exfil |
+| **XXE** | Error-based, JSON mutation, OOB callback | Query, Form, JSON, Cookies, Headers | XML/JSON filtering, DOCTYPE bypass, OOB exfil |
 | **SSRF** | OOB callback (internal callback server) | URL-like params, Redirect params | Smart param extraction, redirect detection |
 | **Command Injection** | Error/time-based OS command injection | Query, Form, JSON, Cookies, Headers | Time-delay + error signatures |
 | **CORS** | Origin reflection, `null`, trusted suffix, untrusted domain (each repeated) | Replayed `Origin` header | Private-data control before `high`, `inferred` only, off by default |
@@ -39,7 +39,7 @@ All scanners consume flows from the message bus, extract injection points (query
 
 ## XXE Scanner
 
-- **Detection**: Error-based (DOCTYPE with local file entities, XML parser error detection), XInclude bypass (`<xi:include>` when DOCTYPE blocked), JSON-to-XML mutation (for `application/json` endpoints), OOB (parameter entity callback to the shared OOB callback server). Fail-closed: when the callback server is not running, the OOB stage reports a short note in the scan coverage instead of failing silently.
+- **Detection**: Error-based (DOCTYPE with local file entities, XML parser error detection), JSON-to-XML mutation (for `application/json` endpoints), OOB (parameter entity callback to the shared OOB callback server). Fail-closed: when the callback server is not running, the OOB stage reports a short note in the scan coverage instead of failing silently.
 - **Scannable content types**: XML (`text/xml`, `application/xml`, etc.) and `application/json`.
 - **Dedup**: By `(host+path, param_name, location)`.
 

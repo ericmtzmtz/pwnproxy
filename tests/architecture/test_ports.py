@@ -103,7 +103,7 @@ WHITELIST: dict[str, str] = {
     "pwnproxy/shared/scan/stages/sqli_stages.py:458": (
         "VARCHAR(8000) — tipo de columna T-SQL, no un puerto"
     ),
-    "pwnproxy/transport/rest/session.py:18": (
+    "pwnproxy/transport/rest/session.py:21": (
         "docstring con un ejemplo de patrón de scope ('http://host:8080/*') "
         "sobre un host ajeno, no el puerto de pwnproxy"
     ),

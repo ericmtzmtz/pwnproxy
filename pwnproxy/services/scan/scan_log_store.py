@@ -29,6 +29,7 @@ _SCAN_LOG_ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("truncated", "INTEGER NOT NULL DEFAULT 0"),
     ("truncated_points", "TEXT"),
     ("requests_sent", "INTEGER NOT NULL DEFAULT 0"),
+    ("requests_failed", "INTEGER NOT NULL DEFAULT 0"),
     ("skip_reason", "TEXT"),
     ("error", "TEXT"),
 )
@@ -83,6 +84,7 @@ class ScanLogStore:
         truncated: int = 0,
         truncated_points: str | None = None,
         requests_sent: int = 0,
+        requests_failed: int = 0,
         skip_reason: str | None = None,
         error: str | None = None,
     ) -> None:
@@ -96,6 +98,8 @@ class ScanLogStore:
                 ``None`` when nothing was truncated.
             requests_sent: HTTP requests the scanner sent
                 (``ScanCoverage["requests_sent"]``).
+            requests_failed: Requests of this run that got no response
+                (``ScanCoverage["requests_failed"]``).
             skip_reason: Why the scanner did not run
                 (``ScanCoverage["skip_reason"]``), else ``None``.
             error: Sanitized failure text (``ScanCoverage["error"]``), else
@@ -115,6 +119,7 @@ class ScanLogStore:
             truncated=truncated,
             truncated_points=truncated_points,
             requests_sent=requests_sent,
+            requests_failed=requests_failed,
             skip_reason=skip_reason,
             error=error,
         )

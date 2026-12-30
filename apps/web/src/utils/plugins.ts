@@ -38,5 +38,5 @@ export function pluginStatusClass(plugin: PluginInfo): string {
   const state = pluginState(plugin);
   if (state === "broken") return "text-danger-400";
   if (state === "active") return "text-success-500";
-  return plugin.source === "installed" ? "text-primary-300" : "text-neutral-500";
+  return plugin.source === "installed" ? "text-primary-300" : "text-muted-500";
 }

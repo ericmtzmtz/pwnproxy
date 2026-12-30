@@ -752,6 +752,8 @@ class CartographerService:
             bundles_truncated=truncated_count,
             static_assets_fetched=static_fetched,
             slices_total=len(deduped_slices),
+            slices_per_asset_capped=semantic.slices_per_asset_capped,
+            link_table_slices_demoted=semantic.link_table_slices_demoted,
             shadow_endpoints_count=counts["shadow"],
             blocked_endpoints_count=counts["blocked"],
             observed_endpoints_count=counts["observed"],

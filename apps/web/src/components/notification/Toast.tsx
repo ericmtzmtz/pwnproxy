@@ -62,7 +62,7 @@ const borderColor = {
       </div>
       <button
         onClick={(e) => { e.stopPropagation(); onDismiss(toast.id); }}
-        class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-neutral-500 hover:bg-neutral-700 hover:text-neutral-300"
+        class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-500 hover:bg-neutral-700 hover:text-neutral-300"
       >
         ✕
       </button>

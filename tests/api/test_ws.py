@@ -1,11 +1,13 @@
 import asyncio
 import json
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from pwnproxy.shared.bus.topics import FINDING_STORED, PLUGIN_CONFIG_CHANGED
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.shared.models import Flow
 from pwnproxy.transport.rest.app import app
@@ -169,6 +171,115 @@ class TestRoomAuth:
         except Exception as exc:
             code = getattr(exc, "code", None)
             assert code == 4403 or "4403" in str(exc), f"expected 4403, got {exc!r} code={code}"
+
+
+def _counts(bus: HookBus, channels) -> dict[str, int]:
+    return {channel: bus.get_subscriber_count(channel) for channel in channels}
+
+
+def _wait_for_counts(bus: HookBus, channels, expected: int, wake=None, timeout: float = 3.0):
+    """Poll until every channel sits at ``expected`` subscribers.
+
+    ``wake`` (optional) is re-published while waiting: a handler blocked on
+    ``queue.get()`` only notices the disconnect when the next send fails, so
+    the test nudges it awake instead of sleeping a fixed time.
+    """
+    deadline = time.time() + timeout
+    while True:
+        counts = _counts(bus, channels)
+        if all(count == expected for count in counts.values()):
+            return counts
+        assert time.time() < deadline, f"subscriber counts never reached {expected}: {counts}"
+        if wake is not None:
+            wake()
+        time.sleep(0.02)
+
+
+class TestWebSocketUnsubscribe:
+    """Every reconnect must give its HookBus queues back (no dead queues)."""
+
+    def test_repeated_traffic_connections_return_to_baseline(self, test_app):
+        client, hook_bus = test_app
+        flow = Flow(id="wake", method="GET", url="http://example.com/", request_headers={})
+
+        for _ in range(3):
+            with client.websocket_connect("/ws/traffic"):
+                _wait_for_counts(hook_bus, ["response"], 1)
+            _wait_for_counts(hook_bus, ["response"], 0, wake=lambda: hook_bus.publish("response", flow))
+
+        assert hook_bus.get_subscriber_count("response") == 0
+        assert hook_bus._subscribers.get("response", []) == []
+
+    def test_repeated_findings_connections_return_to_baseline(self, test_app):
+        client, hook_bus = test_app
+
+        for _ in range(3):
+            with client.websocket_connect("/ws/findings"):
+                _wait_for_counts(hook_bus, [FINDING_STORED], 1)
+            _wait_for_counts(
+                hook_bus, [FINDING_STORED], 0, wake=lambda: hook_bus.publish(FINDING_STORED, {"id": 1})
+            )
+
+        assert hook_bus.get_subscriber_count(FINDING_STORED) == 0
+        assert hook_bus._subscribers.get(FINDING_STORED, []) == []
+
+    def test_repeated_events_connections_return_to_baseline(self, test_app):
+        client, hook_bus = test_app
+        channels = [
+            "flow_stored", FINDING_STORED, "scan.started", "scan.completed",
+            "scan.coverage", "autoscan.started", "autoscan.completed",
+            "triage.updated", "crawler.url", "crawl.started", "crawl.progress",
+            "crawl.completed", "crawl.failed", "crawl.blocked",
+            "bruteforce.started", "bruteforce.progress", "bruteforce.completed",
+            "bruteforce.failed", PLUGIN_CONFIG_CHANGED,
+        ]
+
+        for _ in range(3):
+            with client.websocket_connect("/ws/events"):
+                _wait_for_counts(hook_bus, channels, 1)
+            _wait_for_counts(
+                hook_bus, channels, 0, wake=lambda: hook_bus.publish(FINDING_STORED, {"id": 1})
+            )
+
+        assert _counts(hook_bus, channels) == {channel: 0 for channel in channels}
+
+    def test_room_connection_leaves_the_room_on_disconnect(self, test_app):
+        from pwnproxy.transport.ws import events as ws_events
+
+        client, _ = test_app
+        with client.websocket_connect("/ws/rooms/job:123"):
+            deadline = time.time() + 3.0
+            while "job:123" not in ws_events.room_manager._rooms:
+                assert time.time() < deadline, "room was never joined"
+                time.sleep(0.02)
+
+        deadline = time.time() + 3.0
+        while ws_events.room_manager._rooms.get("job:123"):
+            assert time.time() < deadline, "room still holds the disconnected socket"
+            time.sleep(0.02)
+        assert ws_events.room_manager._rooms.get("job:123") is None
+
+
+class TestRoomDispatcherUnsubscribe:
+    @pytest.mark.asyncio
+    async def test_start_stop_cycles_return_to_zero_subscribers(self):
+        from pwnproxy.transport.ws.events import RoomDispatcher, RoomManager
+
+        hook_bus = HookBus()
+        for _ in range(3):
+            dispatcher = RoomDispatcher(hook_bus, RoomManager())
+            await dispatcher.start()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 2.0
+            while _counts(hook_bus, dispatcher._CHANNELS) != {
+                channel: 1 for channel in dispatcher._CHANNELS
+            }:
+                assert loop.time() < deadline, "dispatcher never subscribed to every channel"
+                await asyncio.sleep(0.01)
+            await dispatcher.stop()
+            assert _counts(hook_bus, dispatcher._CHANNELS) == {
+                channel: 0 for channel in dispatcher._CHANNELS
+            }
 
 
 class TestPublishersSessionTag:

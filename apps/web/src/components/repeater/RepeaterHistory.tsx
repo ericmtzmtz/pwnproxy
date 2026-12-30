@@ -34,7 +34,7 @@ function urlFromRaw(raw: string): string {
 }
 
 function statusColor(code: number | null): string {
-  if (code === null || code === 0) return "text-neutral-600";
+  if (code === null || code === 0) return "text-muted-600";
   if (code >= 500) return "text-red-400";
   if (code >= 400) return "text-orange-400";
   if (code >= 300) return "text-blue-400";
@@ -92,7 +92,7 @@ export function RepeaterHistory({ onRestore, onClose }: RepeaterHistoryProps) {
     <div class="flex w-80 shrink-0 flex-col border-l border-neutral-800 bg-neutral-950">
       <div class="flex items-center justify-between border-b border-neutral-800 px-3 py-2">
         <span class="text-xs font-semibold uppercase tracking-wider text-neutral-400">History ({items.length})</span>
-        <button onClick={onClose} class="rounded px-1.5 text-xs text-neutral-500 hover:bg-neutral-800 hover:text-neutral-300">✕</button>
+        <button onClick={onClose} class="rounded px-1.5 text-xs text-muted-500 hover:bg-neutral-800 hover:text-neutral-300">✕</button>
       </div>
 
       {/* Filters */}
@@ -101,7 +101,7 @@ export function RepeaterHistory({ onRestore, onClose }: RepeaterHistoryProps) {
           value={search}
           onInput={(e) => setSearch((e.target as HTMLInputElement).value)}
           placeholder="Search URL…"
-          class="w-full rounded border border-neutral-800 bg-neutral-900 px-2 py-1 text-[11px] text-neutral-200 outline-none placeholder:text-neutral-600 focus:border-primary-700"
+          class="w-full rounded border border-neutral-800 bg-neutral-900 px-2 py-1 text-[11px] text-neutral-200 outline-none placeholder:text-muted-600 focus:border-primary-700"
         />
         <div class="flex gap-1.5">
           <select
@@ -130,9 +130,9 @@ export function RepeaterHistory({ onRestore, onClose }: RepeaterHistoryProps) {
       {/* List */}
       <div class="min-h-0 flex-1 overflow-y-auto">
         {loading ? (
-          <div class="px-3 py-4 text-xs text-neutral-600">Loading…</div>
+          <div class="px-3 py-4 text-xs text-muted-600">Loading…</div>
         ) : filtered.length === 0 ? (
-          <div class="px-3 py-4 text-xs text-neutral-600">No requests in history yet.</div>
+          <div class="px-3 py-4 text-xs text-muted-600">No requests in history yet.</div>
         ) : (
           filtered.map((item) => (
             <button
@@ -146,7 +146,7 @@ export function RepeaterHistory({ onRestore, onClose }: RepeaterHistoryProps) {
                 {item.status_code !== null && (
                   <span class={`text-[10px] font-bold ${statusColor(item.status_code)}`}>{item.status_code}</span>
                 )}
-                {item.timing_ms !== null && <span class="text-[10px] text-neutral-600">{item.timing_ms}ms</span>}
+                {item.timing_ms !== null && <span class="text-[10px] text-muted-600">{item.timing_ms}ms</span>}
               </div>
               <div class="mt-0.5 truncate font-mono text-[10px] text-neutral-400">{item.url}</div>
             </button>

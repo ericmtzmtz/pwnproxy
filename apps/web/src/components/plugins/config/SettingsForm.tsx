@@ -119,7 +119,7 @@ export function SettingsForm({ plugin, schema, canWriteSecret, reloadKey }: Sett
   }
 
   if (values === null) {
-    return <p class="mt-3 text-xs text-neutral-500">Loading settings…</p>;
+    return <p class="mt-3 text-xs text-muted-500">Loading settings…</p>;
   }
 
   return (
@@ -166,7 +166,7 @@ export function SettingsForm({ plugin, schema, canWriteSecret, reloadKey }: Sett
           >
             Discard
           </button>
-          <span aria-live="polite" class="text-[11px] text-neutral-500">
+          <span aria-live="polite" class="text-[11px] text-muted-500">
             {note}
           </span>
         </div>
@@ -176,7 +176,7 @@ export function SettingsForm({ plugin, schema, canWriteSecret, reloadKey }: Sett
           </p>
         ) : null}
         {!canWriteSecret && schema.settings.some((spec) => spec.secret) ? (
-          <p class="mt-2 text-[11px] text-neutral-500">
+          <p class="mt-2 text-[11px] text-muted-500">
             Secret fields can only be written from a token of scope “full” (this Web UI, pasted from
             <code class="mx-1 font-mono text-neutral-300">pwnproxy api token</code>).
           </p>

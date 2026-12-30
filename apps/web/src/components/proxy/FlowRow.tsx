@@ -61,7 +61,7 @@ const statusColors: Record<string, string> = {
 };
 
 function statusColor(code: number | null): string {
-  if (!code) return "text-neutral-500";
+  if (!code) return "text-muted-500";
   const prefix = String(code)[0];
   return statusColors[prefix] ?? "text-neutral-400";
 }
@@ -80,7 +80,7 @@ export function FlowRow({ flow, findingCount, onDeleted }: FlowRowProps) {
         onClick={() => setExpanded(!expanded)}
         class="cursor-pointer border-b border-neutral-800 bg-neutral-950 hover:bg-neutral-900/50"
       >
-        <td class="px-3 py-2 text-xs text-neutral-500">{flow.id}</td>
+        <td class="px-3 py-2 text-xs text-muted-500">{flow.id}</td>
         <td class={`px-3 py-2 text-xs font-semibold ${methodColors[flow.method] ?? "text-neutral-300"}`}>
           {flow.method}
         </td>
@@ -90,7 +90,7 @@ export function FlowRow({ flow, findingCount, onDeleted }: FlowRowProps) {
         <td class={`px-3 py-2 text-xs font-semibold ${statusColor(flow.status_code)}`}>
           {flow.status_code ?? "—"}
         </td>
-        <td class="whitespace-nowrap px-3 py-2 text-xs text-neutral-500" title={formatTimestamp(flow.timestamp)}>
+        <td class="whitespace-nowrap px-3 py-2 text-xs text-muted-500" title={formatTimestamp(flow.timestamp)}>
           {formatDateTimeShort(flow.timestamp)}
         </td>
         <td class="px-3 py-2 text-xs">
@@ -100,7 +100,7 @@ export function FlowRow({ flow, findingCount, onDeleted }: FlowRowProps) {
                 🛡 {findingCount}
               </span>
             ) : (
-              <span class="text-neutral-600">—</span>
+              <span class="text-muted-600">—</span>
             )}
             {(flow.comment_count ?? 0) > 0 && (
               <span class="inline-flex items-center gap-1 rounded-full bg-blue-900/40 px-2 py-0.5 text-[11px] font-semibold text-blue-400">

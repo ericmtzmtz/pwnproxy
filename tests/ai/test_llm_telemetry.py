@@ -85,6 +85,7 @@ class TestLedgerExtendedFields:
         assert row[14] == "half-open"  # circuit_state
         assert row[15] == 2            # schema_retry
         assert row[16] == 1            # success (SQLite stores True as 1)
+        await engine.dispose()
 
     @pytest.mark.asyncio
     async def test_record_error_has_extended_fields(self):
@@ -112,6 +113,7 @@ class TestLedgerExtendedFields:
         assert row[14] == "closed"     # circuit_state
         assert row[15] == 0            # schema_retry
         assert row[16] == 0            # success (SQLite stores False as 0)
+        await engine.dispose()
 
 
 # ── UnifiedLLMClient fallback telemetry ──────────────────────────────
@@ -141,6 +143,7 @@ class TestLLMTelemetry:
         assert row[10] == "report"     # workflow
         assert row[11] == "analyze"    # operation
         assert row[16] == 1            # success
+        await engine.dispose()
 
     @pytest.mark.asyncio
     async def test_fallback_records_from_and_to(self):
@@ -174,6 +177,7 @@ class TestLLMTelemetry:
         assert rows[1][4] == "ok"          # status
         assert rows[1][12] == "fail"       # fallback_from (chain key of failed provider)
         assert rows[1][16] == 1            # success
+        await engine.dispose()
 
     @pytest.mark.asyncio
     async def test_schema_retry_recorded(self):
@@ -211,6 +215,7 @@ class TestLLMTelemetry:
         assert rows[0][15] == 0
         # Second call: schema_retry=1
         assert rows[1][15] == 1
+        await engine.dispose()
 
     @pytest.mark.asyncio
     async def test_aggregation_by_provider(self):
@@ -246,3 +251,4 @@ class TestLLMTelemetry:
         assert agg["openai"]["calls"] == 1
         assert agg["openai"]["ok"] == 0
         assert agg["openai"]["failed"] == 1
+        await engine.dispose()

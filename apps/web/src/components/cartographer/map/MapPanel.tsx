@@ -54,11 +54,11 @@ function Section({ title, children }: { title: string; children: ComponentChildr
 function KeyLine({ label, keys }: { label: string; keys?: string[] }) {
   return (
     <p class="text-xs">
-      <span class="text-neutral-500">{label}: </span>
+      <span class="text-muted-500">{label}: </span>
       {keys && keys.length > 0 ? (
         <span class="font-mono text-[11px] text-neutral-200">{keys.join(", ")}</span>
       ) : (
-        <span class="text-neutral-500">—</span>
+        <span class="text-muted-500">—</span>
       )}
     </p>
   );
@@ -88,7 +88,7 @@ function TrailButton({
 }) {
   if (!request.trail || request.trail.length === 0) {
     return (
-      <span class="text-[11px] text-neutral-500" title="This route is not in the current view">
+      <span class="text-[11px] text-muted-500" title="This route is not in the current view">
         Not in this view
       </span>
     );
@@ -205,9 +205,9 @@ export function BranchPanel({ node, level, tested, onOpenTrail, discardApi, cove
 
       <Section title="Source JavaScript">
         {level === null ? (
-          <p class="text-xs text-neutral-500">Open this branch to see where its routes come from.</p>
+          <p class="text-xs text-muted-500">Open this branch to see where its routes come from.</p>
         ) : assets.length === 0 ? (
-          <p class="text-xs text-neutral-500">No source asset recorded for these routes.</p>
+          <p class="text-xs text-muted-500">No source asset recorded for these routes.</p>
         ) : (
           <ul class="space-y-1">
             {assets.map((asset) => (
@@ -549,7 +549,7 @@ export function RoutePanel({
         {rows.map((row, index) => (
           <RouteRow key={`${row.method}:${row.operation_key}:${index}`} row={row} selected={isSelected(row)} onPick={pick} />
         ))}
-        {rows.length === 0 && !fullLoading && <p class="text-xs text-neutral-500">This route has no rows in the current view.</p>}
+        {rows.length === 0 && !fullLoading && <p class="text-xs text-muted-500">This route has no rows in the current view.</p>}
       </div>
 
       {coverageNote !== null && coverageNote !== "" && (

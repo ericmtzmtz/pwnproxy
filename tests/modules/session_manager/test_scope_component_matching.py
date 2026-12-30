@@ -185,7 +185,7 @@ class TestScopePositiveMatches:
 class TestBurpImportScopePatterns:
     @staticmethod
     def _rule(**rule):
-        from apps.terminal.cli.import_cmd import _parse_url_rule
+        from pwnproxy.services.session.burp_import import _parse_url_rule
 
         return _parse_url_rule(rule)
 

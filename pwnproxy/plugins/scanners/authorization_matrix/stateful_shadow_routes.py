@@ -25,8 +25,12 @@ business, not a finding. Both confirmed cases carry ``severity="high"`` and
 is not the shell. At most one finding per route; the evidence names the first
 identity that confirmed (anonymous first, it plays first).
 
-Nothing raw leaves this module: the evidence carries host, path, method, status
-and labels; the action's summary carries counts, hosts and names only.
+The evidence carries host, path, method, status and labels only, and the
+action's summary carries counts, hosts and names only. ``response_data``
+carries the full serialized response (status, headers and body, like every
+other scanner's findings) so triage can inspect the real body; credentials in
+it are redacted downstream (``redact_response_data()``) before an AI-assisted
+report uses it.
 """
 
 from __future__ import annotations
@@ -46,7 +50,7 @@ from pwnproxy.plugins.scanners.authorization_matrix.identities.models import Tes
 from pwnproxy.plugins.scanners.authorization_matrix.identities.scoping import scoped_identities
 from pwnproxy.shared.scan import urls
 from pwnproxy.shared.scan.finding import Finding
-from pwnproxy.shared.scan.replayer import RequestReplayer
+from pwnproxy.shared.scan.replayer import RequestReplayer, serialize_response
 
 #: Methods the probe may send: nothing that mutates, ever (design D4).
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -137,7 +141,8 @@ def _build_finding(
     response: httpx.Response,
     identity: TestIdentity,
 ) -> Finding:
-    """The finding of one confirmed shadow route (labels, statuses, names only)."""
+    """The finding of one confirmed shadow route (labels and statuses in the
+    evidence; the full serialized response in ``response_data``)."""
     method = _effective_method(endpoint)
     return Finding(
         scanner=SCANNER_NAME,
@@ -172,7 +177,7 @@ def _build_finding(
             "dedup_key": f"stateful:shadow-route:{endpoint.host}{path}",
         },
         request_data={"method": method, "url": url, "headers": {}, "body": None},
-        response_data={"status": response.status_code},
+        response_data=serialize_response(response),
     )
 
 

@@ -14,6 +14,9 @@ import json
 
 import pytest
 
+from pwnproxy.plugins.core.config_schema import PluginValidationError
+from pwnproxy.plugins.scanners.authorization_matrix import messages_stateful as messages
+from pwnproxy.plugins.scanners.authorization_matrix.plugin import AuthorizationMatrixPlugin
 from pwnproxy.plugins.scanners.authorization_matrix.stateful_shadow_routes import probe_shadow_routes
 
 from ._stateful_fakes import (
@@ -179,3 +182,47 @@ async def test_the_summary_carries_counts_hosts_and_names_only():
         ["dry_run", "findings_emitted", "requests_sent", "routes_probed", "skipped_out_of_scope"],
         False,
     )
+
+
+async def test_a_confirmed_route_carries_the_full_serialized_response():
+    """``response_data`` is the ``serialize_response()`` shape (status, headers,
+    body, body_truncated, length) -- the same evidence every other scanner
+    stores -- so triage can tell a real BFLA from an SPA shell by the body."""
+
+    def responder(point):
+        if point.identity is not None and point.identity.is_anonymous:
+            return resp(200, '{"reports": 3}')
+        return resp(403, '{"error": "forbidden"}')
+
+    reader = FakeSessionReader(
+        endpoints=[endpoint(path_template="/api/admin/reports")],
+        flows=[flow(1, f"https://{HOST}/api/admin/reports")],
+    )
+    replayer = RecordingReplayer(responder)
+    emitted: list = []
+
+    await probe_shadow_routes(
+        reader, identities("ana"), replayer, lambda finding: emitted.append(finding) or True, dry_run=False
+    )
+
+    assert [finding.response_data for finding in emitted] == [
+        {
+            "status": 200,
+            "headers": {"content-type": "application/json", "content-length": "14"},
+            "body": '{"reports": 3}',
+            "body_truncated": False,
+            "length": 14,
+        }
+    ]
+
+
+async def test_the_stateful_actions_refuse_without_a_session():
+    """The wiring: a never-loaded instance (the kind the catalog builds to read
+    configuration, with no context and no open store) refuses in words, before
+    touching any session window."""
+    plugin = AuthorizationMatrixPlugin()
+
+    with pytest.raises(PluginValidationError) as error:
+        await plugin.run_action("probe_shadow_routes", {})
+
+    assert (error.value.field, error.value.message) == ("session", messages.stateful_session_required())

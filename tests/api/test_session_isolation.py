@@ -40,6 +40,41 @@ class TestProxyProcessArgs:
         assert "--ssl-insecure" not in args
         assert not any(arg.startswith("--scope") for arg in args)
 
+    def test_args_include_upstream_and_disabled_capture(self):
+        config = ProxyConfig(
+            {
+                "host": "127.0.0.1",
+                "port": 8080,
+                "upstream": "http://127.0.0.1:9999",
+                "capture_enabled": False,
+            }
+        )
+        args = ProxyProcess._build_args(config, None)
+        idx = args.index("--upstream")
+        assert args[idx + 1] == "http://127.0.0.1:9999"
+        assert "--no-capture-enabled" in args
+
+    def test_args_omit_no_capture_when_capture_enabled(self):
+        config = ProxyConfig({"host": "127.0.0.1", "port": 8080, "capture_enabled": True})
+        args = ProxyProcess._build_args(config, None)
+        assert "--no-capture-enabled" not in args
+
+    def test_send_capture_update_forwards_the_topic(self):
+        proc = ProxyProcess()
+        sent: list[tuple[str, dict]] = []
+
+        class _FakeWorker:
+            def send(self, topic, data):
+                sent.append((topic, data))
+                return True
+
+        proc._worker = _FakeWorker()
+        assert proc.send_capture_update(False) is True
+        assert sent == [("capture.updated", {"enabled": False})]
+
+    def test_send_capture_update_without_worker_is_false(self):
+        assert ProxyProcess().send_capture_update(True) is False
+
     @pytest.mark.asyncio
     async def test_start_with_same_params_only_resends_the_scope(self):
         proc = ProxyProcess()
@@ -56,7 +91,7 @@ class TestProxyProcessArgs:
 
         fake = _FakeWorker()
         proc._worker = fake
-        proc._last_params = ("127.0.0.1", 8080, True, None, "/db")
+        proc._last_params = ("127.0.0.1", 8080, True, None, "/db", True)
         scope_json = ScopeConfig({"enabled": True, "in_scope": ["x.com"]}).to_dict()
 
         await proc.start(config, db_path="/db", scope_json=json.dumps(scope_json))

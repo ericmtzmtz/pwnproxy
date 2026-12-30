@@ -13,6 +13,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  emptyHostText,
   emptyTestedText,
   goneText,
   sessionLine,
@@ -214,6 +215,18 @@ test("emptyTestedText explains an emptiness ONLY the tested filter caused", () =
   assert.equal(emptyTestedText({ tested: true, onlyFilter: false }), null);
   // No filter: nothing to explain.
   assert.equal(emptyTestedText({ tested: undefined, onlyFilter: true, testedCount: 11 }), null);
+});
+
+/* ---------- emptyHostText ---------- */
+
+test("emptyHostText names the host filter and the exact-match rule; no filter, no sentence", () => {
+  assert.equal(emptyHostText(undefined), null);
+  assert.equal(emptyHostText(null), null);
+  assert.equal(emptyHostText(""), null);
+  assert.equal(
+    emptyHostText("example.com"),
+    "No endpoints match the host filter “example.com”. The host filter matches a full host exactly — a partial host matches nothing.",
+  );
 });
 
 /* ---------- testedNotes ---------- */

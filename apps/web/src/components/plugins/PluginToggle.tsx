@@ -53,7 +53,7 @@ export function PluginToggle({ plugin, onChanged, droppedFlows = 0 }: PluginTogg
           >
             {plugin.name}
           </p>
-          <p class="mt-0.5 text-[11px] text-neutral-500">{pluginOrigin(plugin)}</p>
+          <p class="mt-0.5 text-[11px] text-muted-500">{pluginOrigin(plugin)}</p>
         </div>
         <button
           type="button"
@@ -97,7 +97,7 @@ export function PluginToggle({ plugin, onChanged, droppedFlows = 0 }: PluginTogg
       ) : null}
 
       {plugin.description ? (
-        <p class="mt-1 line-clamp-2 text-[11px] text-neutral-500" title={plugin.description}>
+        <p class="mt-1 line-clamp-2 text-[11px] text-muted-500" title={plugin.description}>
           {plugin.description}
         </p>
       ) : null}
@@ -109,7 +109,7 @@ export function PluginToggle({ plugin, onChanged, droppedFlows = 0 }: PluginTogg
       ) : null}
 
       {needsActivation ? (
-        <p class="mt-1 text-[11px] text-neutral-500">
+        <p class="mt-1 text-[11px] text-muted-500">
           New packages start disabled so nothing scans without your consent.
         </p>
       ) : null}

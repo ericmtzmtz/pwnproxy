@@ -5,7 +5,7 @@ zero schema retries for that slice in this run, a negative-cache entry under
 the same ``(slice_sha1, prompt version, model#effort)`` key family so future
 runs never burn tokens on it again, previous annotations kept (read-side
 monotonicity), and an honest state in the run summary. The end-to-end classes
-reproduce Eric's field report (session khealth): run 1 enriched with good LLM
+reproduce Eric's field report (session example-session): run 1 enriched with good LLM
 notes, run 2 degraded or cap-skipped — the default map view must still show
 run-1 data with run-2's honest status.
 """
@@ -193,7 +193,7 @@ class TestCapSkip:
         await engine.dispose()
 
 
-# ── End-to-end: Eric's field report (session khealth) ────────────────────────
+# ── End-to-end: Eric's field report (session example-session) ────────────────────────
 
 JS_BUNDLE = """\
 async function loadAdminPanel() {

@@ -18,7 +18,7 @@ function highlightHttp(raw: string): string {
       const reqMatch = esc.match(/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|CONNECT|TRACE)\s+(\S+)\s+(HTTP\/[\d.]+)$/i);
       if (reqMatch) {
         const [_, method, path, version] = reqMatch;
-        return `<span class="text-pink-400 font-bold">${method}</span> <span class="text-sky-300">${path}</span> <span class="text-neutral-500">${version}</span>`;
+        return `<span class="text-pink-400 font-bold">${method}</span> <span class="text-sky-300">${path}</span> <span class="text-muted-500">${version}</span>`;
       }
       // Header line: Name: value
       const headerMatch = esc.match(/^([A-Za-z0-9-]+):\s*(.*)$/);
@@ -62,12 +62,12 @@ export function RequestEditor({ value, onChange, onSend, sending, disabled }: Re
         >
           {sending ? "Sending…" : "▶ Send"}
         </button>
-        <span class="ml-1 hidden text-[10px] text-neutral-600 sm:inline">Ctrl+Enter</span>
+        <span class="ml-1 hidden text-[10px] text-muted-600 sm:inline">Ctrl+Enter</span>
         <div class="ml-auto flex items-center gap-0.5">
           <button
             onClick={() => onChange(encodeURIComponent(value))}
             title="URL Encode"
-            class="rounded px-1.5 py-0.5 text-[10px] text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
+            class="rounded px-1.5 py-0.5 text-[10px] text-muted-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
           >
             URL Encode
           </button>
@@ -76,21 +76,21 @@ export function RequestEditor({ value, onChange, onSend, sending, disabled }: Re
               try { onChange(decodeURIComponent(value)); } catch { /* keep as-is */ }
             }}
             title="URL Decode"
-            class="rounded px-1.5 py-0.5 text-[10px] text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
+            class="rounded px-1.5 py-0.5 text-[10px] text-muted-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
           >
             URL Decode
           </button>
           <button
             onClick={() => { try { onChange(btoa(value)); } catch { /* non-latin1 */ } }}
             title="Base64 Encode"
-            class="rounded px-1.5 py-0.5 text-[10px] text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
+            class="rounded px-1.5 py-0.5 text-[10px] text-muted-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
           >
             B64 Encode
           </button>
           <button
             onClick={() => { try { onChange(atob(value)); } catch { /* invalid */ } }}
             title="Base64 Decode"
-            class="rounded px-1.5 py-0.5 text-[10px] text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
+            class="rounded px-1.5 py-0.5 text-[10px] text-muted-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
           >
             B64 Decode
           </button>
@@ -98,21 +98,21 @@ export function RequestEditor({ value, onChange, onSend, sending, disabled }: Re
           <button
             onClick={() => navigator.clipboard?.writeText(value)}
             title="Copy"
-            class="rounded px-1.5 py-0.5 text-[10px] text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
+            class="rounded px-1.5 py-0.5 text-[10px] text-muted-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
           >
             Copy
           </button>
           <button
             onClick={() => onChange("")}
             title="Clear"
-            class="rounded px-1.5 py-0.5 text-[10px] text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
+            class="rounded px-1.5 py-0.5 text-[10px] text-muted-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
           >
             Clear
           </button>
           <button
             onClick={() => void copyCurlToClipboard(value)}
             title="Copy as cURL (bash)"
-            class="rounded px-1.5 py-0.5 text-[10px] text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
+            class="rounded px-1.5 py-0.5 text-[10px] text-muted-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
           >
             cURL
           </button>
@@ -136,7 +136,7 @@ export function RequestEditor({ value, onChange, onSend, sending, disabled }: Re
           onScroll={handleScroll}
           onKeyDown={handleKeyDown}
           spellcheck={false}
-          class="w-full flex-1 resize-none border-0 bg-transparent px-3 py-2 font-mono text-[11px] leading-[1.4] text-neutral-100 outline-none placeholder-neutral-600"
+          class="w-full flex-1 resize-none border-0 bg-transparent px-3 py-2 font-mono text-[11px] leading-[1.4] text-neutral-100 outline-none placeholder-muted-600"
           placeholder="GET / HTTP/1.1&#10;Host: example.com&#10;"
         />
       </div>

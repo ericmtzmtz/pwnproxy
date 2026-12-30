@@ -40,14 +40,14 @@ function findingRow(f: ScanFinding, i: number) {
 }
 
 function intruderResultRow(r: IntruderResult, i: number) {
-  const sc = r.status_code >= 400 ? "text-danger-500" : r.status_code >= 200 && r.status_code < 300 ? "text-success-500" : "text-neutral-500";
+  const sc = r.status_code >= 400 ? "text-danger-500" : r.status_code >= 200 && r.status_code < 300 ? "text-success-500" : "text-muted-500";
   return (
     <tr key={i} class="bg-neutral-950 hover:bg-neutral-900/50">
-      <td class="px-2 py-1.5 text-xs text-neutral-500">{r.request_id}</td>
+      <td class="px-2 py-1.5 text-xs text-muted-500">{r.request_id}</td>
       <td class="max-w-[150px] truncate px-2 py-1.5 font-mono text-xs text-neutral-300">{r.payload}</td>
       <td class={`px-2 py-1.5 text-xs font-semibold ${sc}`}>{r.status_code}</td>
       <td class="px-2 py-1.5 text-xs text-neutral-400">{r.response_length}</td>
-      <td class="px-2 py-1.5 text-xs text-neutral-500">{r.timing_ms?.toFixed(0)}ms</td>
+      <td class="px-2 py-1.5 text-xs text-muted-500">{r.timing_ms?.toFixed(0)}ms</td>
     </tr>
   );
 }
@@ -139,7 +139,7 @@ export function TaskPoller({ taskId, onComplete }: TaskPollerProps) {
   }
 
   return (
-    <div class="flex flex-col items-center justify-center py-12 text-sm text-neutral-600">
+    <div class="flex flex-col items-center justify-center py-12 text-sm text-muted-600">
       <p>{task.type} {task.status}</p>
     </div>
   );
@@ -153,7 +153,7 @@ function ScanResults({ findings, coverage }: { findings: ScanFinding[]; coverage
   if (!findings || findings.length === 0) {
     return (
       <div>
-        <div class="flex flex-col items-center justify-center py-12 text-sm text-neutral-600">
+        <div class="flex flex-col items-center justify-center py-12 text-sm text-muted-600">
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="mb-3 h-10 w-10"><path d="M20 6 9 17l-5-5" /></svg>
           <p>No vulnerabilities found</p>
         </div>
@@ -180,7 +180,7 @@ function ScanResults({ findings, coverage }: { findings: ScanFinding[]; coverage
           </tbody>
         </table>
       </div>
-      <div class="mt-2 text-right text-xs text-neutral-500">{findings.length} finding{findings.length !== 1 ? "s" : ""}</div>
+      <div class="mt-2 text-right text-xs text-muted-500">{findings.length} finding{findings.length !== 1 ? "s" : ""}</div>
       {coverage.length > 0 && (
         <div class="mt-4">
           <ScanCoveragePanel coverage={coverage} defaultOpen={defaultOpen} />
@@ -219,7 +219,7 @@ function coverageMetrics(coverage: ScannerCoverageEntry[]): CoverageMetrics {
 
 function coverageStatusBadge(entry: ScannerCoverageEntry): { label: string; className: string } {
   if (entry.status === "failed") return { label: "Failed", className: "bg-red-900/40 text-red-400" };
-  if (entry.status === "skipped") return { label: "Skipped", className: "bg-neutral-800 text-neutral-500" };
+  if (entry.status === "skipped") return { label: "Skipped", className: "bg-neutral-800 text-muted-500" };
   if (isCoverageIncomplete(entry)) return { label: "Incomplete", className: "bg-yellow-900/40 text-yellow-400" };
   if (entry.capped || entry.points_truncated > 0) return { label: "Capped", className: "bg-yellow-900/40 text-yellow-400" };
   return { label: "Ran", className: "bg-green-900/40 text-green-400" };
@@ -240,12 +240,12 @@ function coverageRequests(entry: ScannerCoverageEntry) {
       </span>
     );
   }
-  if (entry.status !== "ran" && entry.requests_sent === 0) return <span class="text-neutral-600">—</span>;
+  if (entry.status !== "ran" && entry.requests_sent === 0) return <span class="text-muted-600">—</span>;
   return <span class="font-mono text-neutral-300">{entry.requests_sent}</span>;
 }
 
 function coveragePoints(entry: ScannerCoverageEntry) {
-  if (entry.status === "skipped" && entry.points_total === 0) return <span class="text-neutral-600">—</span>;
+  if (entry.status === "skipped" && entry.points_total === 0) return <span class="text-muted-600">—</span>;
   // Flow-level scanners (cors, authorization-matrix) analyze the whole flow:
   // there are no per-point parameters to count.
   if (entry.status === "ran" && entry.points_total === 0) return <span class="text-neutral-400">Flow-level</span>;
@@ -258,7 +258,7 @@ function coveragePoints(entry: ScannerCoverageEntry) {
       <div>
         <span class="font-mono text-neutral-300">{entry.points_total}</span>
         <span class="text-yellow-400"> ({entry.points_truncated} cut)</span>
-        {cut && <div class="mt-0.5 text-[11px] text-neutral-500">{cut}</div>}
+        {cut && <div class="mt-0.5 text-[11px] text-muted-500">{cut}</div>}
       </div>
     );
   }
@@ -294,9 +294,9 @@ export function ScanCoveragePanel({ coverage, defaultOpen }: { coverage: Scanner
       <summary class="cursor-pointer select-none px-3 py-2 text-xs text-neutral-400">
         <span class="inline-flex flex-wrap items-center gap-x-2 gap-y-1 align-middle">
           <span class="font-semibold text-neutral-200">Scan coverage</span>
-          <span class="text-neutral-600">·</span>
+          <span class="text-muted-600">·</span>
           <span><span class="font-mono text-neutral-300">{metrics.ran}</span> ran</span>
-          <span class="text-neutral-600">·</span>
+          <span class="text-muted-600">·</span>
           {metrics.requestsFailed > 0 ? (
             <span>
               <span class="font-mono text-neutral-300">{metrics.requests}</span> sent,{" "}
@@ -307,7 +307,7 @@ export function ScanCoveragePanel({ coverage, defaultOpen }: { coverage: Scanner
           )}
           {metrics.skipped > 0 && (
             <>
-              <span class="text-neutral-600">·</span>
+              <span class="text-muted-600">·</span>
               <span><span class="font-mono text-neutral-300">{metrics.skipped}</span> skipped</span>
             </>
           )}
@@ -365,11 +365,11 @@ export function ScanCoveragePanel({ coverage, defaultOpen }: { coverage: Scanner
 
 function IntruderResults({ results, total }: { results: IntruderResult[]; total: number }) {
   if (!results || results.length === 0) {
-    return <div class="flex flex-col items-center justify-center py-12 text-sm text-neutral-600">No results</div>;
+    return <div class="flex flex-col items-center justify-center py-12 text-sm text-muted-600">No results</div>;
   }
   return (
     <div>
-      <div class="mb-2 text-xs text-neutral-500">{total} total requests · {results.length} results</div>
+      <div class="mb-2 text-xs text-muted-500">{total} total requests · {results.length} results</div>
       <div class="overflow-x-auto rounded-md border border-neutral-800">
         <table class="w-full text-xs">
           <thead>

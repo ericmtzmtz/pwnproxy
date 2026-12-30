@@ -1507,3 +1507,125 @@ class TestEmptyWrite:
             {"detail": {"field": "values", "message": NOTHING_TO_CHANGE}},
             [],
         )
+
+
+class TestActionStrayTopLevelKeys:
+    """An action body carrying keys outside ``parameters`` is a ``422``.
+
+    The bug this covers: ``{"name": "x"}`` —the parameters sent one level too
+    high— was silently dropped by pydantic, the action received ``{}`` and
+    answered ``422`` for the missing required parameter (or ran with no
+    parameters at all when none was required), naming the wrong problem.
+    """
+
+    @pytest.mark.parametrize(
+        ("body", "names"),
+        [
+            ({"name": CANARY}, "name"),
+            ({"parameters": {"name": "app"}, "payload": CANARY}, "payload"),
+            ({"retries": 4, "name": CANARY}, "name, retries"),
+        ],
+    )
+    def test_stray_top_level_keys_are_422_named_and_never_echoed(
+        self, plugin_config, caplog, body, names
+    ):
+        scene = plugin_config()
+        queue = scene.bus.register(PLUGIN_CONFIG_CHANGED)
+
+        with caplog.at_level(logging.INFO, logger=CONFIG_LOGGER):
+            response = scene.client.post(f"/api/v1/plugins/{NAME}/actions/ping", json=body)
+
+        assert (
+            response.status_code,
+            response.json(),
+            CANARY in response.text,
+            scene.plugin.calls,
+            queue.has_data,
+            _config_log_lines(caplog),
+        ) == (
+            422,
+            {
+                "detail": {
+                    "field": "parameters",
+                    "message": (
+                        'Unexpected top-level keys: send the action parameters inside '
+                        f'"parameters" (received at the top level: {names}).'
+                    ),
+                }
+            },
+            False,
+            [],
+            False,
+            [],
+        )
+
+    def test_the_refusal_comes_before_the_catalog_is_consulted(self, plugin_config):
+        """Stray keys are a ``422`` even for a name outside the catalog."""
+        scene = plugin_config()
+
+        response = scene.client.post(
+            "/api/v1/plugins/nope/actions/ping", json={"name": CANARY}
+        )
+
+        assert (
+            response.status_code,
+            response.json(),
+            CANARY in response.text,
+            scene.plugin.calls,
+        ) == (
+            422,
+            {
+                "detail": {
+                    "field": "parameters",
+                    "message": (
+                        'Unexpected top-level keys: send the action parameters inside '
+                        '"parameters" (received at the top level: name).'
+                    ),
+                }
+            },
+            False,
+            [],
+        )
+
+
+class TestSettingsRepairOnRead:
+    """A stored value that no longer fits the schema is repaired on read.
+
+    The plugin's ``config_read`` returns what it stored; if a hand-edited file
+    (or a schema change) left a value outside its enum/range, the ``GET`` must
+    answer ``200`` with the declared default (or a warning-only entry when no
+    default is declared) instead of publishing the invalid value. The repair
+    is presentation only: the plugin's stored value is not rewritten by a read.
+    """
+
+    def test_invalid_stored_values_are_repaired_with_a_visible_reason(self, plugin_config):
+        scene = plugin_config()
+        scene.plugin.settings["environment"] = "production"  # not a declared choice
+        scene.plugin.settings["retries"] = 99  # above the declared maximum
+
+        response = scene.client.get(f"/api/v1/plugins/{NAME}/settings")
+
+        assert (response.status_code, response.json(), scene.plugin.settings) == (
+            200,
+            {
+                "plugin": NAME,
+                "schema_version": 1,
+                "values": {
+                    "environment": {
+                        "value": "lab",
+                        "warning": (
+                            "Stored value is invalid (value is not one of the declared "
+                            "choices); showing the declared default."
+                        ),
+                    },
+                    "retries": {
+                        "warning": (
+                            "Stored value is invalid (value is above the maximum 5); "
+                            "no declared default to show."
+                        )
+                    },
+                    "signing_key": {"set": False},
+                },
+            },
+            {"environment": "production", "retries": 99},
+        )

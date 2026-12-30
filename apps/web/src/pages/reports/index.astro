@@ -29,7 +29,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
   <Card>
     <div slot="title">Findings</div>
     <div id="findings-content">
-      <div class="flex items-center justify-center py-16 text-sm text-neutral-600">
+      <div class="flex items-center justify-center py-16 text-sm text-muted-600">
         Select a scanner to view findings
       </div>
     </div>
@@ -50,7 +50,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
   const SEVERITY_COLOR: Record<string, string> = { critical: "text-red-400", high: "text-orange-400", medium: "text-yellow-400", low: "text-blue-400", info: "text-neutral-400" };
 
   function note(text: string): HTMLSpanElement {
-    return el("span", "text-[11px] text-neutral-500", text);
+    return el("span", "text-[11px] text-muted-500", text);
   }
 
   function spinner(): HTMLElement {
@@ -63,13 +63,13 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
         ],
         "h-5 w-5 animate-spin text-primary-400",
       ),
-      el("span", "ml-2 text-xs text-neutral-500", "Loading..."),
+      el("span", "ml-2 text-xs text-muted-500", "Loading..."),
     );
     return row;
   }
 
   function emptyState(message: string): HTMLElement {
-    const wrap = el("div", "flex flex-col items-center justify-center py-16 text-sm text-neutral-600");
+    const wrap = el("div", "flex flex-col items-center justify-center py-16 text-sm text-muted-600");
     wrap.append(
       svgIcon([["path", { d: "M20 6 9 17l-5-5" }]], "mb-3 h-10 w-10"),
       el("p", undefined, message),
@@ -118,7 +118,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
 
   function findingsTable(items: { scanner: string; severity: string; url: string; param_name: string; technique: string; payload: string; occurrences?: number; last_seen?: string | null }[]): HTMLElement {
     const wrap = el("div", undefined);
-    wrap.append(el("div", "mb-2 text-xs text-neutral-500", `${items.length} finding${items.length !== 1 ? "s" : ""}`));
+    wrap.append(el("div", "mb-2 text-xs text-muted-500", `${items.length} finding${items.length !== 1 ? "s" : ""}`));
 
     const table = el("table", "w-full text-xs");
     const headRow = el("tr", "border-b border-neutral-800 bg-neutral-900");

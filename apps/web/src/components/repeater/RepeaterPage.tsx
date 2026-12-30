@@ -68,7 +68,7 @@ function rawPayloadExtras(opts: RawOptions): Partial<RepeaterRequest> {
 }
 
 function statusColor(code: number | null): string {
-  if (code === null || code === 0) return "text-neutral-600";
+  if (code === null || code === 0) return "text-muted-600";
   if (code >= 500) return "text-red-400";
   if (code >= 400) return "text-orange-400";
   if (code >= 300) return "text-blue-400";
@@ -307,7 +307,7 @@ export function RepeaterPage() {
 
   if (loading) {
     return (
-      <div class="flex items-center justify-center py-20 text-sm text-neutral-500">
+      <div class="flex items-center justify-center py-20 text-sm text-muted-500">
         <svg class="mr-2 h-5 w-5 animate-spin text-primary-400" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
         Loading tabs…
       </div>
@@ -324,7 +324,7 @@ export function RepeaterPage() {
       <div class="flex items-center gap-3 border-b border-neutral-800 px-3 py-1.5">
         <span class="text-sm font-semibold text-neutral-200">⚡ Repeater</span>
         {activeHost && (
-          <span class="flex items-center gap-1.5 text-xs text-neutral-500">
+          <span class="flex items-center gap-1.5 text-xs text-muted-500">
             <span class="h-1.5 w-1.5 rounded-full bg-green-500" />
             Target: <span class="font-mono text-neutral-300">{activeHost}</span>
           </span>
@@ -359,7 +359,7 @@ export function RepeaterPage() {
               key={tab.meta.id}
               onClick={() => setActiveId(tab.meta.id)}
               class={`group flex shrink-0 items-center gap-1.5 border-r border-neutral-800 px-3 py-1.5 text-[11px] transition-colors ${
-                isActive ? "bg-neutral-800 text-neutral-200" : "text-neutral-500 hover:bg-neutral-800/50 hover:text-neutral-300"
+                isActive ? "bg-neutral-800 text-neutral-200" : "text-muted-500 hover:bg-neutral-800/50 hover:text-neutral-300"
               }`}
             >
               {tab.loading ? (
@@ -370,11 +370,11 @@ export function RepeaterPage() {
               <span class={`font-semibold ${methodColor(method)}`}>{method}</span>
               <span class="max-w-[100px] truncate font-mono">{endpoint}</span>
               {status && status > 0 && <span class={statusColor(status)}>{status}</span>}
-              {tab.response && <span class="text-neutral-600">{tab.response.timing_ms}ms</span>}
+              {tab.response && <span class="text-muted-600">{tab.response.timing_ms}ms</span>}
               {tabs.length > 1 && (
                 <span
                   onClick={(e) => closeTab(tab.meta.id, e)}
-                  class="hidden h-3.5 w-3.5 items-center justify-center rounded text-[10px] text-neutral-600 group-hover:flex hover:bg-neutral-700 hover:text-neutral-300"
+                  class="hidden h-3.5 w-3.5 items-center justify-center rounded text-[10px] text-muted-600 group-hover:flex hover:bg-neutral-700 hover:text-neutral-300"
                 >
                   ✕
                 </span>
@@ -384,7 +384,7 @@ export function RepeaterPage() {
         })}
         <button
           onClick={addTab}
-          class="flex shrink-0 items-center px-2.5 py-1.5 text-xs text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
+          class="flex shrink-0 items-center px-2.5 py-1.5 text-xs text-muted-500 transition-colors hover:bg-neutral-800 hover:text-neutral-300"
         >
           +
         </button>
@@ -398,7 +398,7 @@ export function RepeaterPage() {
               key={m}
               onClick={() => setLayout(m)}
               class={`rounded px-2 py-0.5 text-[10px] font-medium capitalize transition-colors ${
-                layout === m ? "bg-neutral-800 text-neutral-200" : "text-neutral-500 hover:text-neutral-300"
+                layout === m ? "bg-neutral-800 text-neutral-200" : "text-muted-500 hover:text-neutral-300"
               }`}
             >
               {m === "split" ? "Split" : m === "request" ? "Max Request" : "Max Response"}
@@ -425,7 +425,7 @@ export function RepeaterPage() {
                   style={layout === "split" ? { width: `${splitPct}%` } : { height: "50%" }}
                 >
                   <div class="flex items-center justify-between border-b border-neutral-800 bg-neutral-950 px-3 py-1">
-                    <span class="text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Request</span>
+                    <span class="text-[10px] font-semibold uppercase tracking-wider text-muted-500">Request</span>
                   </div>
                   <div class="min-h-0 flex-1">
                     <RequestEditor
@@ -451,7 +451,7 @@ export function RepeaterPage() {
                 style={layout === "split" ? { width: `${100 - splitPct}%` } : { flex: 1 }}
               >
                 <div class="border-b border-neutral-800 bg-neutral-950 px-3 py-1">
-                  <span class="text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Response</span>
+                  <span class="text-[10px] font-semibold uppercase tracking-wider text-muted-500">Response</span>
                 </div>
                 <div class="min-h-0 flex-1">
                   <ResponseViewer response={activeTab.response} loading={activeTab.loading} />

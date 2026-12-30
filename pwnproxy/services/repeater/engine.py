@@ -35,7 +35,10 @@ class RepeaterEngine:
         """Send a parsed request and return the response.
 
         Args:
-            parsed: dict with keys method, path, headers, body.
+            parsed: dict with keys method, path, headers, body. The body may
+                    be ``str`` (encoded UTF-8, multipart-normalized) or
+                    ``bytes`` (sent byte for byte, untouched: a binary captured
+                    body flow replay must not lossily decode).
                     The Host header determines the base URL. A ``url`` key,
                     when present, is used verbatim instead (flow replay knows
                     the exact scheme://netloc and must not re-derive it from
@@ -71,11 +74,12 @@ class RepeaterEngine:
         else:
             send_headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
 
+        content = (body or None) if isinstance(body, bytes) else (body.encode("utf-8") if body else None)
         response = await client.request(
             method=method,
             url=url,
             headers=send_headers,
-            content=body.encode("utf-8") if body else None,
+            content=content,
         )
         # An answered send from the Repeater tested the route: the URL is the
         # one httpx was given (flow replay knows it verbatim; the standard

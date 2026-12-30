@@ -87,7 +87,7 @@ export function Dashboard() {
                 key={f.id}
                 class="flex items-center gap-3 rounded-md border border-neutral-800 bg-neutral-950 px-3 py-2 text-xs"
               >
-                <span class="w-32 shrink-0 whitespace-nowrap text-neutral-500" title={formatTimestamp(f.timestamp)}>{formatDateTimeShort(f.timestamp)}</span>
+                <span class="w-32 shrink-0 whitespace-nowrap text-muted-500" title={formatTimestamp(f.timestamp)}>{formatDateTimeShort(f.timestamp)}</span>
                 <span class={`w-12 shrink-0 font-semibold ${
                   f.status_code && f.status_code >= 400 ? "text-danger-500" : f.status_code && f.status_code >= 200 ? "text-success-500" : "text-neutral-400"
                 }`}>

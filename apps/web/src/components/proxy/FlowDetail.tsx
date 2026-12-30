@@ -64,7 +64,7 @@ function CollapsibleSection({ title, children, defaultOpen = true }: { title: st
 
 function HeadersTable({ headers }: { headers: Record<string, string> | null }) {
   if (!headers || Object.keys(headers).length === 0) {
-    return <p class="text-xs text-neutral-500">(empty)</p>;
+    return <p class="text-xs text-muted-500">(empty)</p>;
   }
   return (
     <table class="w-full text-xs">
@@ -81,7 +81,7 @@ function HeadersTable({ headers }: { headers: Record<string, string> | null }) {
 }
 
 function BodyBlock({ body, contentType }: { body: string | null; contentType?: string }) {
-  if (!body) return <p class="text-xs text-neutral-500">(empty)</p>;
+  if (!body) return <p class="text-xs text-muted-500">(empty)</p>;
   const isHtml = contentType?.includes("text/html");
   const isJson = contentType?.includes("application/json") || (!isHtml && body.trim().startsWith("{"));
   return (
@@ -159,9 +159,9 @@ function CommentsPanel({ flowId }: { flowId: number }) {
         Comments ({comments.length})
       </h4>
       {loading ? (
-        <p class="text-xs text-neutral-500">Loading…</p>
+        <p class="text-xs text-muted-500">Loading…</p>
       ) : comments.length === 0 ? (
-        <p class="text-xs text-neutral-500">No comments yet</p>
+        <p class="text-xs text-muted-500">No comments yet</p>
       ) : (
         <ul class="mb-3 space-y-2">
           {comments.map((c) => (
@@ -170,7 +170,7 @@ function CommentsPanel({ flowId }: { flowId: number }) {
                 <div class="mb-1 flex items-center gap-2">
                   <span class={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${kindColors[c.kind] ?? kindColors.note}`}>{c.kind}</span>
                   {c.resolved && <span class="rounded bg-green-900/40 px-1.5 py-0.5 text-[10px] font-semibold text-green-400">resolved</span>}
-                  <span class="text-[11px] text-neutral-500">{c.created_at ? new Date(c.created_at).toLocaleString() : ""}</span>
+                  <span class="text-[11px] text-muted-500">{c.created_at ? new Date(c.created_at).toLocaleString() : ""}</span>
                 </div>
                 <p class="whitespace-pre-wrap text-neutral-300">{c.body}</p>
               </div>
@@ -194,7 +194,7 @@ function CommentsPanel({ flowId }: { flowId: number }) {
           value={body}
           onInput={(e) => setBody((e.target as HTMLInputElement).value)}
           placeholder="Add a comment…"
-          class="flex-1 rounded bg-neutral-950 px-2 py-1.5 text-xs text-neutral-300 border border-neutral-800 placeholder-neutral-600"
+          class="flex-1 rounded bg-neutral-950 px-2 py-1.5 text-xs text-neutral-300 border border-neutral-800 placeholder-muted-600"
           onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); handleCreate(); } }}
         />
         <button onClick={handleCreate} disabled={submitting || !body.trim()} class="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50">
@@ -258,7 +258,7 @@ export function FlowDetail({ flowId, onDeleted, onSendToRepeater }: FlowDetailPr
     });
   };
 
-  if (loading) return <p class="text-xs text-neutral-500">Loading…</p>;
+  if (loading) return <p class="text-xs text-muted-500">Loading…</p>;
   if (error) return <p class="text-xs text-red-400">Error: {error}</p>;
   if (!flow) return null;
 
@@ -266,23 +266,23 @@ export function FlowDetail({ flowId, onDeleted, onSendToRepeater }: FlowDetailPr
     <div class="space-y-2">
       <div class="flex items-center gap-2 text-xs text-neutral-400">
         <span>{flow.method}</span>
-        <span class="text-neutral-600">|</span>
+        <span class="text-muted-600">|</span>
         <span class="font-mono">{flow.url}</span>
         {flow.duration_ms != null && (
           <>
-            <span class="text-neutral-600">|</span>
+            <span class="text-muted-600">|</span>
             <span>{flow.duration_ms.toFixed(0)}ms</span>
           </>
         )}
         {flow.tls && (
           <>
-            <span class="text-neutral-600">|</span>
+            <span class="text-muted-600">|</span>
             <span class="text-success-500">TLS</span>
           </>
         )}
         {flow.error && (
           <>
-            <span class="text-neutral-600">|</span>
+            <span class="text-muted-600">|</span>
             <span class="text-red-400">⚠ {flow.error}</span>
           </>
         )}

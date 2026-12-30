@@ -77,14 +77,14 @@ export function PluginConfigPanel({ plugin, reloadKey }: PluginConfigPanelProps)
   }
 
   if (schema === null || scope === null) {
-    return <p class="mt-3 text-xs text-neutral-500">Loading configuration…</p>;
+    return <p class="mt-3 text-xs text-muted-500">Loading configuration…</p>;
   }
 
   const empty =
     schema.settings.length === 0 && schema.collections.length === 0 && schema.actions.length === 0;
   if (empty) {
     return (
-      <p class="mt-3 rounded-md border border-dashed border-neutral-800 px-3 py-3 text-center text-xs text-neutral-500">
+      <p class="mt-3 rounded-md border border-dashed border-neutral-800 px-3 py-3 text-center text-xs text-muted-500">
         This plugin does not declare any configuration.
       </p>
     );
@@ -98,7 +98,7 @@ export function PluginConfigPanel({ plugin, reloadKey }: PluginConfigPanelProps)
         <h3 class="text-xs font-semibold uppercase tracking-wider text-neutral-300">
           {humanize(plugin.name)} configuration
         </h3>
-        <span class="text-[11px] text-neutral-500">
+        <span class="text-[11px] text-muted-500">
           {scope === "full" ? "Token scope: full" : "Token scope: agent — secrets are read-only"}
         </span>
       </div>

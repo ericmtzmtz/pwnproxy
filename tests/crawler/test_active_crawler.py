@@ -111,14 +111,86 @@ class TestJobStorage:
         engine, _ = await _make_storage()
         try:
             js = JobStorage(engine)
+            # Sequential on purpose: the single-active index forbids two
+            # active jobs at once (the old version of this test held a
+            # running and a queued job simultaneously).
             j1 = await js.create()
-            j2 = await js.create()
             await js.update_status(j1, "running")
-            await js.update_status(j2, "running")
-            await js.update_status(j2, "completed")
             active = await js.list_active()
             assert len(active) == 1
             assert active[0]["id"] == j1
+
+            await js.update_status(j1, "completed")
+            j2 = await js.create()
+            await js.update_status(j2, "completed")
+            assert await js.list_active() == []
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_second_active_create_conflicts(self, tmp_path):
+        """Single-active invariant (storage layer): while one job is active
+        (queued/running) a second ``create()`` must raise ``ActiveJobConflict``
+        instead of silently producing a second active job — this is the atomic
+        backstop behind the API's 409, so two concurrent ``POST
+        /crawler/start`` calls cannot both win. Once the active job reaches a
+        terminal state the slot frees up."""
+        from pwnproxy.services.crawler.storage import ActiveJobConflict
+
+        path = tmp_path / "crawler.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{path}", echo=False)
+        try:
+            st = DiscoveredURLStorage(engine)
+            await st.create_table()
+            # Two JobStorage instances over one engine, like the API builds
+            # per request.
+            js1 = JobStorage(engine)
+            js2 = JobStorage(engine)
+
+            results = await asyncio.gather(
+                js1.create(job_type="active", config={"seeds": ["https://x.com"]}),
+                js2.create(job_type="active", config={"seeds": ["https://x.com"]}),
+                return_exceptions=True,
+            )
+            winners = [r for r in results if isinstance(r, int)]
+            conflicts = [r for r in results if isinstance(r, ActiveJobConflict)]
+            assert len(winners) == 1, f"expected exactly one winner, got {results!r}"
+            assert len(conflicts) == 1, f"expected exactly one conflict, got {results!r}"
+
+            active = await js1.list_active()
+            assert len(active) == 1
+            assert active[0]["id"] == winners[0]
+
+            # Terminal state frees the slot.
+            await js1.update_status(winners[0], "completed")
+            jid2 = await js2.create(job_type="active", config={"seeds": ["https://x.com"]})
+            assert jid2 != winners[0]
+            assert len(await js1.list_active()) == 1
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_activating_second_job_conflicts(self, tmp_path):
+        """The invariant also guards ``update_status``: a non-active row
+        (a clone in ``created``) cannot be moved to ``running`` while another
+        job holds the active slot."""
+        from pwnproxy.services.crawler.storage import ActiveJobConflict
+
+        path = tmp_path / "crawler.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{path}", echo=False)
+        try:
+            st = DiscoveredURLStorage(engine)
+            await st.create_table()
+            js = JobStorage(engine)
+            jid = await js.create(job_type="active", config={"seeds": ["https://x.com"]})
+            await js.update_status(jid, "running")
+
+            clone_id = await js.clone_job(jid)  # status "created": not active
+            with pytest.raises(ActiveJobConflict):
+                await js.update_status(clone_id, "running")
+
+            clone = await js.get(clone_id)
+            assert clone["status"] == "created"  # untouched by the refused write
         finally:
             await engine.dispose()
 
@@ -127,16 +199,22 @@ class TestJobStorage:
         engine, _ = await _make_storage()
         try:
             js = JobStorage(engine)
+            # Two phases: the single-active index forbids a running and a
+            # queued job coexisting (the old version of this test created
+            # both at once to prove the queued one is untouched).
             j1 = await js.create()
-            j2 = await js.create()
             await js.update_status(j1, "running")
-            await js.update_status(j2, "queued")
             count = await js.mark_stale_running_failed()
             assert count == 1
             job1 = await js.get(j1)
-            job2 = await js.get(j2)
             assert job1["status"] == "failed"
             assert job1["error"] == "worker restarted"
+
+            # A queued job is not stale-running: untouched, count 0.
+            j2 = await js.create()
+            count = await js.mark_stale_running_failed()
+            assert count == 0
+            job2 = await js.get(j2)
             assert job2["status"] == "queued"
         finally:
             await engine.dispose()
@@ -232,7 +310,7 @@ class TestCrawlEngine:
             config=CrawlConfig(seeds=["https://target.com/"], depth=3, respect_robots=True),
             scope=self._scope(),
         )
-        engine._disallow_paths = ["/admin"]
+        engine._disallow_by_origin = {"https://target.com": ["/admin"]}
         assert engine._queue_candidate("https://target.com/admin", 0) is False
         assert engine._queue_candidate("https://target.com/public", 0) is True
 
@@ -844,6 +922,79 @@ class TestCrawlEngineRun:
         assert self._urls(flows) == {f"{self.BASE}/", f"{self.BASE}/public"}
         assert f"{self.BASE}/admin" not in fetcher.fetch_log
 
+    def test_robots_per_origin_multi_seed(self):
+        """Each seed origin respects its OWN robots.txt.
+
+        Regression: robots used to be fetched once from the first seed and
+        that single rule set applied to every origin — so b.com's ``/private``
+        was crawled (its robots never read) while a.com's ``/admin`` rule
+        wrongly blocked b.com/admin.
+        """
+        pages = {
+            "https://a.com/": '<a href="/admin">a</a> <a href="/public">p</a>',
+            "https://a.com/admin": "secret-a",
+            "https://a.com/public": "ok-a",
+            "https://b.com/": '<a href="/private">pr</a> <a href="/admin">adm</a>',
+            "https://b.com/private": "secret-b",
+            "https://b.com/admin": "ok-b-admin",
+        }
+
+        async def _robots_by_origin(url, verify=False):
+            if "a.com" in url:
+                return "User-agent: *\nDisallow: /admin\n"
+            return "User-agent: *\nDisallow: /private\n"
+
+        engine = CrawlEngine(
+            config=CrawlConfig(
+                seeds=["https://a.com/", "https://b.com/"], depth=2, respect_robots=True
+            ),
+            scope=_scope(["*://a.com/*", "*://b.com/*"]),
+        )
+        fetcher = FakeFetcher(pages)
+        with patch(
+            "pwnproxy.services.crawler.engine.fetch_robots",
+            side_effect=_robots_by_origin,
+        ):
+            flows = _run_engine(engine, fetcher)
+        assert self._urls(flows) == {
+            "https://a.com/",
+            "https://a.com/public",
+            "https://b.com/",
+            "https://b.com/admin",
+        }
+        assert "https://a.com/admin" not in fetcher.fetch_log
+        assert "https://b.com/private" not in fetcher.fetch_log
+
+    def test_run_uses_queue_candidate(self):
+        """``run()`` enqueues candidates through ``_queue_candidate``.
+
+        Regression/hygiene: the method used to be called only by tests while
+        ``run()`` kept a second inline copy of the same dedup/depth/scope/
+        robots logic — the two could drift apart silently. Counting calls on
+        a subclass pins ``run()`` to the single implementation.
+        """
+
+        class CountingEngine(CrawlEngine):
+            def __post_init__(self):
+                super().__post_init__()
+                self.queue_candidate_calls = 0
+
+            def _queue_candidate(self, url, current_depth):
+                self.queue_candidate_calls += 1
+                return super()._queue_candidate(url, current_depth)
+
+        pages = self._pages({
+            "/": '<a href="/a">a</a>',
+            "/a": "leaf",
+        })
+        engine = CountingEngine(
+            config=CrawlConfig(seeds=[f"{self.BASE}/"], depth=2),
+            scope=self._scope(),
+        )
+        flows = _run_engine(engine, FakeFetcher(pages))
+        assert self._urls(flows) == {f"{self.BASE}/", f"{self.BASE}/a"}
+        assert engine.queue_candidate_calls >= 1
+
     def test_failed_fetch_counts_error(self):
         engine = CrawlEngine(
             config=CrawlConfig(seeds=[f"{self.BASE}/missing"], depth=1),
@@ -1151,6 +1302,83 @@ class TestCrawlerAPIConflict:
         resp = client.post("/api/v1/crawler/start", json={"seeds": ["https://target.com"]})
         assert resp.status_code == 409
         await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_starts_exactly_one_wins(
+        self, tmp_path, test_api_token, monkeypatch
+    ):
+        """Simultaneous ``POST /crawler/start``: exactly one creates the
+        job (200, and the worker is told once), all others always get 409 —
+        never two 200s, never a 500 from the race.
+
+        The old ``list_active()`` → ``create()`` sequence was not atomic, so
+        requests that all passed the check before any inserted each created
+        a job. The storage layer now enforces a single active job; the
+        losers surface as the same 409 the busy-slot check returns.
+
+        ``list_active`` is delayed after returning its (real) result purely
+        to widen the check-then-act window deterministically — without it
+        the four handlers on one event loop serialise and even the old code
+        passes by timing luck. The insert/index/409 path under test is the
+        real one.
+        """
+        # importlib on purpose: ``pwnproxy.transport.rest.__init__`` binds
+        # the name ``crawler`` to the router, shadowing the submodule for
+        # every ``import ... crawler`` spelling.
+        import importlib
+
+        import httpx
+
+        crawler_api = importlib.import_module("pwnproxy.transport.rest.crawler")
+        from pwnproxy.transport.rest.app import app
+
+        class SlowCheckStorage(JobStorage):
+            async def list_active(self):
+                rows = await super().list_active()
+                await asyncio.sleep(0.3)
+                return rows
+
+        monkeypatch.setattr(crawler_api, "JobStorage", SlowCheckStorage)
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'crawler.db'}", echo=False
+        )
+        st = DiscoveredURLStorage(engine)
+        await st.create_table()
+
+        sm = MagicMock()
+        sm.get_crawler_engine.return_value = engine
+        sm.scope = ScopeConfig({"enabled": True, "in_scope": ["target.com"]})
+        app.state.session_manager = sm
+
+        crawler_mock = MagicMock()
+        crawler_mock.running = True
+        crawler_mock.send_to_worker.return_value = True
+        app.state.crawler_process = crawler_mock
+
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+                headers={"Authorization": f"Bearer {test_api_token}"},
+                timeout=30.0,
+            ) as client:
+                responses = await asyncio.gather(
+                    *(
+                        client.post(
+                            "/api/v1/crawler/start", json={"seeds": ["https://target.com"]}
+                        )
+                        for _ in range(4)
+                    )
+                )
+            assert sorted(r.status_code for r in responses) == [200, 409, 409, 409]
+
+            js = JobStorage(engine)
+            assert len(await js.list_all()) == 1
+            assert len(await js.list_active()) == 1
+            assert crawler_mock.send_to_worker.call_count == 1
+        finally:
+            await engine.dispose()
 
     @pytest.mark.asyncio
     async def test_stop_sends_intent_when_worker_alive(self, api_client):

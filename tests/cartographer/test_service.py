@@ -470,7 +470,7 @@ class TestTaskRunner:
 class TestStaticAssetFetchFiltering:
     """Manifest rows the fetcher policy would refuse must never be sent.
 
-    Real arc-bbp cases: ``.css`` chunks from the manifest and truncated
+    Real-world cases: ``.css`` chunks from the manifest and truncated
     ``/api/...`` JSON responses (no JS extension) used to reach
     ``fetcher.get()``, where ``validate_asset_url`` raised and the service
     logged a pointless "static asset refused" warning.
@@ -1250,6 +1250,56 @@ class TestDiscardedSliceSelection:
         summary = await service.run(CartographerRunConfig(use_llm=False))
 
         assert summary.llm_status == "skipped"
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+
+
+class TestSemanticCountersInRunSummary:
+    """The semantic-pass slice counters reach the persisted run summary."""
+
+    @pytest.mark.asyncio
+    async def test_run_forcing_the_per_asset_cap_exposes_both_counters(self, tmp_path):
+        # Six fetch slices on ONE asset, spaced past the slicer's merge gap:
+        # MAX_SLICES_PER_ASSET (4) are spent and the other two are capped, so
+        # the run summary must report slices_per_asset_capped == 2 (no slice
+        # here is a link table).
+        bundle = "".join(
+            'fetch("/api/cap/item{}", {{method: "GET"}});\nvar pad{} = "{}{}";\n'.format(
+                index, index, "x" * 200, index
+            )
+            for index in range(6)
+        )
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        await _seed_traffic(
+            traffic_engine,
+            [_js_flow("https://app.acme.example/static/app.js", bundle)],
+        )
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        await storage.create_table()
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            llm_client=_RecordingSemanticClient(),
+            scope=_acme_scope(),
+        )
+
+        summary = await service.run(CartographerRunConfig(use_llm=True))
+
+        assert summary.llm_status == "ok"
+        assert (summary.slices_per_asset_capped, summary.link_table_slices_demoted) == (2, 0)
+        # Persisted and read back (the same summary shape REST serializes).
+        persisted = await storage.get_latest_run()
+        assert persisted is not None
+        assert (persisted.slices_per_asset_capped, persisted.link_table_slices_demoted) == (2, 0)
+        payload = summary.to_dict()
+        assert {
+            "slices_per_asset_capped": payload["slices_per_asset_capped"],
+            "link_table_slices_demoted": payload["link_table_slices_demoted"],
+        } == {"slices_per_asset_capped": 2, "link_table_slices_demoted": 0}
         await traffic_engine.dispose()
         await cartographer_engine.dispose()
 

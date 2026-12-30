@@ -15,10 +15,11 @@ Two rules shape it:
   the same route accepts ``agent`` without secrets and refuses it with secrets.
 * **The ``403`` comes before any validation.** The secret keys are looked up in
   the body *before* the service validates the values, so an ``agent`` write that
-  carries a secret is refused without a ``422`` that could describe it. The one
-  exception is the body with **nothing to write** (``values`` empty and no extra
-  top-level keys to name): it is refused with a ``422`` first, because there is
-  no field for the scope matrix to look at.
+  carries a secret is refused without a ``422`` that could describe it. The
+  exceptions are the body with **nothing to write** (``values`` empty and no
+  extra top-level keys to name) and an action body carrying keys outside
+  ``parameters``: both are refused with a ``422`` first, because there is no
+  (valid) field for the scope matrix to look at.
 
 The scope comes from ``request.state.scope`` (set by the auth middleware) and an
 absent scope is treated as insufficient: this module fails closed.
@@ -68,7 +69,13 @@ class PluginSchemaResponse(BaseModel):
 
 
 class PluginSettingsResponse(BaseModel):
-    """Settings rendered as ``{"value": …}`` / ``{"set": bool}`` (never a secret)."""
+    """Settings rendered as ``{"value": …}`` / ``{"set": bool}`` (never a secret).
+
+    A stored value that no longer fits the schema is repaired on read (see
+    ``config_schema.render_values``): its entry then carries the declared
+    default plus a ``warning``, or only the ``warning`` when no default is
+    declared.
+    """
 
     plugin: str
     schema_version: int
@@ -128,9 +135,25 @@ class ValuesPayload(BaseModel):
 
 
 class ParametersPayload(BaseModel):
-    """Body of an action call; same reasoning as :class:`ValuesPayload`."""
+    """Body of an action call; same reasoning as :class:`ValuesPayload`.
+
+    Extra top-level keys are **kept** (``extra="allow"``) instead of dropped: a
+    body like ``{"name": "x"}`` —the parameters sent one level too high— is
+    otherwise silently discarded, the action receives ``{}`` and either answers
+    a misleading ``422`` about a missing required parameter or runs with no
+    parameters at all (and audits it). :func:`_reject_stray_top_level_keys`
+    names those keys in its ``422`` (names only, never values) before the
+    plugin is consulted, so no call happens and no audit line is written.
+    """
+
+    model_config = ConfigDict(extra="allow")
 
     parameters: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def top_level_keys(self) -> list[str]:
+        """Names of the extra top-level keys, sorted (never their values)."""
+        return sorted(str(key) for key in (self.model_extra or {}))
 
 
 #: ``responses`` blocks, one per group of routes, so ``/docs`` says what fails.
@@ -174,6 +197,13 @@ NOTHING_TO_CHANGE_TOP_LEVEL = (
     "(received at the top level: {keys})."
 )
 
+#: Message of the ``422`` for an action body carrying keys outside
+#: ``parameters``; the names are appended (never their values).
+UNEXPECTED_TOP_LEVEL_KEYS = (
+    'Unexpected top-level keys: send the action parameters inside '
+    '"parameters" (received at the top level: {keys}).'
+)
+
 
 # --------------------------------------------------------------- write guard
 
@@ -210,6 +240,34 @@ def _reject_empty_write(payload: ValuesPayload, *, require_extras: bool = False)
         else NOTHING_TO_CHANGE
     )
     raise HTTPException(status_code=422, detail={"field": "values", "message": message})
+
+
+def _reject_stray_top_level_keys(payload: ParametersPayload) -> None:
+    """Refuse an action body carrying keys outside ``parameters``, before the plugin.
+
+    An empty ``parameters`` is a legal body (an action may declare no
+    parameter, and a missing required one is the schema's own ``422``), so —
+    unlike :func:`_reject_empty_write` — only the stray keys are refused, and
+    any stray key refuses the call even alongside a well-formed ``parameters``.
+    The check runs **first** in the route, before the schema is read, so a
+    refused body neither calls the plugin nor leaves an audit line.
+
+    Args:
+        payload: The body of the action call.
+
+    Raises:
+        HTTPException: ``422`` with ``field`` ``parameters`` and the contract's
+            message, naming the extra top-level keys (never their values).
+    """
+    extras = payload.top_level_keys
+    if extras:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "field": "parameters",
+                "message": UNEXPECTED_TOP_LEVEL_KEYS.format(keys=", ".join(extras)),
+            },
+        )
 
 
 # ----------------------------------------------------------------- dependency
@@ -509,7 +567,9 @@ async def delete_plugin_collection_item(
         "when it declares `long_running` (the result then lands in "
         "`GET /api/v1/tasks/{task_id}`). An action that requires the `full` scope "
         "answers `403` to an `agent` token, and no action runs on a plugin that "
-        "is not loaded (`409`)."
+        "is not loaded (`409`). A body carrying keys outside `parameters` is a "
+        "`422` that names them: the plugin is not called and no audit line is "
+        "written."
     ),
     responses=_ACTION_ERRORS,
 )
@@ -522,6 +582,7 @@ async def post_plugin_action(
     service: PluginConfigService = Depends(get_config_service),
 ) -> dict[str, Any]:
     """Run ``action`` and report whether it completed or is running."""
+    _reject_stray_top_level_keys(payload)
     declared = await _call(name, service.declared_schema(name))
     spec = declared.action(action)
     if spec is not None:  # undeclared: the service answers the documented 404
@@ -538,6 +599,7 @@ async def post_plugin_action(
 __all__ = [
     "NOTHING_TO_CHANGE",
     "NOTHING_TO_CHANGE_TOP_LEVEL",
+    "UNEXPECTED_TOP_LEVEL_KEYS",
     "ParametersPayload",
     "PluginActionResponse",
     "PluginCollectionResponse",

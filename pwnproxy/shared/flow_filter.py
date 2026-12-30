@@ -1,9 +1,22 @@
 import logging
+import os
 from collections.abc import Callable
 
 from pwnproxy.services.session.manager import ScopeConfig
 
 logger = logging.getLogger(__name__)
+
+
+def auto_scan_enabled() -> bool:
+    """Whether captured flows may be handed to the active scanners at all.
+
+    ``PWNPROXY_AUTO_SCAN=false`` is the global kill switch: flows are still
+    captured, stored and announced on ``flow_stored``/``response``, but no
+    scanner receives them. Read on every call so the worker subprocess and
+    the main process agree on the value they inherited at spawn/boot.
+    """
+    return os.environ.get("PWNPROXY_AUTO_SCAN", "true").strip().lower() != "false"
+
 
 class FlowFilter:
     def __init__(
@@ -54,10 +67,14 @@ class FlowFilter:
             ``True`` when the flow may be published on the ``flow``/``done``
             channels the plugins consume.
         """
+        if not auto_scan_enabled():
+            return False
         return self._current_scope().target_allowed(url)
 
     def active_scan_blocked_reason(self) -> str | None:
         """Why active scanning is blocked, in words, or ``None`` (see above)."""
+        if not auto_scan_enabled():
+            return "Auto-scan is disabled (PWNPROXY_AUTO_SCAN=false)."
         return self._current_scope().active_scan_blocked_reason()
 
     def set_scope(self, scope_config) -> None:

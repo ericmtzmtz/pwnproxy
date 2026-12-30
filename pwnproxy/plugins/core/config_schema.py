@@ -14,7 +14,9 @@ Three responsibilities live here, and nothing else:
   it gets ``422`` and the plugin never sees the request.
 * :func:`render_values` — the *only* place that decides what is a secret. It is
   the single function every read path goes through, so a client cannot leak a
-  secret it was never given.
+  secret it was never given. It also repairs a stored value that no longer
+  fits the declared schema (see its docstring): reads answer with the declared
+  default plus a visible ``warning`` instead of the invalid value.
 
 Business rules are **not** here: they belong to the plugin, which reports them
 with :class:`PluginValidationError` (translated to ``422`` with the plugin's own
@@ -453,6 +455,15 @@ def render_values(
     not keep its half of the contract cannot leak through here. Keys the schema
     does not declare are not published at all.
 
+    A reported value that no longer fits its field (a choice the enum dropped,
+    a number out of range, the wrong JSON type) is **repaired for this read**:
+    the declared ``default`` is published instead, with a ``warning`` entry
+    naming the broken rule, or a ``warning``-only entry when no usable default
+    is declared. The repair is presentation only — nothing here writes back to
+    the plugin's store, and a warning names the rule, never the stored value.
+    Write-side rules (``read_only``, ``immutable``) never invalidate a read: a
+    plugin-owned value is published as reported when it fits the field's type.
+
     Args:
         fields: Declared fields of the object being read.
         reported: What the plugin returned (flat), or ``None``.
@@ -466,8 +477,67 @@ def render_values(
         if spec.secret:
             rendered[spec.key] = {"set": bool(source.get(f"{spec.key}__set"))}
         elif spec.key in source:
-            rendered[spec.key] = {"value": source[spec.key]}
+            rendered[spec.key] = _render_reported_value(spec, source[spec.key])
     return rendered
+
+
+def _render_reported_value(spec: FieldSpec, value: Any) -> dict[str, Any]:
+    """Render one reported value, repairing it when it no longer fits ``spec``.
+
+    Args:
+        spec: The declared field.
+        value: What the plugin reported for it.
+
+    Returns:
+        ``{"value": …}`` when the value fits; otherwise the declared default
+        (when it fits) or a warning-only entry, both with a ``warning`` naming
+        the broken rule. A warning is also logged, naming the field and the
+        rule — never the value.
+    """
+    problem = _stored_value_problem(spec, value)
+    if problem is None:
+        return {"value": value}
+    if spec.default is not None and _stored_value_problem(spec, spec.default) is None:
+        logger.warning(
+            "stored value for %r is invalid (%s); rendering the declared default",
+            spec.key,
+            problem,
+        )
+        return {
+            "value": spec.default,
+            "warning": (
+                f"Stored value is invalid ({problem}); showing the declared default."
+            ),
+        }
+    logger.warning(
+        "stored value for %r is invalid (%s); no declared default to render",
+        spec.key,
+        problem,
+    )
+    return {
+        "warning": f"Stored value is invalid ({problem}); no declared default to show."
+    }
+
+
+def _stored_value_problem(spec: FieldSpec, value: Any) -> str | None:
+    """Return the rule a stored ``value`` breaks for ``spec``, or ``None``.
+
+    Read-side twin of :func:`_validate_value`: the type and its constraints
+    apply, the write-side rules (``read_only``, ``immutable``) do not — a value
+    the plugin owns or froze at creation is legitimate on a read.
+
+    Args:
+        spec: The declared field.
+        value: The stored (or default) value to check.
+
+    Returns:
+        The broken rule's message, or ``None`` when the value fits.
+    """
+    try:
+        _validate_value(spec, value, for_write=False)
+    except SchemaViolation as exc:
+        return exc.message
+    return None
 
 
 def secret_keys(fields: Sequence[FieldSpec], values: Any) -> set[str]:
@@ -587,10 +657,18 @@ def _validate_attributes(spec: FieldSpec) -> None:
             )
 
 
-def _validate_value(spec: FieldSpec, value: Any) -> None:
-    """Validate one value against its field spec (raises :class:`SchemaViolation`)."""
+def _validate_value(spec: FieldSpec, value: Any, *, for_write: bool = True) -> None:
+    """Validate one value against its field spec (raises :class:`SchemaViolation`).
+
+    Args:
+        spec: The declared field.
+        value: The value to check.
+        for_write: ``False`` on the read/repair path (:func:`render_values`),
+            where the write-side ``read_only`` rule must not invalidate a
+            plugin-owned stored value.
+    """
     key = spec.key
-    if spec.read_only:
+    if for_write and spec.read_only:
         raise SchemaViolation(key, "read-only field")
     if value is None:
         raise SchemaViolation(key, "null is not a value")

@@ -25,14 +25,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.services.repeater.engine import RepeaterEngine
+from pwnproxy.services.repeater.integration import (
+    BINARY_BODY_BASE64_HEADER,
+    raw_request_body_text,
+)
 from pwnproxy.shared.db import FlowRecord
-from pwnproxy.transport.rest.crawler import TargetBlockedDetail, enforce_single_target_policy
+from pwnproxy.transport.rest.crawler import enforce_single_target_policy
 from pwnproxy.transport.rest.repeater import (
     _get_session_name,
     _load_tabs,
     _next_tab_id,
     _save_tabs,
 )
+from pwnproxy.transport.rest.scope_gate import SCOPE_GATE_RESPONSES
 
 router = APIRouter(prefix="/api/v1", tags=["repeater"])
 
@@ -42,25 +47,6 @@ MAX_RESPONSE_BODY = 8192
 
 #: Headers httpx must derive itself from the URL and the body.
 _RECOMPUTED_HEADERS = ("host", "content-length")
-
-#: OpenAPI declaration of the scope-gate refusal for the replay route below.
-_SCOPE_GATE_RESPONSES: dict[int | str, dict[str, Any]] = {
-    409: {
-        "model": TargetBlockedDetail,
-        "description": (
-            "Session scope gate closed (scope off or no include rules): "
-            "`detail` is a TargetBlockedDetail with the display-ready message."
-        ),
-    },
-    422: {
-        "model": TargetBlockedDetail,
-        "description": (
-            "Final URL out of scope: `detail` is a TargetBlockedDetail "
-            "(`reason` out_of_scope, `urls` lists the offending URL)."
-        ),
-    },
-}
-
 
 class ReplayFlowRequest(BaseModel):
     """Surgical mutations applied on top of a captured flow."""
@@ -178,24 +164,49 @@ def _set_header(headers: dict[str, str], name: str, value: str) -> None:
 
 def _resolve_body(
     payload: ReplayFlowRequest, original_body: bytes | None
-) -> tuple[str, bool]:
-    """Return ``(body_text, json_patched)`` for the body to send."""
+) -> tuple[str | bytes, bool]:
+    """Return ``(body, json_patched)`` for the body to send.
+
+    An untouched body that is valid UTF-8 stays text (the engine keeps its
+    multipart framing normalization); a body that is not valid UTF-8 is
+    returned as the captured **bytes**, so the engine resends them byte for
+    byte instead of a lossy ``errors="replace"`` decode. A ``json_patch``
+    needs JSON text: a binary original is refused with the same ``422`` as
+    invalid JSON.
+    """
     if payload.json_patch is not None and payload.body is not None:
         raise HTTPException(status_code=422, detail="json_patch and body are mutually exclusive")
-    original = original_body.decode("utf-8", errors="replace") if original_body else None
     if payload.json_patch is not None:
+        try:
+            original = original_body.decode("utf-8") if original_body else None
+        except UnicodeDecodeError as exc:
+            raise HTTPException(
+                status_code=422, detail="json_patch needs the original body to be valid JSON"
+            ) from exc
         return _apply_json_patch(original, payload.json_patch), True
     if payload.body is not None:
         return payload.body, False
-    return original or "", False
+    if not original_body:
+        return "", False
+    try:
+        return original_body.decode("utf-8"), False
+    except UnicodeDecodeError:
+        return original_body, False
 
 
-def _build_raw_request(method: str, url: str, headers: dict[str, str], body: str) -> str:
+def _build_raw_request(
+    method: str, url: str, headers: dict[str, str], body: str | bytes
+) -> str:
     """Serialize the sent request to raw HTTP (what a Repeater tab stores).
 
     Absolute-form target: the tab must keep the scheme of the URL that was
     replayed, otherwise re-sending it from the Repeater would fall back to
     http and get a 301 from the https origin.
+
+    A body that is not valid UTF-8 cannot be stored as text losslessly: it is
+    published base64-encoded behind the ``X-Pwnproxy-Body-Base64`` marker
+    header (see ``services.repeater.integration.raw_request_body_text``), so
+    the tab shows the encoding explicitly instead of replacement characters.
     """
     parsed = urlparse(url)
     lines = [f"{method} {url} HTTP/1.1"]
@@ -206,16 +217,21 @@ def _build_raw_request(method: str, url: str, headers: dict[str, str], body: str
         lines.append(f"{name}: {value}")
     if not has_host:
         lines.append(f"Host: {parsed.netloc}")
+    body_text, is_base64 = (
+        raw_request_body_text(body) if isinstance(body, bytes) else (body, False)
+    )
+    if is_base64:
+        lines.append(f"{BINARY_BODY_BASE64_HEADER}: true")
     lines.append("")
-    if body:
-        lines.append(body)
+    if body_text:
+        lines.append(body_text)
     return "\r\n".join(lines)
 
 
 @router.post(
     "/repeater/replay-flow",
     response_model=ReplayFlowResponse,
-    responses=_SCOPE_GATE_RESPONSES,
+    responses=SCOPE_GATE_RESPONSES,
 )
 async def replay_flow(request: Request, payload: ReplayFlowRequest):
     """Re-send a captured flow with surgical mutations (see ``ReplayFlowRequest``).

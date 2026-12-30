@@ -20,13 +20,13 @@ from textual.widgets import (
 
 from apps.terminal.tui.api import auth_error_message, create_client
 from apps.terminal.tui.findings_widget import FindingsTable
-from apps.terminal.tui.interceptor_widget import InterceptorWidget
 from apps.terminal.tui.log_widget import LogTable
 from apps.terminal.tui.scanner_widget import ScannerTab
 from apps.terminal.tui.scope_widget import ScopeTab
 from apps.terminal.tui.sessions_widget import SessionsTab, SessionsTable
 from apps.terminal.tui.ws_client import stream_findings, stream_traffic
 from pwnproxy.services.proxy.interceptor.controller import InterceptorController
+from pwnproxy.services.proxy.interceptor.tui.interceptor_widget import InterceptorWidget
 from pwnproxy.services.repeater.tui.inline import InlineRepeater
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.shared.ports import DEFAULT_API_PORT

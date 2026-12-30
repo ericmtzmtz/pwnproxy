@@ -228,6 +228,63 @@ class TestHookBus:
         assert data == {"url": "http://evil.com/test"}
 
     @pytest.mark.asyncio
+    async def test_unregister_removes_only_that_subscriber(self):
+        """Unregistering one queue leaves the other subscriber receiving events."""
+        bus = HookBus()
+        gone = bus.register("test_channel")
+        kept = bus.register("test_channel")
+
+        assert bus.unregister("test_channel", gone) is True
+        assert bus.get_subscriber_count("test_channel") == 1
+
+        bus.publish("test_channel", "after-unregister")
+        assert await kept.get() == "after-unregister"
+        assert gone.has_data is False
+
+    @pytest.mark.asyncio
+    async def test_unregister_is_idempotent_and_never_negative(self):
+        """A second unregister (or an unknown queue/channel) is a no-op."""
+        bus = HookBus()
+        queue = bus.register("test_channel")
+        other = bus.register("other_channel")
+
+        assert bus.unregister("test_channel", queue) is True
+        assert bus.unregister("test_channel", queue) is False
+        assert bus.unregister("missing_channel", queue) is False
+        assert bus.unregister("other_channel", queue) is False
+        assert bus.get_subscriber_count("test_channel") == 0
+        assert bus.has_subscribers("test_channel") is False
+        assert bus.get_subscriber_count("other_channel") == 1
+
+        bus.publish("other_channel", "still-here")
+        assert await other.get() == "still-here"
+
+    @pytest.mark.asyncio
+    async def test_repeated_register_unregister_returns_to_baseline(self):
+        """N subscribe/unsubscribe cycles leave no dead queues behind."""
+        bus = HookBus()
+        assert bus.get_subscriber_count("test_channel") == 0
+
+        for _ in range(20):
+            queue = bus.register("test_channel")
+            assert bus.get_subscriber_count("test_channel") == 1
+            assert bus.unregister("test_channel", queue) is True
+
+        assert bus.get_subscriber_count("test_channel") == 0
+        assert bus._subscribers.get("test_channel", []) == []
+
+    @pytest.mark.asyncio
+    async def test_publish_after_last_unregister_buffers_for_next_subscriber(self):
+        """With the last subscriber gone, publish buffers pending again (count 0)."""
+        bus = HookBus()
+        queue = bus.register("test_channel")
+        assert bus.unregister("test_channel", queue) is True
+
+        bus.publish("test_channel", "buffered")
+        late = bus.register("test_channel")
+        assert await late.get() == "buffered"
+
+    @pytest.mark.asyncio
     async def test_scope_filter_not_applied_to_non_flow_objects(self):
         """Test that scope filter is not applied to non-Flow objects."""
         bus = HookBus()

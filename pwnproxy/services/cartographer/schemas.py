@@ -365,6 +365,12 @@ class CartographerRunSummary:
     bundles_truncated: int = 0
     static_assets_fetched: int = 0
     slices_total: int = 0
+    #: Semantic-pass counters (additive columns in ``cartographer_runs``):
+    #: candidate slices dropped because their asset had already spent its
+    #: ``MAX_SLICES_PER_ASSET`` slots, and link-table slices detected and
+    #: demoted behind the normal ones. ``0`` on runs without an LLM pass.
+    slices_per_asset_capped: int = 0
+    link_table_slices_demoted: int = 0
     shadow_endpoints_count: int = 0
     blocked_endpoints_count: int = 0
     unsent_ghost_fields_count: int = 0

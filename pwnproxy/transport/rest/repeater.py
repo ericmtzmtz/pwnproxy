@@ -2,7 +2,6 @@ import json
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -28,6 +27,7 @@ from pwnproxy.shared.wire import ScopeViolationError
 from pwnproxy.transport.rest.auth import WWW_AUTHENTICATE
 from pwnproxy.transport.rest.crawler import TargetBlockedDetail, enforce_single_target_policy
 from pwnproxy.transport.rest.plugin_config import _scope
+from pwnproxy.transport.rest.scope_gate import SCOPE_GATE_RESPONSES
 
 router = APIRouter(prefix="/api/v1", tags=["repeater"])
 
@@ -37,26 +37,6 @@ RAW_SEND_SCOPE_REQUIRED_DETAIL = (
     "Real raw sending requires a token of scope 'full'; "
     "dry_run=true returns the validated plan without sending anything."
 )
-
-#: OpenAPI declaration of the scope-gate refusal (``409`` gate closed,
-#: ``422`` target out of scope) for the send route below.
-_SCOPE_GATE_RESPONSES: dict[int | str, dict[str, Any]] = {
-    409: {
-        "model": TargetBlockedDetail,
-        "description": (
-            "Session scope gate closed (scope off or no include rules): "
-            "`detail` is a TargetBlockedDetail with the display-ready message."
-        ),
-    },
-    422: {
-        "model": TargetBlockedDetail,
-        "description": (
-            "Resolved target URL out of scope: `detail` is a TargetBlockedDetail "
-            "(`reason` out_of_scope, `urls` lists the offending URL)."
-        ),
-    },
-}
-
 
 # --- Tab models ---
 
@@ -275,7 +255,7 @@ async def _send_raw(
 
 
 @router.post(
-    "/repeater/send", response_model=RepeaterSendResponse, responses=_SCOPE_GATE_RESPONSES
+    "/repeater/send", response_model=RepeaterSendResponse, responses=SCOPE_GATE_RESPONSES
 )
 async def repeater_send(request: Request, body: RepeaterSendRequest):
     """Send a raw request through the standard (httpx) or raw wire mode.
