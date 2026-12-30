@@ -20,6 +20,7 @@ from websockets.exceptions import WebSocketException
 
 from apps.terminal.tui import ws_client
 from apps.terminal.tui.api import (
+    api_error_message,
     auth_error_message,
     create_client,
     websocket_error_message,
@@ -27,6 +28,7 @@ from apps.terminal.tui.api import (
 from apps.terminal.tui.app import DashboardApp
 from apps.terminal.tui.scope_widget import ScopeTab
 from pwnproxy.shared.api_client import TOKEN_HELP
+from pwnproxy.shared.api_client import api_error_message as pwnproxy_api_error_message
 from pwnproxy.shared.api_client import auth_error_message as pwnproxy_auth_error_message
 from pwnproxy.shared.api_client import (
     websocket_error_message as pwnproxy_websocket_error_message,
@@ -120,6 +122,61 @@ def test_auth_error_message_explains_a_503():
 def test_auth_error_message_is_none_for_other_statuses(status):
     """Negative case: a plain error must not be reported as a token problem."""
     assert auth_error_message(httpx.Response(status, json={"detail": "x"})) is None
+
+
+def test_api_error_message_comes_from_shared():
+    """The full error sentence is owned by ``shared/`` too (Intruder screen included)."""
+    assert api_error_message is pwnproxy_api_error_message
+
+
+def test_api_error_message_shows_the_structured_scope_reason_on_409():
+    """A scope-off refusal (409) shows the server's ``message``, not a generic error."""
+    response = httpx.Response(
+        409,
+        json={
+            "detail": {
+                "reason": "scope_off",
+                "message": "Session scope is off: enable it before launching an attack",
+                "urls": [],
+            }
+        },
+    )
+    assert api_error_message(response) == (
+        "Session scope is off: enable it before launching an attack"
+    )
+    # The auth helper alone still says nothing for a 409: the screen needs
+    # api_error_message to surface this reason.
+    assert auth_error_message(response) is None
+
+
+def test_api_error_message_shows_the_structured_scope_reason_on_422():
+    """An out-of-scope target (422) shows its reason and offending URL sentence."""
+    response = httpx.Response(
+        422,
+        json={
+            "detail": {
+                "reason": "out_of_scope",
+                "message": "Target out of scope: http://example.test/admin",
+                "urls": ["http://example.test/admin"],
+            }
+        },
+    )
+    assert api_error_message(response) == "Target out of scope: http://example.test/admin"
+
+
+def test_api_error_message_keeps_auth_precedence_and_plain_details():
+    """401 keeps the token sentence; a plain-string detail travels verbatim."""
+    assert api_error_message(_unauthorized_response()) == auth_error_message(
+        _unauthorized_response()
+    )
+    assert api_error_message(
+        httpx.Response(400, json={"detail": "No §markers§ found in request"})
+    ) == "No §markers§ found in request"
+
+
+def test_api_error_message_is_none_below_400():
+    """Negative case: a successful answer is the caller's to handle."""
+    assert api_error_message(httpx.Response(200, json={"detail": "x"})) is None
 
 
 def test_websocket_error_message_for_4401_names_the_command(api_home):

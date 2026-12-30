@@ -8,11 +8,10 @@ Requires: pip install pwnproxy-mcp[enterprise]
 (Adds: uvicorn, fastapi, httpx)
 """
 
-import json
 import logging
 import sys
 
-logger = logging.getLogger(__name__)
+from pwnproxy_mcp.server import _register_resources, _register_tools
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -20,7 +19,7 @@ except ImportError:
     print("pwnproxy-mcp[enterprise] requires mcp SDK: pip install mcp", file=sys.stderr)
     sys.exit(1)
 
-from pwnproxy_mcp.server import get_client, _ok, _register_tools, _register_resources
+logger = logging.getLogger(__name__)
 
 
 def main():
@@ -62,8 +61,6 @@ Available tools:
 
     _register_tools(mcp)
     _register_resources(mcp)
-
-    c = get_client()
 
     @mcp.prompt()
     async def scan_and_review(url: str) -> str:

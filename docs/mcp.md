@@ -300,7 +300,7 @@ The default API URL is `http://127.0.0.1:17171/api/v1`.
 | `raw_send` | Send a raw HTTP/1.1 request byte for byte (desync probes); real send needs `full`, the `agent` token only `dry_run=true` |
 | `replay_flow` | Re-send a captured flow with surgical mutations; `keep_content_length=true` lets the captured `Content-Length` travel as written |
 | `list_repeater_tabs` | List repeater tabs |
-| `intruder_run` | Launch intruder attack |
+| `intruder_run` | Launch intruder attack from a marked raw request (`raw_request` with `§markers§`) and a `wordlist_path` inside the server's wordlists folder |
 | `get_intruder_results` | Get intruder results |
 | `list_tasks` | List tasks (scan/intruder/repeater) |
 | `get_task` | Get task details |

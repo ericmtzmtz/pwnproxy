@@ -34,6 +34,7 @@ ignored and the request never goes to another address.
 
 from __future__ import annotations
 
+import json
 import os
 
 import httpx
@@ -78,6 +79,7 @@ __all__ = [
     "PUBLIC_API_BASE_ENV",
     "TOKEN_HELP",
     "InvalidApiBaseError",
+    "api_error_message",
     "api_headers",
     "auth_error_message",
     "create_api_client",
@@ -257,6 +259,50 @@ def auth_error_message(response: httpx.Response) -> str | None:
             "it creates the token file the API expects."
         )
     return None
+
+
+def api_error_message(response: httpx.Response) -> str | None:
+    """Return the server's own reason for an error response, or ``None`` on success.
+
+    This is the message a client shows *instead of* the generic
+    ``raise_for_status`` text: a ``401``/``503`` keeps the token explanation of
+    :func:`auth_error_message`, and any other ``>= 400`` answer publishes the
+    response's ``detail`` verbatim — a plain string as it came, a structured
+    ``{"reason", "message", "urls"}`` target-policy refusal (``409``/``422``)
+    through its display-ready ``message``, any other JSON shape as JSON text.
+    ``None`` means the status is not an error and the caller handles the body.
+
+    Args:
+        response: Response of any API call.
+
+    Returns:
+        ``None`` below ``400``; otherwise the auth explanation or the server's
+        ``detail`` (falling back to the body text, then ``"HTTP <status>"``,
+        when the server sent no usable ``detail``).
+    """
+    auth_message = auth_error_message(response)
+    if auth_message is not None:
+        return auth_message
+    if response.status_code < 400:
+        return None
+    detail: object = None
+    try:
+        payload = response.json()
+    except Exception:  # noqa: BLE001 - a non-JSON body falls back to its text below
+        payload = None
+    if isinstance(payload, dict):
+        detail = payload.get("detail")
+    if isinstance(detail, str) and detail.strip():
+        return detail
+    if isinstance(detail, dict):
+        message = detail.get("message")
+        if isinstance(message, str) and message.strip():
+            return message
+        return json.dumps(detail, default=str)
+    if detail is not None:
+        return json.dumps(detail, default=str)
+    text = response.text.strip()
+    return text or f"HTTP {response.status_code}"
 
 
 def websocket_error_message(close_code: int | None, detail: str) -> str:

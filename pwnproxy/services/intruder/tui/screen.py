@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 
+from rich.markup import escape
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -11,7 +12,7 @@ from pwnproxy.services.intruder.engine import IntruderEngine
 from pwnproxy.services.intruder.tui.config import IntruderConfig
 from pwnproxy.services.intruder.tui.editor import IntruderEditor
 from pwnproxy.services.intruder.tui.results import IntruderResults
-from pwnproxy.shared.api_client import auth_error_message, create_api_client
+from pwnproxy.shared.api_client import api_error_message, create_api_client
 from pwnproxy.shared.ports import DEFAULT_API_PORT
 
 
@@ -20,10 +21,12 @@ class IntruderScreen(Screen[None]):
 
     The attack is launched through the local API (``POST /api/v1/intruder/run``),
     so the request goes through :func:`pwnproxy.shared.api_client.create_api_client`
-    to carry the bearer token, and a rejected token is explained with
-    :func:`pwnproxy.shared.api_client.auth_error_message` (the same sentence the
-    dashboard shows). One client per attack: an attack can run for minutes and
-    keeping a socket and a stale token alive for the whole session buys nothing.
+    to carry the bearer token, and a refused launch is explained with
+    :func:`pwnproxy.shared.api_client.api_error_message` (the token sentence on
+    ``401``/``503``, the server's own structured ``detail`` on ``409``/``422`` —
+    never the generic ``raise_for_status`` text). One client per attack: an
+    attack can run for minutes and keeping a socket and a stale token alive
+    for the whole session buys nothing.
     """
 
     BINDINGS = [
@@ -63,7 +66,10 @@ class IntruderScreen(Screen[None]):
         self._initial_request = initial_request
         self._api_host = api_host
         self._api_port = api_port
-        self._running = False
+        # NOTE: not ``_running`` — that is Textual's MessagePump flag (True
+        # while the screen is mounted), so reusing the name made every
+        # launch early-return as "already running".
+        self._attack_running = False
         self._cancel_event = asyncio.Event()
 
     def compose(self) -> ComposeResult:
@@ -90,7 +96,7 @@ class IntruderScreen(Screen[None]):
             self.action_stop_attack()
 
     async def action_start_attack(self) -> None:
-        if self._running:
+        if self._attack_running:
             return
 
         editor = self.query_one("#intruder-editor", IntruderEditor)
@@ -118,7 +124,7 @@ class IntruderScreen(Screen[None]):
             return
 
         self._set_status("[yellow]Starting attack via API...[/]")
-        self._running = True
+        self._attack_running = True
         self._toggle_controls(False)
 
         try:
@@ -132,9 +138,9 @@ class IntruderScreen(Screen[None]):
                     "wordlist_path": wordlist_path,
                     "concurrency": concurrency,
                 })
-            message = auth_error_message(resp)
+            message = api_error_message(resp)
             if message:
-                self._set_status(f"[red]{message}[/]")
+                self._set_status(f"[red]{escape(message)}[/]")
                 return
             resp.raise_for_status()
             data = resp.json()
@@ -147,7 +153,7 @@ class IntruderScreen(Screen[None]):
         except Exception as e:
             self._set_status(f"[red]Error: {e}[/]")
         finally:
-            self._running = False
+            self._attack_running = False
             self._toggle_controls(True)
 
     def action_stop_attack(self) -> None:
