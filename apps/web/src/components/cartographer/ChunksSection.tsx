@@ -20,7 +20,7 @@ export function ChunksSection({ entries }: { entries: ChunkManifestEntry[] }) {
               {shortAsset(entry.chunk_url)}
             </span>
             {entry.chunk_label && (
-              <span class="block text-[10px] text-neutral-500" title={entry.from_asset}>
+              <span class="block text-[10px] text-muted-500" title={entry.from_asset}>
                 {entry.chunk_label}
               </span>
             )}
@@ -38,7 +38,7 @@ export function ChunksSection({ entries }: { entries: ChunkManifestEntry[] }) {
           <td class="px-3 py-2">
             <span
               class={`text-[11px] ${
-                entry.fetched ? "text-green-400" : entry.sourcemap_status && entry.sourcemap_status !== "none" ? "text-yellow-400" : "text-neutral-500"
+                entry.fetched ? "text-green-400" : entry.sourcemap_status && entry.sourcemap_status !== "none" ? "text-yellow-400" : "text-muted-500"
               }`}
             >
               {sourcemapLabel(entry.fetched, entry.sourcemap_status)}

@@ -130,7 +130,7 @@ function DiffPanel({ current, currentStatus, onLoadHistory, history, historyLoad
   }, [selected, current]);
 
   if (historyLoading) {
-    return <div class="p-3 text-xs text-neutral-500">Loading history…</div>;
+    return <div class="p-3 text-xs text-muted-500">Loading history…</div>;
   }
 
   return (
@@ -158,7 +158,7 @@ function DiffPanel({ current, currentStatus, onLoadHistory, history, historyLoad
             <button
               key={m}
               onClick={() => onDiffMode(m)}
-              class={`rounded px-2 py-0.5 text-[10px] font-medium capitalize ${diffMode === m ? "bg-neutral-700 text-neutral-200" : "text-neutral-500 hover:text-neutral-300"}`}
+              class={`rounded px-2 py-0.5 text-[10px] font-medium capitalize ${diffMode === m ? "bg-neutral-700 text-neutral-200" : "text-muted-500 hover:text-neutral-300"}`}
             >
               {m}
             </button>
@@ -167,14 +167,14 @@ function DiffPanel({ current, currentStatus, onLoadHistory, history, historyLoad
       </div>
 
       {!selected ? (
-        <div class="p-3 text-xs text-neutral-600">
+        <div class="p-3 text-xs text-muted-600">
           Load history and pick a previous response to compare against the current one.
         </div>
       ) : (
         <div class="min-h-0 flex-1 overflow-auto">
           <div class="sticky top-0 z-10 flex items-center gap-3 border-b border-neutral-800 bg-neutral-950 px-3 py-1 text-[10px]">
-            <span class="text-neutral-500">← {selected.method} {selected.status}</span>
-            <span class="text-neutral-600">vs</span>
+            <span class="text-muted-500">← {selected.method} {selected.status}</span>
+            <span class="text-muted-600">vs</span>
             <span class="text-neutral-300">current {currentStatus}</span>
           </div>
           {diffMode === "line" ? (
@@ -190,7 +190,7 @@ function DiffPanel({ current, currentStatus, onLoadHistory, history, historyLoad
                     <td class="px-2 text-neutral-200">
                       {row.type === "del" && <span class="text-red-400">- {row.a}</span>}
                       {row.type === "ins" && <span class="text-green-400">+ {row.b}</span>}
-                      {row.type === "eq" && <span class="text-neutral-500">{row.a}</span>}
+                      {row.type === "eq" && <span class="text-muted-500">{row.a}</span>}
                     </td>
                   </tr>
                 ))}
@@ -235,7 +235,7 @@ export function ResponseViewer({ response, loading }: ResponseViewerProps) {
 
   if (loading) {
     return (
-      <div class="flex items-center justify-center py-16 text-sm text-neutral-500">
+      <div class="flex items-center justify-center py-16 text-sm text-muted-500">
         <svg class="mr-2 h-4 w-4 animate-spin text-primary-400" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" fill="none"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
         Sending…
       </div>
@@ -244,7 +244,7 @@ export function ResponseViewer({ response, loading }: ResponseViewerProps) {
 
   if (!response) {
     return (
-      <div class="flex items-center justify-center py-16 text-sm text-neutral-600">
+      <div class="flex items-center justify-center py-16 text-sm text-muted-600">
         Send a request to see the response
       </div>
     );
@@ -266,9 +266,9 @@ export function ResponseViewer({ response, loading }: ResponseViewerProps) {
           <span class={`font-bold ${statusColor(metrics.code)}`}>
             {metrics.code === 0 ? "✗" : "✓"} {metrics.code > 0 ? `${metrics.code} ${statusText(metrics.code)}` : "No response"}
           </span>
-          <span class="text-neutral-500">{metrics.time} ms</span>
-          <span class="text-neutral-500">{metrics.sizeLabel}</span>
-          <span class="text-neutral-600">{metrics.lines} lines</span>
+          <span class="text-muted-500">{metrics.time} ms</span>
+          <span class="text-muted-500">{metrics.sizeLabel}</span>
+          <span class="text-muted-600">{metrics.lines} lines</span>
         </div>
       )}
 
@@ -279,12 +279,12 @@ export function ResponseViewer({ response, loading }: ResponseViewerProps) {
             key={t.id}
             onClick={() => setTab(t.id)}
             class={`rounded-t px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
-              tab === t.id ? "bg-neutral-800 text-neutral-200" : "text-neutral-500 hover:text-neutral-300"
+              tab === t.id ? "bg-neutral-800 text-neutral-200" : "text-muted-500 hover:text-neutral-300"
             }`}
           >
             {t.label}
             {t.count !== undefined && t.count > 0 && (
-              <span class="ml-1 text-[10px] text-neutral-500">({t.count})</span>
+              <span class="ml-1 text-[10px] text-muted-500">({t.count})</span>
             )}
           </button>
         ))}
@@ -300,14 +300,14 @@ export function ResponseViewer({ response, loading }: ResponseViewerProps) {
                   key={m}
                   onClick={() => setBodyMode(m)}
                   class={`rounded px-2 py-0.5 text-[10px] font-medium capitalize transition-colors ${
-                    bodyMode === m ? "bg-neutral-700 text-neutral-200" : "text-neutral-500 hover:text-neutral-300"
+                    bodyMode === m ? "bg-neutral-700 text-neutral-200" : "text-muted-500 hover:text-neutral-300"
                   }`}
                 >
                   {m}
                 </button>
               ))}
               {isHtml && (
-                <label class="ml-auto flex cursor-pointer items-center gap-1 text-[10px] text-neutral-500 select-none">
+                <label class="ml-auto flex cursor-pointer items-center gap-1 text-[10px] text-muted-500 select-none">
                   <input type="checkbox" checked={renderHtml} onChange={() => setRenderHtml((p) => !p)} class="accent-primary-500" />
                   Render HTML
                 </label>
@@ -350,7 +350,7 @@ export function ResponseViewer({ response, loading }: ResponseViewerProps) {
                 </div>
               ))}
             {!Object.keys(response.headers).some((k) => k.toLowerCase() === "set-cookie") && (
-              <div class="text-xs text-neutral-600">No cookies in response</div>
+              <div class="text-xs text-muted-600">No cookies in response</div>
             )}
           </div>
         )}

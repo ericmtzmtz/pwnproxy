@@ -74,7 +74,7 @@ export function FindingsSection({ liveFindings }: FindingsSectionProps) {
     <div>
       <div class="mb-3 flex items-center justify-between">
         <h2 class="text-sm font-semibold text-neutral-200">Findings</h2>
-        <span class="text-xs text-neutral-500">{total} total</span>
+        <span class="text-xs text-muted-500">{total} total</span>
       </div>
       <div class="mb-3 flex items-center gap-3">
         <SeverityFilter selected={severity} onChange={(s) => setSeverity(s)} />
@@ -90,7 +90,7 @@ export function FindingsSection({ liveFindings }: FindingsSectionProps) {
       </div>
       <FindingsTable findings={filteredFindings} onDeleted={handleDeleted} />
       {total > perPage && (
-        <div class="mt-3 flex items-center justify-center gap-2 text-xs text-neutral-500">
+        <div class="mt-3 flex items-center justify-center gap-2 text-xs text-muted-500">
           <button
             onClick={() => setPage((p) => Math.max(1, p - 1))}
             disabled={page <= 1}

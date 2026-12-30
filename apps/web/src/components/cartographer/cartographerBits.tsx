@@ -49,11 +49,23 @@ const CATEGORY_CLASSES: Record<string, string> = {
   related: "bg-info-900/40 text-info-300",
   unknown: "bg-neutral-800 text-neutral-300",
   third_party: "bg-warning-900/40 text-warning-300",
-  static: "bg-neutral-800 text-neutral-500",
+  static: "bg-neutral-800 text-muted-500",
   noise: "bg-neutral-800 text-neutral-400",
   out_of_scope: "bg-danger-900/40 text-danger-300",
-  unconfirmed: "bg-neutral-800 text-neutral-500",
+  unconfirmed: "bg-neutral-800 text-muted-500",
 };
+
+/** The eight categories in `category_counts` order, for the filter selector. */
+const CATEGORY_FILTER_KEYS: readonly CartographerCategory[] = [
+  "in_scope",
+  "related",
+  "unknown",
+  "third_party",
+  "static",
+  "noise",
+  "out_of_scope",
+  "unconfirmed",
+];
 
 /** Readable words for a view category; never the raw snake_case enum. */
 export function categoryLabel(value?: string): string {
@@ -62,7 +74,7 @@ export function categoryLabel(value?: string): string {
 }
 
 export function CategoryBadge({ category }: { category?: string }) {
-  if (!category) return <span class="text-neutral-600">—</span>;
+  if (!category) return <span class="text-muted-600">—</span>;
   const cls = CATEGORY_CLASSES[category] ?? "bg-neutral-800 text-neutral-400";
   return (
     <span
@@ -137,7 +149,7 @@ export function HiddenEndpointsNotice({
       <span>
         {headline}
         {summary.parts.length > 0 && (
-          <span class="ml-1.5 text-neutral-500">
+          <span class="ml-1.5 text-muted-500">
             ({summary.parts.map((part) => `${part.label}: ${part.count}`).join(" · ")})
           </span>
         )}
@@ -198,7 +210,7 @@ export function Notes({ text }: { text: string }) {
 }
 
 export function Chips({ items }: { items: string[] }) {
-  if (!items || items.length === 0) return <span class="text-neutral-600">—</span>;
+  if (!items || items.length === 0) return <span class="text-muted-600">—</span>;
   return (
     <span class="flex flex-wrap gap-1">
       {items.map((item) => (
@@ -211,7 +223,7 @@ export function Chips({ items }: { items: string[] }) {
 }
 
 export function EmptySection({ text }: { text: string }) {
-  return <p class="px-4 py-8 text-center text-xs text-neutral-500">{text}</p>;
+  return <p class="px-4 py-8 text-center text-xs text-muted-500">{text}</p>;
 }
 
 /**
@@ -234,7 +246,7 @@ export function DataTable({ headers, children }: { headers: string[]; children: 
     <div class="overflow-x-auto">
       <table class="w-full text-xs">
         <thead>
-          <tr class="text-left text-[10px] uppercase tracking-wide text-neutral-500">
+          <tr class="text-left text-[10px] uppercase tracking-wide text-muted-500">
             {headers.map((header) => (
               <th scope="col" class="px-3 py-2 font-medium">
                 {header}
@@ -248,8 +260,8 @@ export function DataTable({ headers, children }: { headers: string[]; children: 
   );
 }
 
-const selectCls = "rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 focus:border-primary-500 focus:outline-none";
-const inputCls = "rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-neutral-600 focus:border-primary-500 focus:outline-none";
+const selectCls = "rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 focus:border-primary-500 focus-visible:outline-2 focus-visible:outline-primary-200";
+const inputCls = "rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-600 focus:border-primary-500 focus-visible:outline-2 focus-visible:outline-primary-200";
 
 export interface MapTabItem<T extends string> { key: T; label: string; count?: number }
 
@@ -261,21 +273,24 @@ interface MapFilterBarProps<T extends string> {
   host: string;
   /** Tested-filter DRAFT value: `""` off, `"false"` not tested yet, `"true"` tested. */
   tested: string;
+  /** Category-filter DRAFT value: `""` = All categories, else a server category key. */
+  category: string;
   onRiskChange: (value: string) => void;
   onHostChange: (value: string) => void;
   onTestedChange: (value: string) => void;
+  onCategoryChange: (value: string) => void;
   onApply: () => void;
   onReset: () => void;
   resetDisabled: boolean;
 }
 
 /**
- * Section tabs with live counts plus the risk/host/tested filter row
- * (Apply/Reset). Generic over the tab key so the page keeps its `TabKey`
+ * Section tabs with live counts plus the risk/host/tested/category filter
+ * row (Apply/Reset). Generic over the tab key so the page keeps its `TabKey`
  * union typed.
  */
 export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
-  const { tabs, active, onSelect, risk, host, tested, onRiskChange, onHostChange, onTestedChange, onApply, onReset, resetDisabled } = props;
+  const { tabs, active, onSelect, risk, host, tested, category, onRiskChange, onHostChange, onTestedChange, onCategoryChange, onApply, onReset, resetDisabled } = props;
   return (
     <div class="flex flex-wrap items-center gap-2 border-b border-neutral-800 px-3 py-2">
       <div class="flex flex-wrap gap-1" role="tablist" aria-label="Map sections">
@@ -286,7 +301,7 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
             role="tab"
             aria-selected={active === tab.key}
             onClick={() => onSelect(tab.key)}
-            class={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+            class={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-primary-200 ${
               active === tab.key
                 ? "bg-primary-800/40 text-primary-200"
                 : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
@@ -330,8 +345,26 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
           <option value="false">Not tested yet</option>
           <option value="true">Tested</option>
         </select>
+        <label class="sr-only" for="cartographer-category-filter">
+          Category filter
+        </label>
+        <select
+          id="cartographer-category-filter"
+          value={category}
+          title="Applies to routes: the Map and Endpoints tabs. The server's category counts do not change with this filter."
+          onChange={(e) => onCategoryChange((e.target as HTMLSelectElement).value)}
+          class={selectCls}
+        >
+          <option value="">All categories</option>
+          {CATEGORY_FILTER_KEYS.map((key) => (
+            <option key={key} value={key}>
+              {categoryLabel(key)}
+            </option>
+          ))}
+        </select>
         <label class="sr-only" for="cartographer-host-filter">
           Host filter
+          <span class="sr-only"> (full host only — a partial host matches nothing)</span>
         </label>
         <input
           id="cartographer-host-filter"
@@ -344,7 +377,7 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
         <button
           type="button"
           onClick={onApply}
-          class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-primary-500"
+          class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-primary-500 focus-visible:outline-2 focus-visible:outline-primary-200"
         >
           Apply
         </button>
@@ -352,7 +385,7 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
           type="button"
           onClick={onReset}
           disabled={resetDisabled}
-          class="rounded-md border border-neutral-700 px-3 py-1.5 text-xs font-medium text-neutral-300 transition-colors hover:bg-neutral-800 hover:text-neutral-100 disabled:cursor-not-allowed disabled:opacity-50"
+          class="rounded-md border border-neutral-700 px-3 py-1.5 text-xs font-medium text-neutral-300 transition-colors hover:bg-neutral-800 hover:text-neutral-100 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-primary-200"
         >
           Reset
         </button>
@@ -401,7 +434,7 @@ export function KindFilterBar({
           disabled={busy}
           title={item.title}
           onClick={() => onSelect(item.key)}
-          class={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+          class={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-primary-200 ${
             active === item.key
               ? "bg-primary-800/40 text-primary-200"
               : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"

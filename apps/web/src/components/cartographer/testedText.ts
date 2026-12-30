@@ -171,8 +171,8 @@ export function goneText(what: "branch" | "route", tested: TestedFilter | undefi
  *  without the tested filter (never a session-wide guess). */
 export interface EmptyTestedContext {
   tested: TestedFilter | undefined;
-  /** True when NO risk, host nor kind filter is applied: the tested filter
-   *  alone explains the emptiness. */
+  /** True when NO risk, host, kind nor category filter is applied: the
+   *  tested filter alone explains the emptiness. */
   onlyFilter: boolean;
   testedCount?: number | null;
 }
@@ -182,6 +182,18 @@ export interface EmptyTestedContext {
  * «No routes match the current filters.» `false` needs proof: at least one
  * tested route exists (otherwise there really are none anywhere).
  */
+/**
+ * The empty-view sentence a host filter earns, or null when no host filter
+ * is applied. The server matches the host filter exactly (the row's `host`
+ * or one of its `candidate_hosts`), so a partial host matches nothing and
+ * an unexplained empty list reads as missing data: name the value and say
+ * why it matched nothing.
+ */
+export function emptyHostText(host: string | undefined | null): string | null {
+  if (!host) return null;
+  return `No endpoints match the host filter “${host}”. The host filter matches a full host exactly — a partial host matches nothing.`;
+}
+
 export function emptyTestedText(context: EmptyTestedContext): string | null {
   const { tested, onlyFilter, testedCount } = context;
   if (tested === false && onlyFilter && typeof testedCount === "number" && testedCount > 0) {

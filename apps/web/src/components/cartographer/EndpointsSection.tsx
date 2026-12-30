@@ -20,7 +20,7 @@ import {
 } from "./cartographerLabels";
 import { DiscardedBadge, discardedRowClass } from "./cartographerDiscards";
 import { CategoryBadge, DataTable, EmptySection, Notes, RiskBadge, Snippet, TestedMark } from "./cartographerBits";
-import { testedBadgeText, testedDetailText, emptyTestedText } from "./testedText";
+import { testedBadgeText, testedDetailText, emptyHostText, emptyTestedText } from "./testedText";
 import { formatTimestamp } from "../../utils/formatTimestamp";
 
 type EndpointAction = "repeater" | "scanner";
@@ -28,11 +28,11 @@ type EndpointAction = "repeater" | "scanner";
 function keyList(label: string, keys: string[]): preact.JSX.Element {
   return (
     <span class="block">
-      <span class="text-neutral-500">{label}: </span>
+      <span class="text-muted-500">{label}: </span>
       {keys.length > 0 ? (
         <span class="font-mono text-[11px] text-neutral-300">{keys.join(", ")}</span>
       ) : (
-        <span class="text-neutral-600">—</span>
+        <span class="text-muted-600">—</span>
       )}
     </span>
   );
@@ -56,16 +56,20 @@ export interface EndpointsSectionProps {
   /** The server's count of tested routes for THIS request without the tested
    *  filter applied (`null`/absent = no data); never a session-wide guess. */
   testedCount?: number | null;
-  /** True when NO risk, host nor kind filter is applied: the tested filter
-   *  alone explains an empty view. */
+  /** True when NO risk, host, kind nor category filter is applied: the
+   *  tested filter alone explains an empty view. */
   testedOnlyFilter?: boolean;
+  /** The applied host filter (`undefined` = off): the server matches it
+   *  exactly, so an empty view under a partial host names that rule. */
+  hostFilter?: string;
 }
 
 /**
  * Endpoint rows of every kind (`shadow`, `blocked`, `observed`): keys/gates/
  * sinks render as readable words, each badge carries its explanation in the
- * `title`, the raw slice stays behind a details toggle, and the footer says
- * how many of the total rows are loaded with a «Load more» for the rest.
+ * `title`, the raw slice stays behind a details toggle, and the pagination
+ * line (how many of the total rows are loaded, plus «Load more») rides at
+ * both ends of the table so keyboard users reach it before the rows.
  */
 export function EndpointsSection({
   entries,
@@ -76,6 +80,7 @@ export function EndpointsSection({
   testedFilter,
   testedCount,
   testedOnlyFilter = false,
+  hostFilter,
 }: EndpointsSectionProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
@@ -83,6 +88,7 @@ export function EndpointsSection({
     return (
       <EmptySection
         text={
+          emptyHostText(hostFilter) ??
           emptyTestedText({ tested: testedFilter, onlyFilter: Boolean(testedOnlyFilter), testedCount }) ??
           "No endpoints recorded for these filters."
         }
@@ -100,8 +106,37 @@ export function EndpointsSection({
     }
   }
 
+  // The pagination line rides at BOTH ends of the table: the copy on top is
+  // reached by keyboard right after the filters (tabbing through up to 200
+  // rows just to append the next page is the barrier this removes), the copy
+  // at the bottom is where a scrolling reader lands. Same line, same button.
+  const paginationBar = (announce: boolean) =>
+    typeof total === "number" && typeof shown === "number" ? (
+      <div
+        class={`flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-xs text-neutral-400 ${
+          announce ? "border-t border-neutral-800" : "border-b border-neutral-800"
+        }`}
+        aria-live={announce ? "polite" : undefined}
+      >
+        <span>
+          Showing {formatCount(shown)} of {formatCount(total)}
+        </span>
+        {shown < total && onLoadMore && (
+          <button
+            type="button"
+            disabled={loadingMore === true}
+            onClick={onLoadMore}
+            class="rounded-md border border-neutral-700 px-3 py-1 text-xs font-medium text-neutral-300 transition-colors hover:bg-neutral-800 hover:text-neutral-100 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-primary-200"
+          >
+            {loadingMore ? "Loading…" : "Load more"}
+          </button>
+        )}
+      </div>
+    ) : null;
+
   return (
     <>
+      {paginationBar(false)}
       <DataTable
         headers={["Risk", "Category", "Kind", "Route", "Keys / gates / sinks", "Traffic and tests", "Notes", "Actions"]}
       >
@@ -177,18 +212,18 @@ export function EndpointsSection({
                 )}
                 {otherCandidates.length > 0 && (
                   <span
-                    class="mt-0.5 block font-mono text-[10px] text-neutral-500"
+                    class="mt-0.5 block font-mono text-[10px] text-muted-500"
                     title={`Candidate hosts: ${candidates.join(", ")}`}
                   >
                     candidates: {otherCandidates.join(", ")}
                   </span>
                 )}
                 {entry.operation_key && (
-                  <span class="block font-mono text-[10px] text-neutral-500" title={entry.operation_key}>
+                  <span class="block font-mono text-[10px] text-muted-500" title={entry.operation_key}>
                     operation: {entry.operation_key}
                   </span>
                 )}
-                <span class="mt-0.5 block font-mono text-[10px] text-neutral-600" title={entry.source_asset}>
+                <span class="mt-0.5 block font-mono text-[10px] text-muted-600" title={entry.source_asset}>
                   {shortAsset(entry.source_asset)}
                 </span>
               </td>
@@ -203,7 +238,7 @@ export function EndpointsSection({
                   <>
                     Seen {entry.hit_count}×
                     {entry.observed_statuses.length > 0 && (
-                      <span class="block font-mono text-[10px] text-neutral-500">
+                      <span class="block font-mono text-[10px] text-muted-500">
                         {entry.observed_statuses.join(", ")}
                       </span>
                     )}
@@ -268,26 +303,7 @@ export function EndpointsSection({
           );
         })}
       </DataTable>
-      {typeof total === "number" && typeof shown === "number" && (
-        <div
-          class="flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-neutral-800 px-3 py-2 text-xs text-neutral-400"
-          aria-live="polite"
-        >
-          <span>
-            Showing {formatCount(shown)} of {formatCount(total)}
-          </span>
-          {shown < total && onLoadMore && (
-            <button
-              type="button"
-              disabled={loadingMore === true}
-              onClick={onLoadMore}
-              class="rounded-md border border-neutral-700 px-3 py-1 text-xs font-medium text-neutral-300 transition-colors hover:bg-neutral-800 hover:text-neutral-100 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {loadingMore ? "Loading…" : "Load more"}
-            </button>
-          )}
-        </div>
-      )}
+      {paginationBar(true)}
     </>
   );
 }

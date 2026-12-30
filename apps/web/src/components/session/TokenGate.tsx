@@ -112,7 +112,7 @@ export function TokenGate() {
           P
         </span>
         <span class="text-base font-bold tracking-tight text-neutral-50">pwnproxy</span>
-        <span class="ml-auto rounded-sm border border-neutral-800 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-500">
+        <span class="ml-auto rounded-sm border border-neutral-800 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-muted-500">
           Locked
         </span>
       </div>
@@ -155,12 +155,12 @@ export function TokenGate() {
           <button
             type="button"
             onClick={copyCommand}
-            class="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-neutral-200"
+            class="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted-500 transition-colors hover:bg-neutral-800 hover:text-neutral-200"
           >
             {copied ? "Copied" : "Copy"}
           </button>
         </div>
-        <p class="mt-2 text-xs leading-relaxed text-neutral-500">
+        <p class="mt-2 text-xs leading-relaxed text-muted-500">
           It also prints a link that opens this page with the token already in place.
         </p>
 
@@ -189,7 +189,7 @@ export function TokenGate() {
         )}
 
         <form onSubmit={submit} class="mt-5">
-          <span class="block text-[11px] font-semibold uppercase tracking-wider text-neutral-500">
+          <span class="block text-[11px] font-semibold uppercase tracking-wider text-muted-500">
             API token
           </span>
           <div class="mt-1.5 flex items-stretch gap-2">
@@ -208,7 +208,7 @@ export function TokenGate() {
               autofocus
               placeholder="Paste the token here"
               disabled={busy}
-              class="min-w-0 flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder:text-neutral-600 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500 disabled:opacity-60"
+              class="min-w-0 flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder:text-muted-600 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500 disabled:opacity-60"
             />
             <button
               type="button"

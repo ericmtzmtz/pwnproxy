@@ -13,6 +13,15 @@
   --color-neutral-900: hsl(220, 10%, 10%);
   --color-neutral-950: hsl(220, 12%, 6%);
 
+  /* Text-only muted shades. neutral-500/600 keep serving as shared
+     background/border tokens, but as TEXT they measure 2.97:1 / 2.02:1 —
+     below the 4.5:1 minimum. These two exist only for text and placeholders:
+     measured against the lightest resting surfaces, muted-500 is 6.56:1 on
+     neutral-950, 6.02:1 on neutral-900 and 5.22:1 on neutral-800; muted-600
+     is 6.14:1 / 5.64:1 / 4.89:1 on the same three. */
+  --color-muted-500: hsl(220, 6%, 60%);
+  --color-muted-600: hsl(220, 6%, 58%);
+
   --color-primary-50: hsl(210, 90%, 95%);
   --color-primary-100: hsl(210, 85%, 85%);
   --color-primary-200: hsl(210, 80%, 72%);
@@ -206,7 +215,7 @@
   }
   /* HTML comments */
   pre code.language-html .html-comment {
-    color: var(--color-neutral-500);
+    color: var(--color-muted-500);
     font-style: italic;
   }
 }

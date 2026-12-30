@@ -30,7 +30,7 @@ export function SeverityFilter({ selected, onChange }: SeverityFilterProps) {
           ? pillColors[pill.value] ?? "border-primary-500/30 bg-primary-900/20 text-primary-400"
           : isActive && !pill.value
             ? "border-primary-500 bg-primary-900/40 text-primary-300"
-            : "border-neutral-700 text-neutral-500 hover:border-neutral-600 hover:text-neutral-300";
+            : "border-neutral-700 text-muted-500 hover:border-neutral-600 hover:text-neutral-300";
         return (
           <button
             key={pill.label}

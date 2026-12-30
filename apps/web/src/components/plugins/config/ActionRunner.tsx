@@ -100,7 +100,7 @@ export function ActionRunner({ plugin, spec, scope, pluginLoaded }: ActionRunner
       <legend class="px-1 text-xs font-semibold uppercase tracking-wider text-neutral-400">
         {title}
       </legend>
-      {spec.help ? <p class="max-w-prose text-[11px] text-neutral-500">{spec.help}</p> : null}
+      {spec.help ? <p class="max-w-prose text-[11px] text-muted-500">{spec.help}</p> : null}
 
       <form onSubmit={run} class="mt-2">
         {spec.parameters.length > 0 ? (
@@ -129,7 +129,7 @@ export function ActionRunner({ plugin, spec, scope, pluginLoaded }: ActionRunner
             {busy ? "Running…" : `Run ${title}`}
           </button>
           {spec.long_running ? (
-            <span class="text-[11px] text-neutral-500">Long-running: the result is a task.</span>
+            <span class="text-[11px] text-muted-500">Long-running: the result is a task.</span>
           ) : null}
         </div>
 

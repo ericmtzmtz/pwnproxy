@@ -30,7 +30,7 @@ export function FlowTable({ flows, findingsMap, onAutoScrolled, onDeleted }: Flo
 
   if (flows.length === 0) {
     return (
-      <div class="flex flex-col items-center justify-center rounded-lg border border-dashed border-neutral-800 py-16 text-neutral-600">
+      <div class="flex flex-col items-center justify-center rounded-lg border border-dashed border-neutral-800 py-16 text-muted-600">
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="mb-3 h-10 w-10"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
         <p class="text-sm">No traffic yet</p>
         <p class="mt-1 text-xs">Route traffic through the proxy to see flows here</p>

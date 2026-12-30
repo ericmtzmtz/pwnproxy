@@ -16,29 +16,29 @@ import Card from "@/ui/Card.astro";
     <Card>
       <div slot="title">In Scope</div>
       <div class="mb-3 flex gap-2">
-        <input id="in-scope-input" placeholder="*.example.com" class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-neutral-500" />
+        <input id="in-scope-input" placeholder="*.example.com" class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-500" />
         <button id="add-in-scope-btn" class="rounded-md bg-primary-600 px-2 py-1.5 text-xs font-medium text-white hover:bg-primary-500">Add</button>
       </div>
       <div id="include-list" class="max-h-100 overflow-y-auto">
-        <div class="py-8 text-center text-sm text-neutral-600">No targets configured</div>
+        <div class="py-8 text-center text-sm text-muted-600">No targets configured</div>
       </div>
     </Card>
 
     <Card>
       <div slot="title">Excluded</div>
       <div class="mb-3 flex gap-2">
-        <input id="exclude-input" placeholder="*.bad.com" class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-neutral-500" />
+        <input id="exclude-input" placeholder="*.bad.com" class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-500" />
         <button id="add-exclude-btn" class="rounded-md bg-primary-600 px-2 py-1.5 text-xs font-medium text-white hover:bg-primary-500">Add</button>
       </div>
       <div id="exclude-list" class="max-h-100 overflow-y-auto">
-        <div class="py-8 text-center text-sm text-neutral-600">No exclusions</div>
+        <div class="py-8 text-center text-sm text-muted-600">No exclusions</div>
       </div>
     </Card>
 
     <div class="md:col-span-2 lg:col-span-1">
       <Card variant="accent">
         <div slot="title">Import from Burp</div>
-        <p class="mb-3 text-xs text-neutral-500">Upload a Burp Suite project config JSON to import scope rules.</p>
+        <p class="mb-3 text-xs text-muted-500">Upload a Burp Suite project config JSON to import scope rules.</p>
         <input
           id="burp-file"
           type="file"
@@ -61,15 +61,15 @@ import Card from "@/ui/Card.astro";
         <div slot="title">Scope Summary</div>
         <div class="flex flex-wrap items-center gap-6">
           <div>
-            <span class="text-xs text-neutral-500">Include rules</span>
+            <span class="text-xs text-muted-500">Include rules</span>
             <p id="summary-include" class="text-lg font-bold text-neutral-50">0</p>
           </div>
           <div>
-            <span class="text-xs text-neutral-500">Exclude rules</span>
+            <span class="text-xs text-muted-500">Exclude rules</span>
             <p id="summary-exclude" class="text-lg font-bold text-neutral-50">0</p>
           </div>
            <div>
-             <span class="text-xs text-neutral-500">Scope file</span>
+             <span class="text-xs text-muted-500">Scope file</span>
              <p id="summary-file" class="text-sm font-mono text-neutral-400 break-all">~/.pwnproxy/sessions/default/scope.json</p>
            </div>
         </div>
@@ -179,7 +179,7 @@ import Card from "@/ui/Card.astro";
   function renderList(container: HTMLDivElement, items: string[], kind: "in" | "out") {
     if (items.length === 0) {
       container.replaceChildren(
-        el("div", "py-8 text-center text-sm text-neutral-600", `No ${kind === "in" ? "targets" : "exclusions"} configured`),
+        el("div", "py-8 text-center text-sm text-muted-600", `No ${kind === "in" ? "targets" : "exclusions"} configured`),
       );
       return;
     }
@@ -193,7 +193,7 @@ import Card from "@/ui/Card.astro";
       );
       const remove = el(
         "button",
-        "delete-rule rounded px-1.5 py-0.5 text-xs text-neutral-500 hover:text-danger-500 hover:bg-neutral-800",
+        "delete-rule rounded px-1.5 py-0.5 text-xs text-muted-500 hover:text-danger-500 hover:bg-neutral-800",
         "✕",
       );
       remove.addEventListener("click", async () => {

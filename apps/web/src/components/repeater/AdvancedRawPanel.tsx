@@ -46,7 +46,7 @@ export function AdvancedRawPanel({ value, onChange }: AdvancedRawPanelProps) {
 
   return (
     <details class="border-b border-neutral-800 bg-neutral-950">
-      <summary class="cursor-pointer px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500 transition-colors hover:text-neutral-300">
+      <summary class="cursor-pointer px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-muted-500 transition-colors hover:text-neutral-300">
         Advanced raw
       </summary>
       <div class="grid gap-2 px-3 pb-2 sm:grid-cols-2">
@@ -109,7 +109,7 @@ export function AdvancedRawPanel({ value, onChange }: AdvancedRawPanelProps) {
           />
         </label>
 
-        <p class="text-[10px] leading-snug text-neutral-600 sm:col-span-2">
+        <p class="text-[10px] leading-snug text-muted-600 sm:col-span-2">
           Raw mode sends the exact bytes over a dedicated socket (out-of-scope targets are
           refused before connecting). A pause arms the CL.0 early-response canary: the client
           aborts with zero orphan bytes when the server answers before the withheld body.

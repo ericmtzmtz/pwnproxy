@@ -13,7 +13,7 @@ export function CartographerEmptyState() {
         stroke-width="2"
         stroke-linecap="round"
         stroke-linejoin="round"
-        class="mx-auto h-10 w-10 text-neutral-600"
+        class="mx-auto h-10 w-10 text-muted-600"
         aria-hidden="true"
       >
         <polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21" />

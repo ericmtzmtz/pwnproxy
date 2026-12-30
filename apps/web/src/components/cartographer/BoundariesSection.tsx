@@ -43,9 +43,9 @@ export function BoundariesSection({ entries }: { entries: BoundaryEntry[] }) {
             </span>
           </td>
           <td class="px-3 py-2 text-neutral-300">
-            {entry.callback_name || <span class="text-neutral-600">—</span>}
+            {entry.callback_name || <span class="text-muted-600">—</span>}
             {entry.callback_resolved_hops > 0 && (
-              <span class="ml-1 text-[10px] text-neutral-500">
+              <span class="ml-1 text-[10px] text-muted-500">
                 ({entry.callback_resolved_hops} hop{entry.callback_resolved_hops === 1 ? "" : "s"} to sink)
               </span>
             )}

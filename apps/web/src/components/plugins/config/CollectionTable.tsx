@@ -81,11 +81,11 @@ export function CollectionTable({ plugin, spec, canWriteSecret, reloadKey }: Col
     <fieldset class="mt-3 rounded-md border border-neutral-800 bg-neutral-950 p-3">
       <legend class="px-1 text-xs font-semibold uppercase tracking-wider text-neutral-400">
         {humanize(spec.name)}{" "}
-        <span class="ml-1 font-mono text-[11px] normal-case text-neutral-500">
+        <span class="ml-1 font-mono text-[11px] normal-case text-muted-500">
           {items.length}/{maxItems}
         </span>
       </legend>
-      {spec.help ? <p class="max-w-prose text-[11px] text-neutral-500">{spec.help}</p> : null}
+      {spec.help ? <p class="max-w-prose text-[11px] text-muted-500">{spec.help}</p> : null}
 
       {failure ? (
         <p role="alert" class="mt-2 rounded bg-danger-900/30 px-2 py-1 text-[11px] text-danger-300">
@@ -98,9 +98,9 @@ export function CollectionTable({ plugin, spec, canWriteSecret, reloadKey }: Col
           {loadError}
         </p>
       ) : data === null ? (
-        <p class="mt-2 text-xs text-neutral-500">Loading {humanize(spec.name).toLowerCase()}…</p>
+        <p class="mt-2 text-xs text-muted-500">Loading {humanize(spec.name).toLowerCase()}…</p>
       ) : items.length === 0 && editor === null ? (
-        <p class="mt-2 rounded-md border border-dashed border-neutral-800 px-3 py-4 text-center text-xs text-neutral-500">
+        <p class="mt-2 rounded-md border border-dashed border-neutral-800 px-3 py-4 text-center text-xs text-muted-500">
           No items yet.
         </p>
       ) : (
@@ -168,7 +168,7 @@ export function CollectionTable({ plugin, spec, canWriteSecret, reloadKey }: Col
                           type="button"
                           disabled={busy}
                           onClick={() => setConfirming(item.id)}
-                          class="rounded px-2 py-1 text-[11px] text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-danger-400 disabled:opacity-40"
+                          class="rounded px-2 py-1 text-[11px] text-muted-500 transition-colors hover:bg-neutral-800 hover:text-danger-400 disabled:opacity-40"
                         >
                           Delete
                         </button>
@@ -214,7 +214,7 @@ export function CollectionTable({ plugin, spec, canWriteSecret, reloadKey }: Col
             New item
           </button>
           {full ? (
-            <span class="text-[11px] text-neutral-500">
+            <span class="text-[11px] text-muted-500">
               The collection is full ({maxItems} items) — delete one to make room.
             </span>
           ) : null}

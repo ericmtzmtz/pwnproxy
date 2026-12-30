@@ -69,10 +69,10 @@ export function DiscoveredSection() {
     <div>
       <div class="mb-3 flex items-center justify-between">
         <h2 class="text-sm font-semibold text-neutral-200">Discovered URLs</h2>
-        <span class="text-xs text-neutral-500">{total} total</span>
+        <span class="text-xs text-muted-500">{total} total</span>
       </div>
       {urls.length === 0 ? (
-        <p class="text-xs text-neutral-600">No URLs discovered yet. Traffic passing through the proxy will be scanned for endpoints.</p>
+        <p class="text-xs text-muted-600">No URLs discovered yet. Traffic passing through the proxy will be scanned for endpoints.</p>
       ) : (
         <div class="max-h-64 space-y-1 overflow-y-auto pr-1">
           {urls.map((u) => (
@@ -84,7 +84,7 @@ export function DiscoveredSection() {
                   : "border-neutral-800 bg-neutral-950"
               }`}
             >
-              <span class="w-32 shrink-0 whitespace-nowrap text-neutral-500" title={formatTimestamp(u.timestamp)}>{formatDateTimeShort(u.timestamp)}</span>
+              <span class="w-32 shrink-0 whitespace-nowrap text-muted-500" title={formatTimestamp(u.timestamp)}>{formatDateTimeShort(u.timestamp)}</span>
               <span class="w-10 shrink-0 font-semibold uppercase text-neutral-400">{u.method}</span>
               <SourceBadge source={u.source} />
               <span class="min-w-0 truncate text-neutral-300" title={u.url}>

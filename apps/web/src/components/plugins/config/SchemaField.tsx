@@ -41,9 +41,9 @@ export interface SchemaFieldProps {
 }
 
 const INPUT_CLASS =
-  "w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-1.5 text-sm text-neutral-100 placeholder-neutral-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-60";
+  "w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-1.5 text-sm text-neutral-100 placeholder-muted-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-60";
 const LABEL_CLASS = "block text-xs font-medium text-neutral-400";
-const HELP_CLASS = "mt-1 text-[11px] text-neutral-500";
+const HELP_CLASS = "mt-1 text-[11px] text-muted-500";
 const ERROR_CLASS = "mt-1 text-[11px] font-medium text-danger-400";
 
 function asList(value: unknown): string[] {
@@ -132,10 +132,10 @@ export function SchemaField({
         <div class="flex flex-wrap items-baseline justify-between gap-2">
           <label for={inputId} class={LABEL_CLASS}>
             {label}
-            {spec.required ? <span class="ml-1 text-neutral-500">(required)</span> : null}
+            {spec.required ? <span class="ml-1 text-muted-500">(required)</span> : null}
           </label>
           <span
-            class={`text-[11px] font-medium ${configured ? "text-success-500" : "text-neutral-500"}`}
+            class={`text-[11px] font-medium ${configured ? "text-success-500" : "text-muted-500"}`}
           >
             {configured ? "Configured" : "Not configured"}
           </span>
@@ -191,7 +191,7 @@ export function SchemaField({
       <div>
         <label for={inputId} class={LABEL_CLASS}>
           {label}
-          {spec.required ? <span class="ml-1 text-neutral-500">(required)</span> : null}
+          {spec.required ? <span class="ml-1 text-muted-500">(required)</span> : null}
         </label>
         <select
           id={inputId}
@@ -222,7 +222,7 @@ export function SchemaField({
       <div>
         <span class={LABEL_CLASS}>
           {label}
-          {spec.required ? <span class="ml-1 text-neutral-500">(required)</span> : null}
+          {spec.required ? <span class="ml-1 text-muted-500">(required)</span> : null}
         </span>
         <ul class="mt-1 space-y-1.5">
           {items.map((item, index) => (
@@ -244,7 +244,7 @@ export function SchemaField({
                 type="button"
                 disabled={disabled}
                 onClick={() => onChange(items.filter((_, at) => at !== index))}
-                class="rounded px-2 py-1 text-xs text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-danger-400 disabled:opacity-40"
+                class="rounded px-2 py-1 text-xs text-muted-500 transition-colors hover:bg-neutral-800 hover:text-danger-400 disabled:opacity-40"
                 title={`Remove item ${index + 1}`}
               >
                 Remove
@@ -261,7 +261,7 @@ export function SchemaField({
           Add item
         </button>
         {atCap ? (
-          <p class="mt-1 text-[11px] text-neutral-500">
+          <p class="mt-1 text-[11px] text-muted-500">
             This list already holds its {spec.max_items} items.
           </p>
         ) : null}
@@ -296,7 +296,7 @@ export function SchemaField({
     <div>
       <label for={inputId} class={LABEL_CLASS}>
         {label}
-        {spec.required ? <span class="ml-1 text-neutral-500">(required)</span> : null}
+        {spec.required ? <span class="ml-1 text-muted-500">(required)</span> : null}
       </label>
       {numeric ? (
         <input

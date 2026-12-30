@@ -88,7 +88,7 @@ export function GhostFieldsSection({ entries }: { entries: GhostFieldEntry[] }) 
               {hasRead(entry) ? (
                 <>GET {entry.read_host}{entry.read_path_template}</>
               ) : (
-                <span class="text-neutral-600">—</span>
+                <span class="text-muted-600">—</span>
               )}
             </td>
             <td class="px-3 py-2">

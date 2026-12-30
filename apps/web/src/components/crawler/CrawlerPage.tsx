@@ -133,7 +133,7 @@ export function CrawlerPage() {
               onInput={(e) => setSeeds((e.target as HTMLTextAreaElement).value)}
               rows={4}
               placeholder={"https://target.com/\nhttps://target.com/admin"}
-              class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-xs text-neutral-100 placeholder-neutral-500 focus:border-primary-500 focus:outline-none"
+              class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-xs text-neutral-100 placeholder-muted-500 focus:border-primary-500 focus:outline-none"
               disabled={loading}
             />
           </div>
@@ -205,7 +205,7 @@ export function CrawlerPage() {
             <p class="text-xs text-yellow-500" role="status">{policy.reason}</p>
           )}
           {activeJob && (
-            <div class="flex items-center gap-2 text-xs text-neutral-500">
+            <div class="flex items-center gap-2 text-xs text-muted-500">
               <StatusBadge status={activeJob.status} />
               <span>Job #{activeJob.id}</span>
             </div>
@@ -224,7 +224,7 @@ export function CrawlerPage() {
           ].map(({ label, value }) => (
             <div key={label} class="rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2 text-center">
               <p class="text-lg font-bold text-neutral-50">{value}</p>
-              <p class="text-[10px] text-neutral-500">{label}</p>
+              <p class="text-[10px] text-muted-500">{label}</p>
             </div>
           ))}
         </div>
