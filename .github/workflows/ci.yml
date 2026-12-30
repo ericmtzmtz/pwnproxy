@@ -84,14 +84,16 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.python == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
-    # Normal runtime is ~8-10 min; 30 ends a hung suite with the
-    # faulthandler dump already in the log instead of GitHub's 360-min default.
+    # Serial runtime was ~8-10 min; -n 4 --dist loadfile is expected to cut
+    # it to roughly 3-4.5 min on the 4-vCPU runner (real number: first CI run
+    # of this change). 30 ends a hung suite with the faulthandler dump already
+    # in the log instead of GitHub's 360-min default.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/prepare
       - name: Run test suite (excl. live, golden, perf)
-        run: poetry run pytest -m "not live and not golden and not perf" -q
+        run: poetry run pytest -m "not live and not golden and not perf" -q -n 4 --dist loadfile
 
   # Static types for all Python packages (basedpyright with the frozen debt
   # baseline; only NEW errors fail). Same skip pattern as the Python jobs.
