@@ -84,6 +84,8 @@ import {
 } from "./treeState";
 import type { CartographerTreeState, RouteCard, RouteSelection, VisibleTreeItem } from "./treeState";
 import { ensureVisibleOffset, layoutTree } from "./treeLayout";
+import { CHROME_INSETS, MAX_INITIAL_ZOOM, MIN_INITIAL_ZOOM, fitTransform, nextSearchActive, searchLoadedNodes, visibleMapWidth } from "./overlayState";
+import type { LoadedNode } from "./overlayState";
 import type { LayoutConnection, LayoutNode, MapNodeKind, TreeLayout } from "./treeLayout";
 
 /** The page's applied-filter shape: the map requests every level with these
@@ -98,7 +100,11 @@ export interface CartographerMapProps {
    *  applies pending filters/refreshes once when it becomes visible again. */
   active: boolean;
   onToggleHidden: (next: boolean) => void;
-  onToggleDiscarded: (next: boolean) => void;
+  /** The root's published `discarded_count` — routes hidden by active
+   *  discards under the loaded filters — or `null` when the server gave
+   *  none. The page's Filters popover shows it beside «Show discarded»,
+   *  never a fake zero. */
+  onDiscardedCount?: (count: number | null) => void;
   /** A discard mutation this page started succeeded, with the item the
    *  server returned: the page registers its echo (id + status, consumed
    *  once), marks the tables stale (they reload once when opened again) and
@@ -217,13 +223,16 @@ function treeParams(filters: CartographerMapFilters, extra: Partial<Cartographer
   };
 }
 
-export function CartographerMap({ filters, refreshSignal, active, onToggleHidden, onToggleDiscarded, onDiscardMutated, onDiscardBusy, foreignSessionSeq = 0, jumpRequest }: CartographerMapProps) {
+export function CartographerMap({ filters, refreshSignal, active, onToggleHidden, onDiscardedCount, onDiscardMutated, onDiscardBusy, foreignSessionSeq = 0, jumpRequest }: CartographerMapProps) {
   const [tree, setTree] = useState<CartographerTreeState>(() => emptyTreeState());
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [heights, setHeights] = useState<ReadonlyMap<string, number>>(new Map());
   const [fullByOwner, setFullByOwner] = useState<ReadonlyMap<string, FullEntry>>(new Map());
   const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 24, y: 16 });
+  // The pan before the opening fit lands: the same CHROME_INSETS as every
+  // other automatic placement, so the cards that stream in while the chain
+  // loads never sit under the floating crumbs and search.
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: CHROME_INSETS.left, y: CHROME_INSETS.top });
   const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
   const [rootLoading, setRootLoading] = useState(true);
   const [notice, setNotice] = useState("");
@@ -238,6 +247,15 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   // not-loaded signal — the word «Session» is display-only, never state).
   const [sessionName, setSessionName] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  // Highlighted option of the search listbox (`-1` = none): the input keeps
+  // the focus and names the option through aria-activedescendant.
+  const [searchActive, setSearchActive] = useState(-1);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fullscreenFallback, setFullscreenFallback] = useState(false);
+  // Once the reader pans, zooms or hits Fit, the opening framing stops re-running.
+  const viewTouchedRef = useRef(false);
   // Discard surface: the server-published reasons and every item by id (the
   // tree annotations carry no permission flags — those come from here).
   const [discardsData, setDiscardsData] = useState<{
@@ -882,6 +900,26 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     [built, selectedForLayout],
   );
 
+  /* Opening framing, once the initial chain finished loading: the tree at
+   * 100% when it fits, never below 80%. The detail panel is an overlay, so
+   * the fit keeps the tree out from under it. A reader pan, zoom or Fit
+   * before this lands wins (viewTouchedRef). */
+  const openingFitDoneRef = useRef(false);
+  useEffect(() => {
+    if (openingFitDoneRef.current || viewTouchedRef.current) return;
+    if (rootLoading || !tree.root || layout.width === 0 || viewportSize.width === 0) return;
+    openingFitDoneRef.current = true;
+    const panelOpen = (tree.selectedId !== null && tree.selectedId !== SESSION_ID) || tree.selectedRoute !== null;
+    const next = fitTransform(viewportSize.width, viewportSize.height, layout.width, layout.height, {
+      panelOpen,
+      minZoom: MIN_INITIAL_ZOOM,
+      maxZoom: MAX_INITIAL_ZOOM,
+    });
+    setZoom(next.zoom);
+    setPan({ x: next.x, y: next.y });
+  }, [rootLoading, tree.root, tree.selectedId, tree.selectedRoute, layout, viewportSize]);
+
+
   /* Measure real card heights and feed them back into the layout (once per
    * change; identical measurements never retrigger a pass). */
   useEffect(() => {
@@ -904,11 +942,14 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     }
   });
 
-  /* Keep the focused/selected card fully visible (16 px margin), the least
-   * pan that does it. Runs when the target, the zoom or the target's
-   * daughter count changes: opening a branch selects it before its level
-   * arrives, so without the daughter count this never re-runs once the
-   * daughters land — and the newly opened branch's daughters (one column
+  /* Keep the focused/selected card fully visible, the least pan that does
+   * it. The room reserved is the SAME `CHROME_INSETS` the opening fit and
+   * Fit use: a symmetric 16 px margin here would pull the first row back
+   * under the floating crumbs and search (the chrome lives in the top band).
+   * Manual drag, wheel and zoom stay free. Runs when the target, the zoom or
+   * the target's daughter count changes: opening a branch selects it before
+   * its level arrives, so without the daughter count this never re-runs once
+   * the daughters land — and the newly opened branch's daughters (one column
    * to the right) stayed off-screen until the user panned by hand. */
   useEffect(() => {
     if (skipEnsureRef.current) {
@@ -926,8 +967,9 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     ensureKeyRef.current = key;
     const vp = viewportRef.current;
     if (!vp || vp.clientWidth === 0) return;
-    const size = { width: vp.clientWidth, height: vp.clientHeight };
-    setPan((prev) => ensureVisibleOffset(layout, target, size, prev, { zoom, margin: 16 }));
+    const panelOpen = (tree.selectedId !== null && tree.selectedId !== SESSION_ID) || tree.selectedRoute !== null;
+    const size = { width: visibleMapWidth(vp.clientWidth, panelOpen), height: vp.clientHeight };
+    setPan((prev) => ensureVisibleOffset(layout, target, size, prev, { zoom, insets: CHROME_INSETS }));
   }, [tree.selectedId, tree.selectedRoute, tree.focusedId, layout, zoom, filtersKey]);
 
   /* ---------- actions ---------- */
@@ -1705,6 +1747,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   }
 
   function stepZoom(factor: number) {
+    viewTouchedRef.current = true;
     const vp = viewportRef.current;
     zoomAround(zoom * factor, (vp?.clientWidth ?? 0) / 2, (vp?.clientHeight ?? 0) / 2);
   }
@@ -1712,17 +1755,21 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   function fitView() {
     const vp = viewportRef.current;
     if (!vp || layout.width === 0 || layout.height === 0) return;
-    const next = clampZoom(Math.min(vp.clientWidth / layout.width, vp.clientHeight / layout.height));
-    const nextPan = {
-      x: Math.max(16, (vp.clientWidth - layout.width * next) / 2),
-      y: Math.max(16, (vp.clientHeight - layout.height * next) / 2),
-    };
+    viewTouchedRef.current = true;
+    const panelOpen =
+      (tree.selectedId !== null && tree.selectedId !== SESSION_ID) || tree.selectedRoute !== null;
+    const next = fitTransform(vp.clientWidth, vp.clientHeight, layout.width, layout.height, {
+      panelOpen,
+      minZoom: MIN_ZOOM,
+      maxZoom: MAX_ZOOM,
+    });
+    const nextPan = { x: next.x, y: next.y };
     // Only a Fit that actually moves anything may skip the next ensure;
     // a no-op Fit must not leave the flag set for a later, unrelated pass.
-    if (next === zoom && nextPan.x === pan.x && nextPan.y === pan.y) return;
+    if (next.zoom === zoom && nextPan.x === pan.x && nextPan.y === pan.y) return;
     skipEnsureRef.current = true;
     ensureKeyRef.current = "";
-    setZoom(next);
+    setZoom(next.zoom);
     setPan(nextPan);
   }
 
@@ -1730,24 +1777,21 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     const el = viewportRef.current;
     if (!el) return;
     const onWheel = (event: WheelEvent) => {
-      if (event.ctrlKey || event.metaKey) {
-        event.preventDefault();
-        const rect = el.getBoundingClientRect();
-        const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
-        const next = clampZoom(zoomRef.current * factor);
-        const worldX = (event.clientX - rect.left - panRef.current.x) / zoomRef.current;
-        const worldY = (event.clientY - rect.top - panRef.current.y) / zoomRef.current;
-        zoomRef.current = next;
-        setZoom(next);
-        setPan({
-          x: event.clientX - rect.left - worldX * next,
-          y: event.clientY - rect.top - worldY * next,
-        });
-        return;
-      }
       event.preventDefault();
-      const scale = event.deltaMode === 1 ? 16 : 1;
-      setPan((prev) => ({ x: prev.x - event.deltaX * scale, y: prev.y - event.deltaY * scale }));
+      // The wheel zooms around the pointer; drag pans.
+      if (event.deltaY === 0) return;
+      viewTouchedRef.current = true;
+      const rect = el.getBoundingClientRect();
+      const factor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
+      const next = clampZoom(zoomRef.current * factor);
+      const worldX = (event.clientX - rect.left - panRef.current.x) / zoomRef.current;
+      const worldY = (event.clientY - rect.top - panRef.current.y) / zoomRef.current;
+      zoomRef.current = next;
+      setZoom(next);
+      setPan({
+        x: event.clientX - rect.left - worldX * next,
+        y: event.clientY - rect.top - worldY * next,
+      });
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
@@ -1757,6 +1801,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     const target = event.target as HTMLElement;
     if (target.closest("[data-map-card]") || target.closest("button")) return;
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    viewTouchedRef.current = true;
     dragRef.current = { x: event.clientX, y: event.clientY, moved: 0 };
     setDragging(true);
   }
@@ -1886,6 +1931,14 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     }
   }
   const rootDiscardedCount = tree.root?.discarded_count ?? null;
+  // The server-published count of routes hidden by active discards (for the
+  // loaded filters) — or null when it published none — travels up to the
+  // page's Filters popover, where the «Show discarded» switch lives.
+  const onDiscardedCountRef = useRef(onDiscardedCount);
+  onDiscardedCountRef.current = onDiscardedCount;
+  useEffect(() => {
+    onDiscardedCountRef.current?.(rootDiscardedCount);
+  }, [rootDiscardedCount]);
   /* A run with no children and nothing loading is an empty view. What it says
    * depends on WHY: when the tested filter alone explains it (no
    * risk/host/kind on top) its sentence is painted EVEN WITH hidden routes —
@@ -2382,10 +2435,168 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     );
   }
 
+  /* Search runs over the nodes already loaded (open branches and route
+   *  cards), never a server-wide query. */
+  const loadedNodes: LoadedNode[] = useMemo(() => {
+    const nodes: LoadedNode[] = [];
+    for (const payload of built.meta.payloadById.values()) {
+      nodes.push({
+        id: payload.id,
+        label: payload.level === "category" ? categoryLabel(payload.category || payload.label) : payload.label,
+        kind: payload.level === "category" ? "Category" : payload.level === "host" ? "Host" : "Branch",
+        isRoute: false,
+      });
+    }
+    for (const meta of built.meta.routeByLayoutId.values()) {
+      nodes.push({ id: routeSelectionKey(meta.ownerId, meta.card.key), label: meta.card.pathTemplate, kind: "Route", isRoute: true });
+    }
+    return nodes;
+  }, [built.meta]);
+  const searchResults = useMemo(() => searchLoadedNodes(loadedNodes, searchQuery), [loadedNodes, searchQuery]);
+  // The search popup is shown only with a non-empty query: with text and no
+  // matches it shows the no-match line, with matches the listbox. Either way
+  // the combobox is expanded (aria-expanded) and points at it (aria-controls).
+  const searchExpanded = searchOpen && searchQuery.trim() !== "";
+  const searchListboxId = "map-search-results";
+
+  /**
+   * Keyboard of the combobox: ArrowUp/ArrowDown move the highlighted option
+   * (wrapping), Enter picks the highlighted one — or the first while nothing
+   * is highlighted — and Escape closes ONLY the list: the document-level
+   * Escape handler that closes the detail panel never sees it.
+   */
+  function onSearchKeyDown(event: KeyboardEvent) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (searchQuery.trim() === "") return;
+      if (!searchOpen) {
+        setSearchOpen(true);
+        return;
+      }
+      event.preventDefault();
+      setSearchActive((current) =>
+        nextSearchActive(current, searchResults.length, event.key === "ArrowDown" ? 1 : -1),
+      );
+      return;
+    }
+    if (event.key === "Enter") {
+      if (!searchExpanded || searchResults.length === 0) return;
+      event.preventDefault();
+      const chosen = searchResults[searchActive >= 0 && searchActive < searchResults.length ? searchActive : 0];
+      if (chosen) selectSearchResult(chosen);
+      return;
+    }
+    if (event.key === "Escape") {
+      if (!searchExpanded) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setSearchOpen(false);
+      setSearchActive(-1);
+    }
+  }
+
+  function selectSearchResult(node: LoadedNode) {
+    setSearchOpen(false);
+    setSearchActive(-1);
+    setSearchQuery("");
+    if (node.isRoute) {
+      const sep = node.id.indexOf("\u0000");
+      const ownerId = node.id.slice(0, sep);
+      const cardKey = node.id.slice(sep + 1);
+      const meta = built.meta.routeByLayoutId.get(node.id);
+      if (!meta) return;
+      const entry = meta.card.entries[0];
+      pickRoute({
+        ownerId,
+        cardKey,
+        method: meta.card.entries.length === 1 && entry ? entry.method || null : null,
+        operationKey: meta.card.entries.length === 1 && entry ? entry.operation_key ?? "" : null,
+      });
+      return;
+    }
+    // Branch: walk its parent links and reopen the whole trail, so a node
+    // whose branch was closed earlier still lands selected and visible.
+    const trail: string[] = [];
+    const seen = new Set<string>();
+    let cur: string | undefined = node.id;
+    while (cur && cur !== ROOT_KEY && !seen.has(cur)) {
+      seen.add(cur);
+      trail.unshift(cur);
+      cur = tree.parents.get(cur);
+    }
+    if (trail.length === 0) return;
+    void openTrail({ trail, host: "", pathTemplate: "" });
+  }
+
+  async function toggleFullscreen() {
+    const el = mapRootRef.current;
+    if (!el) return;
+    if (fullscreenFallback) {
+      setFullscreenFallback(false);
+      return;
+    }
+    if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+      return;
+    }
+    if (typeof el.requestFullscreen === "function") {
+      try {
+        await el.requestFullscreen();
+        return;
+      } catch {
+        // Fall through to the fallback below.
+      }
+    }
+    setFullscreenFallback(true);
+  }
+
+  useEffect(() => {
+    const onFullscreenChange = () => setIsFullscreen(document.fullscreenElement === mapRootRef.current);
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    return () => document.removeEventListener("fullscreenchange", onFullscreenChange);
+  }, []);
+
   const showPanel = (selectedPayload !== undefined && tree.selectedId !== SESSION_ID) || tree.selectedRoute !== null;
 
+  /* Escape closes one layer: the detail panel first (focus back to the
+   * tree), then the fullscreen fallback. The native dialog/popover handle
+   * their own Escape. */
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      // Native modal dialog or popover: they own their Escape (one layer).
+      if (document.querySelector("dialog[open]")) return;
+      try {
+        if (document.querySelector(":popover-open")) return;
+      } catch {
+        // Selector unsupported: no popover can be open through this path.
+      }
+      if (fullscreenFallback) {
+        setFullscreenFallback(false);
+        return;
+      }
+      if (showPanel) {
+        updateTree((state) => selectNode(state, SESSION_ID));
+        treeBoxRef.current?.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [showPanel, fullscreenFallback]);
+
+  // Whether the map strip has anything to say. The strip itself STAYS MOUNTED
+  // either way (see below); this only decides its chrome.
+  const hasNoticeStrip = notice !== "" || actionNotice !== null || rootTestedNotes.length > 0;
+
   return (
-    <div class="rounded-lg border border-neutral-700 bg-neutral-900" data-map-root ref={mapRootRef}>
+    <div
+      class={
+        fullscreenFallback
+          ? "fixed inset-0 z-50 flex min-h-0 flex-col bg-neutral-950"
+          : "relative flex h-full min-h-0 flex-col bg-neutral-950"
+      }
+      data-map-root
+      ref={mapRootRef}
+    >
       {/* Reduced motion: nothing on this map animates for users who ask.
           NOT the old 0.01ms recipe: `transition-property` defaults to `all`,
           so shrinking only the duration turns EVERY transform change into a
@@ -2395,41 +2606,24 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
           transitions outright, so measurements land on the right frame. Do
           not bring the 0.01ms recipe back. */}
       <style>{`@media (prefers-reduced-motion: reduce) { [data-map-root], [data-map-root] * { transition: none !important; animation: none !important; } }`}</style>
-      <div class="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-neutral-800 px-3 py-2 text-xs text-neutral-400">
-        <label class="flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-neutral-300">
-          <input
-            id="map-show-hidden"
-            name="map-show-hidden"
-            type="checkbox"
-            class="h-3.5 w-3.5 cursor-pointer accent-primary-500"
-            checked={filters.includeHidden}
-            onChange={(event) => onToggleHidden((event.target as HTMLInputElement).checked)}
-          />
-          Show hidden categories
-        </label>
-        {typeof rootDiscardedCount === "number" && (
-          <label class="flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-neutral-300">
-            <input
-              id="map-show-discarded"
-              name="map-show-discarded"
-              type="checkbox"
-              class="h-3.5 w-3.5 cursor-pointer accent-primary-500"
-              checked={filters.includeDiscarded}
-              onChange={(event) => onToggleDiscarded((event.target as HTMLInputElement).checked)}
-            />
-            Show discarded ({formatCount(rootDiscardedCount)} {filters.includeDiscarded ? "shown" : "hidden"})
-          </label>
-        )}
-        {notice !== "" && (
-          <span role="status" class="text-neutral-300">
-            {notice}
-          </span>
-        )}
-        {/* THE discard notice: one at a time, each action result replaces
-            the previous. The container ALWAYS exists in the DOM (empty when
-            nothing to show) so screen readers announce the replacement.
-            Map notices (filters, jumps, «That branch is no longer in the
-            view.») stay in their own region above. */}
+      {/* Map notices (filters, jumps, «That branch is no longer in the view.»)
+          and THE discard notice: one action result at a time, each replaces
+          the previous. Both `role="status"` regions STAY MOUNTED in the DOM
+          (empty when there is nothing to say) so screen readers announce the
+          replacement; a strip mounted only when it has content would be a
+          region that appears with its text already in it and announces
+          nothing. While empty the strip is `sr-only`: no height, no border,
+          and still in the accessibility tree (never `display:none`, which
+          would drop the live regions out of it). A tested-notes line is not
+          a live region and only appears when there is one. */}
+      <div
+        class={
+          hasNoticeStrip
+            ? "flex flex-none flex-wrap items-center gap-x-4 gap-y-1 border-b border-neutral-800 bg-neutral-900 px-3 py-1.5 text-xs text-neutral-400"
+            : "sr-only"
+        }
+      >
+        <span role="status">{notice !== "" ? notice : null}</span>
         <span role="status" class="flex flex-wrap items-center gap-2 text-neutral-300">
           {actionNotice !== null && (
             <>
@@ -2468,89 +2662,21 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             </>
           )}
         </span>
-        <div class="ml-auto flex items-center gap-1" role="group" aria-label="Zoom">
-          <button
-            type="button"
-            class="h-6 w-6 rounded border border-neutral-700 bg-neutral-800 text-sm leading-none text-neutral-200 hover:border-neutral-500 focus-visible:outline-2 focus-visible:outline-primary-200 disabled:opacity-50"
-            aria-label="Zoom out"
-            disabled={zoom <= MIN_ZOOM}
-            onClick={() => stepZoom(1 / 1.25)}
-          >
-            −
-          </button>
-          <span class="w-11 text-center font-mono text-[11px] text-neutral-300" aria-live="polite">
-            {Math.round(zoom * 100)}%
-          </span>
-          <button
-            type="button"
-            class="h-6 w-6 rounded border border-neutral-700 bg-neutral-800 text-sm leading-none text-neutral-200 hover:border-neutral-500 focus-visible:outline-2 focus-visible:outline-primary-200 disabled:opacity-50"
-            aria-label="Zoom in"
-            disabled={zoom >= MAX_ZOOM}
-            onClick={() => stepZoom(1.25)}
-          >
-            +
-          </button>
-          <button
-            type="button"
-            class="ml-1 h-6 rounded border border-neutral-700 bg-neutral-800 px-2 text-[11px] text-neutral-200 hover:border-neutral-500 focus-visible:outline-2 focus-visible:outline-primary-200"
-            onClick={fitView}
-          >
-            Fit
-          </button>
-        </div>
+        {rootTestedNotes.map((note) => (
+          <p key={note}>{note}</p>
+        ))}
       </div>
 
-      <nav aria-label="Breadcrumb" class="flex h-8 items-center gap-0.5 overflow-hidden whitespace-nowrap border-b border-neutral-800 bg-neutral-900 px-3">
-        <button
-          type="button"
-          class={`rounded px-1.5 py-0.5 text-xs hover:bg-neutral-800 ${
-            tree.selectedId === SESSION_ID && !tree.selectedRoute ? "font-semibold text-neutral-50" : "text-neutral-300"
-          } focus-visible:outline-2 focus-visible:outline-primary-200`}
-          aria-current={tree.selectedId === SESSION_ID && !tree.selectedRoute ? "page" : undefined}
-          onClick={() => updateTree((state) => selectNode(state, SESSION_ID))}
-        >
-          {sessionName ?? "Session"}
-        </button>
-        {crumbs.map((crumb, index) => (
-          <span key={crumb.id} class="flex items-center gap-0.5">
-            <span aria-hidden="true" class="text-xs text-muted-500">
-              ›
-            </span>
-            <button
-              type="button"
-              class={`max-w-[220px] truncate rounded px-1.5 py-0.5 font-mono text-xs hover:bg-neutral-800 ${
-                index === crumbs.length - 1 ? "font-semibold text-neutral-50" : "text-neutral-300"
-              } focus-visible:outline-2 focus-visible:outline-primary-200`}
-              aria-current={index === crumbs.length - 1 ? "page" : undefined}
-              title={crumb.label}
-              onClick={() => onCrumbClick(crumb.id)}
-            >
-              {crumb.label}
-            </button>
-          </span>
-        ))}
-      </nav>
-
-      {/* Recording-window caveats of the root envelope, one line each; nothing
-          renders without a caveat (no fake zero, no empty strip). */}
-      {rootTestedNotes.length > 0 && (
-        <div class="border-b border-neutral-800 bg-neutral-900 px-3 py-1.5 text-[11px] leading-snug text-neutral-400">
-          {rootTestedNotes.map((note) => (
-            <p key={note}>{note}</p>
-          ))}
-        </div>
-      )}
-
-      <div class="flex min-h-0">
+      <div class="relative flex min-h-0 flex-1">
         <div
           ref={viewportRef}
-          class={`relative h-[560px] min-w-0 flex-1 overflow-clip bg-neutral-950 ${dragging ? "cursor-grabbing" : "cursor-grab"}`}
+          class={`relative min-h-0 min-w-0 flex-1 overflow-clip bg-neutral-950 ${dragging ? "cursor-grabbing" : "cursor-grab"}`}
           style={{ touchAction: "none" }}
           onPointerDown={onPointerDown}
           onPointerMove={onPointerMove}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
-          aria-label="Route map canvas. Drag to pan, Control plus wheel to zoom."
+          aria-label="Route map canvas. Drag to pan, wheel to zoom."
         >
           <div
             class="absolute left-0 top-0"
@@ -2692,17 +2818,139 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
           </div>
         </div>
 
+          {/* Floating chrome: breadcrumbs + search (top-left), legend
+              (bottom-left), zoom (bottom-right). They overlay the canvas
+              only; the tree stays mounted underneath. */}
+          <div
+            class="absolute left-3 top-3 z-20 flex items-center gap-2"
+            style={{ maxWidth: showPanel ? "calc(100% - 340px - 24px)" : "calc(100% - 24px)" }}
+          >
+            <nav aria-label="Breadcrumb" class="flex min-w-0 items-center gap-0.5 overflow-hidden whitespace-nowrap rounded-md border border-neutral-800 bg-neutral-900/90 px-1.5 py-1">
+              <button
+                type="button"
+                class={`max-w-[160px] truncate rounded px-1.5 py-0.5 text-xs hover:bg-neutral-800 ${
+                  tree.selectedId === SESSION_ID && !tree.selectedRoute ? "font-semibold text-neutral-50" : "text-neutral-300"
+                } focus-visible:outline-2 focus-visible:outline-primary-200`}
+                aria-current={tree.selectedId === SESSION_ID && !tree.selectedRoute ? "page" : undefined}
+                onClick={() => updateTree((state) => selectNode(state, SESSION_ID))}
+              >
+                {sessionName ?? "Session"}
+              </button>
+              {crumbs.map((crumb, index) => (
+                <span key={crumb.id} class="flex min-w-0 items-center gap-0.5">
+                  <span aria-hidden="true" class="text-xs text-muted-500">›</span>
+                  <button
+                    type="button"
+                    class={`max-w-[180px] truncate rounded px-1.5 py-0.5 font-mono text-xs hover:bg-neutral-800 ${
+                      index === crumbs.length - 1 ? "font-semibold text-neutral-50" : "text-neutral-300"
+                    } focus-visible:outline-2 focus-visible:outline-primary-200`}
+                    aria-current={index === crumbs.length - 1 ? "page" : undefined}
+                    title={crumb.label}
+                    onClick={() => onCrumbClick(crumb.id)}
+                  >
+                    {crumb.label}
+                  </button>
+                </span>
+              ))}
+            </nav>
+            <div class="relative w-48 flex-none">
+              <input
+                type="search"
+                role="combobox"
+                // The ARIA combobox pattern names its popup through
+                // `aria-controls`, not the `list` datalist attribute: Preact's
+                // input types want `list` whenever a search input is a
+                // combobox, so it is passed as undefined (no attribute).
+                list={undefined}
+                value={searchQuery}
+                placeholder="Search loaded nodes"
+                aria-label="Search loaded nodes"
+                aria-expanded={searchExpanded ? "true" : "false"}
+                aria-controls={searchListboxId}
+                aria-autocomplete="list"
+                aria-activedescendant={
+                  searchExpanded && searchActive >= 0 && searchActive < searchResults.length
+                    ? `${searchListboxId}-option-${searchActive}`
+                    : undefined
+                }
+                onInput={(e) => { setSearchQuery((e.target as HTMLInputElement).value); setSearchOpen(true); setSearchActive(-1); }}
+                onFocus={() => setSearchOpen(true)}
+                // The mouse path cancels mousedown on an option (below), so the
+                // input never blurs while clicking one; leaving the field with
+                // Tab (or a click elsewhere) closes the list.
+                onBlur={() => { setSearchOpen(false); setSearchActive(-1); }}
+                onKeyDown={onSearchKeyDown}
+                class="w-full rounded-md border border-neutral-800 bg-neutral-900/90 px-2 py-1.5 text-xs text-neutral-100 placeholder:text-neutral-500 focus:border-primary-500 focus:outline-none"
+              />
+              {searchExpanded && searchResults.length > 0 && (
+                <ul id={searchListboxId} role="listbox" aria-label="Loaded nodes" class="absolute left-0 right-0 top-full z-30 mt-1 overflow-hidden rounded-md border border-neutral-700 bg-neutral-900 shadow-xl">
+                  {searchResults.map((node, index) => (
+                    <li
+                      key={node.id}
+                      id={`${searchListboxId}-option-${index}`}
+                      role="option"
+                      aria-selected={index === searchActive}
+                      // mousedown is cancelled so the input keeps the focus
+                      // (no blur, the list stays open for the click) — the
+                      // option is still chosen by the click itself.
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => selectSearchResult(node)}
+                      class={`flex w-full cursor-pointer items-center gap-2 px-2 py-1.5 text-left text-xs ${
+                        index === searchActive ? "bg-neutral-800 text-neutral-50" : "text-neutral-200 hover:bg-neutral-800"
+                      }`}
+                    >
+                      <span class="flex-none rounded border border-neutral-700 px-1 text-[10px] uppercase text-neutral-400">{node.kind}</span>
+                      <span class="min-w-0 flex-1 truncate font-mono">{node.label}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {searchExpanded && searchResults.length === 0 && (
+                <p id={searchListboxId} role="status" class="absolute left-0 right-0 top-full z-30 mt-1 rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-xs text-neutral-300 shadow-xl">
+                  No loaded node matches
+                </p>
+              )}
+            </div>
+          </div>
+          <details class="absolute bottom-3 left-3 z-20 w-52 rounded-md border border-neutral-800 bg-neutral-900/90">
+            <summary class="cursor-pointer px-2.5 py-1.5 text-xs font-medium text-neutral-200 focus-visible:outline-2 focus-visible:outline-primary-200">Legend</summary>
+            <ul class="space-y-1 px-2.5 pb-2 pt-1 text-[11px] text-neutral-300">
+              <li class="flex items-center gap-2"><span class="h-3 w-1 flex-none rounded-sm bg-red-400" /> Card stripe: high risk</li>
+              <li class="flex items-center gap-2"><span class="h-3 w-1 flex-none rounded-sm bg-yellow-400" /> Card stripe: medium risk</li>
+              <li class="flex items-center gap-2"><span class="h-3 w-1 flex-none rounded-sm bg-neutral-600" /> Card stripe: no high/medium risk</li>
+              <li class="flex items-center gap-2"><span class="h-3 w-1 flex-none rounded-sm bg-primary-400" /> Session card</li>
+              <li class="flex items-center gap-2"><span class="h-px w-4 flex-none bg-neutral-500" /> Hierarchy (parent → child)</li>
+              <li class="flex items-center gap-2"><span class="h-px w-4 flex-none bg-primary-400" /> Path to the selection</li>
+              <li class="flex items-center gap-2"><span class="h-px w-4 flex-none border-t border-dashed border-info-300" /> Shared id link (chip names it)</li>
+            </ul>
+          </details>
+          <div
+            class="absolute bottom-3 z-20 flex items-center gap-1 rounded-md border border-neutral-800 bg-neutral-900/90 p-1"
+            style={{ right: showPanel ? "352px" : "12px" }}
+            role="group"
+            aria-label="Zoom"
+          >
+            <button type="button" class="h-6 w-6 rounded border border-neutral-700 bg-neutral-800 text-sm leading-none text-neutral-200 hover:border-neutral-500 focus-visible:outline-2 focus-visible:outline-primary-200 disabled:opacity-50" aria-label="Zoom out" disabled={zoom <= MIN_ZOOM} onClick={() => stepZoom(1 / 1.25)}>−</button>
+            <span class="w-11 text-center font-mono text-[11px] text-neutral-300" aria-live="polite">{Math.round(zoom * 100)}%</span>
+            <button type="button" class="h-6 w-6 rounded border border-neutral-700 bg-neutral-800 text-sm leading-none text-neutral-200 hover:border-neutral-500 focus-visible:outline-2 focus-visible:outline-primary-200 disabled:opacity-50" aria-label="Zoom in" disabled={zoom >= MAX_ZOOM} onClick={() => stepZoom(1.25)}>+</button>
+            <button type="button" class="ml-1 h-6 rounded border border-neutral-700 bg-neutral-800 px-2 text-[11px] text-neutral-200 hover:border-neutral-500 focus-visible:outline-2 focus-visible:outline-primary-200" onClick={fitView}>Fit</button>
+            <button type="button" class="h-6 rounded border border-neutral-700 bg-neutral-800 px-2 text-[11px] text-neutral-200 hover:border-neutral-500 focus-visible:outline-2 focus-visible:outline-primary-200" onClick={() => void toggleFullscreen()}>{isFullscreen || fullscreenFallback ? "Exit fullscreen" : "Fullscreen"}</button>
+          </div>
+
         {showPanel && (
           <aside
             aria-label={tree.selectedRoute ? "Route details" : "Branch details"}
-            class="max-h-[560px] w-[340px] max-w-[44vw] flex-none overflow-y-auto border-l border-neutral-800 bg-neutral-900 px-4 py-3"
+            class="absolute bottom-0 right-0 top-0 z-30 w-[340px] max-w-[calc(100%-2rem)] overflow-y-auto border-l border-neutral-800 bg-neutral-900 px-4 py-3 shadow-xl"
           >
             <div class="mb-2 flex justify-end">
               <button
                 type="button"
                 aria-label="Close details"
                 class="rounded border border-transparent px-1.5 py-0.5 text-neutral-300 hover:border-neutral-700 hover:text-neutral-100 focus-visible:outline-2 focus-visible:outline-primary-200"
-                onClick={() => updateTree((state) => selectNode(state, SESSION_ID))}
+                onClick={() => {
+                  updateTree((state) => selectNode(state, SESSION_ID));
+                  treeBoxRef.current?.focus({ preventScroll: true });
+                }}
               >
                 ✕
               </button>
