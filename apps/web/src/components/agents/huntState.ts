@@ -1,44 +1,46 @@
 /**
- * Pure presentation rules for the Hunt activity view: how one server
- * event becomes one plain-text line, how live/catch-up pages merge
- * into the session cursor without duplicates, and how a run's events
- * summarize per role and host. No DOM, no network — the component
- * only paints what these functions return, as JSX text.
+ * Pure presentation rules for the Hunt/Activity view: how one server
+ * event becomes one plain-text line (labels in words, never raw
+ * snake_case or raw JSON), how the payload is shown separately, how
+ * live/catch-up pages merge into the session cursor without duplicates,
+ * and how a run's events summarize per role and host. No DOM, no network
+ * — the component only paints what these functions return, as JSX text.
  */
 import type { HuntEvent } from "../../api/hunt/types.ts";
+import {
+  eventTypeLabel,
+  isTerminalRunStatus,
+  requestsLabel,
+  roleLabel,
+} from "./agentsState.ts";
 
-/** Run statuses that never move again (D3): no writes, no 30 s relay. */
-const TERMINAL_RUN_STATUSES = new Set([
-  "completed",
-  "failed",
-  "stopped_on_proof",
-  "abandoned",
-]);
-
+/** Run statuses that never move again (D3): no writes, no relay. */
 export function isTerminalHuntRunStatus(status: string): boolean {
-  return TERMINAL_RUN_STATUSES.has(status);
+  return isTerminalRunStatus(status);
 }
 
 /**
- * The one line the page shows for an event. Every field — above all
- * the `payload`, an opaque server object — is concatenated as data:
- * the result is a plain string the component interpolates as JSX
- * text, never as HTML (see `huntEventText.test.ts` for the
- * `<script>` case).
+ * The one line the page shows for an event, in words: event type, role,
+ * host when there is one, requests when any, and the model when used.
+ * Every field is concatenated as data — the result is a plain string the
+ * component interpolates as JSX text, never parsed (see
+ * `huntEventText.test.ts` for the `<script>` case).
  */
 export function formatHuntEventLine(event: HuntEvent): string {
-  const parts = [
-    `#${event.id}`,
-    `${event.role}/${event.event_type}`,
-    `run=${event.run_id}`,
-    `host=${event.target_host ? event.target_host : "—"}`,
-    `requests=${event.request_count}`,
-  ];
-  if (event.model_used) parts.push(`model=${event.model_used}`);
-  if (event.payload !== null && event.payload !== undefined) {
-    parts.push(`payload=${JSON.stringify(event.payload)}`);
-  }
-  return parts.join(" ");
+  const parts = [eventTypeLabel(event.event_type), roleLabel(event.role)];
+  if (event.target_host) parts.push(event.target_host);
+  if (event.request_count > 0) parts.push(requestsLabel(event.request_count));
+  if (event.model_used) parts.push(event.model_used);
+  return parts.join(" · ");
+}
+
+/**
+ * The full payload, pretty-printed for a `<details>` block, or null when
+ * the event carries none. Plain text, painted through JSX text only.
+ */
+export function formatHuntEventPayload(event: HuntEvent): string | null {
+  if (event.payload === null || event.payload === undefined) return null;
+  return JSON.stringify(event.payload, null, 2);
 }
 
 /**

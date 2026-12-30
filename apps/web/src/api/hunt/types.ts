@@ -8,8 +8,15 @@ export type HuntRunStatus =
   | "stopped_on_proof"
   | "abandoned";
 
+/** Who controls a run: pwnagent (this UI) or an external agent client. */
+export type HuntRunOrigin = "pwnagent" | "external";
+
+export type HuntRunCloseStatus = "completed" | "failed" | "stopped_on_proof";
+
 export interface HuntRunItem {
   id: string;
+  /** Absent on older servers: treat as unknown, never guess. */
+  origin?: HuntRunOrigin | string | null;
   status: HuntRunStatus | string;
   started_at: string;
   ended_at: string | null;

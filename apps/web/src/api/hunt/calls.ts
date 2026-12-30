@@ -6,9 +6,25 @@ import type {
   HuntBudgetResponse,
   HuntCandidatesResponse,
   HuntEventsResponse,
+  HuntRunCloseStatus,
   HuntRunItem,
   HuntRunsResponse,
 } from "./types";
+
+async function errorDetail(res: Response): Promise<string> {
+  const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
+  const detail = err?.detail;
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map((item) =>
+        item && typeof item === "object" && "msg" in item ? String(item.msg) : "",
+      )
+      .filter(Boolean);
+    if (msgs.length > 0) return msgs.join("; ");
+  }
+  return `Request failed (${res.status})`;
+}
 
 async function getJson<T>(path: string): Promise<T> {
   const res = await apiFetch(`${API_BASE}${path}`);
@@ -36,6 +52,27 @@ export async function listHuntRuns(
 
 export async function getHuntRun(runId: string): Promise<HuntRunItem> {
   return getJson<HuntRunItem>(`/hunt/runs/${encodeURIComponent(runId)}`);
+}
+
+/**
+ * Terminate a run (`POST /hunt/runs/{run_id}/close`): `completed`,
+ * `failed` or `stopped_on_proof`, with an optional summary. `409` when the
+ * run is already terminal. Answers the closed run item.
+ */
+export async function closeHuntRun(
+  runId: string,
+  body: { status: HuntRunCloseStatus; summary?: string },
+): Promise<HuntRunItem> {
+  const res = await apiFetch(`${API_BASE}/hunt/runs/${encodeURIComponent(runId)}/close`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      status: body.status,
+      ...(body.summary !== undefined ? { summary: body.summary } : {}),
+    }),
+  });
+  if (!res.ok) throw new Error(await errorDetail(res));
+  return res.json() as Promise<HuntRunItem>;
 }
 
 /** Session-wide event cursor page: ascending ids after `afterId`. */

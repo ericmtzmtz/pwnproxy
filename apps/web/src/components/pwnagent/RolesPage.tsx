@@ -396,8 +396,8 @@ export function RolesPage() {
         <h1 class="text-xl font-bold text-neutral-50">Roles</h1>
         <p class="mt-0.5 text-sm text-neutral-400">
           Global agent catalog — prompts, skills and tool grants.{" "}
-          <a href="/pwnagent" class="text-primary-300 hover:underline">
-            Back to PwnAgent
+          <a href="/agents" class="text-primary-300 hover:underline">
+            Back to Agents
           </a>
         </p>
       </div>

@@ -43,10 +43,7 @@ export const NAV_GROUPS: NavGroup[] = [
   },
   {
     heading: "Agents",
-    items: [
-      { href: "/pwnagent", label: "PwnAgent", icon: "bot" },
-      { href: "/hunt", label: "Hunt", icon: "radar" },
-    ],
+    items: [{ href: "/agents", label: "Agents", icon: "bot" }],
   },
   {
     heading: "Results",
@@ -68,11 +65,11 @@ export function groupHeadingId(heading: string): string {
 
 /**
  * The nav href that should carry aria-current="page" for a page path.
- * `/pwnagent/roles` belongs to PwnAgent; every other path must match exactly.
+ * `/agents/roles` belongs to Agents; every other path must match exactly.
  */
 export function activeHrefFor(current: string): string | null {
   if (NAV_ITEMS.some((item) => item.href === current)) return current;
-  if (current.startsWith("/pwnagent/")) return "/pwnagent";
+  if (current.startsWith("/agents/")) return "/agents";
   return null;
 }
 
