@@ -20,7 +20,6 @@ import asyncio
 
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from pwnproxy.services.agents.seeds import SEED_KEYS
 from pwnproxy.services.agents.storage import AgentsStorage
 from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntStorage
@@ -149,14 +148,20 @@ def test_worker_is_rebuilt_per_session_and_previous_hook_survives(tmp_path, monk
     asyncio.run(scenario())
 
 
-def test_install_pwnagent_worker_wiring_seeds_default_agents(tmp_path, monkeypatch):
-    """Real startup seeds the 12 native roles into a fresh global catalog.
+def test_install_pwnagent_worker_wiring_leaves_catalog_empty(tmp_path, monkeypatch):
+    """Real startup must NOT auto-seed the role catalog: it starts empty.
 
     Unlike the test above, this deliberately does NOT pre-assign
     ``app.state.agents_storage``: the wiring must build it itself via
-    ``default_agents_engine()`` (which resolves ``PWNPROXY_CONFIG_DIR``)
-    and seed it in that branch, or a real install would boot with an
-    empty catalog nobody can populate.
+    ``default_agents_engine()`` (which resolves ``PWNPROXY_CONFIG_DIR``),
+    because a pre-assignment would hide a regression in that branch.
+
+    The catalog starts empty on purpose (Eric's decision): the user
+    creates their real roles, with their real private prompts, from
+    ``POST /api/v1/agents`` (the roles tab). ``seed_default_agents()``
+    still exists unchanged in ``pwnproxy/services/agents/seeds.py``
+    (approved in D11, covered by ``tests/agents/test_seeds.py``); it
+    simply has no production caller now.
     """
     monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path / "cfg"))
     (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
@@ -175,8 +180,7 @@ def test_install_pwnagent_worker_wiring_seeds_default_agents(tmp_path, monkeypat
                 manager, hook_bus=_RecordingBus(), llm=object()
             )
             storage = app.state.agents_storage
-            keys = [record.key for record in await storage.list_agents()]
-            assert keys == sorted(SEED_KEYS)
+            assert await storage.list_agents() == []
         finally:
             for attribute in ("pwnagent_worker", "pwnagent_api", "agents_storage"):
                 if hasattr(app.state, attribute):
