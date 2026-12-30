@@ -1,6 +1,7 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
 import type {
+  HuntApprovalItem,
   HuntApprovalsResponse,
   HuntBudgetResponse,
   HuntCandidatesResponse,
@@ -65,4 +66,39 @@ export async function listHuntApprovals(runId: string): Promise<HuntApprovalsRes
 
 export async function getHuntBudget(runId: string): Promise<HuntBudgetResponse> {
   return getJson<HuntBudgetResponse>(`/hunt/runs/${encodeURIComponent(runId)}/budget`);
+}
+
+/**
+ * Decide one pending approval (`POST /hunt/approvals/{id}/decision`).
+ * Needs the `full` token scope server-side; a lesser token gets `403`.
+ * Answers the decided approval item.
+ */
+export async function decideHuntApproval(
+  approvalId: number,
+  decision: "approved" | "rejected",
+  reason?: string,
+): Promise<HuntApprovalItem> {
+  const res = await apiFetch(`${API_BASE}/hunt/approvals/${approvalId}/decision`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      decision,
+      ...(reason !== undefined ? { decision_reason: reason } : {}),
+    }),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
+    const detail = err?.detail;
+    if (typeof detail === "string" && detail) throw new Error(detail);
+    if (Array.isArray(detail)) {
+      const msgs = detail
+        .map((item) =>
+          item && typeof item === "object" && "msg" in item ? String(item.msg) : "",
+        )
+        .filter(Boolean);
+      if (msgs.length > 0) throw new Error(msgs.join("; "));
+    }
+    throw new Error(`Failed to decide approval (${res.status})`);
+  }
+  return res.json() as Promise<HuntApprovalItem>;
 }
