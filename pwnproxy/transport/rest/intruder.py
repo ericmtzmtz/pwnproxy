@@ -12,7 +12,8 @@ from pwnproxy.services.intruder.generator import (
     wordlists_root,
 )
 from pwnproxy.services.repeater.parser import parse_raw_request, resolve_request_url
-from pwnproxy.transport.rest.crawler import TargetBlockedDetail, enforce_single_target_policy
+from pwnproxy.transport.rest.crawler import enforce_single_target_policy
+from pwnproxy.transport.rest.scope_gate import SCOPE_GATE_RESPONSES
 
 router = APIRouter(prefix="/api/v1", tags=["intruder"])
 
@@ -20,25 +21,6 @@ logger = logging.getLogger(__name__)
 
 #: One complete ``§marker§`` (same shape the marker parser matches).
 _MARKER_RE = re.compile(r"§(.*?)§")
-
-#: OpenAPI declaration of the scope-gate refusal for the run route below.
-_SCOPE_GATE_RESPONSES: dict[int | str, dict[str, Any]] = {
-    409: {
-        "model": TargetBlockedDetail,
-        "description": (
-            "Session scope gate closed (scope off or no include rules): "
-            "`detail` is a TargetBlockedDetail with the display-ready message."
-        ),
-    },
-    422: {
-        "model": TargetBlockedDetail,
-        "description": (
-            "Template target URL out of scope: `detail` is a TargetBlockedDetail "
-            "(`reason` out_of_scope, `urls` lists the offending URL)."
-        ),
-    },
-}
-
 
 class IntruderRunRequest(BaseModel):
     raw_request: str
@@ -114,7 +96,7 @@ def enforce_intruder_scope(request: Request, raw_request: str) -> None:
 
 
 @router.post(
-    "/intruder/run", response_model=IntruderRunResponse, responses=_SCOPE_GATE_RESPONSES
+    "/intruder/run", response_model=IntruderRunResponse, responses=SCOPE_GATE_RESPONSES
 )
 async def intruder_run(request: Request, body: IntruderRunRequest):
     """Start an Intruder attack, after the strict scope gate passes.

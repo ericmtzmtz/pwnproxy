@@ -810,3 +810,42 @@ class TestOpenApiDeclaresTheGate:
         assert "scope" in responses["409"]["description"].lower()
         assert "422" in responses
         assert "out of scope" in responses["422"]["description"].lower()
+
+    def test_the_four_routes_publish_the_one_shared_declaration(self):
+        import importlib
+
+        from pwnproxy.transport.rest.scope_gate import SCOPE_GATE_RESPONSES
+
+        spec = app.openapi()
+        published = {}
+        for path in (
+            "/api/v1/repeater/send",
+            "/api/v1/repeater/replay-flow",
+            "/api/v1/intruder/run",
+            "/api/v1/tasks",
+        ):
+            responses = spec["paths"][path]["post"]["responses"]
+            published[path] = {
+                code: (
+                    responses[code]["description"],
+                    responses[code]["content"]["application/json"]["schema"],
+                )
+                for code in ("409", "422")
+            }
+        expected = {
+            code: (
+                SCOPE_GATE_RESPONSES[int(code)]["description"],
+                {"$ref": "#/components/schemas/TargetBlockedDetail"},
+            )
+            for code in ("409", "422")
+        }
+        assert published == {path: expected for path in published}
+        # One definition: none of the four route modules carries its own copy.
+        for module_name in (
+            "pwnproxy.transport.rest.repeater",
+            "pwnproxy.transport.rest.flow_replay",
+            "pwnproxy.transport.rest.intruder",
+            "pwnproxy.transport.rest.tasks",
+        ):
+            module = importlib.import_module(module_name)
+            assert not hasattr(module, "_SCOPE_GATE_RESPONSES")

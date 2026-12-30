@@ -27,6 +27,10 @@ from pwnproxy.transport.rest.app import app
 SECRET_COOKIE = "session=SECRET-COOKIE-VALUE"
 SECRET_AUTH = "Bearer SECRET-TOKEN-VALUE"
 
+#: A captured body that is not valid UTF-8 (gzip magic, invalid sequences, a
+#: NUL): replaying it must resend these exact bytes, never a lossy decode.
+BINARY_BODY = b"\x1f\x8b\x08\x00\xff\xfe\x00\x80gzip-ish\x00"
+
 SEEDED_FLOWS = [
     # id 1 — the authenticated JSON flow used by every replay test.
     dict(method="GET", url="http://studio.arc.io/api/orders/10", status_code=200,
@@ -42,8 +46,8 @@ SEEDED_FLOWS = [
     dict(method="GET", url="http://example.com/studio.arc.io/docs", status_code=200, request_headers={}),
     dict(method="GET", url="http://static.example.com/pct/50%25-off", status_code=200, request_headers={}),
     dict(method="GET", url="http://static.example.com/pct/50X25-off", status_code=200, request_headers={}),
-    dict(method="GET", url="http://example.com/raw", status_code=200, request_headers={},  # non-JSON body
-         request_body=b"plain text"),
+    dict(method="GET", url="http://example.com/raw", status_code=200, request_headers={},  # binary body
+         request_body=BINARY_BODY),
 ]
 
 
@@ -304,3 +308,26 @@ class TestReplayFlow:
         assert tab["raw_request"].startswith("GET http://studio.arc.io/api/orders/11 HTTP/1.1")
         assert "Host: studio.arc.io" in tab["raw_request"]
         assert SECRET_COOKIE in tab["raw_request"]  # the tab is for the human, on the wire
+
+    def test_a_binary_captured_body_is_resent_byte_for_byte(self, scene):
+        captured: list = []
+        r = self._replay(scene, captured, {"flow_id": 7})
+        assert (r.status_code, captured[0]["body"]) == (200, BINARY_BODY)
+
+    def test_a_binary_body_saved_as_a_tab_is_marked_base64(self, scene, monkeypatch):
+        import base64
+        import importlib
+
+        flow_replay_mod = importlib.import_module("pwnproxy.transport.rest.flow_replay")
+        saved: dict = {}
+        captured: list = []
+        monkeypatch.setattr(flow_replay_mod, "_get_session_name",
+                            lambda request: "tactical-tab-test")
+        monkeypatch.setattr(flow_replay_mod, "_save_tabs",
+                            lambda name, tabs: saved.update(tabs))
+        r = self._replay(scene, captured, {"flow_id": 7, "save_tab": True})
+        # Other save_tab tests share the tab store: pick this replay's tab.
+        tab = next(t for t in saved.values() if t["name"] == "replay-flow-7")
+        head, _, body = tab["raw_request"].partition("\r\n\r\n")
+        assert (r.status_code, "X-Pwnproxy-Body-Base64: true" in head,
+                base64.b64decode(body)) == (200, True, BINARY_BODY)

@@ -15,29 +15,10 @@ from pwnproxy.shared.schemas import (
     TaskStatusResponse,
     TaskSummary,
 )
-from pwnproxy.transport.rest.crawler import TargetBlockedDetail
+from pwnproxy.transport.rest.scope_gate import SCOPE_GATE_RESPONSES
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["tasks"])
-
-#: OpenAPI declaration of the scope-gate refusal an ``intruder`` task gets.
-_SCOPE_GATE_RESPONSES: dict[int | str, dict[str, Any]] = {
-    409: {
-        "model": TargetBlockedDetail,
-        "description": (
-            "Session scope gate closed for an `intruder` task (scope off or no "
-            "include rules): `detail` is a TargetBlockedDetail."
-        ),
-    },
-    422: {
-        "model": TargetBlockedDetail,
-        "description": (
-            "Template target URL of an `intruder` task out of scope: `detail` "
-            "is a TargetBlockedDetail (`reason` out_of_scope)."
-        ),
-    },
-}
-
 
 def _get_store(request: Request) -> TaskStore:
     return get_task_store(request)
@@ -70,7 +51,7 @@ def get_task_store(request: Request) -> TaskStore:
     "/tasks",
     response_model=TaskCreateResponse,
     status_code=201,
-    responses=_SCOPE_GATE_RESPONSES,
+    responses=SCOPE_GATE_RESPONSES,
 )
 async def create_task(request: Request, body: TaskCreateRequest):
     """Create a task row and launch its runner.

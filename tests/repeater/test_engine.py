@@ -75,6 +75,21 @@ async def test_engine_prefers_parsed_url_over_path():
 
 
 @pytest.mark.asyncio
+async def test_engine_sends_a_bytes_body_byte_for_byte():
+    """A binary captured body travels as those exact bytes (flow replay)."""
+    engine, client = _mock_engine()
+    body = b"\x1f\x8b\x08\x00\xff\xfe\x00\x80gzip-ish\x00"
+    with patch.object(engine, "_get_client", AsyncMock(return_value=client)):
+        await engine.send({
+            "method": "POST",
+            "path": "/upload",
+            "headers": {"Host": "example.com", "Content-Type": "application/gzip"},
+            "body": body,
+        })
+    assert client.request.call_args.kwargs["content"] == body
+
+
+@pytest.mark.asyncio
 async def test_engine_x_forwarded_proto_still_sets_scheme():
     engine, client = _mock_engine()
     with patch.object(engine, "_get_client", AsyncMock(return_value=client)):
