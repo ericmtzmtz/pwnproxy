@@ -32,7 +32,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import text
 from sqlalchemy.types import String, Text
 
-from pwnproxy.services.hunt.contracts import HuntStatus
+from pwnproxy.services.hunt.contracts import HuntRunOrigin, HuntStatus
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,9 @@ class HuntRunORM(HuntBase):
     __tablename__ = "hunt_runs"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    #: Who opened the run (``"pwnagent"`` | ``"external"``); server-decided,
+    #: never client-supplied. Additive on pre-existing tables.
+    origin: Mapped[str] = mapped_column(String(20), default=HuntRunOrigin.EXTERNAL.value)
     status: Mapped[str] = mapped_column(String(20), default=HuntStatus.RUNNING.value)
     started_at: Mapped[str] = mapped_column(String(40), default="")
     ended_at: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
@@ -244,6 +247,7 @@ class HuntStorage:
             How many columns were added (0 when the schema was already current).
         """
         added = 0
+        origin_added = False
         async with self._engine.begin() as conn:
             for table in _ALL_TABLES:
                 result = await conn.execute(
@@ -261,5 +265,29 @@ class HuntStorage:
                         text(f"ALTER TABLE {table.name} ADD COLUMN {name} {ddl}")
                     )
                     added += 1
+                    if table.name == "hunt_runs" and name == "origin":
+                        origin_added = True
                     logger.info("Migrated %s table: added %s column", table.name, name)
+            if origin_added:
+                await self._backfill_run_origins(conn)
         return added
+
+    @staticmethod
+    async def _backfill_run_origins(conn: Any) -> None:
+        """Mark legacy runs with a ``kickoff`` turn as ``pwnagent``.
+
+        Runs only at the moment the ``origin`` column is added (once per
+        database), so a later ``create_table()`` never rewrites an origin.
+        ``hunt_turns`` may not exist yet (pwnagent tables are created
+        separately): then every run keeps the ``external`` default.
+        """
+        result = await conn.execute(text("SELECT name FROM pragma_table_info('hunt_turns')"))
+        if not {"run_id", "trigger"} <= {row[0] for row in result.fetchall()}:
+            return
+        await conn.execute(
+            text(
+                "UPDATE hunt_runs SET origin = 'pwnagent' "
+                "WHERE origin = 'external' AND id IN "
+                "(SELECT DISTINCT run_id FROM hunt_turns WHERE trigger = 'kickoff')"
+            )
+        )

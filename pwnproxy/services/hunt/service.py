@@ -54,6 +54,7 @@ from pwnproxy.services.hunt.contracts import (
     SYSTEM_ROLE,
     TERMINAL_STATES,
     TRIAGE_VERDICTS,
+    HuntRunOrigin,
     HuntStatus,
     InvalidHuntTransition,
     transition,
@@ -196,6 +197,7 @@ def _run_item(row: HuntRunORM, last_event_id: int | None) -> dict[str, Any]:
     """
     return {
         "id": row.id,
+        "origin": row.origin,
         "status": row.status,
         "started_at": row.started_at,
         "ended_at": row.ended_at,
@@ -475,16 +477,20 @@ class HuntService:
         *,
         model_policy: dict[str, Any] | None = None,
         host_request_budget: int | None = None,
+        origin: HuntRunOrigin = HuntRunOrigin.EXTERNAL,
     ) -> HuntChange:
         """Open a new run, ``status: running`` (D7 ``POST /runs``).
 
-        Does not trigger the lazy sweep: a run that does not exist yet
-        cannot be stale.
+        ``origin`` is server-decided: only the pwnagent kick passes
+        :attr:`HuntRunOrigin.PWNAGENT`; direct callers get the ``EXTERNAL``
+        default. Does not trigger the lazy sweep: a run that does not exist
+        yet cannot be stale.
         """
         policy = model_policy if model_policy is not None else {}
         sanitized_policy = sanitize_value(policy)
         row = HuntRunORM(
             id=str(uuid.uuid4()),
+            origin=origin.value,
             status=HuntStatus.RUNNING.value,
             started_at=utc_now_iso(),
             ended_at=None,

@@ -312,6 +312,7 @@ class TestRuns:
         assert (_masked(created, "started_at"), listed, fetched) == (
             {
                 "id": created["id"],
+                "origin": "external",
                 "status": "running",
                 "started_at": "<ts>",
                 "ended_at": None,
@@ -332,6 +333,15 @@ class TestRuns:
         assert (response.status_code, body["model_policy"], body["host_request_budget"]) == (
             201, {}, None,
         )
+
+    def test_create_with_client_supplied_origin_is_422(self, hunt_app):
+        """``origin`` is server-decided: a client may not declare itself
+        ``pwnagent`` (``RunCreateRequest`` forbids extra fields)."""
+        response = hunt_app.client.post(
+            f"{BASE}/runs", json={"origin": "pwnagent", "host_request_budget": 10}
+        )
+        assert response.status_code == 422
+        assert hunt_app.client.get(f"{BASE}/runs").json() == {"runs": [], "total": 0}
 
     def test_get_run_not_found(self, hunt_app):
         response = hunt_app.client.get(f"{BASE}/runs/does-not-exist")

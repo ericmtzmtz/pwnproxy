@@ -124,6 +124,100 @@ class TestAdditiveMigration:
         await engine.dispose()
 
 
+class TestOriginAdditiveMigration:
+    """``hunt_runs.origin`` added to a pre-existing table: default
+    ``external`` for everyone, backfilled to ``pwnagent`` only for runs
+    with a ``kickoff`` turn, and only at the moment the column appears."""
+
+    async def _seed_old_table(self, engine, with_turns: bool) -> None:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE hunt_runs (
+                        id VARCHAR(36) NOT NULL,
+                        status VARCHAR(20) NOT NULL DEFAULT 'running',
+                        started_at VARCHAR(40) NOT NULL DEFAULT '',
+                        ended_at VARCHAR(40),
+                        model_policy TEXT NOT NULL DEFAULT '{}',
+                        PRIMARY KEY (id)
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO hunt_runs (id, status, started_at) VALUES "
+                    "('kickoff-run', 'running', '2026-01-01T00:00:00+00:00'), "
+                    "('plain-run', 'running', '2026-01-01T00:00:00+00:00')"
+                )
+            )
+            if with_turns:
+                await conn.execute(
+                    text(
+                        """
+                        CREATE TABLE hunt_turns (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            run_id VARCHAR(36) NOT NULL DEFAULT '',
+                            trigger VARCHAR(20) NOT NULL DEFAULT ''
+                        )
+                        """
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO hunt_turns (run_id, trigger) VALUES "
+                        "('kickoff-run', 'kickoff'), ('plain-run', 'human_message')"
+                    )
+                )
+
+    async def _origins(self, engine) -> dict[str, str]:
+        async with engine.connect() as conn:
+            rows = (
+                await conn.execute(text("SELECT id, origin FROM hunt_runs ORDER BY id"))
+            ).fetchall()
+        return {row[0]: row[1] for row in rows}
+
+    @pytest.mark.asyncio
+    async def test_backfills_pwnagent_only_for_kickoff_turns(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        await self._seed_old_table(engine, with_turns=True)
+        await HuntStorage(engine).create_table()
+        assert await self._origins(engine) == {
+            "kickoff-run": "pwnagent",
+            "plain-run": "external",
+        }
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_without_hunt_turns_everything_stays_external(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        await self._seed_old_table(engine, with_turns=False)
+        await HuntStorage(engine).create_table()
+        assert await self._origins(engine) == {
+            "kickoff-run": "external",
+            "plain-run": "external",
+        }
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_second_create_table_does_not_rebackfill(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        await self._seed_old_table(engine, with_turns=True)
+        storage = HuntStorage(engine)
+        await storage.create_table()
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("UPDATE hunt_runs SET origin = 'external' WHERE id = 'kickoff-run'")
+            )
+        await storage.create_table()
+        assert await self._origins(engine) == {
+            "kickoff-run": "external",
+            "plain-run": "external",
+        }
+        await engine.dispose()
+
+
 class TestApprovalsPartialUniqueIndex:
     """D2/R3: ``UNIQUE(run_id) WHERE status='pending'`` at the raw DB level.
 
