@@ -8,9 +8,13 @@ import { TOKEN_STORAGE_KEY } from "@/api/client";
 export interface Props {
   title: string;
   page: string;
+  /** Bleed the page edge to edge (no padding, no page scroll): for a
+   *  full-height workspace such as the cartographer map. Default pages
+   *  keep the padded scrolling container. */
+  fullBleed?: boolean;
 }
 
-const { title, page } = Astro.props;
+const { title, page, fullBleed = false } = Astro.props;
 ---
 
 <!doctype html>
@@ -100,7 +104,7 @@ const { title, page } = Astro.props;
         <span class="text-sm font-bold text-neutral-50">pwnproxy</span>
       </header>
 
-      <div class="flex-1 overflow-y-auto p-6">
+      <div class={fullBleed ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "flex-1 overflow-y-auto p-6"}>
         <slot />
       </div>
     </main>

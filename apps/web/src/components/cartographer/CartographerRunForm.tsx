@@ -22,6 +22,11 @@ interface Props {
   progress: number | null;
   onRun: (payload: CartographerRunPayload) => Promise<string | null>;
   onStop: () => void;
+  /** Called when a run was accepted (the dialog host closes itself). */
+  onSuccess?: () => void;
+  /** Inside the Run dialog: the page owns the progress strip, so the
+   *  in-form progress bar is skipped. */
+  embedded?: boolean;
 }
 
 const inputCls =
@@ -33,7 +38,7 @@ function clamp(value: number, min: number, max: number, fallback: number): numbe
   return Math.min(max, Math.max(min, Math.round(value)));
 }
 
-export function CartographerRunForm({ policy, running, starting, progress, onRun, onStop }: Props) {
+export function CartographerRunForm({ policy, running, starting, progress, onRun, onStop, onSuccess, embedded = false }: Props) {
   const [fetchStatic, setFetchStatic] = useState(false);
   const [useLlm, setUseLlm] = useState(false);
   const [maxLlmSlices, setMaxLlmSlices] = useState("40");
@@ -55,10 +60,11 @@ export function CartographerRunForm({ policy, running, starting, progress, onRun
       extension_dir: extensionDir.trim() || null,
     });
     if (message) setError(message);
+    else onSuccess?.();
   }
 
   return (
-    <form onSubmit={handleSubmit} class="rounded-lg border border-neutral-700 bg-neutral-900 p-4">
+    <form onSubmit={handleSubmit} class={embedded ? "p-1" : "rounded-lg border border-neutral-700 bg-neutral-900 p-4"}>
       <h2 class="text-sm font-bold text-neutral-200">Run Cartographer</h2>
       <p class="mt-0.5 text-xs text-muted-500">
         Maps the JavaScript your target ships and diffs it against the traffic that flowed.
@@ -145,7 +151,9 @@ export function CartographerRunForm({ policy, running, starting, progress, onRun
       </details>
 
       {error && (
-        <div class="mt-3 rounded-md border border-red-800 bg-red-900/20 px-3 py-2 text-xs text-red-400">{error}</div>
+        <div class="mt-3 rounded-md border border-red-800 bg-red-900/20 px-3 py-2 text-xs text-red-400" role="alert">
+          {error}
+        </div>
       )}
 
       <div class="mt-4 flex flex-wrap items-center gap-3">
@@ -166,7 +174,7 @@ export function CartographerRunForm({ policy, running, starting, progress, onRun
             Stop
           </button>
         )}
-        {running && (
+        {running && !embedded && (
           <div class="flex min-w-[200px] flex-1 items-center gap-2">
             <div
               class="h-1.5 flex-1 overflow-hidden rounded bg-neutral-800"

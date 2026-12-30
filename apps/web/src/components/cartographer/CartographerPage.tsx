@@ -10,7 +10,6 @@ import { listSessions } from "@/api/session/calls";
 import { useCrawlPolicy } from "@/hooks/useCrawlPolicy";
 import { CartographerRunForm } from "./CartographerRunForm";
 import type { CartographerRunPayload } from "./CartographerRunForm";
-import { CartographerSummaryCards } from "./CartographerSummaryCards";
 import { CartographerEmptyState } from "./CartographerEmptyState";
 import { BoundariesSection } from "./BoundariesSection";
 import { GhostFieldsSection } from "./GhostFieldsSection";
@@ -18,14 +17,17 @@ import { EndpointsSection } from "./EndpointsSection";
 import { WebSocketsSection } from "./WebSocketsSection";
 import { ChunksSection } from "./ChunksSection";
 import { CartographerMap } from "./map/CartographerMap";
-import { KindFilterBar, MapFilterBar } from "./cartographerBits";
+import { KindFilterBar, categoryLabel } from "./cartographerBits";
 import type { KindFilterItem } from "./cartographerBits";
 import { MapNotices, PendingDiscardsNotice } from "./cartographerDiscards";
 import { toast } from "./cartographerActions";
-import { endpointKindLabel, endpointKindTitle } from "./cartographerLabels";
+import { endpointKindLabel, endpointKindTitle, formatCount } from "./cartographerLabels";
 import { consumeEcho, echoKey, nextProposal } from "./map/discardState";
 import { filtersSignature, publishedEndpointTotal, tabCounts } from "./pageTabs";
 import type { AppliedFiltersShape } from "./pageTabs";
+import { activeFilterChips, appliedFromDrafts, clearFilterPatch, draftsFromApplied, emptyFilterDrafts } from "./cartographerFilters";
+import type { FilterChipKey, FilterDrafts } from "./cartographerFilters";
+import { formatTimestamp } from "../../utils/formatTimestamp";
 
 type TabKey = "map" | "boundaries" | "ghost_fields" | "endpoints" | "websockets" | "chunks";
 
@@ -84,19 +86,26 @@ export function CartographerPage() {
   const [loadedSignature, setLoadedSignature] = useState<string | null>(null);
   // The map container is always mounted (hidden while another tab is
   // shown) so switching tabs never loses the open state, selection or pan.
-  const [riskDraft, setRiskDraft] = useState("");
-  const [hostDraft, setHostDraft] = useState("");
-  // The tested-filter DRAFT (`""` off, `"false"` not tested yet, `"true"`
-  // tested): like the other two it applies with Apply and clears with Reset.
-  const [testedDraft, setTestedDraft] = useState("");
-  // The category-filter DRAFT (`""` = All categories): like risk/host/tested
-  // it applies with Apply and clears with Reset.
-  const [categoryDraft, setCategoryDraft] = useState("");
-  const [filtersOn, setFiltersOn] = useState(false);
-  const [showHidden, setShowHidden] = useState(false);
-  const [showDiscarded, setShowDiscarded] = useState(false);
-  // The APPLIED endpoint kind (`""` = All); the server does the filtering.
-  const [kindFilter, setKindFilter] = useState("");
+  // The Filters popover drafts: every control of the popover, seeded from
+  // the APPLIED filters each time it opens (`draftsFromApplied`) and
+  // committed by Apply. The applied set is the only source of truth — there
+  // is no second copy of a filter (showHidden / showDiscarded are read from
+  // `appliedFilters`), so removing a chip never leaves stale state behind.
+  const [drafts, setDrafts] = useState<FilterDrafts>(() => emptyFilterDrafts());
+  const runDialogRef = useRef<HTMLDialogElement | null>(null);
+  const filtersPopRef = useRef<HTMLDivElement | null>(null);
+  // The Filters invoker button: focus returns here when a chip (the focused
+  // button) removes itself, and it carries aria-expanded for the popover.
+  const filtersButtonRef = useRef<HTMLButtonElement | null>(null);
+  // Open state of the native popover, kept from its `beforetoggle` event.
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  // The server-published count of routes hidden by active discards, handed
+  // up by the map (its tree root's `discarded_count`); null = no data yet
+  // or none published — the popover then shows no number, never a fake 0.
+  const [discardedCount, setDiscardedCount] = useState<number | null>(null);
+  // The applied endpoint kind lives in `appliedFilters.kind` (`undefined` =
+  // All): the kind bar and the chip both read it, so removing the chip
+  // returns the bar to «All».
   // The kind the LOADED map was asked with: the published total is computed
   // with THIS, so a freshly clicked button never mixes with the old map's
   // counts while the new one is in flight (or after a failed request).
@@ -481,6 +490,25 @@ export function CartographerPage() {
     };
   }, [refreshMap, refreshProposedCount, startPolling, stopPolling]);
 
+  // The Filters popover is opened by the native invoker (`popovertarget` on
+  // the button): the browser toggles it, so a second click on the button
+  // CLOSES it instead of closing and reopening. Every open — button, light
+  // dismiss, Escape, `hidePopover()` — passes through `beforetoggle`, and the
+  // moment the popover opens its drafts are seeded from the APPLIED filters
+  // (a chip removed while it was closed can therefore never come back on
+  // Apply). `aria-expanded` follows the same event.
+  useEffect(() => {
+    const pop = filtersPopRef.current;
+    if (!pop) return;
+    const onBeforeToggle = (event: ToggleEvent) => {
+      const open = event.newState === "open";
+      if (open) setDrafts(draftsFromApplied(appliedRef.current));
+      setFiltersOpen(open);
+    };
+    pop.addEventListener("beforetoggle", onBeforeToggle);
+    return () => pop.removeEventListener("beforetoggle", onBeforeToggle);
+  }, []);
+
   /** Decide one discards-changed event: skip it ONLY when it is an echo of a
    *  mutation THIS page made (its id + status match an expected key, consumed
    *  once); every other event reloads the map and re-reads the proposals. */
@@ -610,38 +638,35 @@ export function CartographerPage() {
   }
 
   function applyFilters() {
-    const risk = riskDraft.trim() || undefined;
-    const host = hostDraft.trim() || undefined;
-    const category = categoryDraft.trim() || undefined;
-    // `""` off; anything else is a filter value — `false` included, so the
-    // check must be against undefined, never against truthiness.
-    const tested = testedDraft === "" ? undefined : testedDraft === "true";
-    setFiltersOn(Boolean(risk || host || category) || tested !== undefined);
-    updateApplied({ risk, host, category, tested });
+    updateApplied(appliedFromDrafts(drafts));
+    filtersPopRef.current?.hidePopover();
   }
 
   function resetFilters() {
-    setRiskDraft("");
-    setHostDraft("");
-    setTestedDraft("");
-    setCategoryDraft("");
-    setFiltersOn(false);
-    updateApplied({ risk: undefined, host: undefined, category: undefined, tested: undefined });
+    setDrafts(emptyFilterDrafts());
+    updateApplied({ risk: undefined, host: undefined, category: undefined, tested: undefined, includeHidden: false, includeDiscarded: false });
   }
 
   function toggleHidden(next: boolean) {
-    setShowHidden(next);
     updateApplied({ includeHidden: next });
   }
 
   function toggleDiscarded(next: boolean) {
-    setShowDiscarded(next);
     updateApplied({ includeDiscarded: next });
+  }
+
+  /** Remove one filter chip: the applied set is the only source of truth, so
+   *  the patch alone clears it (a reopened Filters popover is re-seeded from
+   *  the applied set). The clicked chip is the focused button and is about to
+   *  leave the page: focus moves to the Filters button so keyboard users
+   *  never drop to <body>. */
+  function removeChip(key: FilterChipKey) {
+    updateApplied(clearFilterPatch(key));
+    filtersButtonRef.current?.focus();
   }
 
   /** Pick an endpoint kind (`""` = All): the server filters, the view restarts. */
   function selectKind(key: string) {
-    setKindFilter(key);
     updateApplied({ kind: key || undefined });
   }
 
@@ -675,140 +700,378 @@ export function CartographerPage() {
     map !== null && loadedSignature !== null && loadedSignature === filtersSignature(appliedFilters);
   const counts = tabCounts(map, tablesCurrent, mapKind);
 
+  const chips = activeFilterChips(appliedFilters);
+  const lastRunAt = map?.has_run && map.summary ? (map.summary.finished_at || map.summary.started_at) : null;
+  const running = activeTaskId !== null;
+  const pct = Math.min(100, Math.max(0, Math.round(task?.progress ?? 0)));
+  // Run facts only while the table map on screen answers the applied
+  // filters: never another filter's figures presented as current.
+  const summary = tablesCurrent && map?.has_run ? map.summary : null;
+  const llmLabel = summary
+    ? ({ ok: "Active", skipped: "Skipped", degraded: "Degraded" } as Record<string, string>)[summary.llm_status] ?? summary.llm_status
+    : null;
+  const runStatusLabel = summary
+    ? summary.status === "completed" ? "Completed" : summary.status === "failed" ? "Failed" : "Running"
+    : null;
+  const runStatusCls =
+    summary?.status === "completed"
+      ? "bg-green-900/40 text-green-400"
+      : summary?.status === "failed"
+        ? "bg-red-900/40 text-red-400"
+        : "bg-yellow-900/40 text-yellow-400";
+  // `summary` (the persisted latest run, `storage.get_map`: "summary always
+  // describes the latest run") is a RUN fact, not a filter one: the traffic
+  // budget caveat is read from it directly, so the Map tab can show it too
+  // as soon as the table map has been read once (no request of its own).
+  const runSummary = map?.has_run ? map.summary : null;
+  const dropped =
+    runSummary && typeof runSummary.traffic_rows_dropped === "number" && runSummary.traffic_rows_dropped > 0
+      ? runSummary.traffic_rows_dropped
+      : null;
+
   return (
-    <div class="space-y-6">
-      <div>
-        <h1 class="text-xl font-bold text-neutral-50">Cartographer</h1>
-        <p class="mt-0.5 text-sm text-neutral-400">
-          Map the JavaScript your target ships: shadow endpoints, ghost fields, lazy chunks and dangerous runtime
-          boundaries
-        </p>
+    <div class="relative flex h-full min-h-0 flex-1 flex-col">
+      {/* Placement of the Filters popover. The native invoker (`popovertarget`)
+          is the popover's anchor, so the panel hangs right under the button,
+          right-aligned to it, 8 px away. Tailwind's preflight zeroes the
+          popover's margin while the UA popover style relies on `inset: 0` +
+          `margin: auto` to center it: without explicit insets that parks it at
+          (0, 0), over the sidebar. So insets and margin are set here, and the
+          height is capped with its own scroll. Anchor positioning is the
+          primary placement; the fixed top-right rule beneath the header is
+          the `@supports` fallback for browsers without it. */}
+      <style>{`
+        #carto-filters-invoker {
+          anchor-name: --carto-filters-anchor;
+        }
+        #carto-filters-popover {
+          --carto-filters-top: 56px; /* 48 px header + 8 px gap */
+          position: fixed;
+          inset: auto;
+          top: var(--carto-filters-top);
+          right: 16px; /* the header's own px-4: the button's right edge */
+          left: auto;
+          bottom: auto;
+          margin: 0;
+          max-height: calc(100dvh - var(--carto-filters-top) - 12px);
+          overflow-y: auto;
+        }
+        @supports (top: anchor(bottom)) {
+          #carto-filters-popover {
+            position-anchor: --carto-filters-anchor;
+            top: calc(anchor(bottom) + 8px);
+            right: auto;
+            left: anchor(right);
+            /* Right edges aligned: \`left\` puts the left edge on the button's
+               right edge, the translate pulls the box back by its own width. */
+            translate: -100% 0;
+          }
+        }
+      `}</style>
+      {/* One-line header (~48 px): title, scrolling tabs, Filters, last run, Run. */}
+      <header class="flex h-12 flex-none items-center gap-3 border-b border-neutral-800 px-4">
+        <h1 class="flex-none text-sm font-bold text-neutral-50">Cartographer</h1>
+        <div class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto" role="tablist" aria-label="Cartographer sections">
+          {TABS.map(({ key, label }) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={tab === key}
+              onClick={() => selectTab(key)}
+              class={`flex-none rounded-md px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-primary-200 ${
+                tab === key
+                  ? "bg-primary-800/40 text-primary-200"
+                  : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
+              }`}
+            >
+              {label}
+              {typeof counts[key] === "number" && (
+                <span class="ml-1.5 rounded-full bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-400">
+                  {formatCount(counts[key]!)}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          ref={filtersButtonRef}
+          id="carto-filters-invoker"
+          // Native popover invoker: the browser toggles the popover, so a
+          // second click on the button closes it (no show/hide race, no
+          // close-and-reopen). The popover's `beforetoggle` seeds the drafts.
+          // The invoker is also the popover's CSS anchor (`#carto-filters-invoker`
+          // carries `anchor-name` in the page style): the popover hangs right
+          // under it, right-aligned.
+          popovertarget="carto-filters-popover"
+          aria-haspopup="dialog"
+          aria-expanded={filtersOpen ? "true" : "false"}
+          aria-controls="carto-filters-popover"
+          class="flex-none rounded-md border border-neutral-700 px-3 py-1.5 text-xs font-medium text-neutral-200 transition-colors hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-primary-200"
+        >
+          Filters
+          {chips.length > 0 && (
+            <span class="ml-1.5 rounded-full bg-primary-800/60 px-1.5 py-0.5 text-[10px] text-primary-200">{chips.length}</span>
+          )}
+        </button>
+        {lastRunAt && <span class="hidden flex-none whitespace-nowrap text-xs text-neutral-400 lg:inline">Last run {formatTimestamp(lastRunAt)}</span>}
+        <button
+          type="button"
+          disabled={running}
+          onClick={() => runDialogRef.current?.showModal()}
+          class="flex-none rounded-md bg-solid px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400 focus-visible:outline-2 focus-visible:outline-primary-200"
+        >
+          {starting ? "Starting…" : "Run"}
+        </button>
+      </header>
+
+      {/* Filters popover (native, light-dismiss): draft controls seeded from
+          the applied filters each time it opens; Apply commits them all and
+          closes, Reset clears drafts and applied filters. */}
+      <div
+        ref={filtersPopRef}
+        id="carto-filters-popover"
+        popover="auto"
+        aria-label="Cartographer filters"
+        class="w-[320px] rounded-lg border border-neutral-700 bg-neutral-900 p-3 text-xs shadow-xl"
+      >
+        <div class="flex flex-col gap-3">
+          <div>
+            <label for="carto-filter-risk" class="mb-1 block font-medium text-neutral-300">Risk</label>
+            <select id="carto-filter-risk" value={drafts.risk} onChange={(e) => setDrafts((d) => ({ ...d, risk: (e.target as HTMLSelectElement).value }))} class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 focus:border-primary-500 focus:outline-none">
+              <option value="">All risks</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+          </div>
+          <div>
+            <label for="carto-filter-tested" class="mb-1 block font-medium text-neutral-300">Tested</label>
+            <select id="carto-filter-tested" aria-describedby="carto-filter-tested-help" value={drafts.tested} onChange={(e) => setDrafts((d) => ({ ...d, tested: (e.target as HTMLSelectElement).value }))} class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 focus:border-primary-500 focus:outline-none">
+              <option value="">Tested or not</option>
+              <option value="false">Not tested yet</option>
+              <option value="true">Tested</option>
+            </select>
+            <p id="carto-filter-tested-help" class="mt-1 text-[11px] leading-snug text-neutral-400">Applies to routes: the Map and Endpoints tabs</p>
+          </div>
+          <div>
+            <label for="carto-filter-category" class="mb-1 block font-medium text-neutral-300">Category</label>
+            <select id="carto-filter-category" aria-describedby="carto-filter-category-help" value={drafts.category} onChange={(e) => setDrafts((d) => ({ ...d, category: (e.target as HTMLSelectElement).value }))} class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 focus:border-primary-500 focus:outline-none">
+              <option value="">All categories</option>
+              {["in_scope", "related", "unknown", "third_party", "static", "noise", "out_of_scope", "unconfirmed"].map((key) => (
+                <option key={key} value={key}>{categoryLabel(key)}</option>
+              ))}
+            </select>
+            <p id="carto-filter-category-help" class="mt-1 text-[11px] leading-snug text-neutral-400">Applies to routes: the Map and Endpoints tabs. Category counts do not change with this filter.</p>
+          </div>
+          <div>
+            <label for="carto-filter-host" class="mb-1 block font-medium text-neutral-300">Host (full host only)</label>
+            <input id="carto-filter-host" type="text" value={drafts.host} placeholder="api.example.com" onInput={(e) => setDrafts((d) => ({ ...d, host: (e.target as HTMLInputElement).value }))} class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 focus:border-primary-500 focus:outline-none" />
+          </div>
+          <label class="flex cursor-pointer items-center gap-2 text-neutral-300">
+            <input type="checkbox" checked={drafts.includeHidden} onChange={(e) => setDrafts((d) => ({ ...d, includeHidden: (e.target as HTMLInputElement).checked }))} class="h-3.5 w-3.5 accent-primary-500" />
+            Show hidden
+          </label>
+          <label class="flex cursor-pointer items-center gap-2 text-neutral-300">
+            <input type="checkbox" checked={drafts.includeDiscarded} onChange={(e) => setDrafts((d) => ({ ...d, includeDiscarded: (e.target as HTMLInputElement).checked }))} class="h-3.5 w-3.5 accent-primary-500" />
+            <span>
+              Show discarded
+              {discardedCount !== null && (
+                <span class="ml-1 text-neutral-400">
+                  ({formatCount(discardedCount)} {appliedFilters.includeDiscarded ? "shown" : "hidden"})
+                </span>
+              )}
+            </span>
+          </label>
+          <div class="flex gap-2 border-t border-neutral-800 pt-3">
+            <button type="button" onClick={applyFilters} class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover focus-visible:outline-2 focus-visible:outline-primary-200">Apply</button>
+            <button type="button" onClick={resetFilters} class="rounded-md border border-neutral-700 px-3 py-1.5 text-xs font-medium text-neutral-300 hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-primary-200">Reset</button>
+          </div>
+        </div>
       </div>
 
-      <PendingDiscardsNotice count={proposedCount} onJump={jumpToNextProposal} />
-
-      <CartographerRunForm
-        policy={policy}
-        running={activeTaskId !== null}
-        starting={starting}
-        progress={task?.progress ?? null}
-        onRun={handleRun}
-        onStop={handleStop}
-      />
-
-      {mapError && tab !== "map" && (
-        <div class="rounded-md border border-red-800 bg-red-900/20 px-3 py-2 text-xs text-red-400" role="alert">
-          {mapError}
-        </div>
-      )}
-
-      {mapLoading && !map && tab !== "map" && <p class="text-xs text-muted-500">Loading application map…</p>}
-
-      {map && !map.has_run && tab !== "map" && <CartographerEmptyState />}
-
-      {/* Summary cards come from the table map: while it is stale (or never
-          loaded) they would present another filter's figures as current. */}
-      {tablesCurrent && map?.has_run && map.summary && <CartographerSummaryCards summary={map.summary} />}
-
-      <div class="rounded-lg border border-neutral-700 bg-neutral-900">
-          <MapFilterBar
-            tabs={TABS.map(({ key, label }) => ({ key, label, count: counts[key] }))}
-            active={tab}
-            onSelect={selectTab}
-            risk={riskDraft}
-            host={hostDraft}
-            tested={testedDraft}
-            category={categoryDraft}
-            onRiskChange={setRiskDraft}
-            onHostChange={setHostDraft}
-            onTestedChange={setTestedDraft}
-            onCategoryChange={setCategoryDraft}
-            onApply={applyFilters}
-            onReset={resetFilters}
-            resetDisabled={!filtersOn && !riskDraft && !hostDraft && !testedDraft && !categoryDraft}
+      {/* Run side panel: native modal `<dialog>` docked on the right; focus
+          returns to Run on close and Escape closes only this layer. A failed
+          start keeps it open with the form error. */}
+      <dialog
+        ref={runDialogRef}
+        aria-label="Run Cartographer"
+        class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-dvh w-[min(420px,100vw)] max-w-none overflow-y-auto border-l border-neutral-700 bg-neutral-900 p-4 text-neutral-100 shadow-xl backdrop:bg-black/50"
+      >
+        <div class="relative">
+          <button
+            type="button"
+            aria-label="Close run panel"
+            onClick={() => runDialogRef.current?.close()}
+            class="absolute right-0 top-0 rounded border border-transparent px-1.5 py-0.5 text-neutral-300 hover:border-neutral-700 hover:text-neutral-100 focus-visible:outline-2 focus-visible:outline-primary-200"
+          >
+            ✕
+          </button>
+          <CartographerRunForm
+            policy={policy}
+            running={running}
+            starting={starting}
+            progress={task?.progress ?? null}
+            onRun={handleRun}
+            onStop={handleStop}
+            onSuccess={() => runDialogRef.current?.close()}
+            embedded
           />
-          {map && (
-            <MapNotices
-              tab={tab}
-              map={map}
-              tested={appliedFilters.tested}
-              includeHidden={showHidden}
-              includeDiscarded={showDiscarded}
-              onToggleHidden={toggleHidden}
-              onToggleDiscarded={toggleDiscarded}
-              busy={mapLoading}
-            />
-          )}
-          {/* The kind filter rides on the server's published counts: an older
-              server without `kind_counts` shows no bar (it would 400 too). */}
-          {tab === "endpoints" && kindCounts !== null && (
-            <KindFilterBar
-              items={[
-                { key: "", label: "All", title: endpointKindTitle("") },
-                ...KIND_KEYS.map((key) => ({
-                  key,
-                  label: endpointKindLabel(key),
-                  title: endpointKindTitle(key),
-                  count: typeof kindCounts[key] === "number" ? kindCounts[key] : undefined,
-                })),
-              ]}
-              active={kindFilter}
-              onSelect={selectKind}
-              busy={mapLoading}
-            />
-          )}
-          <div class="p-1">
-            {/* The map stays mounted (hidden) across tab switches so its
-                open state, selection and pan survive; it fetches nothing
-                extra while another tab is shown. */}
-            <div hidden={tab !== "map"}>
-              <CartographerMap
-                filters={appliedFilters}
-                refreshSignal={mapRefreshSignal}
-                active={tab === "map"}
-                onToggleHidden={toggleHidden}
-                onToggleDiscarded={toggleDiscarded}
-                onDiscardMutated={(answer) => {
-                  // This page's own mutation succeeded: register its echo
-                  // (consumed once by the matching bus event — never a time
-                  // window), mark the tables stale so they reload once when
-                  // opened again, and re-read the proposals count.
-                  expectedEchoKeysRef.current = [...expectedEchoKeysRef.current, echoKey(answer.id, answer.status)];
-                  tablesStaleRef.current = true;
-                  void refreshProposedCount();
-                }}
-                onDiscardBusy={(busy) => {
-                  discardInFlightRef.current = busy;
-                  if (!busy) drainBufferedDiscardsEvents();
-                }}
-                foreignSessionSeq={foreignSessionSeq}
-                jumpRequest={jumpRequest}
-              />
+        </div>
+      </dialog>
+
+      <div class="relative flex min-h-0 flex-1 flex-col">
+        {/* Progress overlay: over the top of the body, never pushing the map. */}
+        {running && (
+          <div class="absolute inset-x-0 top-0 z-40 flex h-7 items-center gap-3 border-b border-neutral-800 bg-neutral-900/95 px-4 text-xs text-neutral-300" role="status">
+            <span class="flex-none">Running cartographer… {pct}%</span>
+            <div class="h-1 flex-1 overflow-hidden rounded bg-neutral-800" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Cartographer run progress">
+              <div class="h-full rounded bg-primary-500" style={{ width: `${pct}%` }} />
             </div>
-            {map && tab !== "map" && (
-              <>
-                {tab === "boundaries" && <BoundariesSection entries={map.boundaries} />}
-                {tab === "ghost_fields" && <GhostFieldsSection entries={map.ghost_fields} />}
-                {tab === "endpoints" && (
-                  <EndpointsSection
-                    entries={map.endpoints}
-                    shown={map.endpoints.length}
-                    total={endpointTotal}
-                    loadingMore={loadingMore || mapLoading}
-                    onLoadMore={loadMoreEndpoints}
-                    testedFilter={appliedFilters.tested}
-                    testedCount={map.tested_count ?? null}
-                    hostFilter={appliedFilters.host}
-                    testedOnlyFilter={
-                      !appliedFilters.risk && !appliedFilters.host && !appliedFilters.kind && !appliedFilters.category
-                    }
-                  />
-                )}
-                {tab === "websockets" && <WebSocketsSection entries={map.websockets} />}
-                {tab === "chunks" && <ChunksSection entries={map.chunks} />}
-              </>
+            <button type="button" onClick={handleStop} class="flex-none rounded border border-danger-800 bg-danger-900/20 px-2 py-0.5 text-[11px] font-medium text-danger-400 hover:bg-danger-900/40 focus-visible:outline-2 focus-visible:outline-primary-200">Stop</button>
+          </div>
+        )}
+
+        {chips.length > 0 && (
+          <div class="flex flex-none flex-wrap items-center gap-1.5 border-b border-neutral-800 px-4 py-1.5" aria-label="Active filters">
+            {chips.map((chip) => (
+              <button
+                key={chip.key}
+                type="button"
+                onClick={() => removeChip(chip.key)}
+                class="flex items-center gap-1 rounded-full border border-neutral-700 bg-neutral-800 px-2 py-0.5 text-[11px] text-neutral-200 hover:border-neutral-500 focus-visible:outline-2 focus-visible:outline-primary-200"
+                aria-label={`Remove filter ${chip.label}: ${chip.value}`}
+              >
+                {chip.label}: {chip.value} <span aria-hidden="true">×</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        <PendingDiscardsNotice count={proposedCount} onJump={jumpToNextProposal} />
+
+        {mapError && tab !== "map" && (
+          <div class="mx-4 my-2 flex-none rounded-md border border-red-800 bg-red-900/20 px-3 py-2 text-xs text-red-400" role="alert">{mapError}</div>
+        )}
+        {mapLoading && !map && tab !== "map" && <p class="flex-none px-4 py-2 text-xs text-muted-500">Loading application map…</p>}
+        {map && !map.has_run && tab !== "map" && <div class="flex-none"><CartographerEmptyState /></div>}
+
+        {/* Table tabs run facts: run status, LLM pass and the traffic-budget
+            caveat that the old summary cards carried. */}
+        {tab !== "map" && summary && (
+          <div class="flex flex-none flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-800 px-4 py-1.5 text-xs text-neutral-400">
+            <span class={`inline-block rounded-full px-2 py-0.5 text-[10px] font-semibold ${runStatusCls}`}>{runStatusLabel}</span>
+            <span>LLM semantic pass: <span class="font-medium text-neutral-200">{llmLabel}</span></span>
+            {summary.llm_status === "degraded" && summary.llm_note && <span class="text-yellow-500">{summary.llm_note}</span>}
+            {dropped !== null && (
+              <span class="text-warning-300">{formatCount(dropped)} routes left out: the run keeps 10,000</span>
             )}
           </div>
+        )}
+
+        {/* The traffic-budget caveat of the run, compact on the Map tab: a run
+            fact read from the last loaded table map summary (no request of
+            its own — the line is only here once that summary is available). */}
+        {tab === "map" && dropped !== null && (
+          <div class="flex flex-none items-center border-b border-neutral-800 bg-neutral-900 px-4 py-1 text-[11px] text-warning-300" role="status">
+            {formatCount(dropped)} routes left out: the run keeps 10,000
+          </div>
+        )}
+
+        {/* Map: fills everything left; stays mounted (hidden) on other tabs. */}
+        <div hidden={tab !== "map"} class="min-h-0 flex-1">
+          <CartographerMap
+            filters={appliedFilters}
+            refreshSignal={mapRefreshSignal}
+            active={tab === "map"}
+            onToggleHidden={toggleHidden}
+            onDiscardedCount={setDiscardedCount}
+            onDiscardMutated={(answer) => {
+              // This page's own mutation succeeded: register its echo
+              // (consumed once by the matching bus event — never a time
+              // window), mark the tables stale so they reload once when
+              // opened again, and re-read the proposals count.
+              expectedEchoKeysRef.current = [...expectedEchoKeysRef.current, echoKey(answer.id, answer.status)];
+              tablesStaleRef.current = true;
+              void refreshProposedCount();
+            }}
+            onDiscardBusy={(busy) => {
+              discardInFlightRef.current = busy;
+              if (!busy) drainBufferedDiscardsEvents();
+            }}
+            foreignSessionSeq={foreignSessionSeq}
+            jumpRequest={jumpRequest}
+          />
+        </div>
+
+        {map && tab !== "map" && (
+          <div class="flex min-h-0 flex-1 flex-col">
+            <div class="flex-none">
+              <MapNotices
+                tab={tab}
+                map={map}
+                tested={appliedFilters.tested}
+                includeHidden={appliedFilters.includeHidden}
+                includeDiscarded={appliedFilters.includeDiscarded}
+                onToggleHidden={toggleHidden}
+                onToggleDiscarded={toggleDiscarded}
+                busy={mapLoading}
+              />
+              {tab === "endpoints" && kindCounts !== null && (
+                <KindFilterBar
+                  items={[
+                    { key: "", label: "All", title: endpointKindTitle("") },
+                    ...KIND_KEYS.map((key) => ({
+                      key,
+                      label: endpointKindLabel(key),
+                      title: endpointKindTitle(key),
+                      count: typeof kindCounts[key] === "number" ? kindCounts[key] : undefined,
+                    })),
+                  ]}
+                  active={appliedFilters.kind ?? ""}
+                  onSelect={selectKind}
+                  busy={mapLoading}
+                />
+              )}
+              {/* Breakdown the removed summary cards carried, where it adds:
+                  ghost-field direction split and the bundle/slice counters. */}
+              {tab === "ghost_fields" && summary && (
+                <p class="border-b border-neutral-800 px-4 py-1.5 text-xs text-neutral-400">
+                  {formatCount(summary.unsent_ghost_fields_count)} unsent · {formatCount(summary.blind_write_fields_count)} blind write
+                </p>
+              )}
+              {tab === "chunks" && summary && (
+                <p class="border-b border-neutral-800 px-4 py-1.5 text-xs text-neutral-400">
+                  {formatCount(summary.bundles_scanned)} bundles scanned · {formatCount(summary.slices_total)} slices ·{" "}
+                  {formatCount(summary.static_assets_fetched)} assets fetched
+                  {summary.bundles_from_cache > 0 ? ` · ${formatCount(summary.bundles_from_cache)} cached` : ""}
+                </p>
+              )}
+            </div>
+            <div class="min-h-0 flex-1 overflow-y-auto">
+              {tab === "boundaries" && <BoundariesSection entries={map.boundaries} />}
+              {tab === "ghost_fields" && <GhostFieldsSection entries={map.ghost_fields} />}
+              {tab === "endpoints" && (
+                <EndpointsSection
+                  entries={map.endpoints}
+                  shown={map.endpoints.length}
+                  total={endpointTotal}
+                  loadingMore={loadingMore || mapLoading}
+                  onLoadMore={loadMoreEndpoints}
+                  testedFilter={appliedFilters.tested}
+                  testedCount={map.tested_count ?? null}
+                  hostFilter={appliedFilters.host}
+                  testedOnlyFilter={
+                    !appliedFilters.risk && !appliedFilters.host && !appliedFilters.kind && !appliedFilters.category
+                  }
+                />
+              )}
+              {tab === "websockets" && <WebSocketsSection entries={map.websockets} />}
+              {tab === "chunks" && <ChunksSection entries={map.chunks} />}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
