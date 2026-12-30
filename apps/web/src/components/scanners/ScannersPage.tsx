@@ -38,9 +38,9 @@ const VERDICT_COLORS: Record<ScanVerdictKind, string> = {
   findings: "text-orange-400",
   clean: "text-success-500",
   incomplete: "text-yellow-400",
-  cancelled: "text-neutral-500",
-  unknown: "text-neutral-500",
-  untested: "text-neutral-500",
+  cancelled: "text-muted-500",
+  unknown: "text-muted-500",
+  untested: "text-muted-500",
 };
 
 const HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "OPTIONS", "DELETE", "HEAD"];
@@ -115,10 +115,20 @@ export function ScannersPage() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const pollTimers = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map());
+  // Task ids THIS page already follows (its background poll toasts their
+  // start from the submit handler and their end when the poll sees the
+  // terminal state). The WebSocket toast stays silent for those ids, so a
+  // scan launched here shows one "started" and one completion toast instead
+  // of two of each; a scan launched elsewhere is not followed and keeps
+  // toasting over the WebSocket as before. Ids stay for the page's lifetime:
+  // a late WebSocket event after the poll already toasted must not re-toast.
+  const followedTaskIdsRef = useRef<Set<string>>(new Set());
 
   useWebSocket({
     url: wsUrl("/ws/events"),
     onMessage(msg) {
+      const eventTaskId = (msg as { task_id?: unknown }).task_id;
+      if (typeof eventTaskId === "string" && followedTaskIdsRef.current.has(eventTaskId)) return;
       if (msg.type === "scan.started") {
         window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
           detail: { title: "Scan started", message: msg.target as string, severity: "info" },
@@ -149,6 +159,7 @@ export function ScannersPage() {
   }
 
   function startBackgroundPoll(taskId: string) {
+    followedTaskIdsRef.current.add(taskId);
     if (pollTimers.current.has(taskId)) return;
     const timer = setInterval(async () => {
       try {
@@ -361,7 +372,7 @@ export function ScannersPage() {
                 value={targetUrl}
                 onInput={(e) => setTargetUrl((e.target as HTMLInputElement).value)}
                 placeholder="https://example.com"
-                class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-neutral-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-muted-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
               />
             </div>
             <div>
@@ -428,7 +439,7 @@ export function ScannersPage() {
                   value={contentType}
                   onInput={(e) => setContentType((e.target as HTMLInputElement).value)}
                   placeholder="application/json"
-                  class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-neutral-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                  class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-muted-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
                 />
               </div>
               <div class="col-span-2">
@@ -439,7 +450,7 @@ export function ScannersPage() {
                   onInput={(e) => setBody((e.target as HTMLTextAreaElement).value)}
                   rows={4}
                   placeholder='{"key": "value"}'
-                  class="w-full resize-y rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                  class="w-full resize-y rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder-muted-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
                 />
               </div>
             </div>
@@ -462,7 +473,7 @@ export function ScannersPage() {
                   value={cookies}
                   onInput={(e) => setCookies((e.target as HTMLInputElement).value)}
                   placeholder="session=...; csrf=..."
-                  class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                  class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder-muted-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
                 />
               </div>
               <div>
@@ -473,7 +484,7 @@ export function ScannersPage() {
                   onInput={(e) => setHeadersText((e.target as HTMLTextAreaElement).value)}
                   rows={3}
                   placeholder={"Authorization: Bearer ...\nX-CSRF-Token: ..."}
-                  class="w-full resize-y rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                  class="w-full resize-y rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder-muted-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
                 />
               </div>
             </div>
@@ -485,7 +496,7 @@ export function ScannersPage() {
         <div class="mb-2 flex items-center justify-between gap-3">
           <h3 class="text-sm font-semibold text-neutral-200">Plugins</h3>
           {pluginsError === null && plugins.length > 0 ? (
-            <span class="text-[11px] text-neutral-500">
+            <span class="text-[11px] text-muted-500">
               {enabledPlugins.length} of {plugins.length} active
             </span>
           ) : null}
@@ -497,7 +508,7 @@ export function ScannersPage() {
             <p class="mt-0.5 break-words text-[11px] text-neutral-400">{pluginsError}</p>
           </div>
         ) : plugins.length === 0 ? (
-          <div class="rounded-md border border-dashed border-neutral-800 px-3 py-6 text-center text-xs text-neutral-500">
+          <div class="rounded-md border border-dashed border-neutral-800 px-3 py-6 text-center text-xs text-muted-500">
             {pluginsLoaded ? "No plugins discovered" : "Loading plugins..."}
           </div>
         ) : (
@@ -519,7 +530,7 @@ export function ScannersPage() {
         <h2 class="mb-3 text-sm font-semibold text-neutral-200">Scan History ({history.length})</h2>
 
         {history.length === 0 && (
-          <div class="flex flex-col items-center justify-center rounded-lg border border-dashed border-neutral-800 py-16 text-neutral-600">
+          <div class="flex flex-col items-center justify-center rounded-lg border border-dashed border-neutral-800 py-16 text-muted-600">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="mb-3 h-10 w-10"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
             <p class="text-sm">No scans yet</p>
             <p class="mt-1 text-xs">Enter a target URL and click Scan</p>
@@ -552,11 +563,11 @@ export function ScannersPage() {
                     >
                       <div class="flex items-center gap-3">
                         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
-                          class={`h-4 w-4 text-neutral-500 transition-transform ${isOpen ? "rotate-90" : ""}`}
+                          class={`h-4 w-4 text-muted-500 transition-transform ${isOpen ? "rotate-90" : ""}`}
                         ><polyline points="9 18 15 12 9 6"/></svg>
                         <span class="text-sm font-medium text-neutral-200">Scan #{task.id.slice(0, 8)}</span>
-                        <span class="max-w-[200px] truncate text-xs text-neutral-500" title={cfgUrl}>{cfgUrl}</span>
-                        <span class="text-xs text-neutral-500">{label}</span>
+                        <span class="max-w-[200px] truncate text-xs text-muted-500" title={cfgUrl}>{cfgUrl}</span>
+                        <span class="text-xs text-muted-500">{label}</span>
                       </div>
                       <div class="flex items-center gap-3">
                         <span class={`hidden rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider sm:inline ${badgeClass(cfgScanners)}`}>
@@ -605,10 +616,10 @@ export function ScannersPage() {
                             {verdict.label}
                           </span>
                         )}
-                        <span class="text-xs text-neutral-500">{task.completed_at ? `${Math.round((new Date(task.completed_at).getTime() - new Date(task.created_at).getTime()) / 1000)}s` : "-"}</span>
+                        <span class="text-xs text-muted-500">{task.completed_at ? `${Math.round((new Date(task.completed_at).getTime() - new Date(task.created_at).getTime()) / 1000)}s` : "-"}</span>
                         <button
                           onClick={(e) => handleDelete(task.id, e)}
-                          class="rounded p-1 text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-red-400"
+                          class="rounded p-1 text-muted-500 transition-colors hover:bg-neutral-800 hover:text-red-400"
                           title="Delete scan"
                         >
                           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a4 4 0 0 1 2 2v2"/></svg>
@@ -621,7 +632,7 @@ export function ScannersPage() {
                           <p class="text-xs text-red-400">{task.error}</p>
                         ) : findings.length === 0 ? (
                           <div>
-                            <p class="text-xs text-neutral-500">No vulnerabilities found</p>
+                            <p class="text-xs text-muted-500">No vulnerabilities found</p>
                             {coverage.length > 0 && (
                               <div class="mt-2">
                                 <ScanCoveragePanel coverage={coverage} defaultOpen={defaultCoverageOpen} />
@@ -692,7 +703,7 @@ export function ScannersPage() {
                                                 window.dispatchEvent(new CustomEvent("pwnproxy-toast", { detail: { title: "Repeater error", message: "Failed to send", severity: "error" } }));
                                               }
                                             }}
-                                            class="rounded px-1.5 py-0.5 text-xs text-neutral-500 hover:text-primary-400 hover:bg-neutral-800"
+                                            class="rounded px-1.5 py-0.5 text-xs text-muted-500 hover:text-primary-400 hover:bg-neutral-800"
                                             title="Send to Repeater"
                                           >
                                             Repeater

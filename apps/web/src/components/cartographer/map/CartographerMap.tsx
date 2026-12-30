@@ -32,7 +32,7 @@ import type {
 import { listSessions } from "@/api/session/calls";
 import { categoryLabel, summarizeHiddenCategories, TestedMark } from "../cartographerBits";
 import { formatCount } from "../cartographerLabels";
-import { emptyTestedText, goneText, sessionLine, testedBadgeText, testedLine, testedNotes } from "../testedText";
+import { emptyHostText, emptyTestedText, goneText, sessionLine, testedBadgeText, testedLine, testedNotes } from "../testedText";
 import { filtersSignature } from "../pageTabs";
 import type { AppliedFiltersShape } from "../pageTabs";
 import { formatTimestamp } from "../../../utils/formatTimestamp";
@@ -208,6 +208,7 @@ function treeParams(filters: CartographerMapFilters, extra: Partial<Cartographer
     risk: filters.risk || undefined,
     host: filters.host || undefined,
     kind: filters.kind || undefined,
+    category: filters.category || undefined,
     // Three states: undefined never travels, false IS the main filter value.
     tested: filters.tested,
     includeHidden: filters.includeHidden,
@@ -904,7 +905,11 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   });
 
   /* Keep the focused/selected card fully visible (16 px margin), the least
-   * pan that does it. Runs only when the target or the zoom changes. */
+   * pan that does it. Runs when the target, the zoom or the target's
+   * daughter count changes: opening a branch selects it before its level
+   * arrives, so without the daughter count this never re-runs once the
+   * daughters land — and the newly opened branch's daughters (one column
+   * to the right) stayed off-screen until the user panned by hand. */
   useEffect(() => {
     if (skipEnsureRef.current) {
       skipEnsureRef.current = false;
@@ -914,9 +919,10 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
       ? routeSelectionKey(tree.selectedRoute.ownerId, tree.selectedRoute.cardKey)
       : (tree.selectedId ?? tree.focusedId);
     if (!target) return;
-    const key = `${target}|${zoom}|${filtersKey}`;
-    if (ensureKeyRef.current === key) return;
     if (!layout.byId.has(target)) return;
+    const kidCount = layout.nodes.reduce((n, node) => (node.parentId === target ? n + 1 : n), 0);
+    const key = `${target}|${zoom}|${filtersKey}|${kidCount}`;
+    if (ensureKeyRef.current === key) return;
     ensureKeyRef.current = key;
     const vp = viewportRef.current;
     if (!vp || vp.clientWidth === 0) return;
@@ -1887,7 +1893,10 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
    * the old rule: only when nothing is hidden either. */
   const noChildrenNoRun =
     !!tree.root && tree.root.has_run && tree.root.total_children === 0 && !rootLoading;
-  const onlyTestedFilter = !filters.risk && !filters.host && !filters.kind;
+  const onlyTestedFilter = !filters.risk && !filters.host && !filters.kind && !filters.category;
+  // A host filter matches one full host exactly: naming that rule beats the
+  // plain sentence when a partial host emptied the view.
+  const hostEmptyNotice = noChildrenNoRun ? emptyHostText(filters.host) : null;
   const testedEmptyNotice = noChildrenNoRun
     ? emptyTestedText({
         tested: filters.tested,
@@ -1898,6 +1907,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   const plainEmptyNotice =
     noChildrenNoRun &&
     testedEmptyNotice === null &&
+    hostEmptyNotice === null &&
     (!hiddenSummary || hiddenSummary.total === 0);
   // Caveats about the recording window / truncated tally, from the root
   // envelope only when there is something to caveat.
@@ -2503,7 +2513,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
         </button>
         {crumbs.map((crumb, index) => (
           <span key={crumb.id} class="flex items-center gap-0.5">
-            <span aria-hidden="true" class="text-xs text-neutral-500">
+            <span aria-hidden="true" class="text-xs text-muted-500">
               ›
             </span>
             <button
@@ -2665,6 +2675,11 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                 No cartographer runs yet. Run the cartographer to see the route map.
               </p>
             )}
+            {hostEmptyNotice !== null && (
+              <p class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-300`} role="status">
+                {hostEmptyNotice}
+              </p>
+            )}
             {testedEmptyNotice !== null && (
               <p class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-300`} role="status">
                 {testedEmptyNotice}
@@ -2707,7 +2722,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                 coverageNote={routeCoverageNote}
               />
             ) : tree.selectedRoute ? (
-              <p class="text-xs text-neutral-500">{goneText("route", filters.tested)}</p>
+              <p class="text-xs text-muted-500">{goneText("route", filters.tested)}</p>
             ) : selectedPayload ? (
               <BranchPanel
                 node={selectedPayload}

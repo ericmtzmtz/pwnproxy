@@ -28,7 +28,7 @@ function Chip({
     : busy
       ? "border-blue-800/60 bg-blue-900/30"
       : "border-neutral-800 bg-neutral-900";
-  const labelTone = paused ? "text-warning-300" : busy ? "text-blue-300" : "text-neutral-500";
+  const labelTone = paused ? "text-warning-300" : busy ? "text-blue-300" : "text-muted-500";
   return (
     <span
       class={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${tone}`}
@@ -82,7 +82,7 @@ export function WorkersStrip() {
 
   return (
     <div class="flex flex-wrap items-center gap-2 rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2">
-      <span class="text-[10px] font-semibold uppercase tracking-wider text-neutral-500">Workers</span>
+      <span class="text-[10px] font-semibold uppercase tracking-wider text-muted-500">Workers</span>
       <Chip
         label="Proxy"
         detail={data.proxy.running ? `:${data.proxy.port}` : "off"}

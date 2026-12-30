@@ -15,7 +15,7 @@ function statusColor(sc: number): string {
   if (sc >= 300 && sc < 400) return "text-blue-400";
   if (sc >= 400 && sc < 500) return "text-warning-400";
   if (sc >= 500) return "text-danger-500";
-  return "text-neutral-500";
+  return "text-muted-500";
 }
 
 function fmtBytes(n: number): string {
@@ -312,7 +312,7 @@ async function handleSendToRepeater(rawReq: string) {
           </div>
           <div class="flex-1 overflow-y-auto p-2 space-y-1.5">
             {attacks.length === 0 && (
-              <div class="flex flex-col items-center justify-center py-8 text-xs text-neutral-600">
+              <div class="flex flex-col items-center justify-center py-8 text-xs text-muted-600">
                 <p>No attacks yet</p>
               </div>
             )}
@@ -344,7 +344,7 @@ async function handleSendToRepeater(rawReq: string) {
                     )}
                     <span class="flex-1 truncate font-medium text-neutral-200">{host}</span>
                   </div>
-                  <div class="mt-1 flex items-center gap-2 text-[10px] text-neutral-500">
+                  <div class="mt-1 flex items-center gap-2 text-[10px] text-muted-500">
                     {draft_ ? (
                       <span class="italic text-yellow-500">Not started</span>
                     ) : (
@@ -369,7 +369,7 @@ async function handleSendToRepeater(rawReq: string) {
                       )}
                       <button
                         onClick={(e) => { e.stopPropagation(); handleDelete(a.id); }}
-                        class="rounded bg-neutral-800 px-1.5 py-0.5 text-[10px] text-neutral-500 hover:bg-neutral-700 hover:text-red-400"
+                        class="rounded bg-neutral-800 px-1.5 py-0.5 text-[10px] text-muted-500 hover:bg-neutral-700 hover:text-red-400"
                       >Delete</button>
                     </div>
                   )}
@@ -391,7 +391,7 @@ async function handleSendToRepeater(rawReq: string) {
                   value={rawRequest}
                   onInput={(e) => setRawRequest((e.target as HTMLTextAreaElement).value)}
                   rows={8}
-                  class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder-neutral-500 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                  class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 font-mono text-xs text-neutral-100 placeholder-muted-500 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
                 />
               </div>
               <div class="grid grid-cols-2 gap-3 lg:grid-cols-1">
@@ -409,7 +409,7 @@ async function handleSendToRepeater(rawReq: string) {
                   <div class="flex gap-2 min-w-0">
                     <input value={wordlistPath} onInput={(e) => setWordlistPath((e.target as HTMLInputElement).value)}
                       placeholder="/path/to/wordlist.txt"
-                      class="min-w-0 flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-neutral-500"
+                      class="min-w-0 flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-muted-500"
                     />
                     <div class="relative shrink-0 wordlist-picker-wrap">
                       <input type="file" accept=".txt,.lst" class="hidden" ref={wordlistInputRef}
@@ -439,19 +439,19 @@ async function handleSendToRepeater(rawReq: string) {
                       {showWordPicker && (
                         <div class="absolute right-0 top-full z-50 mt-1 w-72 max-h-64 overflow-y-auto rounded-md border border-neutral-700 bg-neutral-900 shadow-lg">
                           {loadingWordlists ? (
-                            <div class="flex items-center justify-center gap-2 px-3 py-4 text-xs text-neutral-500">
+                            <div class="flex items-center justify-center gap-2 px-3 py-4 text-xs text-muted-500">
                               <svg class="h-3.5 w-3.5 animate-spin" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
                               Loading...
                             </div>
                           ) : wordlists.length === 0 ? (
-                            <div class="border-b border-neutral-800 px-3 py-3 text-xs text-neutral-500">No wordlists in ~/.pwnproxy/wordlists/</div>
+                            <div class="border-b border-neutral-800 px-3 py-3 text-xs text-muted-500">No wordlists in ~/.pwnproxy/wordlists/</div>
                           ) : wordlists.map((wl) => (
                             <div key={wl.path}
                               onClick={() => { setWordlistPath(wl.path); setShowWordPicker(false); }}
                               class="cursor-pointer border-b border-neutral-800 px-3 py-2 text-xs text-neutral-300 transition-colors last:border-0 hover:bg-neutral-800"
                             >
                               <div class="font-medium">{wl.name}</div>
-                              <div class="mt-0.5 text-[10px] text-neutral-500">{wl.line_count} lines · {fmtBytes(wl.size_bytes)}</div>
+                              <div class="mt-0.5 text-[10px] text-muted-500">{wl.line_count} lines · {fmtBytes(wl.size_bytes)}</div>
                             </div>
                           ))}
                           <div
@@ -506,7 +506,7 @@ async function handleSendToRepeater(rawReq: string) {
               {/* Results table */}
               <div class="flex flex-1 flex-col overflow-hidden">
                 {results.length === 0 && (
-                  <div class="flex flex-1 items-center justify-center text-sm text-neutral-600">
+                  <div class="flex flex-1 items-center justify-center text-sm text-muted-600">
                     {selectedAttack?.status === "running" ? "Waiting for results..." : "No results"}
                   </div>
                 )}
@@ -515,9 +515,9 @@ async function handleSendToRepeater(rawReq: string) {
                     <div class="flex items-center gap-3 border-b border-neutral-800 px-4 py-2">
                       <input value={filterText} onInput={(e) => setFilterText((e.target as HTMLInputElement).value)}
                         placeholder="Filter by payload..."
-                        class="flex-1 rounded border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs text-neutral-100 placeholder-neutral-500"
+                        class="flex-1 rounded border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs text-neutral-100 placeholder-muted-500"
                       />
-                      <span class="text-xs text-neutral-500">{filtered.length} / {results.length}</span>
+                      <span class="text-xs text-muted-500">{filtered.length} / {results.length}</span>
                     </div>
                     <div class="flex-1 overflow-y-auto">
                       <table class="w-full text-xs">
@@ -537,14 +537,14 @@ async function handleSendToRepeater(rawReq: string) {
                         <tbody class="divide-y divide-neutral-800">
                           {filtered.map((r) => (
                             <tr key={r.request_id} class="bg-neutral-950 hover:bg-neutral-900/50">
-                              <td class="px-3 py-1 lg:px-2 lg:py-1 text-neutral-500">{r.request_id}</td>
+                              <td class="px-3 py-1 lg:px-2 lg:py-1 text-muted-500">{r.request_id}</td>
                               <td class="max-w-[160px] truncate px-3 py-1 font-mono text-neutral-300 lg:max-w-[80px] lg:px-2 xl:max-w-[160px]" title={r.payload}>{r.payload}</td>
                               <td class={`px-3 py-1 font-semibold lg:px-2 ${statusColor(r.status_code)}`}>{r.status_code}</td>
                               <td class="px-3 py-1 text-neutral-400 lg:px-2">{fmtBytes(r.response_length)}</td>
-                              <td class="px-3 py-1 text-neutral-500 lg:px-2">{r.timing_ms?.toFixed(0)}ms</td>
+                              <td class="px-3 py-1 text-muted-500 lg:px-2">{r.timing_ms?.toFixed(0)}ms</td>
 <td class="px-3 py-1 lg:px-2">
                                   <button onClick={() => handlePreview(r.payload)}
-                                    class="rounded p-1 text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-primary-400"
+                                    class="rounded p-1 text-muted-500 transition-colors hover:bg-neutral-800 hover:text-primary-400"
                                     title="Preview response"
                                   >
                                     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-3.5 w-3.5"><polygon points="5 3 19 12 5 21 5 3"/></svg>
@@ -553,7 +553,7 @@ async function handleSendToRepeater(rawReq: string) {
                                     disabled={!r.raw_request}
                                     aria-label="Send to Repeater"
                                     title={r.raw_request ? "Send to Repeater" : "Request not available for this task"}
-                                    class="ml-1 rounded p-1 text-neutral-500 transition-colors hover:bg-neutral-800 hover:text-primary-400 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-neutral-500"
+                                    class="ml-1 rounded p-1 text-muted-500 transition-colors hover:bg-neutral-800 hover:text-primary-400 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-500"
                                   >
                                     <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="2" stroke="currentColor" class="h-3.5 w-3.5"><path stroke-linecap="round" stroke-linejoin="round" d="M3 10h4l3-8 4 16 3-8h4"/></svg>
                                   </button>
@@ -571,7 +571,7 @@ async function handleSendToRepeater(rawReq: string) {
               <div class="shrink-0 border-t border-neutral-800" style={{ height: "240px" }}>
                 <div class="flex h-full flex-col">
                   {!preview ? (
-                    <div class="flex h-full items-center justify-center text-xs text-neutral-500">
+                    <div class="flex h-full items-center justify-center text-xs text-muted-500">
                       Click <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="mx-1 h-3.5 w-3.5"><polygon points="5 3 19 12 5 21 5 3"/></svg> on a result row to preview the response
                     </div>
                   ) : (
@@ -585,11 +585,11 @@ async function handleSendToRepeater(rawReq: string) {
                         </span>
                         <div class="flex gap-1">
                           <button onClick={() => setRenderMode("raw")}
-                            class={`rounded px-1.5 py-0.5 text-[10px] ${renderMode === "raw" ? "bg-primary-700 text-white" : "text-neutral-500 hover:text-neutral-200"}`}
+                            class={`rounded px-1.5 py-0.5 text-[10px] ${renderMode === "raw" ? "bg-primary-700 text-white" : "text-muted-500 hover:text-neutral-200"}`}
                           >Raw</button>
                           {isHtml && (
                             <button onClick={() => setRenderMode("render")}
-                              class={`rounded px-1.5 py-0.5 text-[10px] ${renderMode === "render" ? "bg-primary-700 text-white" : "text-neutral-500 hover:text-neutral-200"}`}
+                              class={`rounded px-1.5 py-0.5 text-[10px] ${renderMode === "render" ? "bg-primary-700 text-white" : "text-muted-500 hover:text-neutral-200"}`}
                             >Render</button>
                           )}
                         </div>
@@ -610,7 +610,7 @@ async function handleSendToRepeater(rawReq: string) {
                                 >Show full response ({previewBody.length - 5000} more chars)</button>
                               )}</>
                             ) : (
-                              <span class="text-neutral-500 italic">Response body not captured (attack run before this feature was added)</span>
+                              <span class="text-muted-500 italic">Response body not captured (attack run before this feature was added)</span>
                             )}
                           </pre>
                         )}

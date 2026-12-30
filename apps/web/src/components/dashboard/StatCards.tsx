@@ -26,7 +26,7 @@ export function StatCards({
       <div class="rounded-lg border border-neutral-800 bg-neutral-900 p-4">
         <p class="text-xs font-semibold uppercase tracking-wider text-neutral-400">Proxy Traffic</p>
         <p class="mt-1 text-2xl font-bold text-neutral-50">{flowsCount}</p>
-        <p class="mt-1 text-xs text-neutral-500">flows</p>
+        <p class="mt-1 text-xs text-muted-500">flows</p>
       </div>
       <div class="rounded-lg border border-neutral-800 bg-neutral-900 p-4">
         <p class="text-xs font-semibold uppercase tracking-wider text-neutral-400">Findings</p>
@@ -36,18 +36,18 @@ export function StatCards({
           <span class="text-orange-400">{highCount} high</span>
           <span class="text-yellow-400">{mediumCount} medium</span>
           <span class="text-blue-400">{lowCount} low</span>
-          <span class="text-neutral-500">{infoCount} info</span>
+          <span class="text-muted-500">{infoCount} info</span>
         </div>
       </div>
       <div class="rounded-lg border border-neutral-800 bg-neutral-900 p-4">
         <p class="text-xs font-semibold uppercase tracking-wider text-neutral-400">Scanners</p>
         <p class="mt-1 text-2xl font-bold text-neutral-50">{scannerCount}</p>
-        <p class="mt-1 text-xs text-neutral-500">active</p>
+        <p class="mt-1 text-xs text-muted-500">active</p>
       </div>
       <div class="rounded-lg border border-neutral-800 bg-neutral-900 p-4">
         <p class="text-xs font-semibold uppercase tracking-wider text-neutral-400">Scope</p>
         <p class="mt-1 text-2xl font-bold text-neutral-50">{scopeCount}</p>
-        <p class="mt-1 text-xs text-neutral-500">targets</p>
+        <p class="mt-1 text-xs text-muted-500">targets</p>
       </div>
     </div>
   );

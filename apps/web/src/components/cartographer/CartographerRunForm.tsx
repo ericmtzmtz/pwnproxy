@@ -60,7 +60,7 @@ export function CartographerRunForm({ policy, running, starting, progress, onRun
   return (
     <form onSubmit={handleSubmit} class="rounded-lg border border-neutral-700 bg-neutral-900 p-4">
       <h2 class="text-sm font-bold text-neutral-200">Run Cartographer</h2>
-      <p class="mt-0.5 text-xs text-neutral-500">
+      <p class="mt-0.5 text-xs text-muted-500">
         Maps the JavaScript your target ships and diffs it against the traffic that flowed.
       </p>
 

@@ -798,7 +798,7 @@ function PwnAgentLive({ sessionName }: { sessionName: string }) {
                         {column.status} ({column.tasks.length})
                       </h3>
                       {column.tasks.length === 0 ? (
-                        <p class="mt-1 text-xs text-neutral-500">—</p>
+                        <p class="mt-1 text-xs text-muted-500">—</p>
                       ) : (
                         <ul class="mt-1 space-y-1.5">
                           {column.tasks.map((task) => (

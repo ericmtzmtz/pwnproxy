@@ -103,7 +103,7 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
                   <span class="font-medium text-neutral-100">{s.name}</span>
                   {s.last_active && <span class="rounded-full bg-primary-900/40 px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wider text-primary-400">Last used</span>}
                 </div>
-                <div class="mt-1 flex gap-4 text-xs text-neutral-500">
+                <div class="mt-1 flex gap-4 text-xs text-muted-500">
                   <span>{formatDate(s.created_at)}</span>
                   <span>{formatCount(s.request_count)} traffic</span>
                   <span>{formatCount(s.finding_count)} findings</span>
@@ -112,13 +112,13 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
             ))}
           </div>
           <div class="mt-6 border-t border-neutral-800 pt-4">
-            <p class="mb-2 text-center text-xs text-neutral-500">or start fresh</p>
+            <p class="mb-2 text-center text-xs text-muted-500">or start fresh</p>
             <form onSubmit={handleCreate} class="flex gap-2">
               <input
                 value={newName}
                 onInput={(e) => setNewName((e.target as HTMLInputElement).value)}
                 placeholder="Session name"
-                class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-neutral-500 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-muted-500 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
               />
               <button
                 type="submit"
@@ -144,7 +144,7 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
             value={newName}
             onInput={(e) => setNewName((e.target as HTMLInputElement).value)}
             placeholder="Session name"
-            class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-neutral-500 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+            class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-muted-500 focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
           />
           <button
             type="submit"

@@ -69,6 +69,7 @@ export function CartographerPage() {
     risk: undefined,
     host: undefined,
     kind: undefined,
+    category: undefined,
     tested: undefined,
     includeHidden: false,
     includeDiscarded: false,
@@ -88,6 +89,9 @@ export function CartographerPage() {
   // The tested-filter DRAFT (`""` off, `"false"` not tested yet, `"true"`
   // tested): like the other two it applies with Apply and clears with Reset.
   const [testedDraft, setTestedDraft] = useState("");
+  // The category-filter DRAFT (`""` = All categories): like risk/host/tested
+  // it applies with Apply and clears with Reset.
+  const [categoryDraft, setCategoryDraft] = useState("");
   const [filtersOn, setFiltersOn] = useState(false);
   const [showHidden, setShowHidden] = useState(false);
   const [showDiscarded, setShowDiscarded] = useState(false);
@@ -141,6 +145,7 @@ export function CartographerPage() {
       risk: undefined,
       host: undefined,
       kind: undefined,
+      category: undefined,
       tested: undefined,
       includeHidden: false,
       includeDiscarded: false,
@@ -155,6 +160,7 @@ export function CartographerPage() {
     risk: undefined,
     host: undefined,
     kind: undefined,
+    category: undefined,
     tested: undefined,
     includeHidden: false,
     includeDiscarded: false,
@@ -256,6 +262,7 @@ export function CartographerPage() {
         risk: applied.risk,
         host: applied.host,
         kind: applied.kind,
+        category: applied.category,
         tested: applied.tested,
         includeHidden: applied.includeHidden,
         includeDiscarded: applied.includeDiscarded,
@@ -277,6 +284,7 @@ export function CartographerPage() {
             risk: applied.risk,
             host: applied.host,
             kind: applied.kind,
+            category: applied.category,
             tested: applied.tested,
             includeHidden: applied.includeHidden,
             includeDiscarded: applied.includeDiscarded,
@@ -376,6 +384,7 @@ export function CartographerPage() {
         risk: applied.risk,
         host: applied.host,
         kind: applied.kind,
+        category: applied.category,
         tested: applied.tested,
         includeHidden: applied.includeHidden,
         includeDiscarded: applied.includeDiscarded,
@@ -603,19 +612,21 @@ export function CartographerPage() {
   function applyFilters() {
     const risk = riskDraft.trim() || undefined;
     const host = hostDraft.trim() || undefined;
+    const category = categoryDraft.trim() || undefined;
     // `""` off; anything else is a filter value — `false` included, so the
     // check must be against undefined, never against truthiness.
     const tested = testedDraft === "" ? undefined : testedDraft === "true";
-    setFiltersOn(Boolean(risk || host) || tested !== undefined);
-    updateApplied({ risk, host, tested });
+    setFiltersOn(Boolean(risk || host || category) || tested !== undefined);
+    updateApplied({ risk, host, category, tested });
   }
 
   function resetFilters() {
     setRiskDraft("");
     setHostDraft("");
     setTestedDraft("");
+    setCategoryDraft("");
     setFiltersOn(false);
-    updateApplied({ risk: undefined, host: undefined, tested: undefined });
+    updateApplied({ risk: undefined, host: undefined, category: undefined, tested: undefined });
   }
 
   function toggleHidden(next: boolean) {
@@ -691,7 +702,7 @@ export function CartographerPage() {
         </div>
       )}
 
-      {mapLoading && !map && tab !== "map" && <p class="text-xs text-neutral-500">Loading application map…</p>}
+      {mapLoading && !map && tab !== "map" && <p class="text-xs text-muted-500">Loading application map…</p>}
 
       {map && !map.has_run && tab !== "map" && <CartographerEmptyState />}
 
@@ -707,12 +718,14 @@ export function CartographerPage() {
             risk={riskDraft}
             host={hostDraft}
             tested={testedDraft}
+            category={categoryDraft}
             onRiskChange={setRiskDraft}
             onHostChange={setHostDraft}
             onTestedChange={setTestedDraft}
+            onCategoryChange={setCategoryDraft}
             onApply={applyFilters}
             onReset={resetFilters}
-            resetDisabled={!filtersOn && !riskDraft && !hostDraft && !testedDraft}
+            resetDisabled={!filtersOn && !riskDraft && !hostDraft && !testedDraft && !categoryDraft}
           />
           {map && (
             <MapNotices
@@ -785,8 +798,9 @@ export function CartographerPage() {
                     onLoadMore={loadMoreEndpoints}
                     testedFilter={appliedFilters.tested}
                     testedCount={map.tested_count ?? null}
+                    hostFilter={appliedFilters.host}
                     testedOnlyFilter={
-                      !appliedFilters.risk && !appliedFilters.host && !appliedFilters.kind
+                      !appliedFilters.risk && !appliedFilters.host && !appliedFilters.kind && !appliedFilters.category
                     }
                   />
                 )}

@@ -19,8 +19,8 @@ function SummaryCard({ label, value, sub }: { label: string; value: number; sub?
   return (
     <div class="rounded-lg border border-neutral-800 bg-neutral-950 px-3 py-2">
       <p class="text-lg font-bold text-neutral-50">{formatCount(value)}</p>
-      <p class="text-[10px] text-neutral-500">{label}</p>
-      {sub && <p class="mt-0.5 text-[10px] text-neutral-600">{sub}</p>}
+      <p class="text-[10px] text-muted-500">{label}</p>
+      {sub && <p class="mt-0.5 text-[10px] text-muted-600">{sub}</p>}
     </div>
   );
 }
@@ -68,7 +68,7 @@ export function CartographerSummaryCards({ summary }: { summary: CartographerRun
         {summary.llm_status === "degraded" && summary.llm_note && (
           <span class="text-xs text-yellow-500">{summary.llm_note}</span>
         )}
-        <span class="ml-auto text-[11px] text-neutral-500">
+        <span class="ml-auto text-[11px] text-muted-500">
           {summary.finished_at ? "Finished" : "Started"} {formatTimestamp(summary.finished_at || summary.started_at)}
         </span>
       </div>

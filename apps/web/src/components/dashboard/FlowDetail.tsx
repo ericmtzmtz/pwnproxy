@@ -24,7 +24,7 @@ function CollapsibleSection({ title, children, defaultOpen = true }: { title: st
 
 function HeadersTable({ headers }: { headers: Record<string, string> | null }) {
   if (!headers || Object.keys(headers).length === 0) {
-    return <p class="text-xs text-neutral-500">(empty)</p>;
+    return <p class="text-xs text-muted-500">(empty)</p>;
   }
   return (
     <table class="w-full text-xs">
@@ -41,7 +41,7 @@ function HeadersTable({ headers }: { headers: Record<string, string> | null }) {
 }
 
 function BodyBlock({ body, contentType }: { body: string | null; contentType?: string }) {
-  if (!body) return <p class="text-xs text-neutral-500">(empty)</p>;
+  if (!body) return <p class="text-xs text-muted-500">(empty)</p>;
   const isHtml = contentType?.includes("text/html");
   const isJson = contentType?.includes("application/json") || (!isHtml && body.trim().startsWith("{"));
   return (
@@ -67,7 +67,7 @@ export function FlowDetail({ flowId }: FlowDetailProps) {
     return () => { cancelled = true; };
   }, [flowId]);
 
-  if (loading) return <p class="text-xs text-neutral-500">Loading…</p>;
+  if (loading) return <p class="text-xs text-muted-500">Loading…</p>;
   if (error) return <p class="text-xs text-red-400">Error: {error}</p>;
   if (!flow) return null;
 
@@ -75,23 +75,23 @@ export function FlowDetail({ flowId }: FlowDetailProps) {
     <div class="space-y-2">
       <div class="flex items-center gap-2 text-xs text-neutral-400">
         <span>{flow.method}</span>
-        <span class="text-neutral-600">|</span>
+        <span class="text-muted-600">|</span>
         <span class="font-mono">{flow.url}</span>
         {flow.duration_ms != null && (
           <>
-            <span class="text-neutral-600">|</span>
+            <span class="text-muted-600">|</span>
             <span>{flow.duration_ms.toFixed(0)}ms</span>
           </>
         )}
         {flow.tls && (
           <>
-            <span class="text-neutral-600">|</span>
+            <span class="text-muted-600">|</span>
             <span class="text-success-500">TLS</span>
           </>
         )}
         {flow.error && (
           <>
-            <span class="text-neutral-600">|</span>
+            <span class="text-muted-600">|</span>
             <span class="text-red-400">⚠ {flow.error}</span>
           </>
         )}

@@ -18,7 +18,7 @@ export function WebSocketsSection({ entries }: { entries: WebSocketRouteEntry[] 
           <td class="px-3 py-2 font-mono text-[11px] text-neutral-200">
             {entry.scheme}://{entry.url_template}
           </td>
-          <td class="px-3 py-2 text-neutral-300">{entry.auth_mode || <span class="text-neutral-600">—</span>}</td>
+          <td class="px-3 py-2 text-neutral-300">{entry.auth_mode || <span class="text-muted-600">—</span>}</td>
           <td class="px-3 py-2">
             <Chips items={entry.inband_actions} />
           </td>
