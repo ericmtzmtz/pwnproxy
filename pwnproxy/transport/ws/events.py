@@ -209,6 +209,13 @@ class RoomDispatcher:
 
     async def _run_channel(self, channel: str) -> None:
         queue = self._hook_bus.register(channel)
+        try:
+            await self._dispatch_channel(channel, queue)
+        finally:
+            self._hook_bus.unregister(channel, queue)
+
+    async def _dispatch_channel(self, channel: str, queue) -> None:
+        """Forward one channel's events to rooms until stopped or cancelled."""
         while self._running:
             try:
                 data = await queue.get()
@@ -306,9 +313,12 @@ async def ws_traffic(ws: WebSocket):
             payload = json.dumps(payload_dict, default=str)
             await ws.send_text(payload)
     except WebSocketDisconnect:
-        traffic_manager.disconnect(ws)
+        pass
     except asyncio.CancelledError:
         pass
+    finally:
+        traffic_manager.disconnect(ws)
+        hook_bus.unregister("response", queue)
 
 
 @router.websocket("/ws/findings")
@@ -338,9 +348,12 @@ async def ws_findings(ws: WebSocket):
                 continue
             await ws.send_text(payload)
     except WebSocketDisconnect:
-        findings_manager.disconnect(ws)
+        pass
     except asyncio.CancelledError:
         pass
+    finally:
+        findings_manager.disconnect(ws)
+        hook_bus.unregister(FINDING_STORED, finding_queue)
 
 
 @router.websocket("/ws/events")
@@ -521,9 +534,35 @@ async def ws_events(ws: WebSocket):
                     await ws.send_text(payload)
 
     except WebSocketDisconnect:
-        events_manager.disconnect(ws)
+        pass
     except asyncio.CancelledError:
         pass
+    finally:
+        events_manager.disconnect(ws)
+        for channel, subscribed in (
+            ("flow_stored", flow_queue),
+            (FINDING_STORED, finding_queue),
+            ("scan.started", scan_started_queue),
+            ("scan.completed", scan_completed_queue),
+            ("scan.coverage", scan_coverage_queue),
+            (CARTOGRAPHER_COMPLETED, cartographer_completed_queue),
+            (CARTOGRAPHER_DISCARDS_CHANGED, discards_changed_queue),
+            ("autoscan.started", autoscan_started_queue),
+            ("autoscan.completed", autoscan_completed_queue),
+            ("triage.updated", triage_queue),
+            ("crawler.url", crawler_queue),
+            ("crawl.started", crawl_started_queue),
+            ("crawl.progress", crawl_progress_queue),
+            ("crawl.completed", crawl_completed_queue),
+            ("crawl.failed", crawl_failed_queue),
+            ("crawl.blocked", crawl_blocked_queue),
+            ("bruteforce.started", bruteforce_started_queue),
+            ("bruteforce.progress", bruteforce_progress_queue),
+            ("bruteforce.completed", bruteforce_completed_queue),
+            ("bruteforce.failed", bruteforce_failed_queue),
+            (PLUGIN_CONFIG_CHANGED, config_changed_queue),
+        ):
+            hook_bus.unregister(channel, subscribed)
 
 
 _VALID_ROOM_PREFIXES = {"session", "traffic", "findings", "job", "hunt"}
@@ -588,6 +627,6 @@ async def ws_room(ws: WebSocket, room_id: str):
                 except Exception:
                     break
     except WebSocketDisconnect:
-        room_manager.disconnect(room_id, ws)
-    except asyncio.CancelledError:
+        pass
+    finally:
         room_manager.disconnect(room_id, ws)

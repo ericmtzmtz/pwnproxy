@@ -131,6 +131,48 @@ class HookBus:
                 logger.debug("could not deliver pending message to %s", channel_name, exc_info=True)
         return queue
 
+    def unregister(
+        self,
+        channel_name: str | _HookChannelQueue,
+        queue: _HookChannelQueue | None = None,
+    ) -> bool:
+        """Remove one subscription created by :meth:`register`.
+
+        Every long-lived consumer must call this when it goes away (a closed
+        WebSocket, a deactivated plugin consumer, a stopped dispatcher):
+        without it the subscriber's bounded queue stays in the channel
+        forever and every later publish keeps feeding a dead queue.
+
+        Args:
+            channel_name: Channel the queue subscribed to. As a convenience
+                the queue returned by ``register`` may be passed as the only
+                argument, in which case its channel is located from the
+                queue itself.
+            queue: The queue returned by ``register`` for that channel.
+
+        Returns:
+            ``True`` when the queue was subscribed and has been removed;
+            ``False`` otherwise. Unregistering twice, or an unknown
+            channel/queue, is an idempotent no-op — never a negative count.
+        """
+        target: _HookChannelQueue | None = queue
+        channel: str | None = None
+        if target is None:
+            if not isinstance(channel_name, _HookChannelQueue):
+                return False
+            target = channel_name
+            channel = target._channel
+        elif isinstance(channel_name, str):
+            channel = channel_name
+        if channel is None:
+            return False
+        queues = self._subscribers.get(channel)
+        if not queues or target not in queues:
+            return False
+        queues.remove(target)
+        self._subscriber_counts[channel] = max(0, self._subscriber_counts.get(channel, 0) - 1)
+        return True
+
     def publish(self, channel_name: str, data: Any) -> None:
         if channel_name not in self._subscribers or self._subscriber_counts.get(channel_name, 0) == 0:
             pending = self._pending.setdefault(channel_name, [])
@@ -149,7 +191,9 @@ class HookBus:
                 self._warned_channels.add(channel_name)
             return
 
-        for queue in self._subscribers[channel_name]:
+        # Iterate a copy: a drop callback fired during the publish must not
+        # mutate the subscriber list in flight.
+        for queue in list(self._subscribers[channel_name]):
             try:
                 queue.put_nowait(data)
             except Exception:
