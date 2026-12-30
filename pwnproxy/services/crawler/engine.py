@@ -77,7 +77,11 @@ class CrawlEngine:
     _queue: asyncio.Queue[_QueueEntry | None] = field(default_factory=asyncio.Queue)
     _stats: CrawlStats = field(default_factory=CrawlStats)
     _cancel: bool = False
-    _disallow_paths: list[str] = field(default_factory=list)
+    # Robots rules keyed by origin ("scheme://netloc"): each origin is judged
+    # by its own robots.txt, never by another seed's. An origin present with
+    # an empty list means "fetched, nothing disallowed" (or fetch failed) —
+    # present-but-empty is what stops a refetch per candidate.
+    _disallow_by_origin: dict[str, list[str]] = field(default_factory=dict)
     _content_type: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -104,8 +108,48 @@ class CrawlEngine:
                 return value or ""
         return ""
 
+    @staticmethod
+    def _origin_of(url: str) -> str:
+        """Return ``scheme://netloc`` — the robots.txt authority of *url*."""
+        parsed = urlparse(url)
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    async def _ensure_origin_robots(self, url: str) -> None:
+        """Load *url*'s origin robots.txt once (no-op if already loaded).
+
+        Called by ``run()`` before enqueueing a candidate from that origin.
+        Fetch failure records an empty rule list, so a broken robots.txt
+        fails open exactly once per origin instead of being retried on
+        every candidate. Lazy per origin (rather than prefetching only the
+        seeds) keeps multi-origin crawls correct for discovered origins
+        too, not just seeds.
+
+        An out-of-scope URL returns immediately without touching the
+        network: the crawler must not generate traffic (not even a
+        robots.txt fetch) to origins the scope does not allow. The origin
+        is deliberately not marked loaded, so a later in-scope candidate
+        from it (scope widened mid-crawl) still loads its rules.
+        """
+        if not self.scope.target_allowed(url):
+            return
+        origin = self._origin_of(url)
+        if origin in self._disallow_by_origin:
+            return
+        robots_text = await fetch_robots(url, verify=self.verify)
+        self._disallow_by_origin[origin] = (
+            parse_robots_disallow(robots_text) if robots_text else []
+        )
+
     def _queue_candidate(self, url: str, current_depth: int) -> bool:
-        """Try to enqueue *url*. Returns True if it was actually added."""
+        """Try to enqueue *url*. Returns True if it was actually added.
+
+        The single enqueue path of the engine: ``run()`` routes every
+        candidate through here (visited/path dedup, target policy, depth
+        cap and the candidate origin's own robots rules), so the logic
+        tests exercise is the logic production runs. Callers in async
+        context must ``await _ensure_origin_robots(url)`` first so the
+        origin's rules are loaded; an origin with no entry has no rules.
+        """
         if url in self._visited:
             return False
         # Target policy, not plain is_in_scope: a scope that switched off (or
@@ -115,8 +159,10 @@ class CrawlEngine:
         path_key = self._path_key(url)
         if path_key in self._visited_paths:
             return False
-        if self.config.respect_robots and self._disallow_paths and is_disallowed(url, self._disallow_paths):
-            return False
+        if self.config.respect_robots:
+            disallow = self._disallow_by_origin.get(self._origin_of(url)) or []
+            if disallow and is_disallowed(url, disallow):
+                return False
         next_depth = current_depth + 1
         if next_depth > self.config.depth:
             return False
@@ -127,13 +173,13 @@ class CrawlEngine:
         return True
 
     async def run(self, fetcher: Fetcher) -> AsyncIterator[dict]:
-        """Crawl from seeds, yielding flow dicts for each fetched page."""
-        if self.config.respect_robots:
-            origin = self.config.seeds[0] if self.config.seeds else ""
-            robots_text = await fetch_robots(origin, verify=self.verify)
-            if robots_text:
-                self._disallow_paths = parse_robots_disallow(robots_text)
+        """Crawl from seeds, yielding flow dicts for each fetched page.
 
+        Robots (when ``respect_robots``) are loaded lazily per origin via
+        :meth:`_ensure_origin_robots` the first time a candidate from that
+        origin is about to be enqueued — seeds themselves are always
+        fetched, as before; only discovered candidates are filtered.
+        """
         sem = asyncio.Semaphore(self.config.concurrency)
 
         async def _fetch_one(entry: _QueueEntry) -> tuple[dict, _QueueEntry] | None:
@@ -192,26 +238,14 @@ class CrawlEngine:
                     if candidate_url in seen_in_page:
                         continue
                     seen_in_page.add(candidate_url)
-                    # Target policy (gate + per-URL): includes redirect
-                    # Locations extracted from headers — they are enqueued
-                    # through the same filter and never followed blindly.
-                    if not self.scope.target_allowed(candidate_url):
-                        continue
-                    path_key = self._path_key(candidate_url)
-                    if path_key in self._visited_paths:
-                        continue
-                    if (
-                        self.config.respect_robots
-                        and self._disallow_paths
-                        and is_disallowed(candidate_url, self._disallow_paths)
-                    ):
-                        continue
-                    next_depth = entry.depth + 1
-                    if next_depth <= self.config.depth:
-                        self._visited.add(candidate_url)
-                        self._visited_paths.add(path_key)
-                        self._queue.put_nowait(_QueueEntry(url=candidate_url, depth=next_depth))
-                        self._stats.queued += 1
+                    # Every candidate — body links and header Locations
+                    # alike — goes through _queue_candidate, the single
+                    # enqueue filter (target policy, path dedup, depth,
+                    # candidate origin's robots). Robots rules load lazily
+                    # per origin first (never for out-of-scope origins).
+                    if self.config.respect_robots:
+                        await self._ensure_origin_robots(candidate_url)
+                    if self._queue_candidate(candidate_url, entry.depth):
                         self._stats.discovered += 1
 
         # Record the max_urls cap if the loop exited because of it.

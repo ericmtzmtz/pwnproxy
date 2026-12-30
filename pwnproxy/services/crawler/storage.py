@@ -3,7 +3,8 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Column, DateTime, Integer, String, Text
+from sqlalchemy import Column, DateTime, Index, Integer, String, Text, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -11,6 +12,25 @@ logger = logging.getLogger(__name__)
 
 # Sentinel: distinguish "leave the error column untouched" from "set to NULL".
 _UNSET = object()
+
+#: Name of the partial unique index that backs the single-active-job rule.
+ONE_ACTIVE_INDEX = "uq_jobs_one_active"
+
+
+class ActiveJobConflict(Exception):
+    """Another job already holds the single active (queued/running) slot.
+
+    Raised by :meth:`JobStorage.create` and :meth:`JobStorage.update_status`
+    when the ``uq_jobs_one_active`` partial unique index rejects the write.
+    This is the atomic backstop behind ``POST /crawler/start``'s 409: the
+    API's ``list_active()`` check alone is a check-then-act race, the index
+    is what makes exactly one of two concurrent starts win.
+    """
+
+
+def _is_active_conflict(exc: IntegrityError) -> bool:
+    """True when *exc* is the single-active index rejecting the write."""
+    return ONE_ACTIVE_INDEX in str(exc)
 
 
 class CrawlerBase(DeclarativeBase):
@@ -31,6 +51,19 @@ class DiscoveredURLORM(CrawlerBase):
 
 class JobORM(CrawlerBase):
     __tablename__ = "jobs"
+    # Single active job, enforced by the database: at most one row may match
+    # the active predicate (the same queued/running pair ``list_active``
+    # returns). Indexing the constant ``1`` over that partial predicate makes
+    # every active row collide on the same key, so the second concurrent
+    # INSERT/UPDATE fails atomically instead of slipping past a prior SELECT.
+    __table_args__ = (
+        Index(
+            ONE_ACTIVE_INDEX,
+            text("1"),
+            unique=True,
+            sqlite_where=text("status IN ('queued', 'running')"),
+        ),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     type = Column(String(20), nullable=False, default="active")
@@ -58,12 +91,30 @@ class DiscoveredURLStorage:
                 lambda sync_conn: JobORM.__table__.create(sync_conn, checkfirst=True)
             )
         # Enable WAL: the crawler worker writes while the API process reads.
-        from sqlalchemy import text
         try:
             async with self._engine.begin() as conn:
                 await conn.execute(text("PRAGMA journal_mode=WAL"))
         except Exception:
             logger.debug("could not enable WAL on crawler db", exc_info=True)
+        # Single-active-job index on pre-existing tables (fresh tables get it
+        # from JobORM.__table_args__). A database written by the old racy code
+        # may already hold several active rows, in which case SQLite refuses
+        # the index: log loudly and leave the API's list_active check as the
+        # only guard until those rows settle — never delete jobs silently.
+        try:
+            async with self._engine.begin() as conn:
+                await conn.execute(text(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS {ONE_ACTIVE_INDEX} "
+                    "ON jobs ((1)) WHERE status IN ('queued', 'running')"
+                ))
+        except Exception:
+            logger.warning(
+                "could not create %s index: the jobs table may already hold "
+                "more than one active job; settle those rows manually to "
+                "enable the single-active guarantee",
+                ONE_ACTIVE_INDEX,
+                exc_info=True,
+            )
         # Additive migration for pre-existing tables (FindingStorage pattern).
         async with self._engine.begin() as conn:
             cols = await conn.execute(text("SELECT name FROM pragma_table_info('discovered_urls')"))
@@ -128,7 +179,13 @@ class JobStorage:
         self._factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     async def create(self, job_type: str = "active", config: dict | None = None) -> int:
-        """Create a new job and return its id."""
+        """Create a new job and return its id.
+
+        The row is born ``queued`` — already inside the active predicate —
+        so the single-active partial index arbitrates the INSERT itself:
+        when another job is active this raises :class:`ActiveJobConflict`
+        (and leaves no orphan row) instead of returning a second active id.
+        """
         now = datetime.now(UTC)
         record = JobORM(
             type=job_type,
@@ -139,7 +196,15 @@ class JobStorage:
         )
         async with self._factory() as session:
             session.add(record)
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                if _is_active_conflict(exc):
+                    raise ActiveJobConflict(
+                        "another crawl/bruteforce job is already active"
+                    ) from exc
+                raise
             return record.id  # type: ignore[return-value]
 
     async def get(self, job_id: int) -> dict | None:
@@ -190,6 +255,10 @@ class JobStorage:
 
         ``error`` default is a sentinel: when omitted the error column is
         left untouched; pass ``None`` explicitly to clear it.
+
+        Raises :class:`ActiveJobConflict` when the write would move this row
+        into the active predicate while another job already holds the slot
+        (the row is left untouched).
         """
         from pwnproxy.shared.contracts.job import _LEGACY_MAP, JobState
         canonical = _LEGACY_MAP.get(status, status)
@@ -210,9 +279,18 @@ class JobStorage:
             stmt = update(JobORM).where(JobORM.id == job_id)
             if expected_status is not None:
                 stmt = stmt.where(JobORM.status == expected_status)
-            result = await session.execute(stmt.values(**values))
-            await session.commit()
-            return result.rowcount
+            try:
+                result = await session.execute(stmt.values(**values))
+                rowcount = result.rowcount
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                if _is_active_conflict(exc):
+                    raise ActiveJobConflict(
+                        "another crawl/bruteforce job is already active"
+                    ) from exc
+                raise
+            return rowcount
 
     async def update_stats(self, job_id: int, stats: dict) -> None:
         """Replace the JSON stats blob."""

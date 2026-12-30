@@ -4,7 +4,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from pwnproxy.services.crawler.storage import JobStorage
+from pwnproxy.services.crawler.storage import ActiveJobConflict, JobStorage
 from pwnproxy.services.crawler.wordlist import builtin_sizes, resolve_wordlist
 from pwnproxy.services.jobs.lifecycle import JobLifecycle
 from pwnproxy.services.session.manager import ScopeConfig
@@ -283,6 +283,11 @@ async def start_crawl(request: Request, body: CrawlStartRequest):
     out of scope, listed in ``detail.urls``) before creating any job row; each
     refusal publishes ``crawl.blocked`` on the event bus. See
     :class:`TargetBlockedDetail`.
+
+    The busy slot is also refused with ``409`` when a concurrent start wins
+    the race between the ``list_active()`` check and the insert: the storage
+    layer's single-active index raises ``ActiveJobConflict`` for the loser
+    (leaving no job row), mapped here to the same 409.
     """
     job_storage = await _get_job_storage(request)
     if job_storage is None:
@@ -292,7 +297,8 @@ async def start_crawl(request: Request, body: CrawlStartRequest):
     # "nothing starts without scope" outranks the busy-slot check.
     _enforce_target_policy(request, body.seeds, "crawl")
 
-    # Only one active job at a time.
+    # Only one active job at a time. Fast path only — the atomic guarantee
+    # is the storage index on create() below.
     active = await job_storage.list_active()
     if active:
         raise HTTPException(status_code=409, detail="A crawl job is already running")
@@ -307,7 +313,12 @@ async def start_crawl(request: Request, body: CrawlStartRequest):
         "include_discovered": body.include_discovered,
         "scan_while_crawl": body.scan_while_crawl,
     }
-    job_id = await job_storage.create(job_type="active", config=config)
+    try:
+        job_id = await job_storage.create(job_type="active", config=config)
+    except ActiveJobConflict:
+        raise HTTPException(
+            status_code=409, detail="A crawl job is already running"
+        ) from None
     await job_storage.update_status(job_id, "running")
 
     crawler = getattr(request.app.state, "crawler_process", None)
@@ -377,6 +388,9 @@ async def start_bruteforce(request: Request, body: BruteforceStartRequest):
     URL out of scope, listed in ``detail.urls``) before creating any job row;
     each refusal publishes ``crawl.blocked`` on the event bus. See
     :class:`TargetBlockedDetail`.
+
+    Shares the crawl busy slot, race included: a concurrent winner surfaces
+    here as the same ``409`` via the storage layer's ``ActiveJobConflict``.
     """
     job_storage = await _get_job_storage(request)
     if job_storage is None:
@@ -385,7 +399,8 @@ async def start_bruteforce(request: Request, body: BruteforceStartRequest):
     # Target policy first (same rule and contract as the crawl start).
     _enforce_target_policy(request, body.base_urls, "bruteforce")
 
-    # Only one active job at a time (shared slot with crawl)
+    # Only one active job at a time (shared slot with crawl). Fast path
+    # only — the atomic guarantee is the storage index on create() below.
     active = await job_storage.list_active()
     if active:
         raise HTTPException(status_code=409, detail="A crawler job is already running")
@@ -409,7 +424,12 @@ async def start_bruteforce(request: Request, body: BruteforceStartRequest):
         "max_requests": body.max_requests,
         "detect_soft404": body.detect_soft404,
     }
-    job_id = await job_storage.create(job_type="bruteforce", config=config)
+    try:
+        job_id = await job_storage.create(job_type="bruteforce", config=config)
+    except ActiveJobConflict:
+        raise HTTPException(
+            status_code=409, detail="A crawler job is already running"
+        ) from None
     await job_storage.update_status(job_id, "running")
 
     crawler = getattr(request.app.state, "crawler_process", None)

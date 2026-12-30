@@ -575,18 +575,25 @@ class TestCrashRecovery:
         await ds.create_table()
         js = JobStorage(engine)
 
+        # Sequential phases: the single-active index (uq_jobs_one_active)
+        # forbids a running, a completed and a queued job coexisting, which
+        # is how this test used to set the scene. Each phase proves one
+        # untouched-state assertion against mark_stale_running_failed.
         j1 = await js.create(job_type="active")
+        await js.update_status(j1, "completed")
+
         j2 = await js.create(job_type="active")
-        j3 = await js.create(job_type="active")
-        await js.update_status(j1, "running")
-        await js.update_status(j2, "completed")
-        # j3 stays "queued"
+        await js.update_status(j2, "running")
 
         count = await js.mark_stale_running_failed()
         assert count == 1
 
-        assert (await js.get(j1))["status"] == "failed"
-        assert (await js.get(j2))["status"] == "completed"  # untouched
+        assert (await js.get(j2))["status"] == "failed"
+        assert (await js.get(j1))["status"] == "completed"  # untouched
+
+        j3 = await js.create(job_type="active")  # stays "queued"
+        count = await js.mark_stale_running_failed()
+        assert count == 0
         assert (await js.get(j3))["status"] == "queued"     # untouched
         await engine.dispose()
 
