@@ -150,7 +150,7 @@ export function SettingsForm({ plugin, schema, canWriteSecret, reloadKey }: Sett
           <button
             type="submit"
             disabled={saving}
-            class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
+            class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
           >
             {saving ? "Saving…" : "Save changes"}
           </button>

@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useState } from "preact/hooks";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { wsUrl } from "@/api/client";
 import { getPreset, resolveIcon } from "./TOAST_PRESETS";
+import {
+  applyBadge,
+  createFinishedScanTracker,
+  finishedScansLabel,
+  recordScanEvent,
+  scannersBadgeText,
+} from "@/navigation/nav";
 import { ToastContainer } from "./ToastContainer";
 import type { ToastData } from "./Toast";
 
@@ -11,6 +18,7 @@ function generateId(): string {
 
 export function NotificationLayer() {
   const [toasts, setToasts] = useState<ToastData[]>([]);
+  const scanTrackerRef = useRef(createFinishedScanTracker());
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -107,17 +115,17 @@ export function NotificationLayer() {
         });
         return;
       }
+      // The server only publishes scan.started / scan.coverage /
+      // scan.completed (tasks.py, plugins.py). Only scan.completed is
+      // terminal; count distinct task_id values once.
+      if (msg.type === "scan.completed") {
+        const count = recordScanEvent(scanTrackerRef.current, msg);
+        const badge = document.querySelector<HTMLElement>("#sidebar-scanners-badge");
+        if (badge) applyBadge(badge, count, finishedScansLabel, scannersBadgeText);
+        return;
+      }
       const preset = getPreset(msg.type as string);
       if (!preset) return;
-
-      if (preset.badgeTarget) {
-        const badge = document.querySelector(preset.badgeTarget);
-        if (badge) {
-          const current = parseInt(badge.textContent ?? "0", 10);
-          badge.textContent = `${current + 1}`;
-          badge.classList.remove("hidden");
-        }
-      }
 
       if (preset.shouldToast(msg as never)) {
         const isFlow = msg.type === "flow";

@@ -1,0 +1,71 @@
+---
+/**
+ * Theme control: native radios in a fieldset, pinned at the bottom of the
+ * sidebar, outside the scrollable nav. One 32px row; the legend is
+ * screen-reader only and the top border lives on the container div so the
+ * legend does not break the line. Arrow keys move between radios (native).
+ */
+const options = [
+  { value: "light", label: "Light", icon: "sun" },
+  { value: "dark", label: "Dark", icon: "moon" },
+  { value: "system", label: "System", icon: "monitor" },
+] as const;
+---
+
+<div class="border-t border-neutral-800 px-2 py-2">
+  <fieldset>
+    <legend class="sr-only">Theme</legend>
+    <div class="flex h-8 items-center gap-1 rounded-md bg-neutral-900 p-0.5">
+      {options.map((opt) => (
+        <label class="theme-option relative flex h-full flex-1 cursor-pointer">
+          <input type="radio" name="pwnproxy-theme" value={opt.value} class="sr-only" />
+          <span class="theme-pill">
+            {opt.icon === "sun" && (
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+            )}
+            {opt.icon === "moon" && (
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+            )}
+            {opt.icon === "monitor" && (
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>
+            )}
+            {opt.label}
+          </span>
+        </label>
+      ))}
+    </div>
+  </fieldset>
+</div>
+
+<script>
+  import {
+    THEME_STORAGE_KEY,
+    parseThemePreference,
+    readStoredTheme,
+    colorSchemeForPreference,
+  } from "@/theme/theme";
+
+  function apply(preference: string) {
+    const pref = parseThemePreference(preference);
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+    if (meta) meta.content = colorSchemeForPreference(pref);
+    document
+      .querySelectorAll<HTMLInputElement>('input[name="pwnproxy-theme"]')
+      .forEach((radio) => { radio.checked = radio.value === pref; });
+  }
+
+  let stored: ReturnType<typeof readStoredTheme> = "system";
+  try { stored = readStoredTheme(window.localStorage); } catch { stored = "system"; }
+  apply(stored);
+
+  document.querySelectorAll<HTMLInputElement>('input[name="pwnproxy-theme"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      if (!radio.checked) return;
+      try { window.localStorage.setItem(THEME_STORAGE_KEY, radio.value); } catch { /* storage blocked: this page only */ }
+      apply(radio.value);
+    });
+  });
+  window.addEventListener("storage", (event) => {
+    if (event.key === THEME_STORAGE_KEY) apply(event.newValue);
+  });
+</script>

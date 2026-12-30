@@ -58,7 +58,7 @@ export function RequestEditor({ value, onChange, onSend, sending, disabled }: Re
         <button
           onClick={onSend}
           disabled={disabled || sending}
-          class="inline-flex items-center gap-1.5 rounded bg-primary-600 px-3 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-800"
+          class="inline-flex items-center gap-1.5 rounded bg-solid px-3 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800"
         >
           {sending ? "Sending…" : "▶ Send"}
         </button>
@@ -123,7 +123,7 @@ export function RequestEditor({ value, onChange, onSend, sending, disabled }: Re
       <div class="flex min-h-0 flex-1">
         <div
           id="req-gutter"
-          class="w-10 shrink-0 overflow-hidden border-r border-neutral-800 bg-neutral-950 py-2 text-right font-mono text-[11px] leading-[1.4] text-neutral-700 select-none"
+          class="w-10 shrink-0 overflow-hidden border-r border-neutral-800 bg-neutral-950 py-2 text-right font-mono text-[11px] leading-[1.4] text-muted-600 select-none"
         >
           {Array.from({ length: lineCount }, (_, i) => (
             <div key={i} class="pr-2">{i + 1}</div>

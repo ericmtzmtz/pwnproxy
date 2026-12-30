@@ -138,7 +138,7 @@ export function CollectionTable({ plugin, spec, canWriteSecret, reloadKey }: Col
                           type="button"
                           disabled={busy}
                           onClick={() => void remove(item.id)}
-                          class="rounded bg-danger-700 px-2 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-danger-600 disabled:opacity-40"
+                          class="rounded bg-danger-solid px-2 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-danger-solid-hover disabled:opacity-40"
                         >
                           Confirm
                         </button>

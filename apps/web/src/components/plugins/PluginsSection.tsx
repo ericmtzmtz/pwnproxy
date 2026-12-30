@@ -87,12 +87,12 @@ function PluginRow({
                   ? "Turn off"
                   : "Turn on"
             }
-            class={`${SWITCH_BASE} ${plugin.enabled ? "bg-primary-600" : "bg-neutral-700"} ${
+            class={`${SWITCH_BASE} ${plugin.enabled ? "bg-solid" : "bg-neutral-700"} ${
               broken ? "cursor-not-allowed opacity-50" : "cursor-pointer"
             } ${pending ? "opacity-60" : ""}`}
           >
             <span
-              class={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform duration-200 ${
+              class={`inline-block h-4 w-4 transform rounded-full bg-knob shadow transition-transform duration-200 ${
                 plugin.enabled ? "translate-x-6" : "translate-x-1"
               }`}
             />

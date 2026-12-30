@@ -416,7 +416,7 @@ export function ScannersPage() {
             <button
               type="submit"
               disabled={scanning}
-              class="inline-flex items-center justify-center gap-2 rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
+              class="inline-flex items-center justify-center gap-2 rounded-md bg-solid px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
             >
               {scanning ? (
                 <svg class="spinner h-4 w-4 border-2 border-white border-t-transparent" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
@@ -743,7 +743,7 @@ export function ScannersPage() {
                     onClick={() => setPage(i)}
                     class={`rounded px-3 py-1.5 text-xs transition-colors ${
                       i === safePage
-                        ? "bg-primary-600 text-white"
+                        ? "bg-solid text-white"
                         : "border border-neutral-700 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
                     }`}
                   >

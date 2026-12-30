@@ -439,7 +439,7 @@ export function RepeaterPage() {
                 {layout === "split" && (
                   <div
                     onMouseDown={onDragStart}
-                    class="w-1 shrink-0 cursor-col-resize bg-neutral-800 transition-colors hover:bg-primary-600"
+                    class="w-1 shrink-0 cursor-col-resize bg-neutral-800 transition-colors hover:bg-solid"
                     title="Drag to resize"
                   />
                 )}
