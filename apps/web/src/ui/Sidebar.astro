@@ -1,5 +1,7 @@
 ---
 import ThemeToggle from "@/ui/ThemeToggle.astro";
+import { DASHBOARD_ITEM, NAV_GROUPS, NAV_ITEMS, activeHrefFor, groupHeadingId } from "@/navigation/nav.ts";
+import { NAV_ICONS } from "@/navigation/icons.ts";
 
 export interface Props {
   current: string;
@@ -7,123 +9,107 @@ export interface Props {
 }
 
 const { current, open } = Astro.props;
+const activeHref = activeHrefFor(current);
+const settings = NAV_ITEMS.find((item) => item.href === "/settings")!;
 
-interface NavItem {
-  href: string;
-  label: string;
-  icon: string;
+function iconMarkup(icon: string): string {
+  const elements = NAV_ICONS[icon];
+  if (!elements) return "";
+  return elements
+    .map((el) => `<${el.tag} ${Object.entries(el.attrs).map(([k, v]) => `${k}="${v}"`).join(" ")} />`)
+    .join("");
 }
 
-const nav: NavItem[] = [
-  { href: "/", label: "Dashboard", icon: "grid" },
-  { href: "/proxy", label: "Proxy", icon: "zap" },
-  { href: "/interceptor", label: "Interceptor", icon: "shield" },
-  { href: "/scanners", label: "Scanners", icon: "search" },
-  { href: "/repeater", label: "Repeater", icon: "repeat" },
-  { href: "/intruder", label: "Intruder", icon: "crosshair" },
-  { href: "/crawler", label: "Crawler", icon: "globe" },
-  { href: "/cartographer", label: "Cartographer", icon: "map" },
-  { href: "/hunt", label: "Hunt", icon: "radar" },
-  { href: "/pwnagent", label: "PwnAgent", icon: "radar" },
-  { href: "/bruteforce", label: "Bruteforce", icon: "hash" },
-  { href: "/scope", label: "Scope", icon: "target" },
-  { href: "/reports", label: "Reports", icon: "file-text" },
-  { href: "/settings", label: "Settings", icon: "settings" },
-];
+function linkClass(href: string): string {
+  return `flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors ${
+    activeHref === href
+      ? "bg-primary-800/40 text-primary-200"
+      : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
+  }`;
+}
 ---
 
 <aside
   id="sidebar"
   data-open={open}
-  class="flex w-56 flex-col border-r border-neutral-800 bg-neutral-900 transition-transform duration-200 max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:data-[open=false]:-translate-x-full lg:relative"
+  class="flex h-full flex-col border-r border-neutral-800 bg-neutral-900 transition-transform duration-200 max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:data-[open=false]:-translate-x-full lg:relative"
 >
-  <div class="flex items-center gap-2 border-b border-neutral-800 px-4 py-4">
+  <div class="flex shrink-0 items-center gap-2 border-b border-neutral-800 px-4 py-4">
     <span class="inline-flex h-5 w-5 items-center justify-center rounded-sm bg-solid text-[10px] font-bold text-white">
       P
     </span>
     <span class="text-base font-bold tracking-tight text-neutral-50">pwnproxy</span>
     <span id="sidebar-session-name" class="ml-auto max-w-[100px] truncate rounded bg-primary-800/40 px-1.5 py-0.5 text-[10px] font-medium text-primary-200" title="Session">--</span>
   </div>
-  <nav class="flex-1 space-y-0.5 overflow-y-auto px-2 py-3">
-    {nav.map((item) => (
-      <a
-        href={item.href}
-        class={`flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors ${
-          current === item.href
-            ? "bg-primary-800/40 text-primary-200"
-            : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
-        }`}
-      >
-        <span class="inline-flex h-4 w-4 items-center justify-center">
-          {item.icon === "grid" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
-          )}
-            {item.icon === "zap" && (
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-            )}
-            {item.icon === "shield" && (
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            )}
-          {item.icon === "search" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-          )}
-          {item.icon === "repeat" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
-          )}
-          {item.icon === "crosshair" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><circle cx="12" cy="12" r="10"/><line x1="22" x2="18" y1="12" y2="12"/><line x1="6" x2="2" y1="12" y2="12"/><line x1="12" x2="12" y1="6" y2="2"/><line x1="12" x2="12" y1="22" y2="18"/></svg>
-          )}
-          {item.icon === "globe" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-          )}
-          {item.icon === "map" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
-          )}
-          {item.icon === "radar" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><path d="M19.07 4.93A10 10 0 0 1 6.99 13.34"/><path d="M4 6h.01"/><path d="M2.29 9.62A10 10 0 1 0 21.31 8.35"/><path d="M16.24 7.76A6 6 0 1 0 8.23 16.67"/><path d="M12 18h.01"/><path d="M17.99 11.66A6 6 0 0 1 15.77 16.67"/><circle cx="12" cy="12" r="2"/><path d="m13.41 10.59 5.66-5.66"/></svg>
-          )}
-          {item.icon === "hash" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>
-          )}
-          {item.icon === "target" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></svg>
-          )}
-          {item.icon === "file-text" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
-          )}
-          {item.icon === "settings" && (
-            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          )}
-        </span>
-        {item.label}
-        {item.href === "/scanners" && (
-          <span id="sidebar-scanners-badge" class="ml-auto hidden inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-solid px-1 text-[10px] font-bold text-white">0</span>
-        )}
-      </a>
+
+  <nav aria-label="Primary" class="min-h-0 flex-1 overflow-y-auto px-2 py-3">
+    <ul class="space-y-0.5">
+      <li>
+        <a href={DASHBOARD_ITEM.href} class={linkClass(DASHBOARD_ITEM.href)} aria-current={activeHref === DASHBOARD_ITEM.href ? "page" : undefined}>
+          <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true" set:html={iconMarkup(DASHBOARD_ITEM.icon)} />
+          </span>
+          {DASHBOARD_ITEM.label}
+        </a>
+      </li>
+    </ul>
+
+    {NAV_GROUPS.map((group) => (
+      <section aria-labelledby={groupHeadingId(group.heading)} class="mt-4">
+        <h2 id={groupHeadingId(group.heading)} class="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-500">{group.heading}</h2>
+        <ul aria-labelledby={groupHeadingId(group.heading)} class="space-y-0.5">
+          {group.items.map((item) => (
+            <li>
+              <a href={item.href} class={linkClass(item.href)} aria-current={activeHref === item.href ? "page" : undefined}>
+                <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true" set:html={iconMarkup(item.icon)} />
+                </span>
+                {item.label}
+                {item.badgeId && (
+                  <span id={item.badgeId} class="ml-auto hidden h-4 min-w-4 items-center justify-center rounded-full bg-solid px-1 text-[10px] font-bold text-white" />
+                )}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </section>
     ))}
-    <hr class="my-2 border-neutral-800" />
-    <div>
+  </nav>
+
+  <div class="shrink-0 border-t border-neutral-800 px-2 pt-2">
+    <a href={settings.href} class={linkClass(settings.href)} aria-current={activeHref === settings.href ? "page" : undefined}>
+      <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true" set:html={iconMarkup(settings.icon)} />
+      </span>
+      {settings.label}
+    </a>
+
+    <div class="relative">
       <button
         id="sidebar-sessions-toggle"
+        type="button"
+        popovertarget="sidebar-sessions-pop"
+        aria-expanded="false"
+        aria-controls="sidebar-sessions-pop"
         class="flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200"
       >
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
         Sessions
         <svg id="sidebar-sessions-chevron" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="ml-auto h-3 w-3 transition-transform"><polyline points="6 9 12 15 18 9"/></svg>
       </button>
-      <div id="sidebar-sessions-sub" class="hidden space-y-0.5 pl-7">
-        <button id="sidebar-session-switch" class="w-full rounded px-3 py-1.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200">Switch session...</button>
-        <button id="sidebar-session-new" class="w-full rounded px-3 py-1.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200">New session...</button>
+      <div id="sidebar-sessions-pop" popover class="fixed bottom-32 left-2 z-40 w-48 space-y-0.5 rounded-md border border-neutral-700 bg-neutral-900 p-1.5 shadow-xl">
+        <button id="sidebar-session-switch" type="button" class="w-full rounded px-3 py-1.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200">Switch session...</button>
+        <button id="sidebar-session-new" type="button" class="w-full rounded px-3 py-1.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200">New session...</button>
       </div>
     </div>
-  </nav>
-  <ThemeToggle />
+    <ThemeToggle />
+  </div>
 </aside>
 
 <!-- Switch session modal -->
 <div id="modal-switch" class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/60">
-  <div class="w-80 rounded-lg border border-neutral-700 bg-neutral-900 p-4 shadow-xl">
-    <h3 class="text-sm font-bold text-neutral-200">Switch Session</h3>
+  <div role="dialog" aria-modal="true" aria-labelledby="modal-switch-title" class="w-80 rounded-lg border border-neutral-700 bg-neutral-900 p-4 shadow-xl">
+    <h3 id="modal-switch-title" class="text-sm font-bold text-neutral-200">Switch Session</h3>
     <div id="modal-switch-list" class="mt-2 max-h-48 space-y-1 overflow-y-auto"></div>
     <div class="mt-3 flex items-center gap-2">
       <input id="modal-switch-input" type="text" placeholder="Or type session name…" class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 text-xs text-neutral-200 outline-none placeholder:text-muted-600 focus:border-primary-500">
@@ -135,8 +121,8 @@ const nav: NavItem[] = [
 
 <!-- New session modal -->
 <div id="modal-new" class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/60">
-  <div class="w-80 rounded-lg border border-neutral-700 bg-neutral-900 p-4 shadow-xl">
-    <h3 class="text-sm font-bold text-neutral-200">New Session</h3>
+  <div role="dialog" aria-modal="true" aria-labelledby="modal-new-title" class="w-80 rounded-lg border border-neutral-700 bg-neutral-900 p-4 shadow-xl">
+    <h3 id="modal-new-title" class="text-sm font-bold text-neutral-200">New Session</h3>
     <div class="mt-3">
       <input id="modal-new-input" type="text" placeholder="Session name…" class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 text-xs text-neutral-200 outline-none placeholder:text-muted-600 focus:border-primary-500">
     </div>
@@ -150,10 +136,12 @@ const nav: NavItem[] = [
 <script>
   import { API_BASE } from "@/core";
   import { apiFetch } from "@/api/client";
+  import { getStatus } from "@/api/interceptor/calls";
+  import { updateInterceptorBadge } from "@/navigation/nav";
 
   const nameEl = document.getElementById("sidebar-session-name");
   const toggleBtn = document.getElementById("sidebar-sessions-toggle");
-  const sub = document.getElementById("sidebar-sessions-sub");
+  const sessionsPop = document.getElementById("sidebar-sessions-pop");
   const chevron = document.getElementById("sidebar-sessions-chevron");
 
   const switchModal = document.getElementById("modal-switch");
@@ -168,7 +156,35 @@ const nav: NavItem[] = [
   const newClose = document.getElementById("modal-new-close");
 
   function openModal(el) { el.classList.remove("hidden"); }
-  function closeModal(el) { el.classList.add("hidden"); }
+  /**
+   * Closes a session modal and hands focus back to the Sessions trigger (the
+   * control that opened it), so keyboard users never lose their place.
+   */
+  function closeModal(el) {
+    el.classList.add("hidden");
+    if (el === switchModal || el === newModal) toggleBtn?.focus();
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (switchModal && !switchModal.classList.contains("hidden")) closeModal(switchModal);
+    else if (newModal && !newModal.classList.contains("hidden")) closeModal(newModal);
+  });
+
+  sessionsPop?.addEventListener("toggle", (e) => {
+    const open = e.newState === "open";
+    toggleBtn?.setAttribute("aria-expanded", String(open));
+    chevron?.classList.toggle("rotate-180", open);
+    if (open && toggleBtn && sessionsPop) {
+      // Top-layer popover: place it directly above the trigger.
+      const trigger = toggleBtn.getBoundingClientRect();
+      const pop = sessionsPop.getBoundingClientRect();
+      sessionsPop.style.left = `${trigger.left}px`;
+      sessionsPop.style.top = `${Math.max(4, trigger.top - pop.height - 4)}px`;
+      sessionsPop.style.right = "auto";
+      sessionsPop.style.bottom = "auto";
+    }
+  });
 
   async function loadSession(name) {
     await apiFetch(`${API_BASE}/sessions/manage`, {
@@ -203,13 +219,31 @@ const nav: NavItem[] = [
 
   fetchSession();
 
-  toggleBtn?.addEventListener("click", () => {
-    sub?.classList.toggle("hidden");
-    chevron?.classList.toggle("rotate-180");
-  });
+  // One interceptor read per page load, once the session is ready. The
+  // server publishes no interceptor WS event, so the badge is assigned
+  // from pending_count, never incremented. A failure (incl. 503) just
+  // leaves the badge hidden.
+  function refreshInterceptorBadge() {
+    const badge = document.getElementById("sidebar-interceptor-badge");
+    if (!badge) return;
+    getStatus()
+      .then((status) => updateInterceptorBadge(badge, status.pending_count))
+      .catch(() => updateInterceptorBadge(badge, null));
+  }
+  if (document.documentElement.classList.contains("needs-session")) {
+    new MutationObserver((_, observer) => {
+      if (!document.documentElement.classList.contains("needs-session")) {
+        observer.disconnect();
+        refreshInterceptorBadge();
+      }
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+  } else {
+    refreshInterceptorBadge();
+  }
 
   /* ── Switch modal ── */
   document.getElementById("sidebar-session-switch")?.addEventListener("click", async () => {
+    sessionsPop?.hidePopover();
     const [activeRes, sessions] = await Promise.all([
       apiFetch(`${API_BASE}/sessions/active`),
       (await apiFetch(`${API_BASE}/sessions`)).json(),
@@ -246,6 +280,7 @@ const nav: NavItem[] = [
 
   /* ── New session modal ── */
   document.getElementById("sidebar-session-new")?.addEventListener("click", async () => {
+    sessionsPop?.hidePopover();
     newInput.value = "";
     openModal(newModal);
     setTimeout(() => newInput.focus(), 100);

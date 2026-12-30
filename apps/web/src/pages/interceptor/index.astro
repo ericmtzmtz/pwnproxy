@@ -44,6 +44,7 @@ import Card from "@/ui/Card.astro";
 <script>
   import { getStatus, toggleIntercept, getPending, forwardFlow, dropFlow, forwardAll, dropAll } from "@/api/interceptor/calls";
   import type { PendingFlow, InterceptStatus } from "@/api/interceptor/types";
+  import { applyBadge, interceptorPendingLabel, scannersBadgeText } from "@/navigation/nav";
   import { el, svgIcon } from "@/utils/dom";
 
   const statusDot = document.getElementById("status-dot")!;
@@ -72,6 +73,10 @@ import Card from "@/ui/Card.astro";
 
   function renderStatus(status: InterceptStatus) {
     currentStatus = status;
+    // Same count, same badge as the Sidebar's one-shot read: assign, so
+    // forwarding/dropping down to 0 hides it again.
+    const sidebarBadge = document.getElementById("sidebar-interceptor-badge");
+    if (sidebarBadge) applyBadge(sidebarBadge, status.pending_count, interceptorPendingLabel, scannersBadgeText);
     if (status.enabled) {
       statusDot.className = "inline-flex h-2.5 w-2.5 rounded-full bg-success-500";
       statusText.textContent = "Intercepting";
