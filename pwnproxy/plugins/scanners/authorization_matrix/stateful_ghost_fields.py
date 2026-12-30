@@ -25,6 +25,11 @@ no finding, nothing to restore. When a write is accepted the probe restores the
 captured body best-effort; a field that could not be restored is logged by name
 (the field key is a name, never a value).
 
+The finding's ``response_data`` carries the full serialized Read_after
+response (status, headers and body, like every other scanner's findings) so
+triage can inspect the real body; credentials in it are redacted downstream
+(``redact_response_data()``) before an AI-assisted report uses it.
+
 Only a ``full`` token may run this action: it mutates with POST/PUT/PATCH, and
 sending credentials somewhere is not an agent's call (design D23).
 """
@@ -36,6 +41,8 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
+import httpx
+
 from pwnproxy.plugins.core.session_reader import SessionReader
 from pwnproxy.plugins.scanners.authorization_matrix import diff, stateful_values
 from pwnproxy.plugins.scanners.authorization_matrix import messages_stateful as messages
@@ -46,7 +53,7 @@ from pwnproxy.plugins.scanners.authorization_matrix.identities.models import Tes
 from pwnproxy.plugins.scanners.authorization_matrix.identities.scoping import scoped_identities
 from pwnproxy.shared.scan import urls
 from pwnproxy.shared.scan.finding import Finding
-from pwnproxy.shared.scan.replayer import RequestReplayer
+from pwnproxy.shared.scan.replayer import RequestReplayer, serialize_response
 
 logger = logging.getLogger(__name__)
 
@@ -77,9 +84,13 @@ def _build_finding(
     write_method: str,
     write_status: int,
     read_status: int,
+    read_response: httpx.Response,
     point: Any,
 ) -> Finding:
-    """The finding of one persisted ghost field (names and statuses only)."""
+    """The finding of one persisted ghost field (names and statuses in the
+    evidence; the full serialized Read_after response in ``response_data``,
+    redacted downstream by ``redact_response_data()`` before an AI-assisted
+    report uses it, like every other scanner's findings)."""
     path = urls.path_of(write_flow.url)
     return Finding(
         scanner=SCANNER_NAME,
@@ -113,7 +124,7 @@ def _build_finding(
             "dedup_key": f"stateful:ghost:{ghost.entity_family}:{ghost.field_key}",
         },
         request_data=request_data(point),
-        response_data={"status": read_status},
+        response_data=serialize_response(read_response),
     )
 
 
@@ -214,6 +225,7 @@ async def probe_ghost_fields(
                     write_method=method,
                     write_status=accepted.status_code,
                     read_status=after.status_code,
+                    read_response=after,
                     point=write_point,
                 )
                 if emit(finding):

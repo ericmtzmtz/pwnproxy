@@ -217,6 +217,23 @@ async def test_a_200_that_ignores_the_field_confirms_nothing():
     )
 
 
+async def test_a_persisted_field_carries_the_full_serialized_read_response():
+    """``response_data`` is the ``serialize_response()`` shape of the Read_after
+    response (status, headers, body, body_truncated, length) -- the same
+    evidence every other scanner stores, body included."""
+    _, _, emitted = await _run({"active": False}, "boolean", "active")
+
+    assert [finding.response_data for finding in emitted] == [
+        {
+            "status": 200,
+            "headers": {"content-type": "application/json", "content-length": "26"},
+            "body": '{"active": true, "id": 42}',
+            "body_truncated": False,
+            "length": 26,
+        }
+    ]
+
+
 async def test_a_refused_write_cuts_clean():
     target = RefusingTarget({"note": "old"})
 
