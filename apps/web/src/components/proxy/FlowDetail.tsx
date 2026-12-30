@@ -197,7 +197,7 @@ function CommentsPanel({ flowId }: { flowId: number }) {
           class="flex-1 rounded bg-neutral-950 px-2 py-1.5 text-xs text-neutral-300 border border-neutral-800 placeholder-muted-600"
           onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); handleCreate(); } }}
         />
-        <button onClick={handleCreate} disabled={submitting || !body.trim()} class="rounded bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50">
+        <button onClick={handleCreate} disabled={submitting || !body.trim()} class="rounded bg-solid px-3 py-1.5 text-xs font-medium text-on-solid hover:bg-solid-hover disabled:opacity-50">
           {submitting ? "…" : "Add"}
         </button>
       </div>

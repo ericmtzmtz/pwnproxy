@@ -17,7 +17,7 @@ import Card from "@/ui/Card.astro";
       <div slot="title">In Scope</div>
       <div class="mb-3 flex gap-2">
         <input id="in-scope-input" placeholder="*.example.com" class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-500" />
-        <button id="add-in-scope-btn" class="rounded-md bg-primary-600 px-2 py-1.5 text-xs font-medium text-white hover:bg-primary-500">Add</button>
+        <button id="add-in-scope-btn" class="rounded-md bg-solid px-2 py-1.5 text-xs font-medium text-white hover:bg-solid-hover">Add</button>
       </div>
       <div id="include-list" class="max-h-100 overflow-y-auto">
         <div class="py-8 text-center text-sm text-muted-600">No targets configured</div>
@@ -28,7 +28,7 @@ import Card from "@/ui/Card.astro";
       <div slot="title">Excluded</div>
       <div class="mb-3 flex gap-2">
         <input id="exclude-input" placeholder="*.bad.com" class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-500" />
-        <button id="add-exclude-btn" class="rounded-md bg-primary-600 px-2 py-1.5 text-xs font-medium text-white hover:bg-primary-500">Add</button>
+        <button id="add-exclude-btn" class="rounded-md bg-solid px-2 py-1.5 text-xs font-medium text-white hover:bg-solid-hover">Add</button>
       </div>
       <div id="exclude-list" class="max-h-100 overflow-y-auto">
         <div class="py-8 text-center text-sm text-muted-600">No exclusions</div>
@@ -43,11 +43,11 @@ import Card from "@/ui/Card.astro";
           id="burp-file"
           type="file"
           accept=".json"
-          class="mb-3 block w-full text-xs text-neutral-400 file:mr-2 file:rounded file:border-0 file:bg-primary-800 file:px-2 file:py-1 file:text-xs file:font-medium file:text-primary-200 hover:file:bg-primary-700"
+          class="mb-3 block w-full text-xs text-neutral-400 file:mr-2 file:rounded file:border-0 file:bg-primary-800 file:px-2 file:py-1 file:text-xs file:font-medium file:text-primary-200 hover:file:bg-solid"
         />
         <button
           id="import-btn"
-          class="inline-flex items-center gap-2 rounded-md bg-primary-600 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
+          class="inline-flex items-center gap-2 rounded-md bg-solid px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
           disabled
         >
           Import

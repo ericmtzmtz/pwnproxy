@@ -108,7 +108,7 @@ export function TokenGate() {
       class="m-auto w-full max-w-md border-0 bg-transparent p-6 text-neutral-100 backdrop:bg-neutral-950/95 backdrop:backdrop-blur-sm"
     >
       <div class="mb-5 flex items-center gap-2">
-        <span class="inline-flex h-5 w-5 items-center justify-center rounded-sm bg-primary-500 text-[10px] font-bold text-white">
+        <span class="inline-flex h-5 w-5 items-center justify-center rounded-sm bg-solid text-[10px] font-bold text-on-solid">
           P
         </span>
         <span class="text-base font-bold tracking-tight text-neutral-50">pwnproxy</span>
@@ -225,7 +225,7 @@ export function TokenGate() {
             type="submit"
             disabled={!canSubmit}
             aria-busy={busy}
-            class="mt-4 w-full rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-900 disabled:text-primary-400"
+            class="mt-4 w-full rounded-md bg-solid px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-900 disabled:text-primary-400"
           >
             {busy ? "Checking…" : "Unlock"}
           </button>

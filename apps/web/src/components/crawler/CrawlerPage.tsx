@@ -192,7 +192,7 @@ export function CrawlerPage() {
           {!loading ? (
             <button onClick={handleStart} disabled={!policy.allowed}
               title={policy.reason ?? undefined}
-              class="rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400">
+              class="rounded-md bg-solid px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400">
               Start Crawl
             </button>
           ) : (

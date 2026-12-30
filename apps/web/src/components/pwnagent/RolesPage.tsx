@@ -336,7 +336,7 @@ export function RolesPage() {
           />
           <span
             id="new-role-key-hint"
-            class={`mt-1 block text-xs ${newRoleKeyInvalid ? "text-danger-300" : "text-neutral-500"}`}
+            class={`mt-1 block text-xs ${newRoleKeyInvalid ? "text-danger-300" : "text-neutral-400"}`}
           >
             Lowercase letters, digits and hyphens, starting with a letter (1-64 chars).
           </span>
@@ -521,7 +521,7 @@ export function RolesPage() {
                     <button
                       type="submit"
                       disabled={savingRole}
-                      class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-primary-500 disabled:opacity-50"
+                      class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:opacity-50"
                     >
                       {savingRole ? "Saving…" : "Save role"}
                     </button>
@@ -609,7 +609,7 @@ export function RolesPage() {
                                 type="button"
                                 disabled={savingSkillId === skill.id}
                                 onClick={() => void onSaveSkill(skill)}
-                                class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-primary-500 disabled:opacity-50"
+                                class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:opacity-50"
                               >
                                 {savingSkillId === skill.id ? "Saving…" : "Save skill"}
                               </button>
@@ -758,7 +758,7 @@ export function RolesPage() {
                       type="button"
                       disabled={savingTools}
                       onClick={() => void onSaveTools()}
-                      class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-primary-500 disabled:opacity-50"
+                      class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:opacity-50"
                     >
                       {savingTools ? "Saving…" : "Save tool grants"}
                     </button>

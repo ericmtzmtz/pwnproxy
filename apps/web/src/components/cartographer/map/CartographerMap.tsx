@@ -2574,21 +2574,20 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                   key={`${edge.parentId}->${edge.childId}`}
                   d={edge.path}
                   fill="none"
-                  stroke={highlighted.has(edge.childId) ? "var(--color-primary-400, #38bdf8)" : "var(--color-neutral-600, #525252)"}
+                  style={{ stroke: highlighted.has(edge.childId) ? "var(--color-primary-400)" : "var(--color-neutral-600)" }}
                   stroke-width="1.5"
                 />
               ))}
               {layout.connections.map((line) => (
                 <g key={line.key}>
-                  <path d={line.path} fill="none" stroke="var(--color-info-300, #7dd3fc)" stroke-width="1.5" stroke-dasharray="5 4" />
+                  <path d={line.path} fill="none" style={{ stroke: "var(--color-info-300)" }} stroke-width="1.5" stroke-dasharray="5 4" />
                   <rect
                     x={line.chip.x - line.chip.width / 2}
                     y={line.chip.y - line.chip.height / 2}
                     width={line.chip.width}
                     height={line.chip.height}
                     rx="4"
-                    fill="var(--color-neutral-900, #171717)"
-                    stroke="var(--color-info-300, #7dd3fc)"
+                    style={{ fill: "var(--color-neutral-900)", stroke: "var(--color-info-300)" }}
                   />
                   <text
                     x={line.chip.x}
@@ -2596,7 +2595,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                     text-anchor="middle"
                     font-size="9"
                     font-family="ui-monospace, monospace"
-                    fill="var(--color-info-300, #7dd3fc)"
+                    style={{ fill: "var(--color-info-300)" }}
                   >
                     {line.label}
                   </text>

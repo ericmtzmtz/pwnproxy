@@ -9,10 +9,10 @@ export interface Props {
 const { variant = "primary", size = "md", type = "button", disabled = false } = Astro.props;
 
 const variants: Record<string, string> = {
-  primary: "bg-primary-600 text-white hover:bg-primary-500 disabled:bg-primary-800 disabled:text-primary-400",
+  primary: "bg-solid text-white hover:bg-solid-hover disabled:bg-primary-800 disabled:text-primary-400",
   secondary: "bg-neutral-800 text-neutral-200 hover:bg-neutral-700 disabled:bg-neutral-900 disabled:text-muted-600",
   ghost: "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200 disabled:text-muted-600",
-  danger: "bg-red-800 text-white hover:bg-red-700 disabled:bg-red-900 disabled:text-red-400",
+  danger: "bg-danger-solid text-on-solid hover:bg-danger-solid-hover disabled:bg-danger-900 disabled:text-danger-400",
 };
 
 const sizes: Record<string, string> = {

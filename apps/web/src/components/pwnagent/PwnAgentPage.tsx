@@ -504,7 +504,7 @@ function PwnAgentLive({ sessionName }: { sessionName: string }) {
             <button
               type="submit"
               disabled={kicking}
-              class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-primary-500 disabled:opacity-50"
+              class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:opacity-50"
             >
               {kicking ? "Starting…" : "Start run"}
             </button>
@@ -550,7 +550,7 @@ function PwnAgentLive({ sessionName }: { sessionName: string }) {
                 type="button"
                 onClick={onEnqueueTurn}
                 disabled={enqueueingTurn}
-                class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-primary-500 disabled:opacity-50"
+                class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:opacity-50"
               >
                 {enqueueingTurn ? "Queuing…" : "Run a turn now"}
               </button>
@@ -600,7 +600,7 @@ function PwnAgentLive({ sessionName }: { sessionName: string }) {
                         type="button"
                         disabled={decidingId === approval.id}
                         onClick={() => void onDecide(approval, "approved")}
-                        class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-primary-500 disabled:opacity-50"
+                        class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:opacity-50"
                       >
                         Approve
                       </button>
@@ -706,7 +706,7 @@ function PwnAgentLive({ sessionName }: { sessionName: string }) {
                 <button
                   type="submit"
                   disabled={postingChat || chatText.trim().length === 0}
-                  class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-primary-500 disabled:opacity-50"
+                  class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:opacity-50"
                 >
                   {postingChat ? "Sending…" : "Send"}
                 </button>
@@ -785,7 +785,7 @@ function PwnAgentLive({ sessionName }: { sessionName: string }) {
                   <button
                     type="submit"
                     disabled={creatingTask}
-                    class="col-span-2 justify-self-start rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-primary-500 disabled:opacity-50"
+                    class="col-span-2 justify-self-start rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:opacity-50"
                   >
                     {creatingTask ? "Adding…" : "Add task"}
                   </button>

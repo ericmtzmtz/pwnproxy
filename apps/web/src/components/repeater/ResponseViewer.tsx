@@ -184,7 +184,7 @@ function DiffPanel({ current, currentStatus, onLoadHistory, history, historyLoad
                   <tr key={idx} class={
                     row.type === "del" ? "bg-red-950/40" : row.type === "ins" ? "bg-green-950/40" : ""
                   }>
-                    <td class="w-10 select-none border-r border-neutral-800 px-2 text-right text-neutral-700">
+                    <td class="w-10 select-none border-r border-neutral-800 px-2 text-right text-muted-600">
                       {row.type === "del" ? row.a : ""}
                     </td>
                     <td class="px-2 text-neutral-200">
@@ -364,7 +364,7 @@ export function ResponseViewer({ response, loading }: ResponseViewerProps) {
            * `referrerpolicy` keeps the UI's URL out of the target's logs.
            */
           <iframe
-            class="h-full w-full border-0 bg-white"
+            class="target-frame h-full w-full border-0"
             sandbox=""
             referrerpolicy="no-referrer"
             srcDoc={response.body}

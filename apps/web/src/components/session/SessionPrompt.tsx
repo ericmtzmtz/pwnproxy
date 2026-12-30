@@ -78,7 +78,7 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
         <div class="rounded-lg border border-red-800 bg-red-900/20 p-6 text-center">
           <p class="text-sm font-medium text-danger-500">Connection error</p>
           <p class="mt-1 text-xs text-neutral-400">{error}</p>
-          <button onClick={() => window.location.reload()} class="mt-4 rounded-md bg-primary-600 px-4 py-2 text-xs font-medium text-white hover:bg-primary-500">Retry</button>
+          <button onClick={() => window.location.reload()} class="mt-4 rounded-md bg-solid px-4 py-2 text-xs font-medium text-white hover:bg-solid-hover">Retry</button>
         </div>
       </div>
     );
@@ -123,7 +123,7 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
               <button
                 type="submit"
                 disabled={creating || !newName.trim()}
-                class="rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
+                class="rounded-md bg-solid px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
               >
                 {creating ? "Creating..." : "Create"}
               </button>
@@ -149,7 +149,7 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
           <button
             type="submit"
             disabled={creating || !newName.trim()}
-            class="rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
+            class="rounded-md bg-solid px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
           >
             {creating ? "Creating..." : "Create"}
           </button>

@@ -335,7 +335,7 @@ const onWsMessage = useCallback(
               onClick={() => setMethodFilter(m)}
               class={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                 methodFilter === m
-                  ? "bg-primary-600 text-white"
+                  ? "bg-solid text-white"
                   : "bg-neutral-800 text-neutral-400 hover:bg-neutral-700"
               }`}
             >

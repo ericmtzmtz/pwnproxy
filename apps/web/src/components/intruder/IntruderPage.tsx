@@ -296,7 +296,7 @@ async function handleSendToRepeater(rawReq: string) {
             };
             setAttacks((prev) => [draft, ...prev]);
           }}
-          class="inline-flex items-center gap-1.5 rounded-md bg-primary-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-primary-500"
+          class="inline-flex items-center gap-1.5 rounded-md bg-solid px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-solid-hover"
         >
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-3.5 w-3.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
           New Attack
@@ -485,7 +485,7 @@ async function handleSendToRepeater(rawReq: string) {
               </div>
               <div class="flex gap-2">
                 <button onClick={handleStart} disabled={running}
-                  class="inline-flex items-center gap-1.5 rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
+                  class="inline-flex items-center gap-1.5 rounded-md bg-solid px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
                 >
                   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="h-4 w-4"><polygon points="5 3 19 12 5 21 5 3"/></svg>
                   {running ? "Starting..." : "Start Attack"}
@@ -585,11 +585,11 @@ async function handleSendToRepeater(rawReq: string) {
                         </span>
                         <div class="flex gap-1">
                           <button onClick={() => setRenderMode("raw")}
-                            class={`rounded px-1.5 py-0.5 text-[10px] ${renderMode === "raw" ? "bg-primary-700 text-white" : "text-muted-500 hover:text-neutral-200"}`}
+                            class={`rounded px-1.5 py-0.5 text-[10px] ${renderMode === "raw" ? "bg-solid text-on-solid" : "text-muted-500 hover:text-neutral-200"}`}
                           >Raw</button>
                           {isHtml && (
                             <button onClick={() => setRenderMode("render")}
-                              class={`rounded px-1.5 py-0.5 text-[10px] ${renderMode === "render" ? "bg-primary-700 text-white" : "text-muted-500 hover:text-neutral-200"}`}
+                              class={`rounded px-1.5 py-0.5 text-[10px] ${renderMode === "render" ? "bg-solid text-on-solid" : "text-muted-500 hover:text-neutral-200"}`}
                             >Render</button>
                           )}
                         </div>
@@ -625,7 +625,7 @@ async function handleSendToRepeater(rawReq: string) {
                             sandbox=""
                             referrerpolicy="no-referrer"
                             srcdoc={previewBody}
-                            class="h-full w-full rounded border-0 bg-white"
+                            class="target-frame h-full w-full rounded border-0"
                             title="Response preview"
                           />
                         )}

@@ -153,7 +153,7 @@ export function CartographerRunForm({ policy, running, starting, progress, onRun
           <button
             type="submit"
             disabled={starting}
-            class="rounded-md bg-primary-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-primary-500 disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
+            class="rounded-md bg-solid px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
           >
             {starting ? "Starting…" : "Run Cartographer"}
           </button>
