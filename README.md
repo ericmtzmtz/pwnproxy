@@ -883,14 +883,16 @@ it in this repository — which is not a statement that `70.0` fixes it.
 
 ### Web UI dependencies (`apps/web`)
 
-`npm audit --prefix apps/web` reports open advisories in the Astro toolchain: `astro`,
-`@astrojs/preact`, `svgo`, `css-select`, `domutils`, `node-html-parser`, `vite-prerender-plugin`
-and `semver`; npm only offers a major change of `astro`/`@astrojs/preact` for the `domutils` chain.
-They are not part of the Python install or the proxy.
+As of 2026-12-30, `npm audit --prefix apps/web` reports 0 vulnerabilities in the Web UI
+dependency tree. The packages previously listed here — `astro`, `@astrojs/preact`, `svgo`,
+`css-select`, `domutils`, `node-html-parser`, `vite-prerender-plugin` and `semver` — are still
+installed, but none has an open advisory; `domutils` is pinned to `^4.1.0` through `overrides`
+in `apps/web/package.json`. These are Web UI build dependencies only; they are not part of the
+Python install or the proxy.
 
 ### Fixed in this release
 
-- **npm** (`apps/web`): `astro` remote code execution (critical), `sharp`, `svgo` (×2), `js-yaml`, `smol-toml`; `css-what` pinned to `^8.1.0` through `overrides`.
+- **npm** (`apps/web`): `astro` remote code execution (critical), `sharp`, `svgo` (×2), `js-yaml`, `smol-toml`; `css-what` pinned to `^8.1.0` through `overrides`, and `domutils` pinned to `^4.1.0` through `overrides` (PR #139).
 - **pip**: `weasyprint` SSRF (both variants) in the optional `reports-pdf` extra, now `^70`; `cryptography` raised to `50.0.2`.
 
 ### Residual
