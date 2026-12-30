@@ -134,15 +134,11 @@ class Scene:
     async def _wait_for_subscriber(self, before: int) -> None:
         """Wait until the activated plugin has its consumer subscribed.
 
-        ``InProcessBus`` unregisters a cancelled consumer (a moment after the
-        cancel — see the bus spec of ``backlog-hardening-2026-12``), so the
-        count settles at exactly ``1``; ``HookBus`` (legacy) keeps old queues,
-        so there the wait is for the count to grow past ``before``.
+        Both transports unregister a cancelled consumer (a moment after the
+        cancel), so the count settles at exactly ``1`` while active and ``0``
+        while inactive — never accumulating dead queues across toggles.
         """
-        if self.inprocess is None:
-            await _wait_for(lambda: self._subscribed() > before)
-        else:
-            await _wait_for(lambda: self._subscribed() == 1)
+        await _wait_for(lambda: self._subscribed() == 1)
 
     def _subscribed(self) -> int:
         if self.inprocess is None:
@@ -154,17 +150,10 @@ class Scene:
         return [key for key in self.loader._plugin_tasks if key.startswith(prefix)]
 
     async def toggle(self) -> str:
-        before = self._subscribed()
         status = await self.loader.toggle(PLUGIN)
-        if self.inprocess is None:
-            # Legacy transport: a cancelled consumer keeps its queue, so only
-            # an activation can grow the count.
-            if status == "enabled":
-                await _wait_for(lambda: self._subscribed() > before)
-        else:
-            # The bus unregisters cancelled consumers: the count settles at
-            # 0 while disabled and at 1 while active.
-            await _wait_for(lambda: self._subscribed() == (0 if status == "disabled" else 1))
+        # Both transports unregister cancelled consumers: the count settles
+        # at 0 while disabled and at 1 while active.
+        await _wait_for(lambda: self._subscribed() == (0 if status == "disabled" else 1))
         return status
 
     async def findings_for(self, identifier: str) -> list[tuple[str, str]]:
