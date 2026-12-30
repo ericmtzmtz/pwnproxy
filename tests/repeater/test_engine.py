@@ -53,11 +53,11 @@ async def test_engine_honors_absolute_form_target():
     with patch.object(engine, "_get_client", AsyncMock(return_value=client)):
         await engine.send({
             "method": "GET",
-            "path": "https://wolt.com/en/discovery",
-            "headers": {"Host": "wolt.com"},
+            "path": "https://example.com/en/discovery",
+            "headers": {"Host": "example.com"},
             "body": "",
         })
-    assert client.request.call_args.kwargs["url"] == "https://wolt.com/en/discovery"
+    assert client.request.call_args.kwargs["url"] == "https://example.com/en/discovery"
 
 
 @pytest.mark.asyncio
@@ -66,12 +66,12 @@ async def test_engine_prefers_parsed_url_over_path():
     with patch.object(engine, "_get_client", AsyncMock(return_value=client)):
         await engine.send({
             "method": "GET",
-            "url": "https://wolt.com/x",
+            "url": "https://example.com/x",
             "path": "/ignored",
-            "headers": {"Host": "wolt.com"},
+            "headers": {"Host": "example.com"},
             "body": "",
         })
-    assert client.request.call_args.kwargs["url"] == "https://wolt.com/x"
+    assert client.request.call_args.kwargs["url"] == "https://example.com/x"
 
 
 @pytest.mark.asyncio
@@ -81,7 +81,7 @@ async def test_engine_x_forwarded_proto_still_sets_scheme():
         await engine.send({
             "method": "GET",
             "path": "/en/discovery",
-            "headers": {"Host": "wolt.com", "X-Forwarded-Proto": "https"},
+            "headers": {"Host": "example.com", "X-Forwarded-Proto": "https"},
             "body": "",
         })
-    assert client.request.call_args.kwargs["url"] == "https://wolt.com/en/discovery"
+    assert client.request.call_args.kwargs["url"] == "https://example.com/en/discovery"

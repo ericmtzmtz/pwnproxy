@@ -56,9 +56,9 @@ class TestParseRawRequest:
         assert result["http_version"] == "HTTP/1.1"
 
     def test_absolute_form_target_exposes_url(self):
-        raw = "GET https://wolt.com/en/discovery?x=1 HTTP/1.1\r\nHost: wolt.com\r\n\r\n"
+        raw = "GET https://example.com/en/discovery?x=1 HTTP/1.1\r\nHost: example.com\r\n\r\n"
         result = parse_raw_request(raw)
-        assert result["url"] == "https://wolt.com/en/discovery?x=1"
+        assert result["url"] == "https://example.com/en/discovery?x=1"
         assert result["path"] == "/en/discovery?x=1"
 
     def test_absolute_form_target_without_path(self):

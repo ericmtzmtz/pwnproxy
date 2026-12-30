@@ -470,7 +470,7 @@ class TestTaskRunner:
 class TestStaticAssetFetchFiltering:
     """Manifest rows the fetcher policy would refuse must never be sent.
 
-    Real arc-bbp cases: ``.css`` chunks from the manifest and truncated
+    Real-world cases: ``.css`` chunks from the manifest and truncated
     ``/api/...`` JSON responses (no JS extension) used to reach
     ``fetcher.get()``, where ``validate_asset_url`` raised and the service
     logged a pointless "static asset refused" warning.

@@ -78,3 +78,4 @@ async def test_ledger_records_ok_and_error(tmp_path):
     assert len(rows) == 2
     assert rows[0].status == "ok" and rows[0].input_tokens == 3 and rows[0].request_summary == "sum"
     assert rows[1].status == "error" and rows[1].provider == "openai" and "503" in rows[1].error
+    await engine.dispose()

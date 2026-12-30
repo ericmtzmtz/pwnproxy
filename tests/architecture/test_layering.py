@@ -9,8 +9,9 @@ Two rules, both enforced with an AST walk (so imports hidden inside functions,
    and the cartographer service (and anything else under ``services/``) sits
    above it.
 2. Nothing under ``pwnproxy/`` may import ``apps.`` — ``apps/`` is a consumer of
-   the core, never a dependency. The two exceptions that exist today are
-   declared with their reason, and an obsolete entry fails the test.
+   the core, never a dependency. There are no exceptions: a declared entry
+   that no longer exists fails the test, so adding one back is a conscious
+   decision, not a way to make the guard green.
 """
 
 from __future__ import annotations
@@ -27,20 +28,12 @@ CARTOGRAPHER_PREFIX = "pwnproxy.services.cartographer"
 SHARED_FORBIDDEN_PREFIXES: tuple[str, ...] = (FORBIDDEN_PREFIX, CARTOGRAPHER_PREFIX)
 APPS_PREFIX = "apps"
 
-#: ``(relative file, imported module) -> reason`` for the only two places where
-#: the core still reaches into ``apps/``. Both are scheduled to disappear with
-#: the follow-up change (``tasks.md`` 10.3); adding an entry here is a conscious
-#: decision, not a way to make the guard green.
-DECLARED_APPS_IMPORTS: dict[tuple[str, str], str] = {
-    (
-        "pwnproxy/transport/rest/plugins.py",
-        "apps.terminal.cli.import_cmd",
-    ): "``_parse_burp_scope`` still lives under apps/ (task 10.3 moves it out)",
-    (
-        "pwnproxy/services/proxy/interceptor/tui/screen.py",
-        "apps.terminal.tui.interceptor_widget",
-    ): "the proxy interceptor screen composes a TUI widget that still lives under apps/",
-}
+#: ``(relative file, imported module) -> reason`` for places where the core
+#: reaches into ``apps/``. Empty since the follow-up change (``tasks.md``
+#: 10.3) moved ``_parse_burp_scope`` into ``pwnproxy.services.session`` and
+#: ``InterceptorWidget`` next to the interceptor screen; adding an entry here
+#: is a conscious decision, not a way to make the guard green.
+DECLARED_APPS_IMPORTS: dict[tuple[str, str], str] = {}
 
 
 def _module_name(path: Path) -> str:
@@ -233,13 +226,13 @@ class TestCoreDoesNotImportApps:
         """The AST walk sees imports inside functions, not only module level."""
         (tmp_path / "module.py").write_text(
             "def handler():\n"
-            "    from apps.terminal.cli.import_cmd import _parse_burp_scope\n"
-            "    return _parse_burp_scope\n",
+            "    from apps.example import thing\n"
+            "    return thing\n",
             encoding="utf-8",
         )
 
         assert [(relative, lineno, module) for relative, lineno, module in _scan_core_for_apps(tmp_path)] == [
-            ("module.py", 2, "apps.terminal.cli.import_cmd")
+            ("module.py", 2, "apps.example")
         ]
 
     def test_the_guard_ignores_unrelated_imports(self, tmp_path):
@@ -254,11 +247,11 @@ class TestCoreDoesNotImportApps:
 
     def test_an_obsolete_exception_fails(self, tmp_path):
         """A declared entry that no longer exists must break the guard."""
-        declared = {("transport/rest/plugins.py", "apps.terminal.cli.import_cmd")}
+        declared = {("transport/rest/plugins.py", "apps.example")}
         target = tmp_path / "transport" / "rest"
         target.mkdir(parents=True)
         (target / "plugins.py").write_text(
-            "def scope():\n    from apps.terminal.cli.import_cmd import _parse_burp_scope\n",
+            "def scope():\n    from apps.example import thing\n",
             encoding="utf-8",
         )
         present = {(relative, module) for relative, _, module in _scan_core_for_apps(tmp_path)}
@@ -272,7 +265,7 @@ class TestCoreDoesNotImportApps:
 
         assert (gone - declared, declared - gone) == (
             set(),
-            {("transport/rest/plugins.py", "apps.terminal.cli.import_cmd")},
+            {("transport/rest/plugins.py", "apps.example")},
         )
 
 
