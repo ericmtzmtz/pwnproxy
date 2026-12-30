@@ -54,6 +54,16 @@ export interface AgentVersionsResponse {
   data: AgentVersionItem[];
 }
 
+export interface AgentCreateRequest {
+  /** Slug: lowercase letters, digits and hyphens, starting with a letter. */
+  key: string;
+  name: string;
+  description?: string;
+  system_prompt?: string;
+  /** Empty means no pin; otherwise `provider/model[#effort]`. */
+  model?: string;
+}
+
 export interface AgentUpdateRequest {
   name?: string;
   description?: string;

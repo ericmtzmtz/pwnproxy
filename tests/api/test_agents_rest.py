@@ -1,6 +1,6 @@
 """REST contract tests for the native role catalog (D11/D13, task 5.2).
 
-Seven routes under ``/api/v1/agents`` over the GLOBAL ``agents.db``
+Eight routes under ``/api/v1/agents`` over the GLOBAL ``agents.db``
 (:mod:`pwnproxy.transport.rest.agents`): reads accept any token, writes
 need ``full``. The load-bearing rules under test: body ``422`` beats the
 scope ``403``; ``PUT /{key}`` applies the edit and only THEN bumps the
@@ -132,6 +132,113 @@ class TestReads:
             client.put(f"{BASE}/nope/tools", json=[{"tool": "search_flows", "mode": "allow"}]),
         ]
         assert [r.status_code for r in responses] == [404, 404, 404, 404, 404]
+
+
+class TestCreate:
+    def test_create_returns_201_detail_and_appears_in_list(self, agents_app):
+        client = agents_app.client
+        created = client.post(
+            BASE,
+            json={
+                "key": "my-role",
+                "name": "My Role",
+                "description": "a custom role",
+                "system_prompt": "be helpful",
+                "model": "openrouter/meta/muse#HIGH",
+            },
+        )
+        detail = client.get(f"{BASE}/my-role")
+        listing = client.get(BASE).json()["data"]
+        body = created.json()
+        assert (
+            created.status_code,
+            body["key"],
+            body["name"],
+            body["description"],
+            body["system_prompt"],
+            body["model"],
+            body["enabled"],
+            body["version"],
+            body["skills"],
+            body["tools"],
+            detail.status_code,
+            detail.json()["name"],
+            listing,
+        ) == (
+            201,
+            "my-role",
+            "My Role",
+            "a custom role",
+            "be helpful",
+            "openrouter/meta/muse#high",
+            True,
+            1,
+            [],
+            {},
+            200,
+            "My Role",
+            [
+                {
+                    "key": "demo",
+                    "name": "Demo",
+                    "enabled": True,
+                    "model": None,
+                    "version": 1,
+                    "tools_count": 1,
+                },
+                {
+                    "key": "my-role",
+                    "name": "My Role",
+                    "enabled": True,
+                    "model": "openrouter/meta/muse#high",
+                    "version": 1,
+                    "tools_count": 0,
+                },
+            ],
+        )
+
+    def test_duplicate_key_is_409(self, agents_app):
+        response = agents_app.client.post(
+            BASE, json={"key": "demo", "name": "Demo Again"}
+        )
+        assert (response.status_code, response.json()) == (
+            409,
+            {"detail": "Agent with key 'demo' already exists"},
+        )
+
+    def test_invalid_key_slug_is_422(self, agents_app):
+        client = agents_app.client
+        responses = [
+            client.post(BASE, json={"key": key, "name": "X"})
+            for key in ("MyRole", "my role", "1role", "my_role", "-role", "a" * 65, "")
+        ]
+        assert [r.status_code for r in responses] == [422] * 7
+
+    def test_oversized_system_prompt_and_bad_model_are_422(self, agents_app):
+        client = agents_app.client
+        oversized = client.post(
+            BASE,
+            json={
+                "key": "big-role",
+                "name": "Big",
+                "system_prompt": "x" * (PROMPT_LIMIT + 1),
+            },
+        )
+        bad_model = client.post(
+            BASE, json={"key": "bad-model", "name": "Bad", "model": "nope"}
+        )
+        assert [oversized.status_code, bad_model.status_code] == [422, 422]
+
+    def test_agent_token_cannot_create(self, agents_app, agent_headers):
+        response = agents_app.client.post(
+            BASE,
+            json={"key": "my-role", "name": "My Role"},
+            headers=agent_headers,
+        )
+        assert (response.status_code, response.json()) == (
+            403,
+            {"detail": "This token does not grant access to this resource"},
+        )
 
 
 class TestUpdateAndVersioning:

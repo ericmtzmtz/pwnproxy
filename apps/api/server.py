@@ -97,6 +97,7 @@ async def install_pwnagent_worker_wiring(
     if getattr(session_manager, "_pwnagent_wiring_installed", False):
         return getattr(app.state, "pwnagent_worker", None)
 
+    from pwnproxy.services.agents.seeds import seed_default_agents
     from pwnproxy.services.agents.storage import AgentsStorage, default_agents_engine
     from pwnproxy.services.hunt.service import HuntService
     from pwnproxy.services.pwnagent.api_client import InProcessAgentApi
@@ -113,6 +114,7 @@ async def install_pwnagent_worker_wiring(
     if agents_storage is None:
         agents_storage = AgentsStorage(default_agents_engine())
         app.state.agents_storage = agents_storage
+        await seed_default_agents(agents_storage)
     app.state.pwnagent_api = api
     app.state.pwnagent_worker = None
 

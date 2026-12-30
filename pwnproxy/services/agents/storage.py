@@ -319,9 +319,11 @@ class AgentsStorage:
         """Insert a new role. Used by seeding (:mod:`pwnproxy.services.agents.seeds`).
 
         This is insert-only: it does not check for an existing row first and
-        relies on the ``key`` primary key to reject a duplicate. Editing an
+        relies on the ``key`` primary key to reject a duplicate. Creating a
+        role through the REST ``POST /api/v1/agents`` route uses it too (that
+        route checks for a duplicate first and answers ``409``); editing an
         existing role's fields is the REST ``PUT /api/v1/agents/{key}`` route's
-        job (a later lot), paired with :meth:`bump_version`.
+        job, paired with :meth:`bump_version`.
         """
         await self.create_table()
         async with self._factory() as session:
