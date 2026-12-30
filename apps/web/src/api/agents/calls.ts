@@ -1,6 +1,7 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
 import type {
+  AgentCreateRequest,
   AgentDetail,
   AgentListResponse,
   AgentSkill,
@@ -57,6 +58,10 @@ export async function getAgent(key: string): Promise<AgentDetail> {
 
 export async function listAgentVersions(key: string): Promise<AgentVersionsResponse> {
   return getJson<AgentVersionsResponse>(`/agents/${encodeURIComponent(key)}/versions`);
+}
+
+export async function createAgent(body: AgentCreateRequest): Promise<AgentDetail> {
+  return sendJson<AgentDetail>("/agents", jsonInit("POST", body));
 }
 
 export async function updateAgent(

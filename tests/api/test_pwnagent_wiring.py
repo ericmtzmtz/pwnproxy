@@ -146,3 +146,46 @@ def test_worker_is_rebuilt_per_session_and_previous_hook_survives(tmp_path, monk
                 await engine.dispose()
 
     asyncio.run(scenario())
+
+
+def test_install_pwnagent_worker_wiring_leaves_catalog_empty(tmp_path, monkeypatch):
+    """Real startup must NOT auto-seed the role catalog: it starts empty.
+
+    Unlike the test above, this deliberately does NOT pre-assign
+    ``app.state.agents_storage``: the wiring must build it itself via
+    ``default_agents_engine()`` (which resolves ``PWNPROXY_CONFIG_DIR``),
+    because a pre-assignment would hide a regression in that branch.
+
+    The catalog starts empty on purpose (Eric's decision): the user
+    creates their real roles, with their real private prompts, from
+    ``POST /api/v1/agents`` (the roles tab). ``seed_default_agents()``
+    still exists unchanged in ``pwnproxy/services/agents/seeds.py``
+    (approved in D11, covered by ``tests/agents/test_seeds.py``); it
+    simply has no production caller now.
+    """
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path / "cfg"))
+    (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
+
+    async def scenario() -> None:
+        from apps.api.server import install_pwnagent_worker_wiring
+
+        if hasattr(app.state, "agents_storage"):
+            delattr(app.state, "agents_storage")
+        manager = _FakeManager({})
+        manager.has_active_session = False
+        manager.active_name = None
+        storage = None
+        try:
+            await install_pwnagent_worker_wiring(
+                manager, hook_bus=_RecordingBus(), llm=object()
+            )
+            storage = app.state.agents_storage
+            assert await storage.list_agents() == []
+        finally:
+            for attribute in ("pwnagent_worker", "pwnagent_api", "agents_storage"):
+                if hasattr(app.state, attribute):
+                    delattr(app.state, attribute)
+            if storage is not None:
+                await storage.engine.dispose()
+
+    asyncio.run(scenario())

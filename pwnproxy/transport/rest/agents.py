@@ -1,6 +1,6 @@
 """REST surface of the native role catalog (D11/D13): ``/api/v1/agents``.
 
-Seven routes over the GLOBAL ``agents.db`` (not per-session):
+Eight routes over the GLOBAL ``agents.db`` (not per-session):
 :class:`~pwnproxy.services.agents.storage.AgentsStorage` over
 :func:`~pwnproxy.services.agents.storage.default_agents_engine`, cached
 on ``app.state.agents_storage`` at first use (and pre-seeded by the
@@ -10,9 +10,12 @@ there is no session gate here -- the catalog is account-wide.
 Reads accept any token; writes need ``full``. Error order mirrors the
 siblings: body ``422`` (via the prevalidation dependency, so a
 malformed body beats the scope ``403``) -> scope ``403`` -> ``404``
-unknown role/skill -> ``409`` skill-count cap / ``422`` unknown tool.
+unknown role/skill -> ``409`` duplicate key / skill-count cap /
+``422`` unknown tool.
 
-Validation (D11): ``system_prompt`` <= 32 KB; ``model`` empty (stored
+Validation (D11): a created role's ``key`` is a slug
+(``[a-z][a-z0-9-]{0,63}`` -- lowercase letters, digits and hyphens,
+starting with a letter, 1-64 chars); ``system_prompt`` <= 32 KB; ``model`` empty (stored
 as ``NULL``, the ``[ai]`` default) or ``provider/model[#effort]`` parsed
 by :func:`~pwnproxy.ai.llm.config.split_model_effort`; at most 10
 skills per role, each <= 16 KB; a tool name must exist in the real
@@ -94,6 +97,30 @@ def _validated_model(value: str | None) -> str | None:
     if not sep or not provider or not model_name:
         raise ValueError(f"invalid model {value!r}: expected 'provider/model[#effort]'")
     return f"{base}#{effort}" if effort is not None else base
+
+
+class AgentCreateRequest(BaseModel):
+    """Body of ``POST /``: create a new role in the catalog.
+
+    ``key`` is a slug (lowercase letters, digits and hyphens, starting
+    with a letter, 1-64 characters) so a created role reads like the
+    12 native keys (``pentest-discovery``, ``web-vulns``, ...).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(pattern=r"^[a-z][a-z0-9-]{0,63}$")
+    name: str = Field(min_length=1)
+    description: str = ""
+    system_prompt: str = ""
+    model: str | None = None
+
+    @model_validator(mode="after")
+    def _check_sizes_and_model(self) -> AgentCreateRequest:
+        """D11 caps: prompt bytes and the model shape (``422``)."""
+        _check_utf8_size("system_prompt", self.system_prompt, _MAX_SYSTEM_PROMPT_BYTES)
+        self.model = _validated_model(self.model)
+        return self
 
 
 class AgentUpdateRequest(BaseModel):
@@ -380,6 +407,37 @@ async def list_agent_versions(request: Request, key: str):
             for v in versions
         ]
     }
+
+
+# ── Role creation ────────────────────────────────────────────────────────────
+
+
+@router.post("", status_code=201)
+async def create_agent_route(
+    request: Request,
+    body: AgentCreateRequest,
+    _shape: None = Depends(_prevalidated_body(AgentCreateRequest)),
+    _full: None = Depends(require_scope("full")),
+):
+    """Create a role in the catalog (``201`` with its detail).
+
+    ``409`` when *key* already exists -- checked up front so the caller
+    gets a clean conflict instead of a raw primary-key failure from the
+    insert-only :meth:`AgentsStorage.create_agent`.
+    """
+    storage = _resolve_agents_storage(request)
+    if await storage.get_agent(body.key) is not None:
+        raise HTTPException(
+            status_code=409, detail=f"Agent with key {body.key!r} already exists"
+        )
+    await storage.create_agent(
+        body.key,
+        name=body.name,
+        description=body.description,
+        system_prompt=body.system_prompt,
+        model=body.model,
+    )
+    return await _agent_detail(storage, await _require_agent(storage, body.key))
 
 
 # ── Role edit (PUT bumps the version, D11) ───────────────────────────────────

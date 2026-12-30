@@ -1,6 +1,7 @@
 /** @jsxImportSource preact */
 import { useCallback, useEffect, useState } from "preact/hooks";
 import {
+  createAgent,
   createAgentSkill,
   deleteAgentSkill,
   getAgent,
@@ -20,6 +21,9 @@ import type {
 import { formatTimestamp } from "@/utils/formatTimestamp";
 
 const TOOL_MODES: AgentToolMode[] = ["allow", "ask", "deny"];
+
+/** Same slug rule the server enforces for a created role's key. */
+const ROLE_KEY_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
 
 interface SkillDraft {
   name: string;
@@ -43,8 +47,8 @@ function skillDraftOf(skill: AgentSkill): SkillDraft {
 
 /**
  * Role editor over the global catalog (`/api/v1/agents`, no session):
- * pick a role, edit its name/description/system prompt/model/enabled,
- * manage its skills and its tool grants. There is no read route for
+ * create a role, pick one, edit its name/description/system prompt/
+ * model/enabled, manage its skills and its tool grants. There is no read route for
  * the catalog of valid tool names, so a new grant takes the tool name
  * as free text — the server answers `422` for an unknown tool.
  */
@@ -63,6 +67,14 @@ export function RolesPage() {
   const [model, setModel] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [savingRole, setSavingRole] = useState(false);
+
+  const [newRoleKey, setNewRoleKey] = useState("");
+  const [newRoleName, setNewRoleName] = useState("");
+  const [newRoleDescription, setNewRoleDescription] = useState("");
+  const [newRoleSystemPrompt, setNewRoleSystemPrompt] = useState("");
+  const [newRoleModel, setNewRoleModel] = useState("");
+  const [newRoleKeyTouched, setNewRoleKeyTouched] = useState(false);
+  const [creatingRole, setCreatingRole] = useState(false);
 
   const [skillDrafts, setSkillDrafts] = useState<Record<number, SkillDraft>>({});
   const [savingSkillId, setSavingSkillId] = useState<number | null>(null);
@@ -130,6 +142,46 @@ export function RolesPage() {
     } catch (err) {
       setError(errorText(err, "Failed to load the role."));
       setDetail(null);
+    }
+  };
+
+  const onCreateRole = async (ev: Event): Promise<void> => {
+    ev.preventDefault();
+    const key = newRoleKey.trim();
+    const roleName = newRoleName.trim();
+    if (!key || !roleName) return;
+    if (!ROLE_KEY_PATTERN.test(key)) {
+      setNewRoleKeyTouched(true);
+      setError(
+        "Role key must be a slug: lowercase letters, digits and hyphens, " +
+          "starting with a letter (1-64 chars).",
+      );
+      return;
+    }
+    setCreatingRole(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const fresh = await createAgent({
+        key,
+        name: roleName,
+        description: newRoleDescription,
+        system_prompt: newRoleSystemPrompt,
+        model: newRoleModel.trim(),
+      });
+      setNewRoleKey("");
+      setNewRoleName("");
+      setNewRoleDescription("");
+      setNewRoleSystemPrompt("");
+      setNewRoleModel("");
+      setNewRoleKeyTouched(false);
+      await refreshList();
+      await onSelect(fresh.key);
+      setNotice(`Role "${fresh.name}" created.`);
+    } catch (err) {
+      setError(errorText(err, "Failed to create the role."));
+    } finally {
+      setCreatingRole(false);
     }
   };
 
@@ -263,6 +315,81 @@ export function RolesPage() {
     }
   };
 
+  const newRoleKeyInvalid =
+    newRoleKeyTouched && newRoleKey.trim() !== "" && !ROLE_KEY_PATTERN.test(newRoleKey.trim());
+
+  const newRoleForm = (
+    <section class="rounded-lg border border-neutral-800 bg-neutral-900 px-4 py-3">
+      <h2 class="text-sm font-medium text-neutral-50">New role</h2>
+      <form onSubmit={onCreateRole} class="mt-3 space-y-2">
+        <label class="block text-xs font-medium text-neutral-300">
+          Key
+          <input
+            type="text"
+            required
+            value={newRoleKey}
+            aria-invalid={newRoleKeyInvalid || undefined}
+            aria-describedby="new-role-key-hint"
+            onBlur={() => setNewRoleKeyTouched(true)}
+            onInput={(e) => setNewRoleKey(e.currentTarget.value)}
+            class="mt-1 w-full rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 text-sm text-neutral-100 outline-none focus:border-primary-500"
+          />
+          <span
+            id="new-role-key-hint"
+            class={`mt-1 block text-xs ${newRoleKeyInvalid ? "text-danger-300" : "text-neutral-500"}`}
+          >
+            Lowercase letters, digits and hyphens, starting with a letter (1-64 chars).
+          </span>
+        </label>
+        <label class="block text-xs font-medium text-neutral-300">
+          Name
+          <input
+            type="text"
+            required
+            value={newRoleName}
+            onInput={(e) => setNewRoleName(e.currentTarget.value)}
+            class="mt-1 w-full rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 text-sm text-neutral-100 outline-none focus:border-primary-500"
+          />
+        </label>
+        <label class="block text-xs font-medium text-neutral-300">
+          Description
+          <textarea
+            rows={2}
+            value={newRoleDescription}
+            onInput={(e) => setNewRoleDescription(e.currentTarget.value)}
+            class="mt-1 w-full rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 text-sm text-neutral-100 outline-none focus:border-primary-500"
+          />
+        </label>
+        <label class="block text-xs font-medium text-neutral-300">
+          System prompt
+          <textarea
+            rows={8}
+            value={newRoleSystemPrompt}
+            onInput={(e) => setNewRoleSystemPrompt(e.currentTarget.value)}
+            class="mt-1 w-full rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 font-mono text-xs text-neutral-100 outline-none focus:border-primary-500"
+          />
+        </label>
+        <label class="block text-xs font-medium text-neutral-300">
+          Model pin
+          <input
+            type="text"
+            placeholder="provider/model[#effort] — empty means no pin"
+            value={newRoleModel}
+            onInput={(e) => setNewRoleModel(e.currentTarget.value)}
+            class="mt-1 w-full rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 text-sm text-neutral-100 outline-none focus:border-primary-500"
+          />
+        </label>
+        <button
+          type="submit"
+          disabled={creatingRole}
+          class="rounded-md border border-neutral-700 px-3 py-1.5 text-xs font-medium text-neutral-200 hover:bg-neutral-800 disabled:opacity-50"
+        >
+          {creatingRole ? "Creating…" : "Create role"}
+        </button>
+      </form>
+    </section>
+  );
+
   return (
     <div>
       <div class="mb-6">
@@ -289,9 +416,12 @@ export function RolesPage() {
       {loading ? (
         <p class="text-sm text-neutral-400">Loading roles…</p>
       ) : agents.length === 0 ? (
-        <p class="rounded-lg border border-neutral-800 bg-neutral-900 px-4 py-6 text-sm text-neutral-400">
-          No roles in the catalog yet.
-        </p>
+        <>
+          <p class="rounded-lg border border-neutral-800 bg-neutral-900 px-4 py-6 text-sm text-neutral-400">
+            No roles in the catalog yet. Create the first one:
+          </p>
+          <div class="mt-4">{newRoleForm}</div>
+        </>
       ) : (
         <div class="grid gap-4 lg:grid-cols-[280px_1fr]">
           <section aria-label="Roles" class="space-y-2">
@@ -321,6 +451,7 @@ export function RolesPage() {
                 )}
               </button>
             ))}
+            {newRoleForm}
           </section>
 
           <div class="space-y-4">
