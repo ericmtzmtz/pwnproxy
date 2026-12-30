@@ -154,6 +154,56 @@ class TestReceiverExclusions:
         )
         assert slice_boundaries(source, "ws_transport.js") == []
 
+    def test_broadcast_channel_receivers_are_ignored(self):
+        # BroadcastChannel traffic stays between cooperating contexts of the
+        # same app/origin; it is not a cross-origin postMessage boundary.
+        # Both registration spellings are noise: addEventListener and the
+        # onmessage assignment on the assigned channel variable.
+        assigned = (
+            'var bc = new BroadcastChannel("chan");\n'
+            'bc.addEventListener("message", function (e) { go(e.data); });\n'
+            "bc.onmessage = function (e) { go(e.data); };\n"
+        )
+        assert slice_boundaries(assigned, "bc.js") == []
+        # Inline construction: the receiver walk stops at ``)`` and yields an
+        # empty receiver, so the construction next to the match is the signal.
+        inline = (
+            'new BroadcastChannel("chan").addEventListener("message", '
+            "function (e) { go(e.data); });\n"
+        )
+        assert slice_boundaries(inline, "bc_inline.js") == []
+
+    def test_worker_self_message_listener_is_ignored(self):
+        # In a worker, ``self`` is the worker's own global scope: its message
+        # listener only ever receives from the creating thread, never from an
+        # arbitrary origin.
+        source = 'self.addEventListener("message", function (e) { go(e.data); });\n'
+        assert slice_boundaries(source, "worker.js") == []
+
+    def test_setimmediate_polyfill_listener_is_ignored(self):
+        # The setImmediate polyfill (``setImmediate$`` and its bundler-suffixed
+        # spellings) registers a message listener that only drains a local
+        # callback queue.
+        for receiver in ("setImmediate$", "setImmediate$1", "timers.setImmediate$"):
+            source = f'{receiver}.addEventListener("message", function (e) {{ drain(); }});\n'
+            assert slice_boundaries(source, "polyfill.js") == [], receiver
+
+    def test_real_window_listener_survives_the_noise_exclusions(self):
+        # The exclusions above must not eat a genuine cross-origin window
+        # listener sharing the bundle with the noise receivers.
+        source = (
+            'var bc = new BroadcastChannel("chan");\n'
+            'bc.addEventListener("message", function (e) { go(e.data); });\n'
+            'self.addEventListener("message", function (e) { go(e.data); });\n'
+            'window.addEventListener("message", function (e) {\n'
+            '  if (e.origin === "https://app.example") { go(e.data); }\n'
+            "});\n"
+        )
+        entries = slice_boundaries(source, "mixed.js")
+        assert len(entries) == 1
+        assert entries[0].boundary_type == "postmessage"
+        assert entries[0].checks_origin is True
+
 
 class TestListenerClearing:
     """``onmessage = null | undefined | false`` clears a listener, not a boundary."""

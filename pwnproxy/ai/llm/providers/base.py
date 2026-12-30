@@ -1,6 +1,8 @@
 """Provider contract: turn an LLMRequest into an LLMResponse via httpx."""
 import asyncio
+import json
 import math
+import re
 import time
 from abc import ABC, abstractmethod
 from typing import ClassVar
@@ -44,6 +46,84 @@ def valid_usd_amount(value: object) -> float | None:
         return None
     amount = float(value)
     return amount if math.isfinite(amount) and amount >= 0 else None
+
+
+#: Cap for the provider error excerpt embedded in ``LLMUnavailable`` /
+#: ``LLMRateLimited`` messages: enough to diagnose a 400 (unsupported
+#: ``response_format``, unknown model, …) without dumping the whole body.
+_PROVIDER_ERROR_EXCERPT_MAX_CHARS = 300
+
+#: ``key=value`` secrets inside a provider error body. Runs FIRST (before the
+#: bare-token patterns below) and keeps the key name; the value charset stops
+#: at quotes/brackets so surrounding punctuation survives the redaction.
+_PROVIDER_ERROR_ASSIGNMENT_RE = re.compile(
+    r"\b(api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|password|secret)"
+    r"\b\s*[:=]\s*[^\s\"',;\]\)}]+",
+    re.IGNORECASE,
+)
+
+#: Bare secret-shaped tokens that must never survive into a raised message,
+#: even when a provider echoes request data back inside its error body.
+_PROVIDER_ERROR_SECRET_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"Bearer\s+\S+", re.IGNORECASE),
+    re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
+)
+
+
+def _sanitize_provider_error(text: str) -> str:
+    """One-line, secret-free, length-capped excerpt of a provider error body.
+
+    Control characters and whitespace runs collapse to single spaces, the
+    secret-shaped fragments in :data:`_PROVIDER_ERROR_SECRET_RES` are
+    redacted, and the result is truncated to
+    :data:`_PROVIDER_ERROR_EXCERPT_MAX_CHARS` characters.
+    """
+    cleaned = re.sub(r"[\x00-\x1f\x7f]", " ", text)
+    cleaned = _PROVIDER_ERROR_ASSIGNMENT_RE.sub(r"\1=[REDACTED]", cleaned)
+    for pattern in _PROVIDER_ERROR_SECRET_RES:
+        cleaned = pattern.sub("[REDACTED]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:_PROVIDER_ERROR_EXCERPT_MAX_CHARS]
+
+
+def _provider_error_excerpt(response: httpx.Response) -> str:
+    """Sanitized excerpt of an HTTP error response body, or ``""``.
+
+    Providers report the actionable reason in different envelopes
+    (OpenAI-style ``{"error": {"message": ...}}``, a top-level
+    ``message``/``detail`` field, Anthropic's nested ``error.message``);
+    the known message fields win over the raw body so the excerpt stays
+    the provider's own explanation instead of JSON plumbing. Anything
+    unparsable falls back to the raw text, always through
+    :func:`_sanitize_provider_error`.
+    """
+    try:
+        raw = response.text
+    except (httpx.HTTPError, UnicodeDecodeError, RuntimeError):
+        # Unreadable body (not read yet, bad encoding): the status alone
+        # must still raise cleanly.
+        return ""
+    if not raw or not raw.strip():
+        return ""
+    candidate = raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        nested = parsed.get("error")
+        fields: list[object] = []
+        if isinstance(nested, dict):
+            fields.append(nested.get("message"))
+        elif isinstance(nested, str):
+            fields.append(nested)
+        fields.extend([parsed.get("message"), parsed.get("detail")])
+        for value in fields:
+            if isinstance(value, str) and value.strip():
+                candidate = value
+                break
+    return _sanitize_provider_error(candidate)
 
 
 def function_tool_specs(tools: list[LLMToolSpec]) -> list[dict]:
@@ -158,6 +238,14 @@ class Provider(ABC):
             raise LLMTimeout(self.name) from e
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
+            # The provider's own error text is what makes a 4xx diagnosable
+            # (unsupported response_format, unknown model, …) and lets the
+            # semantic pass detect json_mode rejections; keeping only the
+            # status buried exactly that. Carry a sanitized excerpt.
+            excerpt = _provider_error_excerpt(e.response)
+            detail = f"HTTP {status} from {self.name}"
+            if excerpt:
+                detail = f"{detail}: {excerpt}"
             if status == 429 or status >= 500:
                 # Transient — retryable at the client level with backoff.
                 retry_after = 0.0
@@ -167,8 +255,8 @@ class Provider(ABC):
                         retry_after = float(raw)
                     except (TypeError, ValueError):
                         retry_after = 0.0
-                raise LLMRateLimited(self.name, f"HTTP {status} from {self.name}", retry_after) from e
-            raise LLMUnavailable(self.name, f"HTTP {status} from {self.name}") from e
+                raise LLMRateLimited(self.name, detail, retry_after) from e
+            raise LLMUnavailable(self.name, detail) from e
         except httpx.HTTPError as e:
             raise LLMUnavailable(self.name, f"{type(e).__name__}: {e}") from e
         except ValueError as e:
