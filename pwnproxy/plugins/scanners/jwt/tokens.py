@@ -12,6 +12,9 @@ is **not** a token: without this check every dotted string would fire replays.
 
 **One value, one slot**: the same token in two places is tested once, in the first
 slot of that order. A flow without tokens yields ``[]`` and costs no request.
+Testing once is not substituting once: the replayer drops or replaces **every**
+copy of the value (see :mod:`pwnproxy.plugins.scanners.jwt.replayer`), so no
+leftover copy can answer a control or a probe.
 Percent-decoding is done by hand because the network guard forbids ``urllib``.
 """
 

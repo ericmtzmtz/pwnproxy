@@ -23,6 +23,8 @@ COVERAGE = {
         "points_truncated": 1,
         "points": [{"name": "id", "location": "query", "truncated": True}],
         "capped": True,
+        "requests_sent": 7,
+        "requests_failed": 3,
     },
     "sqli": {
         "scanner": "sqli",
@@ -140,6 +142,8 @@ class TestScanLogRows:
         xss = by_scanner["xss"]
         assert xss["status"] == "completed"
         assert xss["finding_count"] == 2  # both findings belong to xss
+        # The writer persists the coverage counters verbatim, failures included.
+        assert (xss["requests_sent"], xss["requests_failed"]) == (7, 3)
         assert xss["truncated"] == 1
         assert json.loads(xss["truncated_points"]) == COVERAGE["xss"]["points"]
         assert xss["url"] == "http://target.local/a?id=1"
@@ -149,6 +153,8 @@ class TestScanLogRows:
 
         sqli = by_scanner["sqli"]
         assert sqli["finding_count"] == 0
+        # A legacy coverage entry without the counters defaults them to zero.
+        assert (sqli["requests_sent"], sqli["requests_failed"]) == (0, 0)
         assert sqli["truncated"] == 0
         assert sqli["truncated_points"] is None  # nothing truncated -> no JSON
 
