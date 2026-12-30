@@ -31,18 +31,18 @@ test("groups and order are exact", () => {
       ["Target", ["/scope", "/crawler", "/cartographer"]],
       ["Traffic", ["/proxy", "/interceptor"]],
       ["Testing", ["/repeater", "/intruder", "/scanners", "/bruteforce"]],
-      ["Agents", ["/pwnagent", "/hunt"]],
+      ["Agents", ["/agents"]],
       ["Results", ["/reports"]],
     ],
   );
   assert.deepEqual(
     NAV_ITEMS.map((i) => i.href),
-    ["/", "/scope", "/crawler", "/cartographer", "/proxy", "/interceptor", "/repeater", "/intruder", "/scanners", "/bruteforce", "/pwnagent", "/hunt", "/reports", "/settings"],
+    ["/", "/scope", "/crawler", "/cartographer", "/proxy", "/interceptor", "/repeater", "/intruder", "/scanners", "/bruteforce", "/agents", "/reports", "/settings"],
   );
   assert.equal(groupHeadingId("Target"), "nav-target-heading");
 });
 
-test("every page has a nav entry (roles maps to PwnAgent)", () => {
+test("every page has a nav entry (roles maps to Agents)", () => {
   const pagesDir = fileURLToPath(new URL("../src/pages", import.meta.url));
   const routes: string[] = [];
   const walk = (dir: string, prefix: string) => {
@@ -55,8 +55,8 @@ test("every page has a nav entry (roles maps to PwnAgent)", () => {
   };
   walk(pagesDir, "");
   assert.deepEqual(routes.sort(), [
-    "/", "/bruteforce", "/cartographer", "/crawler", "/hunt", "/interceptor", "/intruder",
-    "/proxy", "/pwnagent", "/pwnagent/roles", "/repeater", "/reports", "/scanners", "/scope", "/settings",
+    "/", "/agents", "/agents/roles", "/bruteforce", "/cartographer", "/crawler", "/interceptor",
+    "/intruder", "/proxy", "/repeater", "/reports", "/scanners", "/scope", "/settings",
   ]);
   for (const route of routes) assert.notEqual(activeHrefFor(route), null, route);
 });
@@ -65,14 +65,14 @@ test("icons are unique per item and defined", () => {
   const icons = NAV_ITEMS.map((i) => i.icon);
   assert.equal(new Set(icons).size, icons.length);
   for (const icon of icons) assert.ok(NAV_ICONS[icon]?.length, icon);
-  assert.notEqual(NAV_ITEMS.find((i) => i.href === "/pwnagent")?.icon, NAV_ITEMS.find((i) => i.href === "/hunt")?.icon);
 });
 
-test("active href: exact match and /pwnagent/roles", () => {
+test("active href: exact match and /agents/roles", () => {
   assert.equal(activeHrefFor("/scanners"), "/scanners");
-  assert.equal(activeHrefFor("/pwnagent/roles"), "/pwnagent");
+  assert.equal(activeHrefFor("/agents"), "/agents");
+  assert.equal(activeHrefFor("/agents/roles"), "/agents");
   assert.equal(activeHrefFor("/nope"), null);
-  assert.equal(isActiveItem(NAV_ITEMS.find((i) => i.href === "/pwnagent")!, "/pwnagent/roles"), true);
+  assert.equal(isActiveItem(NAV_ITEMS.find((i) => i.href === "/agents")!, "/agents/roles"), true);
 });
 
 test("sidebar markup: aria, nav label, popover and badge ids", () => {
