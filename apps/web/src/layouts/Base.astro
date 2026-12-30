@@ -18,6 +18,17 @@ const { title, page } = Astro.props;
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <script is:inline>
+      // No-flash theme: set the scheme from localStorage before first paint.
+      // Mirrors src/theme/theme.ts (guarded by tests/theme.test.ts); keep in sync.
+      (function () {
+        var v = null;
+        try { v = localStorage.getItem("pwnproxy-theme"); } catch (err) { v = null; }
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) meta.content = v === "light" || v === "dark" ? v : "light dark";
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link

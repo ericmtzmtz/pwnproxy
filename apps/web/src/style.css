@@ -1,86 +1,144 @@
 @import "tailwindcss";
 
 @theme {
-  --color-neutral-50: hsl(220, 15%, 95%);
-  --color-neutral-100: hsl(220, 12%, 88%);
-  --color-neutral-200: hsl(220, 10%, 78%);
-  --color-neutral-300: hsl(220, 8%, 65%);
-  --color-neutral-400: hsl(220, 6%, 52%);
-  --color-neutral-500: hsl(220, 5%, 40%);
-  --color-neutral-600: hsl(220, 5%, 30%);
-  --color-neutral-700: hsl(220, 6%, 22%);
-  --color-neutral-800: hsl(220, 8%, 15%);
-  --color-neutral-900: hsl(220, 10%, 10%);
-  --color-neutral-950: hsl(220, 12%, 6%);
+  --color-neutral-50: light-dark(hsl(220, 15%, 10%), hsl(220, 15%, 95%));
+  --color-neutral-100: light-dark(hsl(220, 12%, 15%), hsl(220, 12%, 88%));
+  --color-neutral-200: light-dark(hsl(220, 10%, 26%), hsl(220, 10%, 78%));
+  --color-neutral-300: light-dark(hsl(220, 9%, 38%), hsl(220, 8%, 65%));
+  --color-neutral-400: light-dark(hsl(220, 7%, 40%), hsl(220, 6%, 52%));
+  --color-neutral-500: light-dark(hsl(220, 6%, 54%), hsl(220, 5%, 40%));
+  --color-neutral-600: light-dark(hsl(220, 6%, 64%), hsl(220, 5%, 30%));
+  --color-neutral-700: light-dark(hsl(220, 10%, 78%), hsl(220, 6%, 22%));
+  --color-neutral-800: light-dark(hsl(220, 8%, 90%), hsl(220, 8%, 15%));
+  --color-neutral-900: light-dark(hsl(220, 12%, 100%), hsl(220, 10%, 10%));
+  --color-neutral-950: light-dark(hsl(220, 15%, 96%), hsl(220, 12%, 6%));
 
   /* Text-only muted shades. neutral-500/600 keep serving as shared
      background/border tokens, but as TEXT they measure 2.97:1 / 2.02:1 —
      below the 4.5:1 minimum. These two exist only for text and placeholders:
-     measured against the lightest resting surfaces, muted-500 is 6.56:1 on
-     neutral-950, 6.02:1 on neutral-900 and 5.22:1 on neutral-800; muted-600
-     is 6.14:1 / 5.64:1 / 4.89:1 on the same three. */
-  --color-muted-500: hsl(220, 6%, 60%);
-  --color-muted-600: hsl(220, 6%, 58%);
+     measured against the lightest resting surfaces, muted-500 is 5.40:1 on
+     neutral-950, 5.94:1 on neutral-900 and 5.13:1 on neutral-800; muted-600
+     is 4.85:1 / 5.34:1 / 4.60:1 on the same three. Light muted-500 stays
+     darker (higher contrast) than muted-600, and both stay >= 4.5:1. */
+  --color-muted-500: light-dark(hsl(220, 6%, 40%), hsl(220, 6%, 60%));
+  --color-muted-600: light-dark(hsl(220, 6%, 43%), hsl(220, 6%, 58%));
 
-  --color-primary-50: hsl(210, 90%, 95%);
-  --color-primary-100: hsl(210, 85%, 85%);
-  --color-primary-200: hsl(210, 80%, 72%);
-  --color-primary-300: hsl(210, 75%, 60%);
-  --color-primary-400: hsl(210, 70%, 50%);
-  --color-primary-500: hsl(210, 72%, 42%);
-  --color-primary-600: hsl(210, 75%, 35%);
-  --color-primary-700: hsl(210, 78%, 28%);
-  --color-primary-800: hsl(210, 80%, 20%);
-  --color-primary-900: hsl(210, 85%, 14%);
-  --color-primary-950: hsl(210, 90%, 8%);
+  --color-primary-50: light-dark(hsl(210, 90%, 8%), hsl(210, 90%, 95%));
+  --color-primary-100: light-dark(hsl(210, 85%, 14%), hsl(210, 85%, 85%));
+  --color-primary-200: light-dark(hsl(210, 80%, 20%), hsl(210, 80%, 72%));
+  --color-primary-300: light-dark(hsl(210, 78%, 28%), hsl(210, 75%, 60%));
+  --color-primary-400: light-dark(hsl(210, 75%, 35%), hsl(210, 70%, 50%));
+  --color-primary-500: light-dark(hsl(210, 72%, 42%), hsl(210, 72%, 42%));
+  --color-primary-600: light-dark(hsl(210, 72%, 32%), hsl(210, 75%, 35%));
+  --color-primary-700: light-dark(hsl(210, 75%, 60%), hsl(210, 78%, 28%));
+  --color-primary-800: light-dark(hsl(210, 80%, 72%), hsl(210, 80%, 20%));
+  --color-primary-900: light-dark(hsl(210, 85%, 85%), hsl(210, 85%, 14%));
+  --color-primary-950: light-dark(hsl(210, 90%, 95%), hsl(210, 90%, 8%));
 
-  --color-danger-50: hsl(0, 90%, 95%);
-  --color-danger-100: hsl(0, 85%, 85%);
-  --color-danger-200: hsl(0, 80%, 72%);
-  --color-danger-300: hsl(0, 75%, 60%);
-  --color-danger-400: hsl(0, 70%, 50%);
-  --color-danger-500: hsl(0, 72%, 42%);
-  --color-danger-600: hsl(0, 75%, 35%);
-  --color-danger-700: hsl(0, 78%, 28%);
-  --color-danger-800: hsl(0, 80%, 20%);
-  --color-danger-900: hsl(0, 85%, 14%);
-  --color-danger-950: hsl(0, 90%, 8%);
+  --color-danger-50: light-dark(hsl(0, 90%, 8%), hsl(0, 90%, 95%));
+  --color-danger-100: light-dark(hsl(0, 85%, 14%), hsl(0, 85%, 85%));
+  --color-danger-200: light-dark(hsl(0, 80%, 20%), hsl(0, 80%, 72%));
+  --color-danger-300: light-dark(hsl(0, 78%, 28%), hsl(0, 75%, 60%));
+  --color-danger-400: light-dark(hsl(0, 75%, 35%), hsl(0, 70%, 50%));
+  --color-danger-500: light-dark(hsl(0, 72%, 42%), hsl(0, 72%, 42%));
+  --color-danger-600: light-dark(hsl(0, 70%, 50%), hsl(0, 75%, 35%));
+  --color-danger-700: light-dark(hsl(0, 75%, 60%), hsl(0, 78%, 28%));
+  --color-danger-800: light-dark(hsl(0, 80%, 72%), hsl(0, 80%, 20%));
+  --color-danger-900: light-dark(hsl(0, 85%, 85%), hsl(0, 85%, 14%));
+  --color-danger-950: light-dark(hsl(0, 90%, 95%), hsl(0, 90%, 8%));
 
-  --color-warning-50: hsl(35, 90%, 95%);
-  --color-warning-100: hsl(35, 85%, 85%);
-  --color-warning-200: hsl(35, 80%, 72%);
-  --color-warning-300: hsl(35, 75%, 60%);
-  --color-warning-400: hsl(35, 70%, 50%);
-  --color-warning-500: hsl(35, 72%, 42%);
-  --color-warning-600: hsl(35, 75%, 35%);
-  --color-warning-700: hsl(35, 78%, 28%);
-  --color-warning-800: hsl(35, 80%, 20%);
-  --color-warning-900: hsl(35, 85%, 14%);
-  --color-warning-950: hsl(35, 90%, 8%);
+  --color-warning-50: light-dark(hsl(35, 90%, 8%), hsl(35, 90%, 95%));
+  --color-warning-100: light-dark(hsl(35, 85%, 14%), hsl(35, 85%, 85%));
+  --color-warning-200: light-dark(hsl(35, 80%, 20%), hsl(35, 80%, 72%));
+  --color-warning-300: light-dark(hsl(35, 78%, 28%), hsl(35, 75%, 60%));
+  --color-warning-400: light-dark(hsl(35, 72%, 32%), hsl(35, 70%, 50%));
+  --color-warning-500: light-dark(hsl(35, 72%, 30%), hsl(35, 72%, 42%));
+  --color-warning-600: light-dark(hsl(35, 70%, 50%), hsl(35, 75%, 35%));
+  --color-warning-700: light-dark(hsl(35, 75%, 60%), hsl(35, 78%, 28%));
+  --color-warning-800: light-dark(hsl(35, 80%, 72%), hsl(35, 80%, 20%));
+  --color-warning-900: light-dark(hsl(35, 85%, 85%), hsl(35, 85%, 14%));
+  --color-warning-950: light-dark(hsl(35, 90%, 95%), hsl(35, 90%, 8%));
 
-  --color-success-50: hsl(145, 60%, 95%);
-  --color-success-100: hsl(145, 55%, 85%);
-  --color-success-200: hsl(145, 50%, 72%);
-  --color-success-300: hsl(145, 50%, 60%);
-  --color-success-400: hsl(145, 55%, 50%);
-  --color-success-500: hsl(145, 60%, 42%);
-  --color-success-600: hsl(145, 65%, 35%);
-  --color-success-700: hsl(145, 70%, 28%);
-  --color-success-800: hsl(145, 75%, 20%);
-  --color-success-900: hsl(145, 80%, 14%);
-  --color-success-950: hsl(145, 85%, 8%);
+  --color-success-50: light-dark(hsl(145, 85%, 8%), hsl(145, 60%, 95%));
+  --color-success-100: light-dark(hsl(145, 80%, 14%), hsl(145, 55%, 85%));
+  --color-success-200: light-dark(hsl(145, 75%, 20%), hsl(145, 50%, 72%));
+  --color-success-300: light-dark(hsl(145, 70%, 28%), hsl(145, 50%, 60%));
+  --color-success-400: light-dark(hsl(145, 60%, 28%), hsl(145, 55%, 50%));
+  --color-success-500: light-dark(hsl(145, 60%, 30%), hsl(145, 60%, 42%));
+  --color-success-600: light-dark(hsl(145, 55%, 50%), hsl(145, 65%, 35%));
+  --color-success-700: light-dark(hsl(145, 50%, 60%), hsl(145, 70%, 28%));
+  --color-success-800: light-dark(hsl(145, 50%, 72%), hsl(145, 75%, 20%));
+  --color-success-900: light-dark(hsl(145, 55%, 85%), hsl(145, 80%, 14%));
+  --color-success-950: light-dark(hsl(145, 60%, 95%), hsl(145, 85%, 8%));
 
-  --color-info-50: hsl(200, 90%, 95%);
-  --color-info-100: hsl(200, 85%, 85%);
-  --color-info-200: hsl(200, 80%, 72%);
-  --color-info-300: hsl(200, 75%, 60%);
-  --color-info-400: hsl(200, 70%, 50%);
-  --color-info-500: hsl(200, 72%, 42%);
-  --color-info-600: hsl(200, 75%, 35%);
-  --color-info-700: hsl(200, 78%, 28%);
-  --color-info-800: hsl(200, 80%, 20%);
-  --color-info-900: hsl(200, 85%, 14%);
-  --color-info-950: hsl(200, 90%, 8%);
+  --color-info-50: light-dark(hsl(200, 90%, 8%), hsl(200, 90%, 95%));
+  --color-info-100: light-dark(hsl(200, 85%, 14%), hsl(200, 85%, 85%));
+  --color-info-200: light-dark(hsl(200, 80%, 20%), hsl(200, 80%, 72%));
+  --color-info-300: light-dark(hsl(200, 78%, 28%), hsl(200, 75%, 60%));
+  --color-info-400: light-dark(hsl(200, 75%, 35%), hsl(200, 70%, 50%));
+  --color-info-500: light-dark(hsl(200, 72%, 32%), hsl(200, 72%, 42%));
+  --color-info-600: light-dark(hsl(200, 70%, 50%), hsl(200, 75%, 35%));
+  --color-info-700: light-dark(hsl(200, 75%, 60%), hsl(200, 78%, 28%));
+  --color-info-800: light-dark(hsl(200, 80%, 72%), hsl(200, 80%, 20%));
+  --color-info-900: light-dark(hsl(200, 85%, 85%), hsl(200, 85%, 14%));
+  --color-info-950: light-dark(hsl(200, 90%, 95%), hsl(200, 90%, 8%));
+
+
+  /* Non-inverting solid fills: white text must stay legible in both themes. */
+  --color-solid: hsl(210, 75%, 35%);
+  --color-solid-hover: light-dark(hsl(210, 78%, 28%), hsl(210, 72%, 42%));
+  --color-danger-solid: hsl(0, 75%, 35%);
+  --color-danger-solid-hover: light-dark(hsl(0, 78%, 28%), hsl(0, 72%, 42%));
+  --color-on-solid: #ffffff;
+  --color-knob: #ffffff;
+  --color-target-canvas: #ffffff;
+
+  /* Raw Tailwind palette steps actually used in src: dark value is the
+     installed Tailwind value verbatim; the light value is darkened for
+     text steps and lightened for translucent backgrounds. */
+  --color-amber-400: light-dark(hsl(38, 72%, 32%), oklch(82.8% 0.189 84.429));
+  --color-amber-900: light-dark(hsl(38, 72%, 88%), oklch(41.4% 0.112 45.904));
+  --color-blue-300: light-dark(hsl(215, 72%, 32%), oklch(80.9% 0.105 251.813));
+  --color-blue-400: light-dark(hsl(215, 72%, 32%), oklch(70.7% 0.165 254.624));
+  --color-blue-500: light-dark(hsl(215, 72%, 32%), oklch(62.3% 0.214 259.815));
+  --color-blue-800: light-dark(hsl(215, 72%, 82%), oklch(42.4% 0.199 265.638));
+  --color-blue-900: light-dark(hsl(215, 72%, 88%), oklch(37.9% 0.146 265.522));
+  --color-cyan-300: light-dark(hsl(190, 72%, 28%), oklch(86.5% 0.127 207.078));
+  --color-cyan-400: light-dark(hsl(190, 72%, 32%), oklch(78.9% 0.154 211.53));
+  --color-cyan-900: light-dark(hsl(190, 72%, 88%), oklch(39.8% 0.07 227.392));
+  --color-green-400: light-dark(hsl(150, 72%, 26%), oklch(79.2% 0.209 151.711));
+  --color-green-500: light-dark(hsl(150, 72%, 26%), oklch(72.3% 0.219 149.579));
+  --color-green-800: light-dark(hsl(150, 72%, 82%), oklch(44.8% 0.119 151.328));
+  --color-green-900: light-dark(hsl(150, 72%, 88%), oklch(39.3% 0.095 152.535));
+  --color-green-950: light-dark(hsl(150, 72%, 92%), oklch(26.6% 0.065 152.934));
+  --color-orange-300: light-dark(hsl(18, 90%, 38%), oklch(83.7% 0.128 66.29));
+  --color-orange-400: light-dark(hsl(18, 90%, 38%), oklch(75% 0.183 55.934));
+  --color-orange-500: light-dark(hsl(18, 90%, 38%), oklch(70.5% 0.213 47.604));
+  --color-orange-900: light-dark(hsl(28, 72%, 88%), oklch(40.8% 0.123 38.172));
+  --color-pink-400: light-dark(hsl(330, 72%, 32%), oklch(71.8% 0.202 349.761));
+  --color-pink-900: light-dark(hsl(330, 72%, 88%), oklch(40.8% 0.153 2.432));
+  --color-purple-300: light-dark(hsl(280, 72%, 32%), oklch(82.7% 0.119 306.383));
+  --color-purple-400: light-dark(hsl(280, 72%, 32%), oklch(71.4% 0.203 305.504));
+  --color-purple-900: light-dark(hsl(280, 72%, 88%), oklch(38.1% 0.176 304.987));
+  --color-red-200: light-dark(hsl(0, 72%, 32%), oklch(88.5% 0.062 18.334));
+  --color-red-300: light-dark(hsl(0, 75%, 40%), oklch(80.8% 0.114 19.571));
+  --color-red-400: light-dark(hsl(0, 75%, 40%), oklch(70.4% 0.191 22.216));
+  --color-red-500: light-dark(hsl(0, 75%, 40%), oklch(63.7% 0.237 25.331));
+  --color-red-700: light-dark(hsl(0, 72%, 30%), oklch(50.5% 0.213 27.518));
+  --color-red-800: light-dark(hsl(0, 72%, 82%), oklch(44.4% 0.177 26.899));
+  --color-red-900: light-dark(hsl(0, 72%, 88%), oklch(39.6% 0.141 25.723));
+  --color-red-950: light-dark(hsl(0, 72%, 92%), oklch(25.8% 0.092 26.042));
+  --color-sky-300: light-dark(hsl(200, 72%, 32%), oklch(82.8% 0.111 230.318));
+  --color-sky-400: light-dark(hsl(200, 72%, 32%), oklch(74.6% 0.16 232.661));
+  --color-teal-400: light-dark(hsl(175, 72%, 26%), oklch(77.7% 0.152 181.912));
+  --color-teal-900: light-dark(hsl(175, 72%, 88%), oklch(38.6% 0.063 188.416));
+  --color-violet-300: light-dark(hsl(265, 72%, 32%), oklch(81.1% 0.111 293.571));
+  --color-violet-900: light-dark(hsl(265, 72%, 88%), oklch(38% 0.189 293.745));
+  --color-yellow-300: light-dark(hsl(45, 95%, 26%), oklch(90.5% 0.182 98.111));
+  --color-yellow-400: light-dark(hsl(45, 95%, 26%), oklch(85.2% 0.199 91.936));
+  --color-yellow-500: light-dark(hsl(45, 95%, 26%), oklch(79.5% 0.184 86.047));
+  --color-yellow-800: light-dark(hsl(45, 72%, 82%), oklch(47.6% 0.114 61.907));
+  --color-yellow-900: light-dark(hsl(45, 72%, 88%), oklch(42.1% 0.095 57.708));
 
   --font-family-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
 
@@ -104,11 +162,11 @@
   --radius-lg: 6px;
   --radius-xl: 8px;
 
-  --shadow-xs: 0 1px 2px 0 rgba(0, 0, 0, 0.4);
-  --shadow-sm: 0 1px 3px 0 rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.3);
-  --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.4), 0 2px 4px rgba(0, 0, 0, 0.3);
-  --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.4), 0 4px 6px rgba(0, 0, 0, 0.3);
-  --shadow-xl: 0 20px 25px -5px rgba(0, 0, 0, 0.4), 0 10px 10px rgba(0, 0, 0, 0.3);
+  --shadow-xs: 0 1px 2px 0 light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.4));
+  --shadow-sm: 0 1px 3px 0 light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.4)), 0 1px 2px light-dark(rgba(15, 23, 42, 0.05), rgba(0, 0, 0, 0.3));
+  --shadow-md: 0 4px 6px -1px light-dark(rgba(15, 23, 42, 0.08), rgba(0, 0, 0, 0.4)), 0 2px 4px light-dark(rgba(15, 23, 42, 0.05), rgba(0, 0, 0, 0.3));
+  --shadow-lg: 0 10px 15px -3px light-dark(rgba(15, 23, 42, 0.10), rgba(0, 0, 0, 0.4)), 0 4px 6px light-dark(rgba(15, 23, 42, 0.05), rgba(0, 0, 0, 0.3));
+  --shadow-xl: 0 20px 25px -5px light-dark(rgba(15, 23, 42, 0.10), rgba(0, 0, 0, 0.4)), 0 10px 10px light-dark(rgba(15, 23, 42, 0.05), rgba(0, 0, 0, 0.3));
 
   --animate-pulse-slow: pulse-slow 3s ease-in-out infinite;
 }
@@ -131,7 +189,7 @@
 @layer base {
   * { box-sizing: border-box; }
   html {
-    color-scheme: dark;
+    color-scheme: light dark;
     background-color: var(--color-neutral-950);
     color: var(--color-neutral-100);
     -webkit-font-smoothing: antialiased;
@@ -218,4 +276,42 @@
     color: var(--color-muted-500);
     font-style: italic;
   }
+}
+
+
+/* Theme plumbing: the inline script in Base.astro sets the meta content
+   (light dark | light | dark) before paint; :has maps it to color-scheme
+   so light-dark() tokens follow the stored preference, not only the OS. */
+:root { color-scheme: light dark; }
+:root:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+:root:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+
+
+/* Native controls follow the scheme via color-scheme; keep the accent on brand. */
+html { accent-color: var(--color-primary-500); }
+dialog::backdrop { background: light-dark(rgba(15, 23, 42, 0.45), rgba(0, 0, 0, 0.6)); }
+
+/* Rendered target HTML in iframes: always a light canvas, never our theme.
+   The sandbox attribute itself is untouched. */
+.target-frame { color-scheme: only light; background: var(--color-target-canvas); }
+
+/* Theme selector in the sidebar footer (native radios, segmented look).
+   The pill is .theme-pill only: the inner text span inherits its color. */
+.theme-pill {
+  display: inline-flex; align-items: center; gap: 0.25rem; flex: 1; min-width: 0;
+  justify-content: center; height: 100%; padding: 0 0.25rem; border-radius: 0.3125rem;
+  font-size: 0.6875rem; font-weight: 600; color: var(--color-neutral-400);
+  border: 1px solid transparent; cursor: pointer; white-space: nowrap;
+}
+.theme-pill svg { width: 0.75rem; height: 0.75rem; flex: none; }
+.theme-option input:checked + .theme-pill {
+  background: var(--color-primary-800); color: var(--color-primary-200);
+  border-color: var(--color-primary-700);
+}
+.theme-option input:focus-visible + .theme-pill {
+  outline: 2px solid var(--color-primary-400); outline-offset: 2px;
+}
+.theme-option input:not(:checked) + .theme-pill:hover { color: var(--color-neutral-200); }
+@media (forced-colors: active) {
+  .theme-option input:checked + .theme-pill { forced-color-adjust: none; outline: 2px solid Highlight; }
 }

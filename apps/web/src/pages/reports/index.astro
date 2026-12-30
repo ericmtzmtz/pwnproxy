@@ -21,7 +21,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
       <button
         type="button"
         data-scanner="all"
-        class="scanner-filter rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white transition-colors"
+        class="scanner-filter rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white transition-colors"
       >All</button>
     </div>
   </div>
@@ -45,7 +45,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
   const findingsDiv = document.getElementById("findings-content") as HTMLDivElement;
   const filtersDiv = document.getElementById("scanner-filters");
 
-  const FILTER_ACTIVE = "scanner-filter rounded-md px-3 py-1.5 text-xs font-medium transition-colors bg-primary-600 text-white";
+  const FILTER_ACTIVE = "scanner-filter rounded-md px-3 py-1.5 text-xs font-medium transition-colors bg-solid text-white";
   const FILTER_IDLE = "scanner-filter rounded-md px-3 py-1.5 text-xs font-medium transition-colors bg-neutral-800 text-neutral-400 hover:bg-neutral-700";
   const SEVERITY_COLOR: Record<string, string> = { critical: "text-red-400", high: "text-orange-400", medium: "text-yellow-400", low: "text-blue-400", info: "text-neutral-400" };
 

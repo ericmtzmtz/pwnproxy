@@ -377,7 +377,7 @@ export function MapFilterBar<T extends string>(props: MapFilterBarProps<T>) {
         <button
           type="button"
           onClick={onApply}
-          class="rounded-md bg-primary-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-primary-500 focus-visible:outline-2 focus-visible:outline-primary-200"
+          class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-solid-hover focus-visible:outline-2 focus-visible:outline-primary-200"
         >
           Apply
         </button>
