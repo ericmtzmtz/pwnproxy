@@ -1264,8 +1264,9 @@ class TestSemanticCountersInRunSummary:
         # the run summary must report slices_per_asset_capped == 2 (no slice
         # here is a link table).
         bundle = "".join(
-            'fetch("/api/cap/item%d", {method: "GET"});\nvar pad%d = "%s%d";\n'
-            % (index, index, "x" * 200, index)
+            'fetch("/api/cap/item{}", {{method: "GET"}});\nvar pad{} = "{}{}";\n'.format(
+                index, index, "x" * 200, index
+            )
             for index in range(6)
         )
         traffic_engine = _make_engine(tmp_path / "traffic.db")

@@ -1322,12 +1322,12 @@ class TestCrawlerAPIConflict:
         passes by timing luck. The insert/index/409 path under test is the
         real one.
         """
-        import httpx
-
         # importlib on purpose: ``pwnproxy.transport.rest.__init__`` binds
         # the name ``crawler`` to the router, shadowing the submodule for
         # every ``import ... crawler`` spelling.
         import importlib
+
+        import httpx
 
         crawler_api = importlib.import_module("pwnproxy.transport.rest.crawler")
         from pwnproxy.transport.rest.app import app
