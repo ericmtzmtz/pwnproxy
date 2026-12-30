@@ -20,12 +20,13 @@ import {
   formatPwnAgentMessageText,
   formatPwnAgentRunCost,
   groupPwnAgentTasksByStatus,
+  groupPwnAgentTasksForBoard,
   hasPwnAgentMessageGap,
   isTerminalPwnAgentRunStatus,
   mergePwnAgentMessages,
   mergePwnAgentTasks,
   pwnAgentMessageLinks,
-} from "../src/components/pwnagent/pwnagentState.ts";
+} from "../src/components/agents/pwnagentState.ts";
 import type {
   PwnAgentMessage,
   PwnAgentTask,
@@ -139,7 +140,7 @@ test("a card without payload falls back to its body, verbatim", () => {
 
 test("a card links its finding to /reports and each evidence flow to /repeater", () => {
   assert.deepEqual(pwnAgentMessageLinks(card()), [
-    { href: "/reports", label: "Hallazgo #42" },
+    { href: "/reports", label: "Finding #42" },
     { href: "/repeater", label: "Flow #11" },
     { href: "/repeater", label: "Flow #12" },
   ]);
@@ -150,7 +151,7 @@ test("a card with a string finding_id links it the same way", () => {
     pwnAgentMessageLinks(
       card({ payload: { type: "finding", title: "t", body: "b", finding_id: "f-9" } }),
     ),
-    [{ href: "/reports", label: "Hallazgo #f-9" }],
+    [{ href: "/reports", label: "Finding #f-9" }],
   );
 });
 
@@ -224,6 +225,70 @@ test("board grouping follows workflow order, urgent first inside a column", () =
       ["discarded", []],
     ],
   );
+});
+
+test("board grouping for the vertical list: Needs you, In progress, Proposed, Blocked; Done/Discarded folded", () => {
+  const tasks = [
+    task({ id: "proposed-a", status: "proposed", priority: 90 }),
+    task({ id: "proposed-b", status: "proposed", priority: 10 }),
+    task({ id: "blocked-a", status: "blocked", priority: 20 }),
+    task({ id: "needs-a", status: "awaiting_human", priority: 40 }),
+    task({ id: "progress-a", status: "in_progress", priority: 30 }),
+    task({ id: "done-a", status: "done", priority: 5 }),
+    task({ id: "done-b", status: "done", priority: 15 }),
+    task({ id: "discarded-a", status: "discarded", priority: 25 }),
+  ];
+  const board = groupPwnAgentTasksForBoard(tasks);
+  assert.deepEqual(
+    board.open.map((group) => [group.status, group.tasks.map((item) => item.id)]),
+    [
+      ["awaiting_human", ["needs-a"]],
+      ["in_progress", ["progress-a"]],
+      ["proposed", ["proposed-b", "proposed-a"]],
+      ["blocked", ["blocked-a"]],
+    ],
+  );
+  assert.deepEqual(
+    board.folded.map((group) => [group.status, group.tasks.map((item) => item.id)]),
+    [
+      ["done", ["done-a", "done-b"]],
+      ["discarded", ["discarded-a"]],
+    ],
+  );
+  assert.equal(board.foldedCount, 3);
+  assert.equal(board.empty, false);
+});
+
+test("board grouping omits empty groups and flags a board with no tasks", () => {
+  const onlyProposed = groupPwnAgentTasksForBoard([task({ id: "p", status: "proposed" })]);
+  assert.deepEqual(
+    onlyProposed.open.map((group) => group.status),
+    ["proposed"],
+  );
+  assert.deepEqual(onlyProposed.folded, []);
+  assert.equal(onlyProposed.foldedCount, 0);
+  assert.equal(onlyProposed.empty, false);
+
+  const onlyDone = groupPwnAgentTasksForBoard([
+    task({ id: "d1", status: "done" }),
+    task({ id: "d2", status: "discarded" }),
+  ]);
+  assert.deepEqual(onlyDone.open, []);
+  assert.deepEqual(
+    onlyDone.folded.map((group) => [group.status, group.tasks.length]),
+    [
+      ["done", 1],
+      ["discarded", 1],
+    ],
+  );
+  assert.equal(onlyDone.foldedCount, 2);
+  assert.equal(onlyDone.empty, false);
+
+  const empty = groupPwnAgentTasksForBoard([]);
+  assert.deepEqual(empty.open, []);
+  assert.deepEqual(empty.folded, []);
+  assert.equal(empty.foldedCount, 0);
+  assert.equal(empty.empty, true);
 });
 
 test("merging tasks upserts by id (live notice replaces the row)", () => {

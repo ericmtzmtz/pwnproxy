@@ -13,17 +13,11 @@ import type {
   PwnAgentTaskStatus,
   PwnAgentTurn,
 } from "../../api/pwnagent/types.ts";
+import { isTerminalRunStatus } from "./agentsState.ts";
 
 /** Run statuses that never move again: no writes, no 30 s relay. */
-const TERMINAL_RUN_STATUSES = new Set([
-  "completed",
-  "failed",
-  "stopped_on_proof",
-  "abandoned",
-]);
-
 export function isTerminalPwnAgentRunStatus(status: string): boolean {
-  return TERMINAL_RUN_STATUSES.has(status);
+  return isTerminalRunStatus(status);
 }
 
 /**
@@ -61,7 +55,7 @@ export function pwnAgentMessageLinks(message: PwnAgentMessage): PwnAgentMessageL
   if (!payload) return [];
   const links: PwnAgentMessageLink[] = [];
   if (payload.finding_id !== null && payload.finding_id !== undefined && payload.finding_id !== "") {
-    links.push({ href: "/reports", label: `Hallazgo #${payload.finding_id}` });
+    links.push({ href: "/reports", label: `Finding #${payload.finding_id}` });
   }
   for (const flowId of payload.evidence_flow_ids ?? []) {
     links.push({ href: "/repeater", label: `Flow #${flowId}` });
@@ -137,6 +131,56 @@ export function groupPwnAgentTasksByStatus(tasks: PwnAgentTask[]): PwnAgentBoard
       .filter((task) => task.status === status)
       .sort((a, b) => a.priority - b.priority || a.created_at.localeCompare(b.created_at)),
   }));
+}
+
+/**
+ * Board group order for the vertical board: what needs the human first,
+ * then active work, then the backlog, then blocked; done and discarded
+ * fold away behind one toggle.
+ */
+export const BOARD_GROUP_ORDER: PwnAgentTaskStatus[] = [
+  "awaiting_human",
+  "in_progress",
+  "proposed",
+  "blocked",
+];
+
+/** Statuses shown folded behind the «Done / Discarded» toggle. */
+export const BOARD_FOLDED_ORDER: PwnAgentTaskStatus[] = ["done", "discarded"];
+
+export interface PwnAgentBoardSection {
+  status: PwnAgentTaskStatus;
+  tasks: PwnAgentTask[];
+}
+
+export interface PwnAgentBoardGroups {
+  /** Open groups, in board order; empty groups are omitted. */
+  open: PwnAgentBoardSection[];
+  /** Folded groups (done, discarded), in that order; empty ones omitted. */
+  folded: PwnAgentBoardSection[];
+  /** Total tasks behind the fold, for the toggle label. */
+  foldedCount: number;
+  /** True when no task lands in any board group. */
+  empty: boolean;
+}
+
+/**
+ * Board layout for the vertical list: open groups in {@link BOARD_GROUP_ORDER}
+ * (empty groups not shown), folded groups in {@link BOARD_FOLDED_ORDER},
+ * and `empty` when only the single «No tasks yet» line should show.
+ */
+export function groupPwnAgentTasksForBoard(tasks: PwnAgentTask[]): PwnAgentBoardGroups {
+  const byStatus = new Map(
+    groupPwnAgentTasksByStatus(tasks).map((column) => [column.status, column.tasks]),
+  );
+  const section = (status: PwnAgentTaskStatus): PwnAgentBoardSection => ({
+    status,
+    tasks: byStatus.get(status) ?? [],
+  });
+  const open = BOARD_GROUP_ORDER.map(section).filter((group) => group.tasks.length > 0);
+  const folded = BOARD_FOLDED_ORDER.map(section).filter((group) => group.tasks.length > 0);
+  const foldedCount = folded.reduce((sum, group) => sum + group.tasks.length, 0);
+  return { open, folded, foldedCount, empty: open.length === 0 && folded.length === 0 };
 }
 
 export interface PwnAgentRunCost {

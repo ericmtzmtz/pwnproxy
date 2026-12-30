@@ -15,6 +15,8 @@ export type PwnAgentTaskStatus =
 
 export interface PwnAgentRunItem {
   id: string;
+  /** Absent on older servers: treat as unknown, never guess. */
+  origin?: "pwnagent" | "external" | string | null;
   status: string;
   started_at: string;
   ended_at: string | null;
@@ -133,4 +135,10 @@ export interface PwnAgentCreateParticipantResponse {
   id: string;
   name: string;
   cap: string;
+}
+
+/** Answer of `POST /pwnagent/runs/{run_id}/stop`: which primitive found a turn. */
+export interface PwnAgentStopResponse {
+  cancelled_queued: boolean;
+  flagged_running: boolean;
 }
