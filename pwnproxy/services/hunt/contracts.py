@@ -34,6 +34,17 @@ class HuntStatus(str, enum.Enum):
     ABANDONED = "abandoned"
 
 
+class HuntRunOrigin(str, enum.Enum):
+    """Who opened a hunt run: the server decides, the client only reads it.
+
+    ``PWNAGENT`` is stamped only by ``POST /api/v1/pwnagent/kick``; every
+    other run is ``EXTERNAL`` (opened directly through ``POST /runs``).
+    """
+
+    PWNAGENT = "pwnagent"
+    EXTERNAL = "external"
+
+
 #: Legal transitions: current state -> set of allowed next states (D3 table).
 #: ``running`` and ``awaiting_approval`` are the only non-terminal states;
 #: only ``running`` can reach ``abandoned`` (D3.1: "Solo running se abandona").

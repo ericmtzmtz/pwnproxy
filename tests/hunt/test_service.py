@@ -123,6 +123,7 @@ class TestCreateRun:
             assert (change.item, change.events) == (
                 {
                     "id": change.item["id"],
+                    "origin": "external",
                     "status": "running",
                     "started_at": frozen_clock.iso(1),
                     "ended_at": None,
@@ -133,6 +134,33 @@ class TestCreateRun:
                 },
                 (),
             )
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_origin_defaults_to_external(self, tmp_path, frozen_clock):
+        from pwnproxy.services.hunt.contracts import HuntRunOrigin
+
+        service, engine = await _make_service(tmp_path)
+        try:
+            change = await service.create_run()
+            assert change.item["origin"] == HuntRunOrigin.EXTERNAL.value
+            assert change.item["origin"] == "external"
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_create_run_with_pwnagent_origin(self, tmp_path, frozen_clock):
+        from pwnproxy.services.hunt.contracts import HuntRunOrigin
+
+        service, engine = await _make_service(tmp_path)
+        try:
+            change = await service.create_run(origin=HuntRunOrigin.PWNAGENT)
+            assert change.item["origin"] == "pwnagent"
+            fetched = await service.get_run(change.item["id"])
+            assert fetched.item["origin"] == "pwnagent"
+            listed = await service.list_runs()
+            assert [run["origin"] for run in listed.item["runs"]] == ["pwnagent"]
         finally:
             await engine.dispose()
 
