@@ -151,6 +151,38 @@ def register_flow_tools(mcp, *, get_client, ok) -> None:
     """
 
     @mcp.tool()
+    async def list_flows(
+        limit: int = 50,
+        offset: int = 0,
+        host: str | None = None,
+        path_contains: str | None = None,
+        method: str | None = None,
+        status_code: int | None = None,
+    ) -> str:
+        """List proxied flows (full detail). Use search_flows for the compact tactical view."""
+        return ok(
+            await get_client().get(
+                "/flows",
+                params=build_flow_search_params(
+                    host=host,
+                    path_contains=path_contains,
+                    method=method,
+                    status_code=status_code,
+                    limit=limit,
+                    offset=offset,
+                ),
+            )
+        )
+
+    @mcp.tool()
+    async def get_flow(flow_id: int) -> str:
+        return ok(await get_client().get(f"/flows/{flow_id}"))
+
+    @mcp.tool()
+    async def delete_flow(flow_id: int) -> str:
+        return ok(await get_client().delete(f"/flows/{flow_id}"))
+
+    @mcp.tool()
     async def search_flows(
         host: str | None = None,
         path_contains: str | None = None,
