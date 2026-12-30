@@ -2,6 +2,7 @@ import logging
 
 import mitmproxy.http
 
+from pwnproxy.shared.flow_filter import auto_scan_enabled
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.shared.models import Flow
 
@@ -28,6 +29,8 @@ class HookRelayAddon:
         copied here. Behind an unwired filter (legacy/unit wiring) the flow is
         let through, same as :meth:`_in_scope`.
         """
+        if not auto_scan_enabled():
+            return False
         if self._flow_filter is None:
             return True
         return self._flow_filter.allow_active_scan(url)

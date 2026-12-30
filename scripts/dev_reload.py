@@ -194,6 +194,13 @@ def kill_process_tree(proc: subprocess.Popen, timeout: float = 8.0) -> bool:
     return proc.poll() is not None
 
 
+# The health URL is loopback: never go through a proxy. The default
+# opener consults the system/env proxy configuration (on Windows, the
+# registry proxy), which can route the probe through a dead or slow
+# proxy and inflate the measured "API ready" time.
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def poll_health(url: str, timeout: float = HEALTH_TIMEOUT, interval: float = 0.5, errors: list | None = None) -> float | None:
     """Poll *url* until it answers (<500); return elapsed seconds or None.
 
@@ -204,7 +211,7 @@ def poll_health(url: str, timeout: float = HEALTH_TIMEOUT, interval: float = 0.5
     deadline = started + timeout
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=2) as response:  # noqa: S310
+            with _NO_PROXY_OPENER.open(url, timeout=2) as response:  # noqa: S310
                 if 200 <= response.status < 500:
                     return time.monotonic() - started
                 if errors is not None:

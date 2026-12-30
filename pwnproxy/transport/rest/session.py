@@ -1,13 +1,16 @@
 import json
 import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pwnproxy.services.session.backup import BackupFailedError
-from pwnproxy.services.session.manager import SessionBusyError
+from pwnproxy.services.session.manager import ScopeConfig, SessionBusyError
+from pwnproxy.shared.flow_filter import FlowFilter
 
 router = APIRouter(prefix="/api/v1", tags=["sessions"])
 
@@ -103,10 +106,26 @@ async def push_scope(request: Request) -> None:
         return
     scope_dict = manager.scope.to_dict()
 
-    # Interceptor addon (embedded mode): re-wire if available.
+    # Interceptor addon (embedded mode): re-wire if available. The addon
+    # calls ``self._flow_filter.allow(url)``, so it needs a real FlowFilter
+    # — a lambda raises AttributeError on the first intercepted flow. The
+    # boot-wired main-process filter wins when there is one (it already
+    # follows the scope through its provider and carries the capture
+    # switch); otherwise build one over the manager's live scope.
     intercept = getattr(request.app.state, "interceptor_controller", None)
     if intercept and hasattr(intercept, "_addon"):
-        intercept._addon.set_scope_filter(lambda url: manager.scope.is_in_scope(url))
+        set_scope_filter = getattr(intercept._addon, "set_scope_filter", None)
+        if callable(set_scope_filter):
+            session_filter = getattr(manager, "flow_filter", None)
+            if not isinstance(session_filter, FlowFilter):
+                get_scope = getattr(manager, "get_scope", None)
+                provider = (
+                    cast("Callable[[], ScopeConfig]", get_scope)
+                    if callable(get_scope)
+                    else None
+                )
+                session_filter = FlowFilter(manager.scope, scope_provider=provider)
+            set_scope_filter(session_filter)
 
     # Proxy: the embedded engine hot-swaps its FlowFilter; the subprocess
     # worker receives the scope over stdin (also while still starting).

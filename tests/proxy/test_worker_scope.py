@@ -10,12 +10,13 @@ import asyncio
 import json
 import os
 import socket
+import sys
 
 import mitmproxy.connection as conn
 import pytest
 from mitmproxy import http
 
-from pwnproxy.services.proxy.proxy_worker import BridgeRelay, ProxyWorker
+from pwnproxy.services.proxy.proxy_worker import BridgeRelay, ProxyWorker, _parse_args
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.flow_filter import FlowFilter
 from pwnproxy.shared.parent_channel import ParentChannel
@@ -145,6 +146,55 @@ class TestWorkerScopeChannel:
         assert worker._failure_sentence(OSError("could not bind")) == (
             "10.9.9.9 is not an address of this machine. Check --host."
         )
+
+    def test_capture_flag_can_be_turned_off_from_the_cli(self, monkeypatch):
+        """store_true with default=True could never turn capture off."""
+        monkeypatch.setattr(sys, "argv", ["proxy_worker"])
+        assert _parse_args().capture_enabled is True
+        monkeypatch.setattr(sys, "argv", ["proxy_worker", "--capture-enabled"])
+        assert _parse_args().capture_enabled is True
+        monkeypatch.setattr(sys, "argv", ["proxy_worker", "--no-capture-enabled"])
+        assert _parse_args().capture_enabled is False
+
+    def test_capture_updated_topic_toggles_the_live_filter(self):
+        worker = ProxyWorker(_args("/nonexistent/traffic.db"))
+        assert worker._flow_filter.allow("http://anything.com/x")
+
+        worker._on_parent_message("capture.updated", {"enabled": False})
+        assert worker._flow_filter.allow("http://anything.com/x") is False
+
+        worker._on_parent_message("capture.updated", {"enabled": True})
+        assert worker._flow_filter.allow("http://anything.com/x")
+
+    def test_worker_honours_capture_disabled_at_construction(self):
+        ns = _args("/nonexistent/traffic.db")
+        ns.capture_enabled = False
+        worker = ProxyWorker(ns)
+        assert worker._flow_filter.allow("http://anything.com/x") is False
+
+    @pytest.mark.asyncio
+    async def test_bridge_relay_publishes_nothing_while_capture_is_off(self):
+        worker = ProxyWorker(_args("/nonexistent/traffic.db"))
+        worker._on_parent_message("capture.updated", {"enabled": False})
+
+        class _RecordingBridge:
+            def __init__(self):
+                self.events: list[tuple[str, dict]] = []
+
+            async def publish(self, topic, data):
+                self.events.append((topic, data))
+
+        bridge = _RecordingBridge()
+        relay = BridgeRelay(bridge, worker._flow_filter)
+        client = conn.Client(peername=("127.0.0.1", 1234), sockname=("1.2.3.4", 5678))
+        server = conn.Server(peername=("93.184.216.34", 443), address=("93.184.216.34", 443))
+        flow = http.HTTPFlow(client, server)
+        flow.request = http.Request.make("GET", "http://example.com/x")
+        flow.response = http.Response.make(200, b"ok", {"content-type": "text/plain"})
+
+        relay.response(flow)
+        await asyncio.sleep(0)
+        assert bridge.events == []
 
     def test_unknown_topic_leaves_the_filter_unchanged(self):
         worker = ProxyWorker(_args("/nonexistent/traffic.db"))

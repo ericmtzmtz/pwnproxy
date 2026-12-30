@@ -152,6 +152,24 @@ class TestPollHealth:
             server.shutdown()
             server.server_close()
 
+    def test_poll_health_bypasses_the_system_proxy(self, monkeypatch):
+        """A dead system/env proxy must not inflate (or break) the probe:
+        the health URL is loopback, so it is polled with no proxy at all."""
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+        monkeypatch.delenv("no_proxy", raising=False)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _HealthHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/api/v1/health"
+            elapsed = dev_reload.poll_health(url, timeout=3.0, interval=0.1)
+            assert elapsed is not None
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_returns_none_when_nothing_answers(self):
         port = _free_port()  # nothing listens there
         elapsed = dev_reload.poll_health(f"http://127.0.0.1:{port}/health", timeout=0.3, interval=0.1)
