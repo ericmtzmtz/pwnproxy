@@ -215,6 +215,9 @@ class RunORM(CartographerBase):
     bundles_truncated: Mapped[int] = mapped_column(Integer, default=0)
     static_assets_fetched: Mapped[int] = mapped_column(Integer, default=0)
     slices_total: Mapped[int] = mapped_column(Integer, default=0)
+    #: Semantic-pass counters (additive columns; legacy rows read ``0``).
+    slices_per_asset_capped: Mapped[int] = mapped_column(Integer, default=0)
+    link_table_slices_demoted: Mapped[int] = mapped_column(Integer, default=0)
     shadow_endpoints_count: Mapped[int] = mapped_column(Integer, default=0)
     blocked_endpoints_count: Mapped[int] = mapped_column(Integer, default=0)
     unsent_ghost_fields_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -2059,6 +2062,8 @@ def _row_to_summary(row: RunORM) -> CartographerRunSummary:
         bundles_truncated=row.bundles_truncated,
         static_assets_fetched=row.static_assets_fetched,
         slices_total=row.slices_total,
+        slices_per_asset_capped=row.slices_per_asset_capped,
+        link_table_slices_demoted=row.link_table_slices_demoted,
         shadow_endpoints_count=row.shadow_endpoints_count,
         blocked_endpoints_count=row.blocked_endpoints_count,
         unsent_ghost_fields_count=row.unsent_ghost_fields_count,

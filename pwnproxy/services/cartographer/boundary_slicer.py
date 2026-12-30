@@ -5,8 +5,10 @@ with static, deterministic signals:
 
 - ``postmessage``: ``window.addEventListener("message", ...)`` / ``onmessage``
   receivers, excluding ``MessageChannel`` polyfill ports (``port1``/``port2``),
-  pure-transport ``WebSocket.onmessage`` handlers, and ``onmessage``
-  assignments that only CLEAR a listener (``= null``/``undefined``/``false``).
+  pure-transport ``WebSocket.onmessage`` handlers, ``onmessage`` assignments
+  that only CLEAR a listener (``= null``/``undefined``/``false``), and the
+  non-cross-origin receivers ``BroadcastChannel`` instances, a worker's own
+  ``self`` global and the ``setImmediate`` polyfill target.
 - ``chrome_runtime_on_message``: ``chrome/browser.runtime.onMessage|
   onMessageExternal|onConnect`` listeners.
 - ``shared_worker``: ``new SharedWorker(...)`` and its port listeners.
@@ -72,6 +74,7 @@ _ONMESSAGE_CLEAR_RE = re.compile(r"\s*(?:null|undefined|false)\b")
 _RUNTIME_LISTENER_RE = re.compile(r"(?:chrome|browser)\.runtime\.on(?:Message|MessageExternal|Connect)\b")
 _ADD_LISTENER_RE = re.compile(r"\.addListener\s*\(")
 _SHARED_WORKER_RE = re.compile(r"new\s+SharedWorker\s*\(")
+_BROADCAST_CHANNEL_RE = re.compile(r"new\s+BroadcastChannel\s*\(")
 _MESSAGE_CHANNEL_RE = re.compile(r"new\s+MessageChannel\s*\(")
 _IPC_SEND_RE = re.compile(r"(?:chrome|browser)\.runtime\.(?:sendMessage|connect)\s*\(")
 _CUSTOM_EVENT_RE = re.compile(r"""new\s+CustomEvent\s*\(\s*["']([^"']{1,80})["']""")
@@ -233,10 +236,53 @@ def _port_receiver_class(source: str) -> str:
     return "postmessage"
 
 
+def _is_broadcast_channel_receiver(receiver: str, source: str, match_start: int | None) -> bool:
+    """True when *receiver* is a ``BroadcastChannel`` instance.
+
+    Three shapes count: the receiver chain names ``BroadcastChannel``
+    outright, the receiver variable is assigned ``new BroadcastChannel(...)``
+    anywhere in the bundle (minified names make the assignment the only
+    reliable link), or an inline ``new BroadcastChannel(...).addEventListener``
+    / ``.onmessage`` expression — whose receiver walk stops at ``)`` and
+    yields ``""`` — has the construction right before the match.
+    """
+    if "BroadcastChannel" in receiver:
+        return True
+    last = _receiver_last_ident(receiver) if receiver else ""
+    if last and re.search(rf"\b{re.escape(last)}\b\s*=\s*new\s+BroadcastChannel\s*\(", source):
+        return True
+    if not last and match_start is not None:
+        prior = source[max(0, match_start - 160) : match_start]
+        return bool(_BROADCAST_CHANNEL_RE.search(prior))
+    return False
+
+
+def _is_noise_receiver(receiver: str, source: str, match_start: int | None = None) -> bool:
+    """True for receivers that carry no cross-origin ``postMessage`` boundary.
+
+    - a worker's own global: ``self.addEventListener("message", ...)`` only
+      ever receives from the thread that created the worker, never from an
+      arbitrary origin;
+    - the ``setImmediate`` polyfill target (``setImmediate$`` and its
+      bundler-suffixed spellings): its message listener just drains a local
+      callback queue;
+    - a ``BroadcastChannel`` instance: same-origin channel traffic between
+      cooperating contexts of one app, not a cross-origin trust crossing.
+    """
+    if receiver.strip() == "self":
+        return True
+    last = _receiver_last_ident(receiver) if receiver else ""
+    if last.startswith("setImmediate"):
+        return True
+    return _is_broadcast_channel_receiver(receiver, source, match_start)
+
+
 def _classify_onmessage(receiver: str, source: str, match_start: int) -> str:
     last = _receiver_last_ident(receiver)
     if last in ("port1", "port2", "port"):
         return _port_receiver_class(source)
+    if _is_noise_receiver(receiver, source, match_start):
+        return "skip"
     # Pure-transport WebSocket handler: `sock = new WebSocket(...)` followed by
     # `sock.onmessage = ...` within the previous 400 characters.
     if last:
@@ -248,10 +294,14 @@ def _classify_onmessage(receiver: str, source: str, match_start: int) -> str:
     return "postmessage"
 
 
-def _classify_add_message_listener(receiver: str, source: str) -> str:
+def _classify_add_message_listener(
+    receiver: str, source: str, match_start: int | None = None
+) -> str:
     last = _receiver_last_ident(receiver) if receiver else ""
     if last in ("port1", "port2", "port"):
         return _port_receiver_class(source)
+    if _is_noise_receiver(receiver, source, match_start):
+        return "skip"
     return "postmessage"
 
 
@@ -430,7 +480,7 @@ def slice_boundaries(
 
     # -- postMessage receivers -------------------------------------------------
     for start, end, receiver in _iter_add_message_listener(source):
-        classification = _classify_add_message_listener(receiver, source)
+        classification = _classify_add_message_listener(receiver, source, start)
         if classification == "skip":
             continue
         snippet, callback_name, hops = resolve_and_slice(start, end)

@@ -303,7 +303,53 @@ def normalize_stored_path_template(path: str) -> str:
     return normalize_path_template(path)
 
 
-def extract_operation_key(path: str, body_json: Any | None) -> str:
+#: First path segments that serve static assets. A dotted last segment under
+#: one of them (``/assets/x.splinecode``) is a filename, never an RPC call,
+#: whatever the HTTP method says.
+_STATIC_FIRST_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "assets",
+        "asset",
+        "static",
+        "fonts",
+        "font",
+        "images",
+        "image",
+        "img",
+        "media",
+        "css",
+        "js",
+        "styles",
+        "scripts",
+    }
+)
+
+#: Path segments that mark an API/RPC base path (besides the ``v<N>`` version
+#: prefixes matched by :data:`_VERSION_SEGMENT_RE`). A dotted RPC suffix on a
+#: non-POST request (tRPC-style GET queries) only counts under one of these.
+_API_SEGMENTS: frozenset[str] = frozenset(
+    {"api", "apis", "backend", "rpc", "trpc", "graphql", "internal"}
+)
+
+_VERSION_SEGMENT_RE = re.compile(r"v\d+$")
+
+
+def _normalized_segment(segment: str) -> str:
+    """Lowercase path segment without edge ``~``/``_`` decoration.
+
+    ``/~backend/v3/…`` carries its backend marker under a tilde; stripping the
+    decoration lets it match the plain API segment names.
+    """
+    return segment.lower().strip("~_")
+
+
+def _is_api_segment(segment: str) -> bool:
+    """True when one path segment marks an API/RPC base (``api``, ``v3``, …)."""
+    normalized = _normalized_segment(segment)
+    return normalized in _API_SEGMENTS or bool(_VERSION_SEGMENT_RE.fullmatch(normalized))
+
+
+def extract_operation_key(path: str, body_json: Any | None, method: str = "") -> str:
     """Derive the GraphQL/RPC operation key for one request, else ``""``.
 
     GraphQL (route ends in ``/graphql`` OR body carries ``query`` +
@@ -311,7 +357,15 @@ def extract_operation_key(path: str, body_json: Any | None) -> str:
     name found in ``mutation Name`` / ``query Name``. RPC routes with a dot in
     the last segment (``/~backend/v3/sessions.signInWithAuthCode``) yield the
     identifier after the last dot, unless that suffix is a file suffix that
-    can never be a method name (:data:`schemas.NON_RPC_SUFFIXES`).
+    can never be a method name (:data:`schemas.NON_RPC_SUFFIXES`). The dotted
+    RPC shape is additionally gated so static assets cannot pose as RPC
+    calls: the first path segment must not be a static-assets prefix
+    (``/assets/…``), and the call must either be a ``POST`` or live under an
+    API-looking path segment (``api``, ``v3``, ``trpc``, …). A ``GET`` of
+    ``/assets/x.splinecode`` therefore yields ``""``, while
+    ``POST /v3/sessions.signInWithAuthCode`` still yields
+    ``"signInWithAuthCode"``. Callers that know the HTTP method MUST pass it:
+    an empty *method* leaves only the API-path gate in force.
     Plain REST paths yield ``""``.
     """
     body = body_json if isinstance(body_json, dict) else None
@@ -343,6 +397,16 @@ def extract_operation_key(path: str, body_json: Any | None) -> str:
     if "." in last_segment:
         suffix = last_segment.rsplit(".", 1)[-1].lower()
         if suffix in NON_RPC_SUFFIXES:
+            return ""
+        segments = [segment for segment in path.split("/") if segment]
+        if segments and _normalized_segment(segments[0]) in _STATIC_FIRST_SEGMENTS:
+            return ""
+        # A dotted suffix poses as an RPC method only on a POST call or under
+        # an API-looking base path; a plain GET of some asset filename must
+        # never mint an operation key.
+        is_post = (method or "").strip().upper() == "POST"
+        has_api_segment = any(_is_api_segment(segment) for segment in segments[:-1])
+        if not is_post and not has_api_segment:
             return ""
         method_name = last_segment.rsplit(".", 1)[-1]
         cleaned = sanitize_field_key(method_name)
@@ -684,7 +748,7 @@ def _build_catalog_flow(
         host=host,
         path=path,
         status_code=status_code,
-        operation_key=extract_operation_key(path, request_json),
+        operation_key=extract_operation_key(path, request_json, method=method),
         request_schema=extract_json_schema_keys(request_json),
         response_schema=extract_json_schema_keys(response_json),
         query_keys=_query_keys(url),

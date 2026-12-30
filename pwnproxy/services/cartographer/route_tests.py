@@ -198,7 +198,7 @@ def _route_key(
         host,
         method.upper(),
         normalize_path_template(path),
-        extract_operation_key(path, _body_as_json(body)),
+        extract_operation_key(path, _body_as_json(body), method=method),
         tool,
     )
 
