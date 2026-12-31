@@ -12,11 +12,8 @@ export const TOAST_PRESETS: Record<string, ToastPreset> = {
     icon: (m) => (m.severity === "critical" ? "🔴" : "🟡"),
     navTo: "/",
   },
-  flow: {
-    shouldToast: () => true,
-    icon: "🔄",
-    navTo: "/",
-  },
+  // `flow` has no preset: NotificationLayer drops flow events at the top of
+  // its handler (one per captured request — no toast, no state change).
   bruteforce: {
     shouldToast: () => false,
     icon: "🔓",

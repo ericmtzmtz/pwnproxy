@@ -21,6 +21,10 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
   const [sessions, setSessions] = useState<SessionSummary[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // A load/create failure AFTER the list was read: shown above the list, which
+  // stays on screen (the error no longer replaces it).
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyName, setBusyName] = useState<string | null>(null);
   const [newName, setNewName] = useState("");
   const [creating, setCreating] = useState(false);
 
@@ -37,12 +41,16 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
   }, []);
 
   const handleLoad = async (name: string) => {
+    if (busyName !== null || creating) return;
+    setBusyName(name);
+    setActionError(null);
     try {
       await loadSession(name);
       localStorage.setItem("session-active", name);
       onReady();
     } catch (err: any) {
-      setError(err.message);
+      setActionError(err.message);
+      setBusyName(null);
     }
   };
 
@@ -51,12 +59,13 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
     const name = newName.trim();
     if (!name) return;
     setCreating(true);
+    setActionError(null);
     try {
       await createSession(name);
       localStorage.setItem("session-active", name);
       onReady();
     } catch (err: any) {
-      setError(err.message);
+      setActionError(err.message);
       setCreating(false);
     }
   };
@@ -92,12 +101,19 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
             <h1 class="text-xl font-bold text-neutral-50">pwnproxy</h1>
             <p class="mt-1 text-sm text-neutral-400">Select a session to continue</p>
           </div>
+          {actionError && (
+            <div role="alert" class="mb-4 rounded-md border border-danger-800 bg-danger-900/20 px-3 py-2 text-xs leading-relaxed text-danger-300">
+              {actionError}
+            </div>
+          )}
           <div class="space-y-2">
             {sessions.map((s) => (
               <button
                 key={s.name}
                 onClick={() => handleLoad(s.name)}
-                class={`w-full rounded-lg border p-4 text-left transition-colors hover:border-primary-500 hover:bg-neutral-900 ${s.last_active ? "border-primary-600 bg-neutral-900" : "border-neutral-800 bg-neutral-950"}`}
+                disabled={busyName !== null || creating}
+                aria-busy={busyName === s.name}
+                class={`w-full rounded-lg border p-4 text-left transition-colors hover:border-primary-500 hover:bg-neutral-900 disabled:cursor-not-allowed ${s.last_active ? "border-primary-600 bg-neutral-900" : "border-neutral-800 bg-neutral-950"}`}
               >
                 <div class="flex items-center justify-between">
                   <span class="font-medium text-neutral-100">{s.name}</span>
@@ -122,7 +138,7 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
               />
               <button
                 type="submit"
-                disabled={creating || !newName.trim()}
+                disabled={creating || busyName !== null || !newName.trim()}
                 class="rounded-md bg-solid px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
               >
                 {creating ? "Creating..." : "Create"}
@@ -139,6 +155,11 @@ export function SessionPrompt({ onReady }: SessionPromptProps) {
       <div class="w-full max-w-sm text-center">
         <h1 class="text-xl font-bold text-neutral-50">pwnproxy</h1>
         <p class="mt-1 text-sm text-neutral-400">No sessions found. Create one to get started.</p>
+        {actionError && (
+          <div role="alert" class="mt-4 rounded-md border border-danger-800 bg-danger-900/20 px-3 py-2 text-xs leading-relaxed text-danger-300">
+            {actionError}
+          </div>
+        )}
         <form onSubmit={handleCreate} class="mt-6 flex gap-2">
           <input
             value={newName}

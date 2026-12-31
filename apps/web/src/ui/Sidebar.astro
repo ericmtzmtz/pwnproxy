@@ -176,16 +176,26 @@ function linkClass(href: string): string {
   })();
 </script>
 
+<!-- The modals live OUTSIDE the persisted <aside>, so the router replaces them
+     on every swap, and they are NOT persisted either: the sidebar script
+     resolves them by id each time it acts, never once at module evaluation.
+     Persisting them would leave a stale open/hidden state and a second
+     #modal-switch in the document during the swap (the router mints its own
+     from the new page). -->
 <!-- Switch session modal -->
 <div id="modal-switch" class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/60">
   <div role="dialog" aria-modal="true" aria-labelledby="modal-switch-title" class="w-80 rounded-lg border border-neutral-700 bg-neutral-900 p-4 shadow-xl">
     <h3 id="modal-switch-title" class="text-sm font-bold text-neutral-200">Switch Session</h3>
+    <div id="modal-switch-error" role="alert" class="mt-2 hidden rounded-md border border-danger-800 bg-danger-900/20 px-2.5 py-1.5 text-xs text-danger-300"></div>
     <div id="modal-switch-list" class="mt-2 max-h-48 space-y-1 overflow-y-auto"></div>
+    <div id="modal-switch-retry-box" class="mt-2 hidden">
+      <button id="modal-switch-retry" type="button" class="rounded-md border border-neutral-700 px-2.5 py-1 text-xs font-medium text-neutral-300 hover:text-neutral-100">Retry</button>
+    </div>
     <div class="mt-3 flex items-center gap-2">
       <input id="modal-switch-input" type="text" placeholder="Or type session name…" class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 text-xs text-neutral-200 outline-none placeholder:text-muted-600 focus:border-primary-500">
-      <button id="modal-switch-go" class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover">Switch</button>
+      <button id="modal-switch-go" type="button" class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400">Switch</button>
     </div>
-    <button id="modal-switch-close" class="mt-2 w-full rounded py-1 text-xs text-muted-500 hover:text-neutral-300">Cancel</button>
+    <button id="modal-switch-close" type="button" class="mt-2 w-full rounded py-1 text-xs text-muted-500 hover:text-neutral-300">Cancel</button>
   </div>
 </div>
 
@@ -193,12 +203,13 @@ function linkClass(href: string): string {
 <div id="modal-new" class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/60">
   <div role="dialog" aria-modal="true" aria-labelledby="modal-new-title" class="w-80 rounded-lg border border-neutral-700 bg-neutral-900 p-4 shadow-xl">
     <h3 id="modal-new-title" class="text-sm font-bold text-neutral-200">New Session</h3>
+    <div id="modal-new-error" role="alert" class="mt-2 hidden rounded-md border border-danger-800 bg-danger-900/20 px-2.5 py-1.5 text-xs text-danger-300"></div>
     <div class="mt-3">
       <input id="modal-new-input" type="text" placeholder="Session name…" class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 text-xs text-neutral-200 outline-none placeholder:text-muted-600 focus:border-primary-500">
     </div>
     <div class="mt-3 flex items-center gap-2">
-      <button id="modal-new-go" class="flex-1 rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover">Create</button>
-      <button id="modal-new-close" class="flex-1 rounded-md border border-neutral-700 px-3 py-1.5 text-xs font-medium text-neutral-400 hover:text-neutral-200">Cancel</button>
+      <button id="modal-new-go" type="button" class="flex-1 rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400">Create</button>
+      <button id="modal-new-close" type="button" class="flex-1 rounded-md border border-neutral-700 px-3 py-1.5 text-xs font-medium text-neutral-400 hover:text-neutral-200">Cancel</button>
     </div>
   </div>
 </div>
@@ -207,51 +218,60 @@ function linkClass(href: string): string {
   import { API_BASE } from "@/core";
   import { apiFetch } from "@/api/client";
   import { getStatus } from "@/api/interceptor/calls";
+  import { createSession, listSessions, loadSession } from "@/api/session/calls";
   import { activeHrefForPath, applyNavHighlight, updateInterceptorBadge } from "@/navigation/nav";
+  import { clickAction } from "@/navigation/delegatedClick";
   import { SIDEBAR_REVEAL_MARGIN, clampScrollTop, revealScrollTop } from "@/navigation/sidebarScroll";
+  import { canSubmit, sessionErrorMessage, sessionListPlaceholder } from "@/ui/sessionModals";
 
   // The sidebar persists across client-side navigations (see the aside's
-  // `transition:persist`), so its module runs once and every element below
-  // stays in the document: listeners are bound once and never duplicated.
-  const nameEl = document.getElementById("sidebar-session-name");
-  const toggleBtn = document.getElementById("sidebar-sessions-toggle");
-  const sessionsPop = document.getElementById("sidebar-sessions-pop");
-  const chevron = document.getElementById("sidebar-sessions-chevron");
+  // `transition:persist`), so its module runs once and every element INSIDE
+  // the aside stays in the document: listeners are bound once and never
+  // duplicated.
+  //
+  // Everything OUTSIDE the aside is replaced by the router on every swap: the
+  // two session modals (below the aside in this file). Their nodes are
+  // therefore resolved BY ID each time they are used, never cached in a module
+  // constant (a cached modal reference kept pointing at the previous
+  // document's node after the first navigation, so the buttons did nothing
+  // until a hard reload).
+  const $ = <T extends HTMLElement>(id: string): T | null => document.getElementById(id) as T | null;
+  const nameEl = () => $<HTMLElement>("sidebar-session-name");
+  const toggleBtn = () => $<HTMLElement>("sidebar-sessions-toggle");
 
-  const switchModal = document.getElementById("modal-switch");
-  const switchList = document.getElementById("modal-switch-list");
-  const switchInput = document.getElementById("modal-switch-input");
-  const switchGo = document.getElementById("modal-switch-go");
-  const switchClose = document.getElementById("modal-switch-close");
-
-  const newModal = document.getElementById("modal-new");
-  const newInput = document.getElementById("modal-new-input");
-  const newGo = document.getElementById("modal-new-go");
-  const newClose = document.getElementById("modal-new-close");
-
-  function openModal(el) { el.classList.remove("hidden"); }
+  function openModal(el: HTMLElement | null): void { el?.classList.remove("hidden"); }
   /**
    * Closes a session modal and hands focus back to the Sessions trigger (the
    * control that opened it), so keyboard users never lose their place.
    */
-  function closeModal(el) {
-    el.classList.add("hidden");
-    if (el === switchModal || el === newModal) toggleBtn?.focus();
+  function closeModal(el: HTMLElement | null): void {
+    el?.classList.add("hidden");
+    if (el) toggleBtn()?.focus();
+  }
+
+  function isOpen(el: HTMLElement | null): boolean {
+    return Boolean(el && !el.classList.contains("hidden"));
   }
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (switchModal && !switchModal.classList.contains("hidden")) closeModal(switchModal);
-    else if (newModal && !newModal.classList.contains("hidden")) closeModal(newModal);
+    for (const id of ["modal-switch", "modal-new"]) {
+      const modal = $(id);
+      if (isOpen(modal)) { closeModal(modal); return; }
+    }
   });
 
+  // The popover sits inside the persisted aside; its node never leaves.
+  const sessionsPop = $<HTMLElement>("sidebar-sessions-pop");
   sessionsPop?.addEventListener("toggle", (e) => {
-    const open = e.newState === "open";
-    toggleBtn?.setAttribute("aria-expanded", String(open));
-    chevron?.classList.toggle("rotate-180", open);
-    if (open && toggleBtn && sessionsPop) {
+    const toggled = e as Event & { newState?: string };
+    const open = toggled.newState === "open";
+    const toggle = toggleBtn();
+    toggle?.setAttribute("aria-expanded", String(open));
+    $("sidebar-sessions-chevron")?.classList.toggle("rotate-180", open);
+    if (open && toggle && sessionsPop) {
       // Top-layer popover: place it directly above the trigger.
-      const trigger = toggleBtn.getBoundingClientRect();
+      const trigger = toggle.getBoundingClientRect();
       const pop = sessionsPop.getBoundingClientRect();
       sessionsPop.style.left = `${trigger.left}px`;
       sessionsPop.style.top = `${Math.max(4, trigger.top - pop.height - 4)}px`;
@@ -260,36 +280,43 @@ function linkClass(href: string): string {
     }
   });
 
-  async function loadSession(name) {
-    await apiFetch(`${API_BASE}/sessions/manage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "load", name }),
-    });
+  /* ── Error / busy helpers (modals are re-resolved on every call) ── */
+  function showError(errorEl: HTMLElement | null, message: string | null): void {
+    if (!errorEl) return;
+    if (!message) {
+      errorEl.classList.add("hidden");
+      errorEl.textContent = "";
+      return;
+    }
+    errorEl.textContent = message;
+    errorEl.classList.remove("hidden");
+  }
+
+  function setBusy(ids: string[], busy: boolean): void {
+    for (const id of ids) {
+      const btn = $<HTMLButtonElement>(id);
+      if (btn) btn.disabled = busy;
+    }
+  }
+
+  /** Writes the tab's session and reloads — only after the server said yes. */
+  function commitSession(name: string): void {
     localStorage.setItem("session-active", name);
-    // A real document reload on purpose: every island must fetch its data
+    // Real document reload on purpose: every island must fetch its data
     // again for the new session, so this stays outside the ClientRouter.
     window.location.reload();
   }
 
-  async function createSession(name) {
-    await apiFetch(`${API_BASE}/sessions/manage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "create", name: name.trim() }),
-    });
-    localStorage.setItem("session-active", name.trim());
-    // Real reload on purpose, same reason as loadSession().
-    window.location.reload();
-  }
-
-  async function fetchSession() {
+  async function fetchSession(): Promise<void> {
     try {
       const res = await apiFetch(`${API_BASE}/sessions/active`);
       if (res.ok) {
         const data = await res.json();
-        nameEl.textContent = data.name || "(none)";
-        nameEl.title = data.name ? `Session: ${data.name}` : "No session";
+        const el = nameEl();
+        if (el) {
+          el.textContent = data.name || "(none)";
+          el.title = data.name ? `Session: ${data.name}` : "No session";
+        }
       }
     } catch {}
   }
@@ -300,8 +327,11 @@ function linkClass(href: string): string {
   // server publishes no interceptor WS event, so the badge is assigned
   // from pending_count, never incremented. A failure (incl. 503) just
   // leaves the badge hidden.
-  function refreshInterceptorBadge() {
-    const badge = document.getElementById("sidebar-interceptor-badge");
+  // The badge lives in the <nav> INSIDE the persisted aside, so its node
+  // never leaves the document; it is still looked up by id per call because
+  // there is no reason to cache a second reference.
+  function refreshInterceptorBadge(): void {
+    const badge = $("sidebar-interceptor-badge");
     if (!badge) return;
     getStatus()
       .then((status) => updateInterceptorBadge(badge, status.pending_count))
@@ -321,61 +351,179 @@ function linkClass(href: string): string {
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
   }
 
-  /* ── Switch modal ── */
-  document.getElementById("sidebar-session-switch")?.addEventListener("click", async () => {
-    sessionsPop?.hidePopover();
-    const [activeRes, sessions] = await Promise.all([
-      apiFetch(`${API_BASE}/sessions/active`),
-      (await apiFetch(`${API_BASE}/sessions`)).json(),
-    ]);
-    const activeData = activeRes.ok ? await activeRes.json() : null;
-    const active = activeData?.name ?? null;
-    switchList.innerHTML = "";
+  /* ── Session modals ── */
+  // The modal DOM is rebuilt by the router on every swap, so nothing about it
+  // is cached: every button, input and list is looked up by id when used.
+  // Only the in-flight flags live across calls (they guard a double click).
+  let listSeq = 0;
+  let loading = false;
+  let creating = false;
+
+  /** A muted, non-interactive line in the list ("Loading sessions…" etc.). */
+  function renderListNote(listEl: HTMLElement | null, text: string): void {
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    const note = document.createElement("p");
+    note.className = "px-2.5 py-1.5 text-xs text-muted-500";
+    note.textContent = text;
+    listEl.appendChild(note);
+  }
+
+  function renderSessionList(
+    listEl: HTMLElement | null,
+    sessions: Array<{ name: string; active?: boolean }>,
+    active: string | null,
+    busy: boolean,
+  ): void {
+    if (!listEl) return;
+    if (sessions.length === 0) {
+      renderListNote(listEl, sessionListPlaceholder("empty"));
+      return;
+    }
+    listEl.innerHTML = "";
     for (const s of sessions) {
       const btn = document.createElement("button");
-      btn.className = "w-full rounded px-2.5 py-1.5 text-left text-xs font-medium transition-colors " +
+      btn.type = "button";
+      if (busy) btn.disabled = true;
+      btn.className = "w-full rounded px-2.5 py-1.5 text-left text-xs font-medium transition-colors disabled:cursor-not-allowed " +
         (s.name === active
           ? "bg-primary-800/30 text-primary-300"
           : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200");
       btn.textContent = s.name === active ? `${s.name}  (active)` : s.name;
-      btn.addEventListener("click", () => { closeModal(switchModal); loadSession(s.name); });
-      switchList.appendChild(btn);
+      btn.addEventListener("click", () => { void submitLoad(s.name); });
+      listEl.appendChild(btn);
     }
-    switchInput.value = "";
-    openModal(switchModal);
-    setTimeout(() => switchInput.focus(), 100);
-  });
+  }
 
-  switchGo?.addEventListener("click", async () => {
-    const v = switchInput.value.trim();
-    if (v) { closeModal(switchModal); await loadSession(v); }
-  });
-  switchInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") switchGo?.click();
-  });
-  switchClose?.addEventListener("click", () => closeModal(switchModal));
-  switchModal?.addEventListener("click", (e) => {
-    if (e.target === switchModal) closeModal(switchModal);
-  });
+  /** Disables the switch controls (buttons + every name in the list). */
+  function setSwitchBusy(busy: boolean): void {
+    setBusy(["modal-switch-go"], busy);
+    const listEl = $("modal-switch-list");
+    listEl?.querySelectorAll<HTMLButtonElement>("button").forEach((btn) => { btn.disabled = busy; });
+  }
 
-  /* ── New session modal ── */
-  document.getElementById("sidebar-session-new")?.addEventListener("click", async () => {
+  async function refreshSessionList(): Promise<void> {
+    const seq = ++listSeq;
+    const errorEl = $("modal-switch-error");
+    // The box (not the button) is what gets shown/hidden; the button carries
+    // the id the delegated click matches.
+    const retryBox = $("modal-switch-retry-box");
+    retryBox?.classList.add("hidden");
+    showError(errorEl, null);
+    // The modal opens at once: a placeholder says the list is on its way
+    // instead of showing an empty box.
+    renderListNote($("modal-switch-list"), sessionListPlaceholder("loading"));
+    let sessions: Array<{ name: string; active?: boolean }>;
+    let active: string | null = null;
+    try {
+      sessions = await listSessions();
+      active = sessions.find((s) => s.active)?.name ?? null;
+    } catch (err) {
+      if (seq !== listSeq) return;
+      // The modal stays open: the list is empty, the error is shown and Retry
+      // re-reads it. Typing a name still works.
+      showError(errorEl, sessionErrorMessage(err));
+      retryBox?.classList.remove("hidden");
+      const listEl = $("modal-switch-list");
+      if (listEl) listEl.innerHTML = "";
+      return;
+    }
+    if (seq !== listSeq) return;
+    renderSessionList($("modal-switch-list"), sessions, active, loading);
+  }
+
+  async function openSwitchModal(): Promise<void> {
     sessionsPop?.hidePopover();
-    newInput.value = "";
-    openModal(newModal);
-    setTimeout(() => newInput.focus(), 100);
+    const input = $<HTMLInputElement>("modal-switch-input");
+    if (input) input.value = "";
+    showError($("modal-switch-error"), null);
+    $("modal-switch-retry-box")?.classList.add("hidden");
+    renderListNote($("modal-switch-list"), sessionListPlaceholder("loading"));
+    openModal($("modal-switch"));
+    setTimeout(() => $<HTMLInputElement>("modal-switch-input")?.focus(), 100);
+    await refreshSessionList();
+  }
+
+  async function submitLoad(name: string): Promise<void> {
+    const trimmed = name.trim();
+    if (!canSubmit(trimmed, loading)) return;
+    loading = true;
+    const errorEl = $("modal-switch-error");
+    showError(errorEl, null);
+    setSwitchBusy(true);
+    try {
+      await loadSession(trimmed);
+    } catch (err) {
+      loading = false;
+      setSwitchBusy(false);
+      // Keep the modal open and show the error: a failed switch must not
+      // write localStorage or reload the page as if it had worked.
+      showError(errorEl, sessionErrorMessage(err));
+      return;
+    }
+    loading = false;
+    commitSession(trimmed);
+  }
+
+  async function openNewModal(): Promise<void> {
+    sessionsPop?.hidePopover();
+    const input = $<HTMLInputElement>("modal-new-input");
+    if (input) input.value = "";
+    showError($("modal-new-error"), null);
+    setBusy(["modal-new-go"], false);
+    openModal($("modal-new"));
+    setTimeout(() => $<HTMLInputElement>("modal-new-input")?.focus(), 100);
+  }
+
+  async function submitCreate(): Promise<void> {
+    const name = ($<HTMLInputElement>("modal-new-input")?.value ?? "").trim();
+    if (!canSubmit(name, creating)) return;
+    creating = true;
+    const errorEl = $("modal-new-error");
+    showError(errorEl, null);
+    setBusy(["modal-new-go"], true);
+    try {
+      await createSession(name);
+    } catch (err) {
+      creating = false;
+      setBusy(["modal-new-go"], false);
+      showError(errorEl, sessionErrorMessage(err));
+      return;
+    }
+    creating = false;
+    commitSession(name);
+  }
+
+  // One delegated click listener on the document (registered once, like the
+  // Escape handler above), shared with Base.astro's hamburger/backdrop logic
+  // through the same `clickAction` decision: the deepest node of a real click
+  // is an icon or a <button>, never the element that carries the id, so the
+  // decision matches buttons with closest("button") and the modal backdrops by
+  // identity of the target. The node that carries the id is resolved at click
+  // time, so the same listener serves the nodes the router parses on every
+  // navigation.
+  document.addEventListener("click", (event) => {
+    const target = event.target as Element | null;
+    switch (clickAction(target)) {
+      case "open-switch": void openSwitchModal(); break;
+      case "open-new": void openNewModal(); break;
+      case "submit-switch": void submitLoad($<HTMLInputElement>("modal-switch-input")?.value ?? ""); break;
+      case "submit-new": void submitCreate(); break;
+      case "close-switch": closeModal($("modal-switch")); break;
+      case "close-new": closeModal($("modal-new")); break;
+      case "retry-list": void refreshSessionList(); break;
+      case "open-sidebar":
+      case "close-sidebar":
+      case "none":
+        break;
+    }
   });
 
-  newGo?.addEventListener("click", async () => {
-    const v = newInput.value.trim();
-    if (v) { closeModal(newModal); await createSession(v); }
-  });
-  newInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") newGo?.click();
-  });
-  newClose?.addEventListener("click", () => closeModal(newModal));
-  newModal?.addEventListener("click", (e) => {
-    if (e.target === newModal) closeModal(newModal);
+  document.addEventListener("keydown", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (!target || event.key !== "Enter") return;
+    if (target.id === "modal-switch-input") { event.preventDefault(); void submitLoad(target.value); }
+    else if (target.id === "modal-new-input") { event.preventDefault(); void submitCreate(); }
   });
 
   /* ── Active link after client-side navigations ── */
