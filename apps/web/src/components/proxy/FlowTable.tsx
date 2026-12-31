@@ -2,10 +2,10 @@
 import { useCallback, useEffect, useRef } from "preact/hooks";
 import { FlowRow } from "./FlowRow";
 import { moveRowFocus, rowIndexFor } from "./flowFeed";
-import type { FlowRecord } from "@/api/traffic/types";
+import type { FlowSummary } from "@/api/traffic/types";
 
 interface FlowTableProps {
-  flows: FlowRecord[];
+  flows: FlowSummary[];
   /** Findings per flow id, from the page's one Map — never a scan per row. */
   findingsMap: Record<number, number>;
   selectedId: number | null;
@@ -19,8 +19,8 @@ interface FlowTableProps {
   pendingNew: number;
   /** Scroll container: used to measure "at top" and to keep the position. */
   onAtTopChange: (atTop: boolean) => void;
-  onOpen: (flow: FlowRecord) => void;
-  onMenu: (flow: FlowRecord, x: number, y: number) => void;
+  onOpen: (flow: FlowSummary) => void;
+  onMenu: (flow: FlowSummary, x: number, y: number) => void;
   onLoadOlder: () => void;
   onShowNew: () => void;
   onRetry: () => void;
@@ -67,9 +67,9 @@ export function FlowTable({
   const onFocusedIdChangeRef = useRef(onFocusedIdChange);
   onFocusedIdChangeRef.current = onFocusedIdChange;
 
-  const rowOnOpen = useCallback((flow: FlowRecord) => onOpenRef.current(flow), []);
-  const rowOnMenu = useCallback((flow: FlowRecord, x: number, y: number) => onMenuRef.current(flow, x, y), []);
-  const rowOnFocus = useCallback((flow: FlowRecord) => {
+  const rowOnOpen = useCallback((flow: FlowSummary) => onOpenRef.current(flow), []);
+  const rowOnMenu = useCallback((flow: FlowSummary, x: number, y: number) => onMenuRef.current(flow, x, y), []);
+  const rowOnFocus = useCallback((flow: FlowSummary) => {
     if (focusedIdRef.current !== flow.id) onFocusedIdChangeRef.current(flow.id);
   }, []);
 
@@ -188,7 +188,6 @@ export function FlowTable({
       <div ref={scrollRef} onScroll={handleScroll} class="min-h-0 flex-1 overflow-auto">
         <table class="w-full min-w-[680px] table-fixed text-sm" onKeyDown={onKeyDown}>
           <colgroup>
-            <col class="w-9" />
             <col class="w-14" />
             <col class="w-16" />
             <col />
@@ -201,7 +200,6 @@ export function FlowTable({
           </colgroup>
           <thead class="sticky top-0 z-10 bg-neutral-900 shadow-[0_1px_0_var(--color-neutral-800)]">
             <tr class="whitespace-nowrap">
-              <th scope="col" class="px-2 py-1.5 text-left text-[11px] font-semibold uppercase tracking-wider text-muted-500">#</th>
               <th scope="col" class="px-2 py-1.5 text-left text-[11px] font-semibold uppercase tracking-wider text-muted-500">ID</th>
               <th scope="col" class="px-2 py-1.5 text-left text-[11px] font-semibold uppercase tracking-wider text-muted-500">Method</th>
               <th scope="col" class="px-2 py-1.5 text-left text-[11px] font-semibold uppercase tracking-wider text-muted-500">URL</th>
@@ -214,11 +212,10 @@ export function FlowTable({
             </tr>
           </thead>
           <tbody>
-            {flows.map((flow, index) => (
+            {flows.map((flow) => (
               <FlowRow
                 key={flow.id}
                 flow={flow}
-                position={index + 1}
                 selected={flow.id === selectedId}
                 findingCount={findingsMap[flow.id] ?? 0}
                 tabStop={flow.id === tabStopId}

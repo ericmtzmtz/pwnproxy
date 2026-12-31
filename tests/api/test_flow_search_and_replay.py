@@ -230,6 +230,156 @@ class TestFlowSearchNewFilters:
         assert r.status_code == 422
 
 
+class TestFlowListIncludeBodies:
+    """``include_bodies=false``: a list page without the payload columns.
+
+    The contract: identical rows (same ids, same order, same every other
+    field) as the default, with request/response headers and bodies reported
+    as ``null``; and the SQL never reads those columns from the database.
+    """
+
+    #: The payload columns a summary list must not select.
+    PAYLOAD_COLUMNS = ("request_headers", "request_body", "response_headers", "response_body")
+
+    @staticmethod
+    def _selected_columns(sql: str) -> set[str]:
+        """Column names of a ``SELECT flows.<col>, ... FROM flows ...``."""
+        head = sql.split(" FROM ", 1)[0]
+        return {part.strip().split(".")[-1] for part in head[len("SELECT "):].split(",")}
+
+    #: Query shapes that reach every branch of the endpoint: the plain page,
+    #: the host walk done in Python, the since_id branch, before_id, q and
+    #: status_class.
+    BRANCHES = (
+        {"limit": 100},
+        {"limit": 2, "offset": 1},
+        {"host": "arc.io"},
+        {"host": "arc.io", "limit": 1, "offset": 1},
+        {"since_id": 2},
+        {"since_id": 2, "host": "example.com"},
+        {"before_id": 6, "limit": 3},
+        {"q": "example.com", "before_id": 7},
+        {"status_class": 2, "limit": 2},
+        {"q": "arc.io", "method": "GET", "status_class": 2},
+    )
+
+    def test_every_branch_keeps_the_rows_and_nulls_only_the_payload(self, scene):
+        for params in self.BRANCHES:
+            full = scene.get("/api/v1/flows", params=params).json()
+            bare = scene.get("/api/v1/flows", params={**params, "include_bodies": "false"}).json()
+            assert [f["id"] for f in bare] == [f["id"] for f in full], params
+            assert len(bare) > 0, f"params {params} must not be empty"
+            for a, b in zip(full, bare, strict=True):
+                masked = {
+                    **a,
+                    "request_headers": None,
+                    "request_body": None,
+                    "response_headers": None,
+                    "response_body": None,
+                }
+                assert b == masked, params
+
+    def test_a_row_with_a_body_comes_back_null_not_empty(self, scene):
+        # Flow 1 has a JSON request body and flow 7 a binary one: the list
+        # says null ("not loaded"), which is a different answer from "".
+        full = scene.get("/api/v1/flows?limit=100").json()
+        by_id = {f["id"]: f for f in full}
+        assert by_id[1]["request_body"] == '{"data": {"urlId": "own-42"}, "note": "keep"}'
+        assert by_id[1]["request_headers"]["Cookie"] == SECRET_COOKIE
+        bare = scene.get("/api/v1/flows?limit=100&include_bodies=false").json()
+        assert [f["request_body"] for f in bare if f["id"] in (1, 7)] == [None, None]
+        assert [f["request_headers"] for f in bare if f["id"] == 1] == [None]
+
+    def test_the_default_answer_is_unchanged(self, scene):
+        # No parameter at all is the full flow, bodies and headers included.
+        data = scene.get("/api/v1/flows?limit=1").json()
+        assert len(data) == 1
+        row = data[0]
+        assert row["id"] == 7
+        assert row["request_headers"] == {}
+        assert row["request_body"] == BINARY_BODY.decode("utf-8", errors="replace")
+        assert row["response_headers"] == {}
+        assert row["response_body"] is None
+
+    def test_the_sql_never_selects_the_payload_columns(self, scene):
+        import importlib
+
+        traffic_mod = importlib.import_module("pwnproxy.transport.rest.traffic")
+        seen: list[str] = []
+        real_execute = traffic_mod.AsyncSession.execute
+
+        async def spy(self, statement, *args, **kwargs):
+            seen.append(str(statement))
+            return await real_execute(self, statement, *args, **kwargs)
+
+        with patch.object(traffic_mod.AsyncSession, "execute", spy):
+            for params in self.BRANCHES:
+                seen.clear()
+                scene.get("/api/v1/flows", params={**params, "include_bodies": "false"})
+                flow_queries = [sql for sql in seen if sql.lstrip().startswith("SELECT flows.")]
+                assert flow_queries, params
+                for sql in flow_queries:
+                    selected = self._selected_columns(sql)
+                    assert selected, (params, sql)
+                    assert selected.isdisjoint(self.PAYLOAD_COLUMNS), (params, sql)
+                    assert {"id", "url", "status_code"} <= selected, params
+
+    def test_without_the_flag_the_sql_still_selects_the_whole_row(self, scene):
+        import importlib
+
+        traffic_mod = importlib.import_module("pwnproxy.transport.rest.traffic")
+        seen: list[str] = []
+        real_execute = traffic_mod.AsyncSession.execute
+
+        async def spy(self, statement, *args, **kwargs):
+            seen.append(str(statement))
+            return await real_execute(self, statement, *args, **kwargs)
+
+        with patch.object(traffic_mod.AsyncSession, "execute", spy):
+            scene.get("/api/v1/flows?limit=100")
+        flow_queries = [sql for sql in seen if sql.lstrip().startswith("SELECT flows.")]
+        assert len(flow_queries) == 1
+        assert set(self.PAYLOAD_COLUMNS) <= self._selected_columns(flow_queries[0])
+
+
+class TestFlowCommentTableEnsuredOnce:
+    """`create_all` is idempotent but was run on every flow request; it now
+    runs once per engine."""
+
+    def test_repeated_flow_requests_create_the_table_only_once(self, scene):
+        import importlib
+
+        traffic_mod = importlib.import_module("pwnproxy.transport.rest.traffic")
+        traffic_mod._COMMENT_TABLE_ENSURED.discard(
+            scene.app.state.session_manager.get_traffic_engine.return_value
+        )
+        # Record the create_all calls: the helper goes through
+        # `engine.begin()` -> `conn.run_sync(Base.metadata.create_all)`.
+        from sqlalchemy.ext.asyncio import AsyncConnection
+
+        calls: list[str] = []
+        real_run_sync = AsyncConnection.run_sync
+
+        async def spy(conn_self, fn, *args, **kwargs):
+            calls.append(getattr(fn, "__name__", str(fn)))
+            return await real_run_sync(conn_self, fn, *args, **kwargs)
+
+        with patch.object(AsyncConnection, "run_sync", spy):
+            for _ in range(3):
+                assert scene.get("/api/v1/flows?limit=1").status_code == 200
+            assert scene.get("/api/v1/flows/1").status_code == 200
+        assert calls.count("create_all") == 1
+
+    def test_a_fresh_engine_is_ensured_again(self, scene):
+        import importlib
+
+        traffic_mod = importlib.import_module("pwnproxy.transport.rest.traffic")
+        engine = scene.app.state.session_manager.get_traffic_engine.return_value
+        traffic_mod._COMMENT_TABLE_ENSURED.discard(engine)
+        assert scene.get("/api/v1/flows?limit=1").status_code == 200
+        assert engine in traffic_mod._COMMENT_TABLE_ENSURED
+
+
 class TestReplayFlow:
     def _replay(self, scene, captured, payload, resp_text="RESPONSE-OK"):
         with patch("pwnproxy.transport.rest.flow_replay.RepeaterEngine",

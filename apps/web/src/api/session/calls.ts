@@ -1,5 +1,6 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
+import { sessionErrorText } from "./errorText";
 import type { SessionSummary } from "./types";
 
 export async function listSessions(): Promise<SessionSummary[]> {
@@ -16,7 +17,7 @@ export async function loadSession(name: string): Promise<void> {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail ?? "Failed to load session");
+    throw new Error(sessionErrorText(err.detail, "Failed to load session"));
   }
 }
 
@@ -28,6 +29,6 @@ export async function createSession(name: string): Promise<void> {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail ?? "Failed to create session");
+    throw new Error(sessionErrorText(err.detail, "Failed to create session"));
   }
 }

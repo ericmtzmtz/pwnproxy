@@ -1,3 +1,4 @@
+import weakref
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
@@ -6,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import defer, sessionmaker
 
 from pwnproxy.shared.db import FlowCommentORM, FlowRecord
 from pwnproxy.transport.rest.flow_filters import (
@@ -72,18 +73,30 @@ class CommentOut(BaseModel):
     updated_at: str | None = None
 
 
-def _flow_to_dict(f: FlowRecord, comment_count: int = 0) -> dict:
-    """Convert FlowRecord to JSON-safe dict, encoding binary fields."""
+def _flow_to_dict(f: FlowRecord, comment_count: int = 0, include_bodies: bool = True) -> dict:
+    """Convert FlowRecord to JSON-safe dict, encoding binary fields.
+
+    With ``include_bodies=False`` the payload columns were deferred in the
+    query (``_flow_select(False)``) and never read: they are reported as
+    ``null`` — "not loaded", a different answer from "empty". Touching the
+    deferred attributes here would fire a lazy load, which on this async
+    session raises.
+    """
+    payload = include_bodies
     return {
         "id": f.id,
         "method": f.method,
         "url": f.url,
-        "request_headers": f.request_headers,
-        "request_body": f.request_body.decode("utf-8", errors="replace") if f.request_body else None,
+        "request_headers": f.request_headers if payload else None,
+        "request_body": (
+            f.request_body.decode("utf-8", errors="replace") if payload and f.request_body else None
+        ),
         "request_body_truncated": f.request_body_truncated,
         "status_code": f.status_code,
-        "response_headers": f.response_headers,
-        "response_body": f.response_body.decode("utf-8", errors="replace") if f.response_body else None,
+        "response_headers": f.response_headers if payload else None,
+        "response_body": (
+            f.response_body.decode("utf-8", errors="replace") if payload and f.response_body else None
+        ),
         "response_body_truncated": f.response_body_truncated,
         "timestamp": f.timestamp.isoformat() if f.timestamp else None,
         "duration_ms": f.duration_ms,
@@ -91,6 +104,26 @@ def _flow_to_dict(f: FlowRecord, comment_count: int = 0) -> dict:
         "tls": f.tls,
         "comment_count": comment_count,
     }
+
+
+#: Columns the list endpoint leaves out of the SELECT when the bodies and
+#: headers are not asked for. Deferring them keeps the ORM entity (one type of
+#: row in every branch) while the payload never travels from the database: a
+#: 100-flow page of 125 KB bodies is 13 MB even before JSON encoding.
+_FLOW_PAYLOAD_COLUMNS = (
+    FlowRecord.request_headers,
+    FlowRecord.request_body,
+    FlowRecord.response_headers,
+    FlowRecord.response_body,
+)
+
+
+def _flow_select(include_bodies: bool) -> Any:
+    """``select(FlowRecord)``, with the payload columns deferred unless asked."""
+    stmt = select(FlowRecord)
+    if not include_bodies:
+        stmt = stmt.options(*(defer(column) for column in _FLOW_PAYLOAD_COLUMNS))
+    return stmt
 
 
 def _comment_to_dict(c: dict) -> dict:
@@ -102,12 +135,21 @@ def _comment_to_dict(c: dict) -> dict:
     return d
 
 
+#: Engines whose ``flow_comments`` table was already ensured in this process.
+#: ``create_all`` is idempotent but still opens a write transaction and a
+#: reflection query on every request; once per engine is enough.
+_COMMENT_TABLE_ENSURED: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
 async def _ensure_comment_table(engine) -> None:
     """Ensure flow_comments table exists (create_all is idempotent)."""
+    if engine in _COMMENT_TABLE_ENSURED:
+        return
     from pwnproxy.shared.db import Base
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    _COMMENT_TABLE_ENSURED.add(engine)
 
 
 @router.get("/flows", response_model=list[FlowOut])
@@ -129,6 +171,13 @@ async def list_flows(
     before_id: int | None = Query(
         None, ge=0, description="Return only flows with id < before_id (older page)"
     ),
+    include_bodies: bool = Query(
+        True,
+        description=(
+            "Include request/response headers and bodies. Pass false for list views: "
+            "the payload columns are not read from the database and come back as null."
+        ),
+    ),
 ):
     if status_class is not None and status_class not in STATUS_CLASSES:
         raise HTTPException(status_code=422, detail="status_class must be 2, 3, 4 or 5")
@@ -139,7 +188,7 @@ async def list_flows(
     engine = request.app.state.session_manager.get_traffic_engine()
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with factory() as session:
-        stmt = select(FlowRecord)
+        stmt = _flow_select(include_bodies)
         filters = build_flow_filters(
             host=host,
             path_contains=path_contains,
@@ -150,6 +199,10 @@ async def list_flows(
         )
         if filters:
             stmt = stmt.where(*filters)
+        # One entity in every branch, with the payload columns deferred when
+        # the caller did not ask for them: `_flow_to_dict` never touches a
+        # deferred attribute when `include_bodies` is False (a lazy load on
+        # this async session would raise).
         if host and since_id is None:
             # The SQL ILIKE can still match through the path, so the hostname
             # is confirmed in Python — but paging must never build a giant
@@ -202,7 +255,10 @@ async def list_flows(
             .group_by(FlowCommentORM.flow_id)
         )
         counts = dict(cnt_result.all())
-        return [_flow_to_dict(f, comment_count=counts.get(f.id, 0)) for f in flows]
+        return [
+            _flow_to_dict(f, comment_count=counts.get(f.id, 0), include_bodies=include_bodies)
+            for f in flows
+        ]
 
 
 @router.get("/flows/{flow_id}", response_model=FlowOut)

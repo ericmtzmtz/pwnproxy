@@ -26,7 +26,7 @@ interface FlowDetailProps {
   findings: readonly Finding[];
   onClose: () => void;
   /** A flow deleted from the panel: the list must drop its row too. */
-  onDeleted: (flow: FlowRecord) => void;
+  onDeleted: (flow: { id: number }) => void;
 }
 
 type Side = "request" | "response";
@@ -400,6 +400,14 @@ export function FlowDetail({ flowId, findings, onClose, onDeleted }: FlowDetailP
     panelRef.current?.focus();
   }, [flow, loading, flowId]);
 
+  // The panel already holds the complete flow (`getFlow`): the actions get it
+  // from here instead of refetching it. A flow that is not the loaded one
+  // (there is only one panel, so this cannot happen) is fetched as usual.
+  const loadedFlow = flow;
+  const resolveFull = useCallback(
+    (id: number) => (loadedFlow && loadedFlow.id === id ? Promise.resolve(loadedFlow) : getFlow(id)),
+    [loadedFlow],
+  );
   const actions = useFlowActions(
     {
       onDeleted: (flow) => onDeleted(flow),
@@ -408,6 +416,7 @@ export function FlowDetail({ flowId, findings, onClose, onDeleted }: FlowDetailP
       },
     },
     (id) => setBusy(id === null ? null : "row"),
+    resolveFull,
   );
 
   const bodyText = side === "request" ? flow?.request_body ?? "" : flow?.response_body ?? "";
@@ -562,7 +571,7 @@ export function FlowDetail({ flowId, findings, onClose, onDeleted }: FlowDetailP
         </button>
         <button
           type="button"
-          onClick={() => actions.sendToIntruder(flow)}
+          onClick={() => void actions.sendToIntruder(flow)}
           disabled={busy !== null}
           class="cursor-pointer rounded border border-neutral-700 bg-neutral-800 px-2 py-1 text-[11px] font-medium text-neutral-100 hover:bg-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 disabled:opacity-50"
         >
@@ -570,7 +579,7 @@ export function FlowDetail({ flowId, findings, onClose, onDeleted }: FlowDetailP
         </button>
         <button
           type="button"
-          onClick={() => actions.sendToScanner(flow)}
+          onClick={() => void actions.sendToScanner(flow)}
           class="cursor-pointer rounded border border-neutral-700 bg-neutral-800 px-2 py-1 text-[11px] font-medium text-neutral-100 hover:bg-neutral-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
         >
           Scanner

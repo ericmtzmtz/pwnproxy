@@ -27,6 +27,9 @@ interface UseWebSocketOptions {
  * `4401` close means the token was rotated: it is dropped and the gate re-asks
  * for it instead of retrying forever. When a token is stored later, the socket
  * connects.
+ *
+ * Messages are handed to `onMessage` only — the hook holds no per-message
+ * state, so an island is never redrawn for a message it ignores.
  */
 export function useWebSocket({
   url,
@@ -35,7 +38,6 @@ export function useWebSocket({
   maxReconnectDelay = 30000,
 }: UseWebSocketOptions) {
   const [connected, setConnected] = useState(false);
-  const [lastMessage, setLastMessage] = useState<WsMessage | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const retryRef = useRef<number>(reconnectDelay);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -57,7 +59,9 @@ export function useWebSocket({
     ws.onmessage = (event) => {
       try {
         const msg: WsMessage = JSON.parse(event.data);
-        setLastMessage(msg);
+        // No state update here: a message is delivered straight to the
+        // consumer's callback. Storing it in hook state redrew every consumer
+        // once per traffic flow even when the consumer ignored the message.
         onMessageRef.current?.(msg);
       } catch {
         // ignore malformed messages
@@ -116,5 +120,5 @@ export function useWebSocket({
     return () => window.removeEventListener(TOKEN_CHANGED_EVENT, handler);
   }, [connect]);
 
-  return { connected, lastMessage };
+  return { connected };
 }

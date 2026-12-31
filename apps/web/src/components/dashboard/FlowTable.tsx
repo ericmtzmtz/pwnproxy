@@ -1,9 +1,9 @@
 import { useEffect, useRef } from "preact/hooks";
 import { FlowRow } from "./FlowRow";
-import type { FlowRecord } from "@/api/traffic/types";
+import type { FlowSummary } from "@/api/traffic/types";
 
 interface FlowTableProps {
-  flows: FlowRecord[];
+  flows: FlowSummary[];
   findingsMap: Record<number, number>;
   onAutoScrolled: () => void;
 }

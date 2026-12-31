@@ -1,7 +1,7 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
 import { ApiRequestError } from "@/api/requestError";
-import type { FlowRecord } from "./types";
+import type { FlowRecord, FlowSummary } from "./types";
 
 /** The optional filters `GET /flows` accepts (names match the server). */
 export interface FlowListParams {
@@ -30,13 +30,19 @@ function flowQuery(params: FlowListParams): string {
   return search.toString();
 }
 
-export async function listFlows(limit = 50, offset = 0): Promise<FlowRecord[]> {
+/** List pages ask the server for the summary columns only: a 100-flow page
+ *  of real bodies is megabytes and the table never shows a header or a body.
+ *  A server that predates the parameter ignores it and answers full rows,
+ *  which are a valid `FlowSummary` (same fields, payload ignored). */
+const LIST_PARAMS = { include_bodies: false } as const;
+
+export async function listFlows(limit = 50, offset = 0): Promise<FlowSummary[]> {
   return listFlowPage({ limit, offset });
 }
 
-/** One page of flows, newest first, under the given filters. */
-export async function listFlowPage(params: FlowListParams = {}): Promise<FlowRecord[]> {
-  const query = flowQuery({ limit: 50, ...params });
+/** One page of flow summaries, newest first, under the given filters. */
+export async function listFlowPage(params: FlowListParams = {}): Promise<FlowSummary[]> {
+  const query = flowQuery({ limit: 50, ...LIST_PARAMS, ...params });
   const res = await apiFetch(`${API_BASE}/flows?${query}`);
   if (!res.ok) throw new ApiRequestError(res.status, `Failed to list flows: HTTP ${res.status}`);
   return res.json();
