@@ -182,6 +182,7 @@ class TestBlockedMessages:
             "repeater": "Repeater",
             "intruder": "Intruder",
             "replay": "Replay",
+            "scan": "Scan",
         }
 
     def test_unknown_reason_fails_loudly(self):

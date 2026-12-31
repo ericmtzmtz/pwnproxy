@@ -55,6 +55,7 @@ LOCAL_TOOLS: tuple[str, ...] = (
     "get_scan_results",
     "get_task",
     "get_scope",
+    "request_canary",
     "plugin_collection_list",
     "list_discards",
     "propose_discard",

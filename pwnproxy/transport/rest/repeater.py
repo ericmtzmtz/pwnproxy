@@ -2,6 +2,7 @@ import json
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
@@ -18,6 +19,7 @@ from pwnproxy.services.repeater.raw_transport import (
     session_scope_checker,
     validate_raw_payload,
 )
+from pwnproxy.services.session.host_judgment import judge_host_header
 from pwnproxy.services.session.target_policy import (
     TARGET_OUT_OF_SCOPE,
     build_target_blocked_message,
@@ -175,6 +177,56 @@ def _target_blocked_detail(url: str) -> dict:
     ).model_dump()
 
 
+def _raw_host_header(raw_request: str) -> str | None:
+    """The literal ``Host`` value of a raw request, or ``None``.
+
+    Read from ``parse_raw_request``'s own header dict (case-insensitive lookup)
+    so the gate judges the same value the bytes will carry; an unparseable
+    request answers ``None`` here (the 400 came from ``validate_raw_payload``
+    before reaching this gate).
+    """
+    try:
+        parsed = parse_raw_request(raw_request)
+    except ValueError:
+        return None
+    for key, value in (parsed.get("headers") or {}).items():
+        if key.lower() == "host":
+            return str(value)
+    return None
+
+
+def _enforce_host_header(request: Request, url: str, host_header: str | None) -> None:
+    """Refuse a raw send whose ``Host`` header violates the scope, or return.
+
+    Companion of :func:`enforce_single_target_policy` for non-``full`` tokens:
+    the target URL verdict already ran; this adds the ``Host`` verdict of
+    :func:`~pwnproxy.services.session.host_judgment.judge_host_header` on the
+    literal header value (a live OOB DNS canary ``Host`` is allowed). Same
+    ``409``/``422`` with ``TargetBlockedDetail``; nothing to do when the
+    ``Host`` matches the URL host or there is no header.
+    """
+    from pwnproxy.services.session.target_policy import TARGET_SCOPE_OFF
+    from pwnproxy.transport.rest.crawler import (
+        _raise_target_blocked,
+        _target_policy_scope,
+    )
+    from pwnproxy.transport.rest.plugins import _dns_domain
+
+    if not host_header or not host_header.strip():
+        return
+    scope = _target_policy_scope(request)
+    if scope is None:
+        _raise_target_blocked(request, "repeater", TARGET_SCOPE_OFF, [])
+        return
+    reason = judge_host_header(scope, url, host_header, _dns_domain())
+    if reason is None:
+        return
+    blocked: list[str] = []
+    if reason == TARGET_OUT_OF_SCOPE:
+        blocked = [f"{urlparse(url).scheme}://{host_header.strip()}{urlparse(url).path}"]
+    _raise_target_blocked(request, "repeater", reason, blocked)
+
+
 async def _send_raw(
     request: Request,
     body: RepeaterSendRequest,
@@ -209,11 +261,14 @@ async def _send_raw(
     # Session scope gate (design D3/D7): the verdict runs BEFORE any socket opens.
     # A ``full`` token keeps the historical verdict exactly (``is_in_scope``,
     # ``409``); any other token — ``agent`` or unknown — gets the strict
-    # target-policy gate on the same resolved target URL.
+    # target-policy gate on the same resolved target URL, plus the ``Host``
+    # verdict: the raw bytes travel verbatim (design D6), so the ``Host``
+    # header may name a host other than the one the socket connects to.
     session_mgr = getattr(request.app.state, "session_manager", None)
     scope_checker = session_scope_checker(getattr(session_mgr, "scope", None))
     if _scope(request) != SCOPE_FULL:
         enforce_single_target_policy(request, target.url, "repeater")
+        _enforce_host_header(request, target.url, _raw_host_header(body.raw_request))
     elif not scope_checker(target.url):
         raise HTTPException(status_code=409, detail=_target_blocked_detail(target.url))
 
@@ -281,6 +336,11 @@ async def repeater_send(request: Request, body: RepeaterSendRequest):
             parsed_for_gate = parse_raw_request(body.raw_request)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        # httpx derives the connection host from the same ``Host`` header the
+        # gate resolved above, so the URL verdict already covered where the
+        # request goes: no Host-vs-URL divergence exists in this mode (unlike
+        # raw_http1, where the bytes travel verbatim and the Host header can
+        # name a host other than the connection target).
         enforce_single_target_policy(
             request, resolve_request_url(parsed_for_gate), "repeater"
         )

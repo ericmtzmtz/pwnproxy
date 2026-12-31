@@ -1,7 +1,12 @@
 """Tests for OOB canary registry."""
 import time
 
-from pwnproxy.shared.canary import CanaryRegistry, CanaryToken
+from pwnproxy.shared.canary import (
+    CANARY_MAX_TTL_S,
+    CANARY_MIN_TTL_S,
+    CanaryRegistry,
+    CanaryToken,
+)
 
 
 class TestCanaryToken:
@@ -25,6 +30,20 @@ class TestCanaryToken:
             scan_id="scan-1",
             created_at=time.time() - 61,  # 61 seconds ago
         )
+        assert token.is_expired
+
+    def test_default_ttl_is_sixty_seconds(self):
+        """The historical 60-second lifetime stays the default."""
+        token = CanaryToken(token="abc123", scan_id="scan-1")
+        assert token.ttl_s == 60.0
+
+    def test_expiry_follows_ttl_s_not_a_fixed_constant(self):
+        """A token with a longer TTL outlives the old 60-second limit."""
+        token = CanaryToken(
+            token="abc123", scan_id="scan-1", created_at=time.time() - 100, ttl_s=300.0
+        )
+        assert not token.is_expired
+        token.ttl_s = 10.0
         assert token.is_expired
 
 
@@ -119,3 +138,49 @@ class TestCanaryRegistry:
         assert active1 in active_list
         assert active2 in active_list
         assert expired not in active_list
+
+
+class TestCanaryTtl:
+    def test_create_clamps_ttl_below_the_floor(self):
+        registry = CanaryRegistry()
+        canary = registry.create("scan-1", ttl_s=1.0)
+        assert canary.ttl_s == CANARY_MIN_TTL_S
+
+    def test_create_clamps_ttl_above_the_ceiling(self):
+        registry = CanaryRegistry()
+        canary = registry.create("scan-1", ttl_s=10_000.0)
+        assert canary.ttl_s == CANARY_MAX_TTL_S
+
+    def test_create_keeps_a_ttl_inside_the_bounds(self):
+        registry = CanaryRegistry()
+        canary = registry.create("scan-1", ttl_s=300.0)
+        assert canary.ttl_s == 300.0
+
+    def test_positional_one_argument_create_keeps_the_default(self):
+        """All pre-existing callers do ``create(scan_id)``: 60 s applies."""
+        registry = CanaryRegistry()
+        canary = registry.create("scan-1")
+        assert canary.ttl_s == 60.0
+
+
+class TestFindLiveDnsToken:
+    def test_a_live_token_is_returned(self):
+        registry = CanaryRegistry()
+        canary = registry.create("scan-1")
+        assert registry.find_live_dns_token(canary.token) is canary
+
+    def test_an_expired_token_is_none(self):
+        registry = CanaryRegistry()
+        canary = registry.create("scan-1")
+        canary.created_at = time.time() - 61
+        assert registry.find_live_dns_token(canary.token) is None
+
+    def test_an_unknown_token_is_none(self):
+        registry = CanaryRegistry()
+        assert registry.find_live_dns_token("0123456789abcdef") is None
+
+    def test_the_clamped_ttl_extends_the_live_window(self):
+        registry = CanaryRegistry()
+        canary = registry.create("scan-1", ttl_s=300.0)
+        canary.created_at = time.time() - 100  # past the old 60 s, inside 300 s
+        assert registry.find_live_dns_token(canary.token) is canary

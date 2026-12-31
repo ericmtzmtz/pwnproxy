@@ -672,7 +672,7 @@ class TestIntruderPerPayload:
                     results = [
                         r
                         async for r in engine.execute(
-                            gen(), 1, target_allowed=lambda url: True
+                            gen(), 1, target_allowed=lambda url, host=None: True
                         )
                     ]
                 finally:
@@ -696,7 +696,7 @@ class TestIntruderPerPayload:
                 good_port = good.server_address[1]
                 evil_port = evil.server_address[1]
                 scope = _scope(True, [f"127.0.0.1:{good_port}"])
-                allowed = lambda url: scope.target_blocked_reason(url) is None  # noqa: E731
+                allowed = lambda url, host=None: scope.target_blocked_reason(url) is None  # noqa: E731
                 marked = (
                     f"GET /?u=§x§ HTTP/1.1\r\nHost: 127.0.0.1:{good_port}\r\n"
                     "X-Forwarded-Proto: http\r\n\r\n"

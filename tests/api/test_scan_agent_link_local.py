@@ -50,8 +50,20 @@ def store(tmp_path):
     asyncio.run(engine.dispose())
 
 
-def _request(store, scope: str) -> StarletteRequest:
-    mgr = SimpleNamespace(active_name="default", task_store=store)
+def _request(store, scope: str, in_scope: list[str] | None = None) -> StarletteRequest:
+    """A fake request carrying the published token scope.
+
+    ``in_scope`` builds a real ``ScopeConfig`` on the fake session manager,
+    which the scope gate of ``POST /scan`` needs to read a live gate: without
+    one an ``agent`` scan fails closed (``409 scope_off``) before any guard
+    runs. Callers that exercise the agent gate pass the targets they admit.
+    """
+    mgr_kwargs: dict[str, object] = {"active_name": "default", "task_store": store}
+    if in_scope is not None:
+        from pwnproxy.services.session.manager import ScopeConfig
+
+        mgr_kwargs["scope"] = ScopeConfig({"enabled": True, "in_scope": in_scope})
+    mgr = SimpleNamespace(**mgr_kwargs)
     app = SimpleNamespace(
         state=SimpleNamespace(
             session_manager=mgr, task_store=store, hook_bus=None, plugin_loader=None
@@ -210,7 +222,8 @@ class TestUnaffectedScopesAndTargets:
             patch("socket.getaddrinfo", return_value=_addrinfo("93.184.216.34")) as resolver,
         ):
             response = await plugins_rest.launch_scan(
-                request=_request(store, "agent"), url="http://example.invalid/"
+                request=_request(store, "agent", in_scope=["example.invalid"]),
+                url="http://example.invalid/",
             )
             task = await _wait_terminal(store, response["task_id"])
 
@@ -243,7 +256,8 @@ class TestUnaffectedScopesAndTargets:
             patch("socket.getaddrinfo", side_effect=socket.gaierror("name not known")),
         ):
             response = await plugins_rest.launch_scan(
-                request=_request(store, "agent"), url="http://nx.invalid/"
+                request=_request(store, "agent", in_scope=["nx.invalid"]),
+                url="http://nx.invalid/",
             )
             task = await _wait_terminal(store, response["task_id"])
 

@@ -12,8 +12,11 @@ The verdicts themselves live on ``ScopeConfig``
 (:meth:`~pwnproxy.services.session.manager.ScopeConfig.target_gate_code`,
 ``target_allowed``, ``target_blocked_reason``, ``targets_blocked``); capture,
 history and intercept deliberately keep using ``is_in_scope`` and are not part
-of this policy. ``POST /scan`` (a target typed by the user) stays exempt
-(decisión 24-nov-2026).
+of this policy. ``POST /scan`` and ``POST /tasks`` with ``type="scan"`` stay
+exempt only for a ``full`` token (a person typing a target: decisión
+24-nov-2026); since task 0.1 of ``pwnagent-framework-gaps`` a non-``full``
+token (``agent``, driven by an LLM) passes the same gate as every other job,
+including the ``Host`` verdict of :mod:`pwnproxy.services.session.host_judgment`.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ TARGET_JOB_LABELS = {
     "repeater": "Repeater",
     "intruder": "Intruder",
     "replay": "Replay",
+    "scan": "Scan",
 }
 
 #: One lowercase sentence per reason code. The job form prefixes it with
