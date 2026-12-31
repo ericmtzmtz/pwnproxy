@@ -1,9 +1,22 @@
+/**
+ * Live progress detail of a task running in this process (never persisted):
+ * the current phase name plus whatever that phase can really count. Null on
+ * any task that already ended, and on a task owned by another process.
+ */
+export interface TaskProgressDetail {
+  phase: string;
+  current: number | null;
+  total: number | null;
+  cached: number | null;
+}
+
 export interface TaskSummary {
   id: string;
   type: string;
   status: string;
   progress: number;
   total: number;
+  progress_detail?: TaskProgressDetail | null;
   created_at: string;
   completed_at: string | null;
 }
@@ -14,6 +27,7 @@ export interface TaskStatus {
   status: string;
   progress: number;
   total: number;
+  progress_detail?: TaskProgressDetail | null;
   config: Record<string, unknown>;
   result: Record<string, unknown> | null;
   error: string | null;

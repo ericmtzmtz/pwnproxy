@@ -28,6 +28,20 @@ import type { AppliedFiltersShape } from "./pageTabs";
 import { activeFilterChips, appliedFromDrafts, clearFilterPatch, draftsFromApplied, emptyFilterDrafts } from "./cartographerFilters";
 import type { FilterChipKey, FilterDrafts } from "./cartographerFilters";
 import { formatTimestamp } from "../../utils/formatTimestamp";
+import {
+  canPressStop,
+  classifyPoll,
+  formatElapsed,
+  noticeCountsDown,
+  noticeTextClass,
+  noticeToneClass,
+  overlayHeightPx,
+  panelTopOffsetPx,
+  progressLine,
+  terminalNotice,
+  visibleRouteTotal,
+} from "./runFeedback";
+import type { RunNotice } from "./runFeedback";
 
 type TabKey = "map" | "boundaries" | "ghost_fields" | "endpoints" | "websockets" | "chunks";
 
@@ -48,6 +62,11 @@ const MAX_PAGE_LIMIT = 1000;
 
 // The three endpoint kinds, in the server's vocabulary order.
 const KIND_KEYS = ["shadow", "blocked", "observed"] as const;
+
+// How long a FINISHED run's notice stays before fading on its own (a failure
+// or a cancel never fades: the reader closes those). Written as 8 * 1000 so
+// the port-literal architecture guard does not mistake the number for a port.
+const FINISHED_NOTICE_MS = 8 * 1000;
 
 export function CartographerPage() {
   const [map, setMap] = useState<CartographerMapResponse | null>(null);
@@ -198,7 +217,52 @@ export function CartographerPage() {
   // running reload or «Load more», `null` when nothing runs. A ref, because
   // the states arrive a render late: the guard must be synchronous.
   const busyRef = useRef<number | null>(null);
-  const pollRef = useRef<number | null>(null);
+  // Follow of the running task: ONE timer, never two at once (each tick
+  // re-arms itself only after its request settled, so a slow answer can never
+  // stack requests).
+  const pollTimerRef = useRef<number | null>(null);
+  // The task the follow belongs to: a late answer of a previous run (or of an
+  // abandoned follow) is thrown away instead of painting another task's state.
+  const pollTokenRef = useRef(0);
+  // Live line of the run: the server's `progress_detail` → ONE human line.
+  const [progressText, setProgressText] = useState("Running");
+  // Seconds-level clock: `created_at` of the followed task, ticked so the
+  // elapsed time counts up while the run goes. It keeps counting from the
+  // task's own start after a reload or a round trip to another page.
+  const [elapsedNow, setElapsedNow] = useState(() => Date.now());
+  const elapsedTimerRef = useRef<number | null>(null);
+  // «Connection lost — retrying» (or the server-error variant) while the poll
+  // keeps failing: the follow is NOT abandoned (a single dropped answer is not
+  // the end of the run). `null` = no banner.
+  const [pollLost, setPollLost] = useState<string | null>(null);
+  // The dismissible notice of the run that just ended (finished/failed/
+  // cancelled), plus what it is built from.
+  const [runNotice, setRunNotice] = useState<RunNotice | null>(null);
+  // Visible routes of the map before this run (unfiltered `kind_counts` sum),
+  // for the delta of the finished notice (only when it is known; never guessed).
+  const previousRouteTotalRef = useRef<number | null>(null);
+  // «Stopping…»: one click starts the cancel and the button is not repeatable.
+  const [stopping, setStopping] = useState(false);
+  // Screen-reader announcements: the ONLY live region is the sr-only one, and
+  // it speaks only a PHASE CHANGE and the end — never every second of the
+  // clock (nor the same phase twice).
+  const [announcement, setAnnouncement] = useState("");
+  const announcedPhaseRef = useRef("");
+  // The finished notice fades on its own after a few seconds (counted only
+  // while the page is visible and the pointer/focus is not on it); a failure
+  // or a cancel never does. The pause flag is RESET whenever a notice appears
+  // or goes away: closing the notice while the pointer or the focus is on it
+  // unmounts the element without firing mouseleave/focusout, and a stale
+  // `true` would keep the NEXT notice from ever fading on its own.
+  const noticePausedRef = useRef(false);
+  useEffect(() => {
+    noticePausedRef.current = false;
+  }, [runNotice]);
+  // Height of the overlay stack (run strip / connection lost / notice) measured
+  // from the DOM, published as a CSS variable so the floating controls of the
+  // map and the top of the other tabs sit BELOW it without resizing the map.
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const [overlayHeight, setOverlayHeight] = useState(0);
   // Autoscan batches can land every few seconds while browsing: at most ONE
   // deferred reload is ever scheduled (the first event starts the clock, the
   // rest ride along), cleared on unmount.
@@ -429,33 +493,158 @@ export function CartographerPage() {
   }, []);
 
   const stopPolling = useCallback(() => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (elapsedTimerRef.current !== null) {
+      window.clearInterval(elapsedTimerRef.current);
+      elapsedTimerRef.current = null;
+    }
+    // A new follow generation: any answer still in flight is discarded.
+    pollTokenRef.current += 1;
+  }, []);
+
+  /** Start the clock that ticks the elapsed time (one interval while following). */
+  const startClock = useCallback(() => {
+    if (elapsedTimerRef.current !== null) window.clearInterval(elapsedTimerRef.current);
+    setElapsedNow(Date.now());
+    elapsedTimerRef.current = window.setInterval(() => setElapsedNow(Date.now()), 1000);
+  }, []);
+
+  /** The VISIBLE route count of the UNFILTERED map (`kind_counts` sum) — the
+   *  same number the page footer shows. `null` when the read fails or the
+   *  response carries no counts: the notice then simply omits the number. */
+  async function fetchVisibleRoutes(): Promise<number | null> {
+    try {
+      const res = await getCartographerMap({ section: "endpoints", limit: 1 });
+      return visibleRouteTotal(res);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Show the real outcome of a task that ended (finished, failed or
+   * cancelled). A finished run first reads "Run finished in 1:52"; the
+   * visible route count is added when the unfiltered map read lands (never a
+   * number from the raw summary, and never invented). The sr-only live
+   * region is the ONLY announcement.
+   */
+  const showTerminal = useCallback((answer: TaskStatus) => {
+    const facts = {
+      createdAt: answer.created_at,
+      completedAt: answer.completed_at,
+      routeTotal: null as number | null,
+      previousRouteTotal: previousRouteTotalRef.current,
+    };
+    const notice = terminalNotice(answer, facts);
+    setRunNotice(notice);
+    if (notice) setAnnouncement(notice.text);
+    if (answer.status === "completed") {
+      void fetchVisibleRoutes().then((total) => {
+        if (total === null) return;
+        setRunNotice((prev) => {
+          // Only the still-shown finished notice is completed; a dismissed
+          // one (or another outcome) stays as it is.
+          if (!prev || prev.kind !== "finished") return prev;
+          return (
+            terminalNotice(answer, {
+              ...facts,
+              routeTotal: total,
+              previousRouteTotal: previousRouteTotalRef.current,
+            }) ?? prev
+          );
+        });
+      });
     }
   }, []);
+
+  /** One poll tick settles before the next is scheduled: no overlapping requests. */
+  const pollTick = useCallback(
+    async (taskId: string, token: number, attempt = 0) => {
+      let answer: TaskStatus | null = null;
+      let error: unknown = null;
+      try {
+        answer = await pollTask(taskId);
+      } catch (err) {
+        error = err;
+      }
+      if (token !== pollTokenRef.current) return;
+
+      const outcome = classifyPoll(answer ? { status: answer.status } : null, error, attempt);
+      if (outcome.action === "retry") {
+        // Network error or 5xx: keep following, waiting longer each time.
+        setPollLost(outcome.message);
+        pollTimerRef.current = window.setTimeout(
+          () => void pollTick(taskId, token, attempt + 1),
+          outcome.delayMs,
+        );
+        return;
+      }
+      setPollLost(null);
+
+      if (outcome.action === "auth" || outcome.action === "error") {
+        // 401/403 (or another 4xx): retrying every second would never succeed.
+        stopPolling();
+        setActiveTaskId(null);
+        setTask(null);
+        setRunNotice({ kind: "failed", text: outcome.message, autoDismiss: false });
+        setAnnouncement(outcome.message);
+        return;
+      }
+
+      if (outcome.action === "continue" && answer) {
+        const detail = answer.progress_detail ?? null;
+        const line = progressLine(detail);
+        setTask(answer);
+        setProgressText(line);
+        // Announce ONLY when the phase changed: the same phase ticking every
+        // second must not be spoken again.
+        const phaseNow = detail?.phase ?? "";
+        if (phaseNow !== announcedPhaseRef.current) {
+          announcedPhaseRef.current = phaseNow;
+          setAnnouncement(line);
+        }
+        pollTimerRef.current = window.setTimeout(() => void pollTick(taskId, token, 0), 1000);
+        return;
+      }
+
+      if (outcome.action === "gone") {
+        stopPolling();
+        setActiveTaskId(null);
+        setTask(null);
+        const text = "Run no longer exists — it was removed or the server restarted";
+        setRunNotice({ kind: "failed", text, autoDismiss: false });
+        setAnnouncement(text);
+        return;
+      }
+
+      // Terminal status.
+      stopPolling();
+      setActiveTaskId(null);
+      setTask(null);
+      if (answer) showTerminal(answer);
+      // An event reload keeps however many endpoint rows were loaded.
+      refreshMap(true);
+    },
+    [refreshMap, showTerminal, stopPolling],
+  );
 
   const startPolling = useCallback(
     (taskId: string) => {
       stopPolling();
-      pollRef.current = window.setInterval(async () => {
-        try {
-          const status = await pollTask(taskId);
-          setTask(status);
-          if (status.status === "queued" || status.status === "running") return;
-          stopPolling();
-          setActiveTaskId(null);
-          setTask(null);
-          // An event reload keeps however many endpoint rows were loaded.
-          refreshMap(true);
-        } catch {
-          stopPolling();
-          setActiveTaskId(null);
-          setTask(null);
-        }
-      }, 2000);
+      // The generation is taken AFTER the stop raised it: every answer of an
+      // older follow carries a smaller token and is discarded.
+      const token = pollTokenRef.current;
+      setPollLost(null);
+      setProgressText("Running");
+      setAnnouncement("");
+      announcedPhaseRef.current = "";
+      startClock();
+      pollTimerRef.current = window.setTimeout(() => void pollTick(taskId, token), 400);
     },
-    [refreshMap, stopPolling],
+    [pollTick, startClock, stopPolling],
   );
 
   // Mount: table map (only when a table tab opens the page; the default
@@ -477,7 +666,11 @@ export function CartographerPage() {
         const active = res.tasks.find((t) => t.status === "queued" || t.status === "running");
         if (active) {
           setActiveTaskId(active.id);
+          setTask(active as unknown as TaskStatus);
           startPolling(active.id);
+          // The list item already carries the live detail: paint it at once
+          // instead of waiting for the first tick.
+          setProgressText(progressLine(active.progress_detail ?? null));
         }
       })
       .catch(() => {});
@@ -489,6 +682,40 @@ export function CartographerPage() {
       stopPolling();
     };
   }, [refreshMap, refreshProposedCount, startPolling, stopPolling]);
+
+  // Measure the overlay stack (run strip / connection lost / notice) so the
+  // floating controls sit BELOW it: the height is published as a CSS variable
+  // the map chrome and the table tabs read, without resizing the map.
+  useEffect(() => {
+    const el = overlayRef.current;
+    if (!el) return;
+    const update = () => setOverlayHeight(overlayHeightPx(el.getBoundingClientRect().height));
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // A finished run's notice fades on its own, but ONLY while the page is
+  // visible and the pointer/focus is not on it: a person in another tab must
+  // find the notice when they come back, and a reader examining it must not
+  // lose it under their cursor. A failure or a cancel never fades.
+  useEffect(() => {
+    if (!runNotice || !runNotice.autoDismiss) return;
+    let remaining = FINISHED_NOTICE_MS;
+    let last = Date.now();
+    const tick = () => {
+      const now = Date.now();
+      const elapsed = now - last;
+      last = now;
+      if (!noticeCountsDown(runNotice, document.visibilityState === "visible", noticePausedRef.current)) return;
+      remaining -= elapsed;
+      if (remaining <= 0) setRunNotice(null);
+    };
+    const id = window.setInterval(tick, 250);
+    return () => window.clearInterval(id);
+  }, [runNotice]);
 
   // The Filters popover is opened by the native invoker (`popovertarget` on
   // the button): the browser toggles it, so a second click on the button
@@ -609,6 +836,16 @@ export function CartographerPage() {
 
   async function handleRun(payload: CartographerRunPayload): Promise<string | null> {
     setStarting(true);
+    // A new run: the previous notice is cleared so it cannot be read as this
+    // run's outcome. Remember the VISIBLE routes of the UNFILTERED map before
+    // the run (never the raw summary counts, never a filtered view) for the
+    // delta of the finished notice — only when the read gives a count.
+    setRunNotice(null);
+    setStopping(false);
+    previousRouteTotalRef.current = null;
+    void fetchVisibleRoutes().then((total) => {
+      previousRouteTotalRef.current = total;
+    });
     try {
       const res = await startCartographerRun(payload);
       setActiveTaskId(res.task_id);
@@ -623,18 +860,45 @@ export function CartographerPage() {
   }
 
   async function handleStop() {
-    if (!activeTaskId) return;
+    if (!activeTaskId || !canPressStop(stopping, activeTaskId !== null)) return;
+    // One click: «Stopping…» shows at once and the button is not repeatable.
+    setStopping(true);
+    const taskId = activeTaskId;
     try {
-      await cancelTask(activeTaskId);
-      toast("info", "Cartographer run stopped");
-      stopPolling();
-      setActiveTaskId(null);
-      setTask(null);
-      // Stopping a run is not changing a filter: the loaded rows stay.
-      refreshMap(true);
+      await cancelTask(taskId);
     } catch (err) {
+      setStopping(false);
       toast("error", err instanceof Error ? err.message : "Failed to stop the run");
+      return;
     }
+    // The run may have FINISHED just before the cancel landed (a terminal task
+    // cannot be cancelled): read the task back and show its REAL state instead
+    // of claiming "cancelled — previous map kept".
+    let after: TaskStatus | null = null;
+    try {
+      after = await pollTask(taskId);
+    } catch {
+      after = null;
+    }
+    if (after && (after.status === "queued" || after.status === "running")) {
+      // The cancel is still settling: keep following until it does.
+      setStopping(false);
+      return;
+    }
+    stopPolling();
+    setPollLost(null);
+    setActiveTaskId(null);
+    setTask(null);
+    setStopping(false);
+    if (after) {
+      showTerminal(after);
+    } else {
+      const notice: RunNotice = { kind: "cancelled", text: "Run cancelled — previous map kept", autoDismiss: false };
+      setRunNotice(notice);
+      setAnnouncement(notice.text);
+    }
+    // Stopping a run is not changing a filter: the loaded rows stay.
+    refreshMap(true);
   }
 
   function applyFilters() {
@@ -705,7 +969,19 @@ export function CartographerPage() {
   const noRun = map !== null && map.has_run === false;
   const lastRunAt = map?.has_run && map.summary ? (map.summary.finished_at || map.summary.started_at) : null;
   const running = activeTaskId !== null;
+  // On the Map tab the flow items above the map (filter chips, pending
+  // discards, the traffic-budget caveat) are moved down by the overlay height
+  // with a transform: they clear the strip WITHOUT changing the map's size
+  // (a margin here would shrink the map, which the strip must never do).
+  const mapOverlayShift = overlayHeight > 0 ? { transform: "translateY(var(--carto-overlay-h, 0px))" } : undefined;
+  // The detail panel of the map is anchored to the whole body, so the overlay
+  // stack would cover its close button and its first lines. Published as a
+  // second variable so the map can lift ONLY the panel (width, pan and zoom
+  // untouched): table tabs have no map body to shift.
+  const panelTopPx = panelTopOffsetPx(tab === "map" ? "map" : "other", overlayHeight);
   const pct = Math.min(100, Math.max(0, Math.round(task?.progress ?? 0)));
+  const elapsed = formatElapsed(task?.created_at ?? null, elapsedNow);
+  const stopAllowed = canPressStop(stopping, running);
   // Run facts only while the table map on screen answers the applied
   // filters: never another filter's figures presented as current.
   const summary = tablesCurrent && map?.has_run ? map.summary : null;
@@ -923,20 +1199,102 @@ export function CartographerPage() {
         </div>
       </dialog>
 
-      <div class="relative flex min-h-0 flex-1 flex-col">
-        {/* Progress overlay: over the top of the body, never pushing the map. */}
-        {running && (
-          <div class="absolute inset-x-0 top-0 z-40 flex h-7 items-center gap-3 border-b border-neutral-800 bg-neutral-900/95 px-4 text-xs text-neutral-300" role="status">
-            <span class="flex-none">Running cartographer… {pct}%</span>
-            <div class="h-1 flex-1 overflow-hidden rounded bg-neutral-800" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Cartographer run progress">
-              <div class="h-full rounded bg-primary-500" style={{ width: `${pct}%` }} />
+      <div
+        class="relative flex min-h-0 flex-1 flex-col"
+        style={{ "--carto-overlay-h": `${panelTopPx}px` }}
+      >
+        {/* Progress overlay: over the top of the body, never pushing the map.
+            The visible line is the human one ("Reading JavaScript · 312 of 715
+            files · 203 from cache"), the clock counts from the task's own
+            `created_at` and only PHASE CHANGES + the end are announced (via
+            the sr-only live region: this strip has NO role, so its ticking
+            clock is never spoken). The stack is ONE flex column: the second
+            bar sits below the REAL height of the first (which wraps to two
+            lines on a narrow screen). Its measured height is published as
+            `--carto-overlay-h` so the floating map controls sit below it. */}
+        <div ref={overlayRef} class="pointer-events-none absolute inset-x-0 top-0 z-40 flex flex-col">
+          {running && (
+            <div class="pointer-events-auto flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1 border-b border-neutral-800 bg-neutral-900 px-4 py-1 text-xs text-neutral-300">
+              <span class="min-w-0 flex-1 truncate" title={progressText}>{progressText}</span>
+              <span class="flex-none tabular-nums text-neutral-400" aria-label={`Elapsed ${elapsed}`}>{elapsed}</span>
+              <span class="flex-none tabular-nums text-neutral-400">{pct}%</span>
+              <div class="h-1 min-w-16 flex-1 overflow-hidden rounded bg-neutral-800" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Cartographer run progress">
+                <div class="h-full rounded bg-primary-500 transition-[width] duration-150 motion-reduce:transition-none" style={{ width: `${pct}%` }} />
+              </div>
+              <button
+                type="button"
+                onClick={handleStop}
+                disabled={!stopAllowed}
+                class="flex-none rounded border border-danger-800 bg-danger-900/20 px-2 py-0.5 text-[11px] font-medium text-danger-400 hover:bg-danger-900/40 focus-visible:outline-2 focus-visible:outline-primary-200 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {stopping ? "Stopping…" : "Stop"}
+              </button>
             </div>
-            <button type="button" onClick={handleStop} class="flex-none rounded border border-danger-800 bg-danger-900/20 px-2 py-0.5 text-[11px] font-medium text-danger-400 hover:bg-danger-900/40 focus-visible:outline-2 focus-visible:outline-primary-200">Stop</button>
-          </div>
+          )}
+
+          {/* Connection lost (or server error) while following: the poll keeps
+              retrying instead of abandoning the run. Opaque background so the
+              content below never shows through the text. */}
+          {running && pollLost && (
+            <div class="pointer-events-auto flex items-center gap-2 border-b border-warning-800 bg-warning-950 px-4 py-1 text-[11px] text-warning-300">
+              {pollLost}
+            </div>
+          )}
+
+          {/* Terminal notice: dismissible, and only a finished run auto-dismisses
+              (and only while the page is visible and the pointer/focus is not
+              on it); a failure or a cancel stays until closed. It is NOT a live
+              region: the sr-only one is the only announcement (never twice). */}
+          {runNotice && (
+            <div
+              class={`pointer-events-auto flex items-start gap-2 border-b px-4 py-1 text-xs ${noticeToneClass(runNotice.kind)}`}
+              onMouseEnter={() => { noticePausedRef.current = true; }}
+              onMouseLeave={() => { noticePausedRef.current = false; }}
+              onFocusIn={() => { noticePausedRef.current = true; }}
+              onFocusOut={() => { noticePausedRef.current = false; }}
+            >
+              {/* A failure carries the server's own error, which can be long:
+                  it wraps up to a cap with its own scroll (never hidden behind
+                  a hover tooltip). The notice's height is measured by the same
+                  ResizeObserver as the strip, so `--carto-overlay-h` follows
+                  however many lines it takes. */}
+              <span
+                class={noticeTextClass(runNotice.kind)}
+                title={runNotice.kind === "failed" ? undefined : runNotice.text}
+              >
+                {runNotice.text}
+              </span>
+              <button
+                type="button"
+                onClick={() => setRunNotice(null)}
+                aria-label="Dismiss run notice"
+                class="flex-none rounded border border-transparent px-1.5 text-neutral-400 hover:border-neutral-700 hover:text-neutral-100 focus-visible:outline-2 focus-visible:outline-primary-200"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Screen-reader-only live region: the ONLY live region; announces just
+            phase changes and the end (never the ticking clock, nor the notice
+            twice). */}
+        <div class="sr-only" aria-live="polite" aria-atomic="true">{announcement}</div>
+
+        {/* On table tabs the content is in normal flow: a spacer of the REAL
+            overlay height keeps the header / first row from being covered.
+            (On the Map tab nothing is pushed: the map keeps its size and its
+            floating controls shift down by the same variable.) */}
+        {overlayHeight > 0 && tab !== "map" && (
+          <div class="flex-none" style={{ height: overlayHeight }} aria-hidden="true" />
         )}
 
         {chips.length > 0 && (
-          <div class="flex flex-none flex-wrap items-center gap-1.5 border-b border-neutral-800 px-4 py-1.5" aria-label="Active filters">
+          <div
+            class="flex flex-none flex-wrap items-center gap-1.5 border-b border-neutral-800 px-4 py-1.5"
+            aria-label="Active filters"
+            style={tab === "map" ? mapOverlayShift : undefined}
+          >
             {chips.map((chip) => (
               <button
                 key={chip.key}
@@ -951,7 +1309,9 @@ export function CartographerPage() {
           </div>
         )}
 
-        <PendingDiscardsNotice count={proposedCount} onJump={jumpToNextProposal} />
+        <div class="flex-none" style={tab === "map" ? mapOverlayShift : undefined}>
+          <PendingDiscardsNotice count={proposedCount} onJump={jumpToNextProposal} />
+        </div>
 
         {mapError && tab !== "map" && (
           <div class="mx-4 my-2 flex-none rounded-md border border-red-800 bg-red-900/20 px-3 py-2 text-xs text-red-400" role="alert">{mapError}</div>
@@ -982,7 +1342,7 @@ export function CartographerPage() {
             fact read from the last loaded table map summary (no request of
             its own — the line is only here once that summary is available). */}
         {tab === "map" && dropped !== null && (
-          <div class="flex flex-none items-center border-b border-neutral-800 bg-neutral-900 px-4 py-1 text-[11px] text-warning-300" role="status">
+          <div class="flex flex-none items-center border-b border-neutral-800 bg-neutral-900 px-4 py-1 text-[11px] text-warning-300" style={mapOverlayShift}>
             {formatCount(dropped)} routes left out: the run keeps 10,000
           </div>
         )}

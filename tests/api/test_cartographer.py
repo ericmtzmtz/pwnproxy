@@ -1792,3 +1792,97 @@ class TestDiscardEndpointContract:
             ).status_code
             == 404
         )
+
+
+class TestTaskProgressDetail:
+    """``progress_detail`` on the task endpoints during and after a run.
+
+    The contract: ``GET /tasks/{id}`` and every item of ``GET /tasks`` (with
+    and without ``detail``) carry ``progress_detail`` — ``None`` unless the
+    task is running in THIS process, in which case it names the cartographer
+    phase and the counters that phase can really count. No URL, host or file
+    name ever travels in it.
+    """
+
+    def test_finished_task_answers_null_progress_detail(self, cartographer_app):
+        client = cartographer_app.client
+        asyncio.run(_seed_traffic(cartographer_app.traffic_engine, _scenario_flows()))
+
+        resp = client.post("/api/v1/cartographer/run", json={})
+        assert resp.status_code == 202, resp.text
+        task_id = resp.json()["task_id"]
+        task = _wait_for_task(client, task_id)
+
+        assert task["status"] == "completed"
+        assert task["progress_detail"] is None
+        listed = client.get("/api/v1/tasks", params={"type": "cartographer"})
+        assert listed.status_code == 200
+        assert [
+            t["progress_detail"] for t in listed.json()["tasks"] if t["id"] == task_id
+        ] == [None]
+        detailed = client.get(
+            "/api/v1/tasks", params={"type": "cartographer", "detail": "true"}
+        )
+        assert detailed.status_code == 200
+        assert [
+            t["progress_detail"]
+            for t in detailed.json()["tasks"]
+            if t["id"] == task_id
+        ] == [None]
+
+    def test_live_detail_names_the_phase_and_never_leaks_urls_or_names(
+        self, cartographer_app, monkeypatch
+    ):
+        """A real run reports phases + real slicing counters through the API.
+
+        ``_slice_bundle_cpu`` is wrapped (never mocked) to slow the run down
+        while the test reads ``GET /tasks/{id}`` mid-slicing: the row must
+        carry the ``slicing`` detail with the real ``current``/``total`` and
+        nothing of the bundle text, URL or asset name.
+        """
+        from pwnproxy.services.cartographer.service import CartographerService
+
+        client = cartographer_app.client
+        asyncio.run(_seed_traffic(cartographer_app.traffic_engine, _scenario_flows()))
+
+        real_cpu = CartographerService._slice_bundle_cpu
+
+        def spy_cpu(self, source, source_asset):
+            # Hold the worker thread briefly: the event loop stays free to
+            # answer /tasks while the first bundle is being sliced.
+            time.sleep(0.4)
+            return real_cpu(self, source, source_asset)
+
+        monkeypatch.setattr(CartographerService, "_slice_bundle_cpu", spy_cpu)
+
+        resp = client.post("/api/v1/cartographer/run", json={})
+        assert resp.status_code == 202, resp.text
+        task_id = resp.json()["task_id"]
+
+        observed_details = []
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            r = client.get(f"/api/v1/tasks/{task_id}")
+            assert r.status_code == 200
+            body = r.json()
+            detail = body["progress_detail"]
+            if detail is not None:
+                observed_details.append(detail)
+                assert set(detail) == {"phase", "current", "total", "cached"}
+                serialized = str(detail)
+                assert "app.js" not in serialized
+                assert "example.com" not in serialized
+                assert "/api/" not in serialized
+            if body["status"] in ("completed", "failed", "cancelled"):
+                break
+            time.sleep(0.02)
+
+        assert observed_details, "no progress_detail observed during the run"
+        phases = {d["phase"] for d in observed_details}
+        assert "slicing" in phases
+        slicing = [d for d in observed_details if d["phase"] == "slicing"]
+        assert any(d["current"] is not None and d["total"] == 1 for d in slicing)
+
+        final = client.get(f"/api/v1/tasks/{task_id}").json()
+        assert final["status"] == "completed", final.get("error")
+        assert final["progress_detail"] is None

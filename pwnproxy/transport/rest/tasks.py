@@ -20,6 +20,11 @@ from pwnproxy.transport.rest.scope_gate import SCOPE_GATE_RESPONSES
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["tasks"])
 
+#: Minimum time between two progress writes of the same phase (seconds). The
+#: first report of a phase, the last (``progress >= 100``) and every phase
+#: change are written regardless of this interval.
+PROGRESS_WRITE_INTERVAL_S = 0.5
+
 def _get_store(request: Request) -> TaskStore:
     return get_task_store(request)
 
@@ -414,7 +419,35 @@ async def _run_cartographer(config: dict, task_id: str, store: TaskStore, reques
         hook_bus=hook_bus,
     )
 
-    async def _report_progress(progress: int, total: int, phase: str) -> None:
+    # Live progress report: ``progress_detail`` is updated in memory on EVERY
+    # callback (cheap), while the DATABASE write is throttled — one write per
+    # bundle would be hundreds in a real session. Written always: the first
+    # report, the last (``progress >= 100``) and any phase change. Within one
+    # phase, a changed bar position is written at most once per
+    # ``PROGRESS_WRITE_INTERVAL_S`` (so the 30 → 70 slicing never hammers the
+    # DB, and the bar still moves at ~2 Hz).
+    last_write = {"monotonic": float("-inf"), "progress": -1, "phase": ""}
+
+    async def _report_progress(
+        progress: int,
+        total: int,
+        phase: str,
+        current: int | None = None,
+        total_items: int | None = None,
+        cached: int | None = None,
+    ) -> None:
+        store.set_progress_detail(task_id, phase, current, total_items, cached)
+        now = asyncio.get_running_loop().time()
+        first = last_write["progress"] < 0
+        final = progress >= 100
+        phase_changed = phase != last_write["phase"]
+        due = now - last_write["monotonic"] >= PROGRESS_WRITE_INTERVAL_S
+        position_changed = progress != last_write["progress"]
+        if not (first or final or phase_changed or (position_changed and due)):
+            return
+        last_write["monotonic"] = now
+        last_write["progress"] = progress
+        last_write["phase"] = phase
         await store.update(task_id, status="running", progress=progress, total=total)
 
     # Cooperative cancellation: the asyncio-level cancel (``store.cancel``)

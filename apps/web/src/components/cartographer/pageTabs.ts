@@ -43,7 +43,7 @@ export function filtersSignature(filters: AppliedFiltersShape): string {
  * counts (older server): the client never guesses a total from loaded rows.
  */
 export function publishedEndpointTotal(
-  map: CartographerMapResponse | null,
+  map: Pick<CartographerMapResponse, "kind_counts"> | null,
   kind: string,
 ): number | null {
   const counts = map?.kind_counts;

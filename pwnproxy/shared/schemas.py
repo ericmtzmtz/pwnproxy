@@ -21,12 +21,30 @@ class TaskCreateResponse(BaseModel):
     status: str = "running"
 
 
+class TaskProgressDetail(BaseModel):
+    """Live progress detail of a task running in this process.
+
+    ``phase`` is the current step name (``catalog``, ``manifest``,
+    ``static_assets``, ``slicing``, ``extension``, ``routes``, ``semantic``,
+    ``saving``, ``node_labels``); the counters are whatever that phase can
+    really count, ``None`` when it counts nothing. Never a URL, host or file
+    name. ``None`` on the task when there is no live detail: the task ended,
+    or it belongs to another process (the field is in-memory, never stored).
+    """
+
+    phase: str
+    current: int | None = None
+    total: int | None = None
+    cached: int | None = None
+
+
 class TaskStatusResponse(BaseModel):
     id: str
     type: str
     status: str
     progress: int
     total: int
+    progress_detail: TaskProgressDetail | None = None
     config: dict[str, Any]
     result: dict[str, Any] | None = None
     error: str | None = None
@@ -40,6 +58,7 @@ class TaskSummary(BaseModel):
     status: str
     progress: int
     total: int
+    progress_detail: TaskProgressDetail | None = None
     created_at: str
     completed_at: str | None = None
 
