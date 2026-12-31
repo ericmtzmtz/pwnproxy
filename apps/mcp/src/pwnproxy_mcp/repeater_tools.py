@@ -15,10 +15,12 @@ def register_repeater_tools(mcp, *, get_client, _ok) -> None:
 
         Scope rule: this server's token is never ``full``, so the request
         only goes out when the session scope is ON with at least one
-        include rule covering the resolved target URL. Otherwise the API
-        refuses before creating any task or opening a connection: ``409``
-        (scope off / no include rules) or ``422`` (target out of scope),
-        with the refusal sentence in the error detail.
+        include rule covering the resolved target URL and every ``Host``
+        header of the request (judged as ``<scheme>://<Host><path>`` through
+        the same rule; only a live OOB DNS canary ``Host`` is exempt).
+        Otherwise the API refuses before creating any task or opening a
+        connection: ``409`` (scope off / no include rules) or ``422`` (target
+        or ``Host`` out of scope), with the refusal sentence in the detail.
         """
         return _ok(await get_client().post("/repeater/send", json={"raw_request": raw_request, "tab_id": tab_id}))
 

@@ -44,6 +44,10 @@ def register_cartographer_tools(mcp, *, get_client, _ok) -> None:
         run is already queued/running for this session, or the scope gate
         blocks static fetching; ``401`` means no active session.
 
+        With the agent token the server stamps ``enforce_scope`` on the run:
+        every static download is judged against the live scope, with no
+        exception for a CDN.
+
         There is no ``extension_dir`` argument on purpose: scanning a local
         extension directory needs the ``full`` token (Web UI or CLI), and this
         server only holds the ``agent`` one.

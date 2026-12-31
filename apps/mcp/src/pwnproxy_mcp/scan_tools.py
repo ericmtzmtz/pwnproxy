@@ -71,6 +71,13 @@ def register_scan_tools(mcp, *, get_client, _ok) -> None:
         ``method``, ``body``, ``content_type``, ``cookies``, ``headers``.
         Answers ``{"scan_id", "task_id", "status": "running"}``; poll
         ``get_scan_results`` with the ``scan_id``.
+
+        Scope rule: the agent token is judged against the live scope on the
+        URL and on every ``Host`` header value of ``headers`` — ``409`` when
+        the scope is off or has no include rule, ``422`` when the target or a
+        ``Host`` is out of scope — before any task row exists and without
+        sending anything. Each redirect hop is judged the same way and a
+        refused hop is not sent.
         """
         return _ok(
             await get_client().post(

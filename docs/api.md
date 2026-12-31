@@ -717,6 +717,13 @@ An unknown value answers `400` with the exact list of valid values, and no task 
 {"detail": "evasion_level must be one of: none, light, aggressive"}
 ```
 
+With the `agent` token (never a `full` one) the target and every `Host` header are judged against
+the live scope before any task row exists: `409` when the scope is off or has no include rule,
+`422` when the URL or a `Host` is out of scope (`reason: "out_of_scope"`). The same gate covers
+`POST /tasks` with `type="scan"`. The task also carries a server-set `enforce_scope` mark, so the
+runner judges every redirect hop against the live scope and stops before the first one out of
+scope.
+
 #### Poll scan results
 
 ```bash
@@ -912,13 +919,17 @@ contract. The endpoint also accepts these **additive** fields (change
 | `detect_early_response` | `false` | `raw_http1`: mark `early_response_detected` when the server answers before the withheld body arrives. |
 | `abort_on_early_response` | `true` | `raw_http1`: close our socket immediately on an early response — zero orphan bytes. |
 | `follow_up_raw_request` | `null` | `raw_http1`: a second request sent over the SAME socket (keep-alive pair). |
-| `dry_run` | `false` | Validate the byte plan AND the session scope gate WITHOUT sending anything (out-of-scope targets answer `409`, no socket). |
+| `dry_run` | `false` | Validate the byte plan AND the session scope gate WITHOUT sending anything (a refused target answers `409` / `422`, no socket). |
 
 Raw mode errors, all before any socket opens:
 
 - `400` — malformed request line, unresolvable target (no absolute form, no `Host`), or malformed `url`/follow-up.
 - `403` — real raw sending requires a `full`-scope token; with an `agent`-scope token only `dry_run=true` is allowed (it returns the validated plan).
-- `409` — target outside the session scope: structured `detail` in the same format as `/crawler/start` (`reason: "out_of_scope"`, display-ready `message`, offending `urls`). The gate validates `dry_run=true` plans too (design D7) — still without opening a socket.
+- `409` — with a `full` token, the target is outside the session scope: structured `detail` in the same format as `/crawler/start` (`reason: "out_of_scope"`, display-ready `message`, offending `urls`).
+- `409` — with any other token (`agent`), the scope is off or has no include rule (`scope_off` / `scope_no_rules`).
+- `422` — with any other token (`agent`), the target URL or a `Host` header is out of scope (`reason: "out_of_scope"`).
+
+The gate validates `dry_run=true` plans too (design D7) — still without opening a socket.
 
 ```bash
 # Raw probe with a mismatched Content-Length and a dry run first:
@@ -979,8 +990,8 @@ Supported modes: `sniper` (default), `cluster_bomb`.
 |---|---|---|
 | `POST /repeater/replay-flow` | any, `full` included | scope on, at least one include rule, final URL in scope |
 | `POST /intruder/run`, `POST /tasks` with `type="intruder"` | any, `full` included | same, on the request with its markers at their base values |
-| `POST /repeater/send`, both wire modes | anything but `full` | same, on the resolved URL |
-| `POST /repeater/send` | `full` | none in the default mode; `raw_http1` keeps its own check |
+| `POST /repeater/send`, both wire modes | anything but `full` | same, on the resolved URL and every `Host` header (judged as `<scheme>://<Host><path>`; only a live OOB DNS canary `Host` is exempt) |
+| `POST /repeater/send` | `full` | none in the standard mode; `raw_http1` keeps its own `is_in_scope` check (`409`) |
 
 A refusal happens before a task or tab is created, the wordlist is read or anything is sent:
 `409` (`scope_off`, `scope_no_rules`) or `422` (`out_of_scope`, with the URL in `urls`). `detail` is the
@@ -1162,6 +1173,11 @@ A `202` creates a `cartographer` task; progress and the run summary are read fro
 | `422` | `extension_dir` is empty or fails directory validation | the reason (`extension_dir must not be empty`, or the validation error) |
 | `409` | `fetch_static_assets` with the target gate closed (scope off or no include rules) | structured: `reason` (`scope_off` or `scope_no_rules`), display-ready `message`, `urls` |
 | `409` | a cartographer run is already queued or running in this session | `A cartographer run is already active in this session` |
+
+A run started with the `agent` token carries a server-set `enforce_scope` mark: every static
+download is judged against the live scope before it is sent (a page, a bundle and a CDN alike — no
+reference exception), a closed scope fails closed as `scope_off`, and the run summary counts what
+was refused in `static_assets_skipped` (by reason).
 
 #### Read the map
 
