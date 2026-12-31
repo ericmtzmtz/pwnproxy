@@ -89,7 +89,41 @@ test("sidebar markup: aria, nav label, popover and badge ids", () => {
   assert.match(sidebar, /role="dialog" aria-modal="true" aria-labelledby="modal-switch-title"/);
   assert.match(sidebar, /role="dialog" aria-modal="true" aria-labelledby="modal-new-title"/);
   assert.match(sidebar, /e\.key !== "Escape"/);
-  assert.match(sidebar, /toggleBtn\?\.focus\(\)/);
+  assert.match(sidebar, /toggleBtn\(\)\?\.focus\(\)/);
+});
+
+test("sidebar modals are resolved by id when used, not cached across swaps", () => {
+  // The modals sit OUTSIDE the persisted <aside>, so ClientRouter replaces
+  // them on every swap. A module-level reference goes stale after the first
+  // navigation and the buttons do nothing until a reload; the script must look
+  // each node up at the moment it acts.
+  const moduleStart = sidebar.indexOf("<script>", sidebar.indexOf("</aside>"));
+  const body = sidebar.slice(moduleStart);
+  assert.doesNotMatch(body, /const switchModal = document\.getElementById/);
+  assert.doesNotMatch(body, /const newModal = document\.getElementById/);
+  assert.doesNotMatch(body, /const switchList = document\.getElementById/);
+  assert.match(body, /const \$ = <T extends HTMLElement>\(id: string\): T \| null => document\.getElementById\(id\)/);
+  // One delegated click handler on the document (bound once), and it decides
+  // through the shared pure `clickAction`: a real click's target is an icon
+  // or a <button>, so comparing event.target.id directly misses it.
+  const clickHandlers = [...body.matchAll(/document\.addEventListener\("click"/g)];
+  assert.equal(clickHandlers.length, 1, "one delegated click listener");
+  assert.match(body, /import \{ clickAction \} from "@\/navigation\/delegatedClick"/);
+  assert.match(body, /switch \(clickAction\(target\)\)/);
+  assert.match(body, /case "retry-list": void refreshSessionList\(\); break;/);
+  assert.doesNotMatch(body, /target\?\.id/, "no comparison against the raw target id");
+  // Escape closes whichever modal is currently open; it also resolves by id.
+  assert.match(body, /for \(const id of \["modal-switch", "modal-new"\]\)/);
+});
+
+test("the hamburger and the backdrop are decided by the same clickAction", () => {
+  const base = readFileSync(new URL("../src/layouts/Base.astro", import.meta.url), "utf8");
+  const moduleStart = base.indexOf("<script>", base.indexOf("</html>"));
+  const body = base.slice(moduleStart);
+  assert.match(body, /import \{ clickAction \} from "@\/navigation\/delegatedClick"/);
+  assert.match(body, /if \(action === "open-sidebar"\) openSidebar\(\);/);
+  assert.match(body, /else if \(action === "close-sidebar"\) closeSidebar\(\);/);
+  assert.doesNotMatch(body, /\(event\.target as Element \| null\)\?\.id/);
 });
 
 test("badges: 0 hidden, 1 and many exact", () => {

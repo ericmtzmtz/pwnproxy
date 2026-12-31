@@ -145,7 +145,9 @@ const { title, page, fullBleed = false } = Astro.props;
   </head>
   <body class="flex h-dvh overflow-hidden bg-neutral-950 text-neutral-100">
     <!-- The sidebar persists across client-side navigations: its list, scroll
-         offset, session name, modals and theme control stay mounted. -->
+         offset, session name and theme control stay mounted. Its session modals
+         live outside it and are replaced on every swap (Sidebar resolves them
+         by id when used). -->
     <Sidebar current={page} open={false} />
 
     <!-- Backdrop for mobile -->
@@ -176,17 +178,22 @@ const { title, page, fullBleed = false } = Astro.props;
 <script>
   import { installDocumentGuards } from "@/navigation/documentGuards";
   import { installContentScroll } from "@/navigation/contentScroll";
+  import { clickAction } from "@/navigation/delegatedClick";
   import { mountPage } from "@/navigation/routerPage";
 
   installDocumentGuards();
   installContentScroll();
 
-  // The sidebar persists across navigations, so this element and its listeners
-  // are taken once here; the per-page elements (menu button, backdrop) are
-  // re-bound on every `astro:page-load` through mountPage below.
-  const sidebar = document.getElementById("sidebar");
+  // The sidebar persists across navigations, so the listeners on it are bound
+  // once here. The drawer's controls are NOT persisted (menu button, backdrop)
+  // and are replaced by the router on every swap, so they are resolved by id
+  // at the moment they are used instead of being kept in a module constant
+  // (a cached reference points at the previous document's node after the
+  // first navigation).
+  const sidebarEl = (): HTMLElement | null => document.getElementById("sidebar");
 
   function closeSidebar() {
+    const sidebar = sidebarEl();
     if (!sidebar) return;
     sidebar.dataset.open = "false";
     const backdrop = document.getElementById("backdrop");
@@ -197,6 +204,7 @@ const { title, page, fullBleed = false } = Astro.props;
   }
 
   function openSidebar() {
+    const sidebar = sidebarEl();
     if (!sidebar) return;
     sidebar.dataset.open = "true";
     const backdrop = document.getElementById("backdrop");
@@ -208,7 +216,7 @@ const { title, page, fullBleed = false } = Astro.props;
 
   // Close the mobile drawer when a nav link inside the persisted sidebar is
   // clicked (delegated once: the links never leave the document).
-  sidebar?.addEventListener("click", (event) => {
+  sidebarEl()?.addEventListener("click", (event) => {
     const target = event.target as Element | null;
     if (!target || !target.closest("a")) return;
     if (window.innerWidth < 1024) closeSidebar();
@@ -216,7 +224,18 @@ const { title, page, fullBleed = false } = Astro.props;
 
   // Escape closes the drawer: a document-level listener registered once.
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && sidebar?.dataset.open === "true") closeSidebar();
+    if (event.key === "Escape" && sidebarEl()?.dataset.open === "true") closeSidebar();
+  });
+
+  // The menu button and the backdrop are swapped in with every page, so one
+  // delegated click on the document serves all of their successors. The
+  // decision is the shared `clickAction`: a real click on the hamburger lands
+  // on its <svg>/<line>, so buttons are matched through closest("button") and
+  // only the backdrop is matched by target identity.
+  document.addEventListener("click", (event) => {
+    const action = clickAction(event.target as Element | null);
+    if (action === "open-sidebar") openSidebar();
+    else if (action === "close-sidebar") closeSidebar();
   });
 
   let hasNavigated = false;
@@ -225,14 +244,6 @@ const { title, page, fullBleed = false } = Astro.props;
   });
 
   mountPage(() => {
-    const menuBtn = document.getElementById("menu-btn");
-    const backdrop = document.getElementById("backdrop");
-
-    const onMenuClick = () => openSidebar();
-    const onBackdropClick = () => closeSidebar();
-    menuBtn?.addEventListener("click", onMenuClick);
-    backdrop?.addEventListener("click", onBackdropClick);
-
     // A navigation from a toast, goTo() or the back button starts with the
     // drawer closed, exactly like a fresh page load.
     closeSidebar();
@@ -244,10 +255,5 @@ const { title, page, fullBleed = false } = Astro.props;
       const main = document.querySelector<HTMLElement>("main");
       main?.focus({ preventScroll: true });
     }
-
-    return () => {
-      menuBtn?.removeEventListener("click", onMenuClick);
-      backdrop?.removeEventListener("click", onBackdropClick);
-    };
   });
 </script>

@@ -47,6 +47,11 @@ export function NotificationLayer() {
 
   const onWsMessage = useCallback(
     (msg: { type: string; [key: string]: unknown }) => {
+      // The flow stream is one message per captured request, the busiest event
+      // on this socket, and this layer does not render flows (the Toast
+      // presets only know finding / bruteforce). Leave before touching state:
+      // an island redraw per flow is exactly what the traffic pages pay for.
+      if (msg.type === "flow") return;
       if (msg.type === "triage.updated") {
         window.dispatchEvent(new CustomEvent("pwnproxy-triage-updated", { detail: msg }));
         return;
@@ -128,21 +133,13 @@ export function NotificationLayer() {
       if (!preset) return;
 
       if (preset.shouldToast(msg as never)) {
-        const isFlow = msg.type === "flow";
-        let title: string;
-        if (isFlow) {
-          const u = new URL(msg.url as string);
-          title = `${msg.method as string} ${u.hostname}`;
-        } else {
-          title = `${(msg.scanner ?? msg.type) as string} — ${msg.severity as string}`;
-        }
         addToast({
           id: generateId(),
           icon: resolveIcon(preset, msg as never),
-          title,
+          title: `${(msg.scanner ?? msg.type) as string} — ${msg.severity as string}`,
           message: msg.url as string,
           navTo: preset.navTo,
-          severity: (isFlow ? "info" : (msg.severity as string)) ?? "info",
+          severity: (msg.severity as string) ?? "info",
         });
       }
     },

@@ -133,6 +133,10 @@ _ALL_KINDS: tuple[str, ...] = tuple(get_args(EndpointKind))
 #: Row ids per primary-key snippet lookup batch (SQLite bind limits).
 _SNIPPET_ID_CHUNK = 500
 
+#: Hosts per node-label read batch (SQLite bind limits, same order as the
+#: snippet chunk): a category read with dozens of hosts stays ONE query.
+_NODE_LABEL_HOST_CHUNK = 500
+
 #: Bulk-write batch size (Core inserts and the rewrite run in batches of
 #: 500 parameter sets: tens of thousands of rows never cross the event loop
 #: in one piece — the stall budget keeps every stall under 100 ms).
@@ -605,18 +609,29 @@ def _utc_now_iso() -> str:
 def _current_node_label_model_id() -> str:
     """``model_id`` the tree read keys node labels by: the CURRENT one.
 
-    Resolved exactly like the labeling pass resolves it (config-fallback
-    client + :func:`...semantic.resolve_model_id`), so a label written by a
-    run is found by the next read. Local imports on purpose:
-    ``semantic`` imports this module, so a top-level import would cycle.
-    Never raises — any config problem falls back to ``"default"`` and the
-    tree simply reads without labels.
+    Resolved with the SAME rule the labeling pass uses — the config's
+    providers, its fallback chain and :func:`...semantic.resolve_model_id` —
+    but WITHOUT building an LLM client: the read only needs the configured
+    model id, and constructing a client opens an ``httpx`` client (and loads
+    its TLS trust store) on every read for nothing. The read path must stay
+    cheap whatever the config says. Local imports on purpose: ``semantic``
+    imports this module, so a top-level import would cycle. Never raises —
+    any config problem falls back to ``"default"`` and the tree simply reads
+    without labels.
     """
     try:
-        from pwnproxy.ai.llm.providers import create_client_from_config
+        from pwnproxy.ai.llm.config import load_llm_config
+        from pwnproxy.ai.llm.providers import build_providers, resolve_chain
         from pwnproxy.services.cartographer.semantic import resolve_model_id
 
-        return resolve_model_id(create_client_from_config(), "")
+        settings = load_llm_config()
+        settings.validate_providers()
+        providers = build_providers(settings)
+        chain = resolve_chain(settings)
+        # The same shape ``resolve_model_id`` reads off a client: the provider
+        # registry (in registry order) and the chain that answers first.
+        stand_in = SimpleNamespace(_providers=providers, _chain=chain)
+        return resolve_model_id(stand_in, "")  # type: ignore[arg-type]
     except Exception:  # malformed config, broken provider registry: read anyway
         logger.debug("node-label model resolution failed; keying by 'default'", exc_info=True)
         return "default"
@@ -1120,21 +1135,47 @@ class CartographerStorage:
         exact ``dict.get(path_prefix)``. An unknown host/model generation
         simply answers ``{}``: reads never trigger a live LLM call.
         """
+        labels = await self.get_cached_node_labels_bulk(
+            [host], model_id, prompt_version
+        )
+        return labels.get(host, {})
+
+    async def get_cached_node_labels_bulk(
+        self,
+        hosts: Sequence[str],
+        model_id: str,
+        prompt_version: str = NODE_LABEL_PROMPT_VERSION,
+    ) -> dict[str, dict[str, NodeLabel]]:
+        """Cached LLM labels of MANY hosts, in as few queries as the host list allows.
+
+        The tree read opens a category level holding dozens of hosts: one
+        query per host would make the read's cost grow with the number of
+        hosts (forty round trips for a forty-host category). The hosts are
+        read in batches of :data:`_NODE_LABEL_HOST_CHUNK` over one session,
+        so a category read is ONE query for any realistic host count. Hosts
+        with no label are simply absent from the result; an unknown model or
+        prompt version answers ``{}`` (reads never trigger a live LLM call).
+        """
+        unique = list(dict.fromkeys(hosts))
+        if not unique:
+            return {}
         async with self._factory() as session:
-            query = select(NodeLabelORM).where(
-                NodeLabelORM.host == host,
-                NodeLabelORM.prompt_version == prompt_version,
-                NodeLabelORM.model_id == model_id,
-            )
-            rows = (await session.execute(query)).scalars().all()
-            return {
-                row.path_prefix: NodeLabel(
-                    path_prefix=row.path_prefix,
-                    label=row.label,
-                    rationale=row.rationale,
+            result: dict[str, dict[str, NodeLabel]] = {}
+            for start in range(0, len(unique), _NODE_LABEL_HOST_CHUNK):
+                chunk = unique[start : start + _NODE_LABEL_HOST_CHUNK]
+                query = select(NodeLabelORM).where(
+                    NodeLabelORM.host.in_(chunk),
+                    NodeLabelORM.prompt_version == prompt_version,
+                    NodeLabelORM.model_id == model_id,
                 )
-                for row in rows
-            }
+                rows = (await session.execute(query)).scalars().all()
+                for row in rows:
+                    result.setdefault(row.host, {})[row.path_prefix] = NodeLabel(
+                        path_prefix=row.path_prefix,
+                        label=row.label,
+                        rationale=row.rationale,
+                    )
+            return result
 
     async def put_node_labels(
         self,
@@ -1178,14 +1219,17 @@ class CartographerStorage:
     async def _node_labels_for(
         self, node_ref: NodeRef | None, ordered_rows: Sequence[MergeRecord]
     ) -> dict[str, dict[str, str]]:
-        """LLM labels for ONE tree read: one cached read per host.
+        """LLM labels for ONE tree read: ONE batched cached read for its hosts.
 
         The root reads none (category nodes never carry a label); a category
         level reads every host present in its rows; a host/path level reads
-        its single opened host. Best-effort by contract: any failure (label
-        table missing on an old database, unresolvable model) answers ``{}``
-        so the tree is served with every ``llm_label`` at ``None`` instead of
-        failing the read — reads never make a live LLM call.
+        its single opened host. The hosts are read together
+        (:meth:`get_cached_node_labels_bulk`) so a category level costs one
+        query whatever the number of hosts. Best-effort by contract: any
+        failure (label table missing on an old database, unresolvable model)
+        answers ``{}`` so the tree is served with every ``llm_label`` at
+        ``None`` instead of failing the read — reads never make a live LLM
+        call.
         """
         try:
             if node_ref is None:
@@ -1195,13 +1239,12 @@ class CartographerStorage:
             else:
                 hosts = [node_ref.host]
             model_id = _current_node_label_model_id()
+            cached_by_host = await self.get_cached_node_labels_bulk(hosts, model_id)
             labels: dict[str, dict[str, str]] = {}
-            for host in hosts:
-                cached = await self.get_cached_node_labels(host, model_id)
-                if cached:
-                    labels[host] = {
-                        prefix: item.label for prefix, item in cached.items() if item.label
-                    }
+            for host, cached in cached_by_host.items():
+                kept = {prefix: item.label for prefix, item in cached.items() if item.label}
+                if kept:
+                    labels[host] = kept
             return labels
         except Exception:
             logger.debug(
