@@ -16,6 +16,7 @@ from pwnproxy.transport.rest import (
     cartographer_discards,
     crawler,
     docs,
+    external_tools,
     findings,
     flow_replay,
     health,
@@ -130,6 +131,7 @@ app.include_router(agent_policies)
 app.include_router(pwnagent_schedules)
 app.include_router(pwnagent_lessons)
 app.include_router(pwnagent_reports)
+app.include_router(external_tools)
 app.include_router(notifications)
 app.add_exception_handler(
     RequestValidationError,

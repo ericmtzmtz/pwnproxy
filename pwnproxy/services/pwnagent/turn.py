@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -362,6 +362,7 @@ async def run_turn(
     limits: LoopLimits,
     max_parallel_tasks: int,
     registry: Mapping[str, ToolDefinition] | None = None,
+    external_provider: Callable[[], Mapping[str, ToolDefinition]] | None = None,
     turn_id: int | None = None,
     max_steps_by_role: Mapping[str, int] | None = None,
 ) -> TurnRunResult:
@@ -380,6 +381,9 @@ async def run_turn(
             reported to the orchestrator digest as the capacity ceiling.
         registry: The closed tool registry for the loops; ``None`` builds
             loops with an empty registry (only ``finish_task`` synthesized).
+        external_provider: Provider of the LIVE external surface (D12/D13),
+            asked by each loop on every step; ``None`` leaves the boot-time
+            registry snapshot in force.
         turn_id: The claimed turn's id, when the caller has it -- used to
             define which human messages are "fresh" for the skip rule.
         max_steps_by_role: Optional role key -> step budget (``0`` = no step
@@ -489,6 +493,7 @@ async def run_turn(
                 llm=llm,
                 registry=registry or {},
                 limits=loop_limits,
+                external_provider=external_provider,
                 on_progress=_make_on_progress(deps, run_id, to_run, last_seen),
                 on_scope_refused=_make_on_scope_refused(deps, run_id),
                 get_policies=deps.get_policies,

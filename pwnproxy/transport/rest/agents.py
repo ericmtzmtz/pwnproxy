@@ -328,10 +328,69 @@ class _NamesOnlyApi:
         raise AssertionError("tool registry built for names only")
 
 
-def _known_tool_names() -> frozenset[str]:
-    """Every tool name in the real registry (D6), built over a stub API."""
+def _known_tool_names(request: Request | None = None) -> frozenset[str]:
+    """Every tool name a role may be granted: the closed registry + external.
+
+    The closed registry (D6) is built over a stub API for its NAMES. The
+    external names are added from the live external surface: ``web_search``
+    when a provider is configured, and every ``mcp.<server>.<tool>`` whose
+    fingerprint is accepted and whose server is available (the same rule the
+    loop uses, so a grant is only accepted for a tool that can be offered).
+    """
     registry: dict[str, Any] = build_tool_registry(_NamesOnlyApi())
-    return frozenset(registry)
+    names = set(registry)
+    names.update(_external_tool_names(request))
+    return frozenset(names)
+
+
+def _external_tool_names(request: Request | None) -> set[str]:
+    """Names of the external tools that may be granted right now.
+
+    ``web_search`` exists whenever a provider is configured; an ``mcp.*`` tool
+    exists when its manager has it available and its fingerprint accepted.
+    Without a manager (no server declared) there are none.
+    """
+    from pwnproxy.services.pwnagent.external_config import load_external_config
+
+    names: set[str] = set()
+    external = load_external_config()
+    if external.web_search.configured:
+        names.add("web_search")
+    manager = getattr(request.app.state, "mcp_manager", None) if request is not None else None
+    if manager is not None:
+        for server in manager.tools.values():
+            if not server.available:
+                continue
+            for remote in server.tools:
+                if remote.offered:
+                    names.add(remote.full_name)
+    return names
+
+
+def _external_tool_ceiling(tool: str) -> str:
+    """Highest mode an external tool's permission may reach (D12/D13).
+
+    ``"ask"`` for ``web_search`` (D13: born deny; ask is the most a person can
+    grant) and for every ``mcp.<server>.<tool>`` whose server is NOT declared
+    ``trusted = true`` in ``config.toml`` (D12: ``allow`` needs the operator's
+    trust). ``"allow"`` otherwise (a trusted MCP server, and every closed tool).
+    A tool whose server is not declared reads as untrusted by default.
+    """
+    if tool == "web_search":
+        return "ask"
+    if not tool.startswith("mcp."):
+        return "allow"
+    _, _, rest = tool.partition("mcp.")
+    server, _, _name = rest.partition(".")
+    if not server:
+        return "ask"
+    from pwnproxy.services.pwnagent.external_config import load_external_config
+
+    external = load_external_config()
+    declared = external.mcp_servers.get(server)
+    if declared is not None and declared.trusted:
+        return "allow"
+    return "ask"
 
 
 def _configurable_tool_names() -> frozenset[str]:
@@ -587,13 +646,24 @@ async def set_agent_tools(
     ``VALID_TOOL_MODES`` by the body model. ``404`` for an unknown role."""
     storage = _resolve_agents_storage(request)
     await _require_agent(storage, key)
-    known = _known_tool_names()
+    known = _known_tool_names(request)
     for grant in body:
         if grant.tool not in known:
             raise HTTPException(status_code=422, detail=f"{_UNKNOWN_TOOL_DETAIL}: {grant.tool!r}")
         if grant.mode not in VALID_TOOL_MODES:
             raise HTTPException(  # unreachable through the body model; kept explicit
                 status_code=422, detail=f"Invalid tool mode {grant.mode!r}"
+            )
+        if grant.mode == "allow" and _external_tool_ceiling(grant.tool) != "allow":
+            # D12/D13: ``allow`` is only accepted on a trusted MCP server; a
+            # web_search or untrusted-server grant caps at ``ask`` (422 here,
+            # nothing changed — the loop also caps at ask when it calls).
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "allow needs a trusted server (trusted = true in config.toml); "
+                    f"max mode for {grant.tool!r} is ask"
+                ),
             )
     for grant in body:
         mode: ToolMode = grant.mode

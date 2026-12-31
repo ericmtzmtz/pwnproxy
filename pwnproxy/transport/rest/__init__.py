@@ -7,6 +7,7 @@ from pwnproxy.transport.rest.cartographer_capture import router as cartographer_
 from pwnproxy.transport.rest.cartographer_discards import router as cartographer_discards
 from pwnproxy.transport.rest.crawler import router as crawler
 from pwnproxy.transport.rest.docs import router as docs
+from pwnproxy.transport.rest.external_tools import router as external_tools
 from pwnproxy.transport.rest.findings import router as findings
 from pwnproxy.transport.rest.flow_replay import router as flow_replay
 from pwnproxy.transport.rest.health import router as health
@@ -41,6 +42,7 @@ __all__ = [
     "cartographer_discards",
     "crawler",
     "docs",
+    "external_tools",
     "findings",
     "flow_replay",
     "health",

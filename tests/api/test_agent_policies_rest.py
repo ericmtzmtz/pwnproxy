@@ -62,6 +62,47 @@ def agent_headers(tmp_path, monkeypatch):
     return {"Authorization": f"Bearer {AGENT_TOKEN}"}
 
 
+class _StubMcpManager:
+    """A stand-in ``McpManager`` exposing one accepted, offered ``mcp.files.read``."""
+
+    def __init__(self):
+        remote = SimpleNamespace(
+            server="files",
+            name="read",
+            description="Read one file.",
+            schema={"type": "object"},
+            fingerprint="fp",
+            accepted=True,
+            full_name="mcp.files.read",
+            offered=True,
+        )
+        self.tools = {
+            "files": SimpleNamespace(name="files", available=True, reason=None, tools=[remote])
+        }
+
+
+@pytest.fixture
+def mcp_policies_app(policies_app, tmp_path, monkeypatch):
+    """``policies_app`` plus a config with an accepted MCP tool and its manager."""
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "config.toml").write_text(
+        "\n".join(
+            [
+                "[pwnagent.mcp_servers.files]",
+                'command = "echo"',
+                "trusted = false",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    app.state.mcp_manager = _StubMcpManager()
+    try:
+        yield policies_app
+    finally:
+        if hasattr(app.state, "mcp_manager"):
+            delattr(app.state, "mcp_manager")
+
+
 class TestGates:
     def test_no_token_is_401(self, policies_app):
         response = TestClient(app).get(BASE)
@@ -177,6 +218,34 @@ class TestCreate:
             response = policies_app.client.post(BASE, json={"tool": tool, "effect": "ask"})
             assert response.status_code == 201, response.text
             assert response.json()["tool"] == tool
+
+    def test_policy_on_an_offered_mcp_tool_is_accepted(self, mcp_policies_app):
+        """D12/D13: an accepted MCP tool can be granted to a role, so a policy
+        naming it must be accepted too (the route forwards the request so the
+        live external surface is consulted)."""
+        response = mcp_policies_app.client.post(
+            BASE, json={"tool": "mcp.files.read", "effect": "ask"}
+        )
+        assert response.status_code == 201, response.text
+        assert response.json() == {
+            "id": 1,
+            "role": None,
+            "tool": "mcp.files.read",
+            "host_glob": None,
+            "method": None,
+            "effect": "ask",
+            "reason": "",
+            "enabled": True,
+        }
+
+    def test_unknown_mcp_tool_is_422(self, mcp_policies_app):
+        response = mcp_policies_app.client.post(
+            BASE, json={"tool": "mcp.files.write", "effect": "deny"}
+        )
+        assert (response.status_code, response.json()) == (
+            422,
+            {"detail": "Unknown tool: 'mcp.files.write'"},
+        )
 
     def test_unknown_role_is_422(self, policies_app):
         """A policy naming a role not in the catalog would never match (point 6)."""

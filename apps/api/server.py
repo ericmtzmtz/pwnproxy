@@ -112,6 +112,12 @@ async def install_pwnagent_worker_wiring(
     from pwnproxy.services.hunt.service import HuntService
     from pwnproxy.services.pwnagent.api_client import InProcessAgentApi
     from pwnproxy.services.pwnagent.config import load_pwnagent_config
+    from pwnproxy.services.pwnagent.external_config import load_external_config
+    from pwnproxy.services.pwnagent.mcp_client import (
+        AcceptanceStore,
+        McpManager,
+        sdk_available,
+    )
     from pwnproxy.services.pwnagent.presence import build_presence
     from pwnproxy.services.pwnagent.schedule_actions import (
         enqueue_scheduled_turn,
@@ -126,13 +132,21 @@ async def install_pwnagent_worker_wiring(
         executor_from_actions,
     )
     from pwnproxy.services.pwnagent.service import PwnAgentService
-    from pwnproxy.services.pwnagent.tools import build_tool_registry
+    from pwnproxy.services.pwnagent.tools import build_external_provider, build_tool_registry
     from pwnproxy.services.pwnagent.turn_lock import build_turn_lock
     from pwnproxy.services.pwnagent.worker import PwnAgentWorker
     from pwnproxy.transport.rest.pwnagent import make_pwnagent_on_change
 
     api = InProcessAgentApi(app)
-    registry = build_tool_registry(api)
+    # D12/D13: the external tool surface — web_search when a provider
+    # is configured in config.toml and the accepted MCP tools of every
+    # declared server. No REST route ever creates or edits an MCP server: the
+    # file is the whole surface. Missing ``mcp`` SDK or a downed server is
+    # reported, never a boot failure.
+    #
+    # The acceptance store shares the engine :class:`AgentsStorage` already
+    # owns (``agents.db``): no second engine is opened and there is nothing
+    # extra to dispose at shutdown (``AgentsStorage`` closes its own).
     config = load_pwnagent_config()
     turn_lock = build_turn_lock(config)
     presence = build_presence(config)
@@ -178,6 +192,35 @@ async def install_pwnagent_worker_wiring(
             app.state.lesson_storage = lesson_storage
         lesson_service = LessonService(lesson_storage)
         app.state.lesson_service = lesson_service
+
+    external = load_external_config()
+    mcp_manager = None
+    if external.mcp_servers and sdk_available():
+        mcp_manager = McpManager(AcceptanceStore(agents_storage.engine))
+        # ``refresh`` starts every server in the BACKGROUND, in parallel: a
+        # slow server never holds boot. Until a server answers, its row reads
+        # ``available: false, reason: "starting"``.
+        try:
+            await mcp_manager.refresh(external.mcp_servers)
+        except Exception:
+            logger.exception("mcp servers could not be started; external MCP tools unavailable")
+    app.state.mcp_manager = mcp_manager
+    if mcp_manager is not None:
+        app.state.acceptance_store = mcp_manager._acceptances
+    scope_provider = session_manager.get_scope if session_manager is not None else None
+    registry = build_tool_registry(
+        api,
+        external=external,
+        mcp=mcp_manager,
+        scope_provider=scope_provider,
+    )
+    # The loop resolves the external surface LIVE per step through this
+    # provider instead of the boot-time registry snapshot.
+    external_provider = (
+        build_external_provider(get_scope=scope_provider, mcp=mcp_manager)
+        if scope_provider is not None
+        else None
+    )
     app.state.pwnagent_api = api
     app.state.pwnagent_worker = None
     app.state.pwnagent_schedule_clock = None
@@ -299,6 +342,7 @@ async def install_pwnagent_worker_wiring(
             get_policies=_get_policies,
             lessons=lesson_service,
             list_findings=findings_reader.digest_rows,
+            external_provider=external_provider,
         )  # the presence roster is NOT handed to the worker (see docstring)
         app.state.pwnagent_worker = worker
         await worker.on_session_activated()
@@ -395,6 +439,18 @@ async def shutdown_pwnagent_runtime(the_app: Any) -> None:
             await api_client.aclose()
     with contextlib.suppress(Exception):
         await close_pwnagent_worker_wiring()
+    # D12/D13: stop and reap every external MCP server child process
+    # and every background task it holds (starts, retries, listings). After
+    # the session loops are gone (no turn can call a tool any more) and before
+    # the shared engines close: aclose() cancels a start still in progress,
+    # closes its client and kills its child, so no orphan process or pending
+    # background task survives shutdown.
+    mcp_manager = getattr(the_app.state, "mcp_manager", None)
+    if hasattr(the_app.state, "mcp_manager"):
+        delattr(the_app.state, "mcp_manager")
+    if mcp_manager is not None:
+        with contextlib.suppress(Exception):
+            await mcp_manager.aclose()
     # Close the global notifications.db engine (D10, task 5.1).
     from pwnproxy.services.pwnagent.notification_settings import close_notifications_engine
 

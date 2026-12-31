@@ -64,6 +64,7 @@ GROUPS: tuple[dict[str, str], ...] = (
     {"id": "findings", "label": "Findings and candidates"},
     {"id": "memory", "label": "Lessons"},
     {"id": "report", "label": "Reports"},
+    {"id": "data", "label": "Data tools"},
     {"id": "context", "label": "Scope and people"},
     {"id": "control", "label": "Task control"},
 )
@@ -226,6 +227,19 @@ TOOL_TEXTS: dict[str, dict[str, str]] = {
         "description": "Saves the Markdown report of a finding so a person can read it later.",
         "group": "report",
         "effect": "write",
+    },
+    # data — Local transforms and comparison
+    "transform_data": {
+        "label": "Transform data locally",
+        "description": "Decodes, hashes or extracts from data you already have, without sending anything.",
+        "group": "data",
+        "effect": "read",
+    },
+    "compare_flows": {
+        "label": "Compare two requests",
+        "description": "Shows how two captured requests differ, with credentials hidden.",
+        "group": "data",
+        "effect": "read",
     },
     # context — Scope and people
     "get_scope": {

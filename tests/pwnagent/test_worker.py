@@ -109,6 +109,8 @@ class FakeLoop:
     behaviors: dict[str, dict] = field(default_factory=dict)
     runs: list[str] = field(default_factory=list)
     started: asyncio.Event = field(default_factory=asyncio.Event)
+    #: The ``external_provider`` each loop was constructed with (by identity).
+    external_providers: list[object] = field(default_factory=list)
 
     def __init__(
         self,
@@ -124,11 +126,16 @@ class FakeLoop:
         get_dns_domain=None,
         get_policies=None,
         on_permission_hardened=None,
+        get_cartographer_map=None,
+        external_provider=None,
     ):
         self._on_progress = on_progress
         self._on_scope_refused = on_scope_refused
         self._get_policies = get_policies
         self._on_permission_hardened = on_permission_hardened
+        self._get_cartographer_map = get_cartographer_map
+        self.external_provider = external_provider
+        type(self).external_providers.append(external_provider)
 
     async def run(self, task_id: str, *, resume=None) -> LoopResult:
         cls = type(self)
@@ -149,6 +156,7 @@ def _install_fake_loop(monkeypatch) -> type[FakeLoop]:
     FakeLoop.behaviors = {}
     FakeLoop.runs = []
     FakeLoop.started = asyncio.Event()
+    FakeLoop.external_providers = []
     monkeypatch.setattr(turn_module, "SpecialistLoop", FakeLoop)
     return FakeLoop
 
@@ -175,7 +183,7 @@ def _install_fake_orchestrator(monkeypatch, *, failed=False, error=None, respons
     return calls
 
 
-def _make_worker(env: _Env, *, llm=None, **config_kwargs) -> PwnAgentWorker:
+def _make_worker(env: _Env, *, llm=None, external_provider=None, **config_kwargs) -> PwnAgentWorker:
     config_kwargs.setdefault("max_cost_per_run_usd", 1000.0)
     config_kwargs.setdefault("max_turns_without_human", 1000)
     scope = ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []})
@@ -188,6 +196,7 @@ def _make_worker(env: _Env, *, llm=None, **config_kwargs) -> PwnAgentWorker:
         config=PwnAgentConfig(**config_kwargs),
         task_store=env.task_store,
         session_manager=env.session_manager,
+        external_provider=external_provider,
         poll_interval_s=0.02,
     )
 
@@ -507,6 +516,32 @@ async def _turn_state(env: _Env, turn_id: int, expected: str) -> bool:
 
 
 class TestFollowUpTurns:
+    @pytest.mark.asyncio
+    async def test_worker_passes_external_provider_to_the_loop_by_identity(self, make_env, monkeypatch):
+        """D12/D13: the worker's ``external_provider`` reaches ``SpecialistLoop``."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+
+        async def provider():
+            return {}
+
+        worker = _make_worker(env, external_provider=provider)
+        await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(
+                lambda: _two_done_turns(env), timeout=15.0
+            )
+        finally:
+            await worker.stop()
+
+        assert len(FakeLoop.external_providers) >= 1
+        assert all(provider is recorded for recorded in FakeLoop.external_providers)
+
     @pytest.mark.asyncio
     async def test_done_task_enqueues_task_result_turn(self, make_env, monkeypatch):
         _install_fake_loop(monkeypatch)

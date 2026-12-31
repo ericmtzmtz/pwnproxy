@@ -138,6 +138,7 @@ class PwnAgentWorker:
         registry: Mapping[str, ToolDefinition] | None = None,
         turn_lock: TurnLock | None = None,
         turn_lock_ttl_s: float = TURN_LOCK_TTL_S,
+        external_provider: Callable[[], Mapping[str, ToolDefinition]] | None = None,
         poll_interval_s: float = 1.0,
         get_policies: Callable[[], Awaitable[list[Any]]] | None = None,
         lessons: Any = None,
@@ -156,6 +157,7 @@ class PwnAgentWorker:
         self._registry = registry
         self._turn_lock: TurnLock = turn_lock if turn_lock is not None else build_turn_lock(config)
         self._turn_lock_ttl_s = turn_lock_ttl_s
+        self._external_provider = external_provider
         self._poll_interval_s = poll_interval_s
         self._get_policies = get_policies
         self._stop = asyncio.Event()
@@ -524,6 +526,7 @@ class PwnAgentWorker:
         limits = LoopLimits(
             max_steps=self._config.max_steps,
             max_cost_usd=self._config.max_cost_per_task_usd,
+            max_external_calls=self._config.max_external_calls_per_task,
         )
         turn_task = asyncio.create_task(
             run_turn(
@@ -535,6 +538,7 @@ class PwnAgentWorker:
                 limits=limits,
                 max_parallel_tasks=self._config.max_parallel_tasks,
                 registry=self._registry,
+                external_provider=self._external_provider,
                 turn_id=turn_id,
                 max_steps_by_role=dict(self._config.max_steps_by_role),
             )

@@ -96,11 +96,14 @@ async def _run(registry, tool_name: str, **kwargs):
 
 
 class TestRegistryShape:
-    def test_exactly_the_27_tools_with_their_classes(self):
+    def test_exactly_the_29_tools_with_their_classes(self):
         registry = build_tool_registry(FakeApi(), sleep=_no_sleep)
-        assert set(registry) == set(LOCAL_TOOLS) | set(REQUEST_TOOLS)
-        assert len(registry) == 27
-        for name in LOCAL_TOOLS:
+        # D14: ``transform_data`` and ``compare_flows`` are new local
+        # closed tools; the seeds list predates them (new tools are born deny
+        # in the existing roles, D15), so the registry adds them here.
+        assert set(registry) == set(LOCAL_TOOLS) | set(REQUEST_TOOLS) | {"transform_data", "compare_flows"}
+        assert len(registry) == 29
+        for name in (*LOCAL_TOOLS, "transform_data", "compare_flows"):
             assert registry[name].tool_class == "local", name
         for name in REQUEST_TOOLS:
             assert registry[name].tool_class == "request", name

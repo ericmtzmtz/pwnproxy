@@ -213,6 +213,9 @@ class LoopLimits:
     max_steps: int = 20  # one step = one call to the model; 0 = no step limit
     max_cost_usd: float = 0.15
     max_request_calls: int = 20
+    #: ``max_external_calls_per_task`` (D12/D13): the ceiling shared by
+    #: ``web_search`` and MCP, default 10.
+    max_external_calls: int = 10
     max_output_tokens: int = 8192
     request_timeout_s: float = 120.0
 
@@ -342,6 +345,9 @@ class _LoopState:
     history: list[LLMMessage] = field(default_factory=list)
     steps: int = 0
     request_calls: int = 0
+    #: External calls spent by this task so far (web_search + MCP, D12/D13);
+    #: checkpointed so the shared ceiling survives a resume.
+    external_calls: int = 0
     known_cost_usd: float | None = None
     cost_unknown_calls: int = 0
     budget_warned_step: int | None = None
@@ -649,6 +655,7 @@ def _serialize_state(state: _LoopState) -> dict[str, Any]:
         "history": history,
         "steps": state.steps,
         "request_calls": state.request_calls,
+        "external_calls": state.external_calls,
         "known_cost_usd": state.known_cost_usd,
         "cost_unknown_calls": state.cost_unknown_calls,
         "budget_warned_step": state.budget_warned_step,
@@ -683,6 +690,7 @@ def _load_state(raw: Any) -> _LoopState:
         history=history,
         steps=int(raw.get("steps", 0)),
         request_calls=int(raw.get("request_calls", 0)),
+        external_calls=int(raw.get("external_calls", 0)),
         known_cost_usd=raw.get("known_cost_usd"),
         cost_unknown_calls=int(raw.get("cost_unknown_calls", 0)),
         budget_warned_step=raw.get("budget_warned_step"),
@@ -760,6 +768,7 @@ class SpecialistLoop:
         get_policies: Callable[[], Awaitable[list[AgentPolicyRecord]]] | None = None,
         on_permission_hardened: Callable[[EffectivePermission], Awaitable[None]] | None = None,
         get_cartographer_map: Callable[[str | None], Awaitable[dict[str, Any] | None]] | None = None,
+        external_provider: Callable[[], Mapping[str, ToolDefinition]] | None = None,
     ) -> None:
         self._service = service
         self._agents = agents
@@ -773,6 +782,11 @@ class SpecialistLoop:
         self._get_policies = get_policies
         self._on_permission_hardened = on_permission_hardened
         self._get_cartographer_map = get_cartographer_map
+        # D12/D13: the external surface (web_search + accepted MCP tools) is
+        # resolved LIVE on every step when a provider is wired, so an
+        # acceptance, a server that finished starting or a config change is
+        # seen without a restart. ``None`` keeps the boot-time registry as-is.
+        self._external_provider = external_provider
 
     # -- prompt ----------------------------------------------------------------
 
@@ -976,8 +990,32 @@ class SpecialistLoop:
         )
 
     def _definitions(self) -> dict[str, ToolDefinition]:
-        """Registry by tool name; ``finish_task`` synthesized when absent."""
-        definitions = {definition.name: definition for definition in self._registry.values()}
+        """Registry by tool name; ``finish_task`` synthesized when absent.
+
+        When an ``external_provider`` is wired (D12/D13), the external surface
+        is asked LIVE on every step and merged over the closed registry: a
+        fingerprint accepted after boot, a server that finished starting or a
+        ``config.toml`` change takes effect without a restart, and an external
+        tool that is no longer offered (server died, provider removed) drops
+        out of the specs. The ``external``-class entries of the boot-time
+        registry are ignored in that case: the snapshot may hold a definition
+        whose server has since died, or whose ``trusted`` changed, and
+        ``setdefault`` would keep that stale copy forever. A closed tool name
+        always wins (external never collides, the prefix guarantees it).
+        """
+        definitions = {
+            definition.name: definition
+            for definition in self._registry.values()
+            if self._external_provider is None or definition.tool_class != "external"
+        }
+        if self._external_provider is not None:
+            try:
+                live = self._external_provider()
+            except Exception:
+                logger.exception("external tool surface could not be resolved; skipped this step")
+                live = {}
+            for name, definition in live.items():
+                definitions.setdefault(name, definition)
         if FINISH_TASK_TOOL not in definitions:
             definitions[FINISH_TASK_TOOL] = ToolDefinition(
                 name=FINISH_TASK_TOOL,
@@ -986,6 +1024,28 @@ class SpecialistLoop:
                 args_model=FinishTaskArgs,
             )
         return definitions
+
+    def _resolve_wire_names(
+        self, tool_calls: list[LLMToolCall], definitions: Mapping[str, ToolDefinition]
+    ) -> list[LLMToolCall]:
+        """Map provider aliases back to internal tool names (D12).
+
+        An external tool is posted under :meth:`ToolDefinition.wire_name` (a
+        provider-legal alias: ``mcp.files.read`` -> ``mcp_files_read_<hash>``).
+        The model answers with the alias; everything downstream (permissions,
+        dispatch, history) is keyed on the internal name, so the call's name
+        is translated here, once, right after the response arrives. A name
+        that already IS an internal name (every closed tool) passes through.
+        """
+        by_wire = {definition.wire_name(): definition.name for definition in definitions.values()}
+        resolved: list[LLMToolCall] = []
+        for call in tool_calls:
+            internal = by_wire.get(call.name)
+            if internal is not None and internal != call.name:
+                resolved.append(call.model_copy(update={"name": internal}))
+            else:
+                resolved.append(call)
+        return resolved
 
     async def _offered_tools(
         self, role: str, task_budget: int | None, definitions: Mapping[str, ToolDefinition]
@@ -1215,6 +1275,11 @@ class SpecialistLoop:
                 "role": role,
                 "tool": definition.name,
             },
+            # D12: the ceiling an external tool declares (untrusted
+            # MCP servers and web_search cap at ``ask``; a trusted server's
+            # tool may reach ``allow``). It is the ONE rule that lowers an
+            # ``allow`` to ``ask`` and it never raises a decision.
+            max_mode=definition.max_mode,
         )
         if permission.hardened and (not resumed or permission.decision == "deny"):
             await self._report_permission_hardened(permission)
@@ -1346,10 +1411,13 @@ class SpecialistLoop:
 
         Check order per call: resumed-args fingerprint, offered/deny,
         argument validation, ``finish_task``, scope gate (``request`` tools,
-        Capa 1 of design D0), request budget, ``ask`` gate, ``ask_human``,
-        execution. Every call gets exactly one ``tool`` message except the
-        ones at and after a pause point, which stay unanswered in the stored
-        ``pending`` until a resume answers them.
+        Capa 1 of design D0), effective permission (``deny`` refuses, and its
+        ``ask`` verdict -- role mode x policy x hook x the tool's own
+        ``max_mode`` ceiling -- is the single approval gate), request budget,
+        external ceiling (D12/D13), ``ask_human``, execution. Every call gets
+        exactly one ``tool`` message except the ones at and after a pause
+        point, which stay unanswered in the stored ``pending`` until a resume
+        answers them.
 
         The scope gate runs BEFORE the budget and the ``ask`` permission: an
         out-of-scope call is refused even with the budget spent (it gets the
@@ -1391,6 +1459,10 @@ class SpecialistLoop:
                     continue
                 # The mode is re-read on every call: a person may change it
                 # mid-task, and a tool offered a moment ago can be denied now.
+                # The ONE effective-permission fold below (role mode x policy
+                # x hook x the tool's own ``max_mode`` ceiling) is what decides
+                # the call; this read only lets an outright role deny skip the
+                # rest of the table early.
                 mode = await self._agents.get_tool_mode(role, name)
                 if mode == "deny":
                     self._append_tool_message(state, call, "error: tool not permitted for this role")
@@ -1438,6 +1510,12 @@ class SpecialistLoop:
                 state.budget_warned_step = step_number
                 self._append_tool_message(state, call, "error: request budget exhausted")
                 continue
+            if definition.tool_class == "external" and state.external_calls >= self._limits.max_external_calls:
+                # D12/D13: one ceiling shared by web_search and MCP, counted
+                # per task and checkpointed (survives a resume). The call gets
+                # an error and the task may close with what it has.
+                self._append_tool_message(state, call, "error: external call ceiling reached")
+                continue
             if permission.decision == "ask":
                 return _ProcessOutcome(
                     kind="pause_approval",
@@ -1459,6 +1537,10 @@ class SpecialistLoop:
                 # Counted before executing: a failed request still reached
                 # the target side of the handler.
                 state.request_calls += 1
+            elif definition.tool_class == "external":
+                # Counted the same way: a failed external call still left the
+                # process toward the third party.
+                state.external_calls += 1
             content, ok, raw = await self._run_tool(definition, validated, task_id, run_id, role)
             self._append_tool_message(state, call, content)
             executed.append(name)
@@ -1600,6 +1682,10 @@ class SpecialistLoop:
             else:
                 mode = "allow"
                 if call.name != FINISH_TASK_TOOL:
+                    # Same early role-deny check as the fresh path; the ONE
+                    # effective-permission fold (which applies the tool's own
+                    # ``max_mode`` ceiling too) runs again below for the
+                    # approved call.
                     mode = await self._agents.get_tool_mode(role, call.name)
                 if mode == "deny" and call.name != FINISH_TASK_TOOL:
                     self._append_tool_message(state, call, "error: tool not permitted for this role")
@@ -1693,6 +1779,15 @@ class SpecialistLoop:
                             self._append_tool_message(
                                 state, call, "error: request budget exhausted"
                             )
+                        elif (
+                            definition.tool_class == "external"
+                            and state.external_calls >= self._limits.max_external_calls
+                        ):
+                            # D12/D13: the shared ceiling is read again on
+                            # resume — an approval does not lift it.
+                            self._append_tool_message(
+                                state, call, "error: external call ceiling reached"
+                            )
                         elif definition.handler is None:
                             self._append_tool_message(
                                 state, call, f"error: tool {call.name} is not executable"
@@ -1700,6 +1795,8 @@ class SpecialistLoop:
                         else:
                             if definition.tool_class == "request":
                                 state.request_calls += 1
+                            elif definition.tool_class == "external":
+                                state.external_calls += 1
                             # Checkpoint BEFORE executing: the human approved
                             # this call once. If the turn is cancelled or the
                             # app dies inside the handler, the stored pending
@@ -2003,6 +2100,16 @@ class SpecialistLoop:
                 return self._make_result(state, ctx, LoopOutcome.BLOCKED, reason=reason)
             state.steps = step_number
             ctx.note(state, response)
+            # D12: a provider alias (``mcp_files_read_<hash>``) is translated to
+            # the internal name (``mcp.files.read``) for dispatch. The assistant
+            # message stored in history keeps the alias the model emitted —
+            # Anthropic replays ``tool_use.name`` verbatim — so the translation
+            # applies to the calls the loop acts on, not to the response object.
+            calls = (
+                self._resolve_wire_names(response.tool_calls, definitions)
+                if response.tool_calls
+                else []
+            )
 
             if state.known_cost_usd is not None and state.known_cost_usd >= self._limits.max_cost_usd:
                 # The crossing call is usually the most expensive one and
@@ -2011,9 +2118,9 @@ class SpecialistLoop:
                 # else does not execute tools and blocks on the cap.
                 finish_args: FinishTaskArgs | None = None
                 finish_index: int | None = None
-                if response.tool_calls:
+                if calls:
                     finish_definition = definitions.get(FINISH_TASK_TOOL)
-                    for idx, tool_call in enumerate(response.tool_calls):
+                    for idx, tool_call in enumerate(calls):
                         if tool_call.name != FINISH_TASK_TOOL or finish_definition is None:
                             continue
                         validated, error = _validate_call_args(finish_definition, tool_call)
@@ -2023,7 +2130,7 @@ class SpecialistLoop:
                         break
                 if finish_args is not None:
                     state.history.append(response.as_message())
-                    for idx, tool_call in enumerate(response.tool_calls):
+                    for idx, tool_call in enumerate(calls):
                         answer = (
                             "task finished"
                             if idx == finish_index
@@ -2060,9 +2167,9 @@ class SpecialistLoop:
                         status="partial",
                         summary=response.text,
                     )
-                if response.tool_calls:
+                if calls:
                     state.history.append(response.as_message())
-                    for tool_call in response.tool_calls:
+                    for tool_call in calls:
                         self._append_tool_message(state, tool_call, "error: task cost cap")
                 elif response.text.strip():
                     state.history.append(response.as_message())
@@ -2090,7 +2197,7 @@ class SpecialistLoop:
 
             state.bad_streak = 0
             state.history.append(response.as_message())
-            works = [_WorkItem(call=tool_call) for tool_call in response.tool_calls]
+            works = [_WorkItem(call=tool_call) for tool_call in calls]
             outcome = await self._process_calls(
                 state=state,
                 task_id=task_id,
