@@ -47,6 +47,9 @@ class _FakeManager:
         self.task_store = _NoopTaskStore()
         self._on_session_change = None
 
+    def get_scope(self) -> ScopeConfig:
+        return self.scope
+
     def get_hunt_engine(self):
         return self._engines[self.active_name]
 
@@ -144,6 +147,204 @@ def test_worker_is_rebuilt_per_session_and_previous_hook_survives(tmp_path, monk
                     delattr(app.state, attribute)
             for engine in (engine_a, engine_b, agents_engine):
                 await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+async def _run_worker_turn(worker, engine, run_id: str, actions: list[dict]) -> None:
+    """Drive one real turn through the wired worker's ``_execute_turn``.
+
+    Real ``run_turn`` + ``run_orchestrator_turn`` over the wired services and
+    deps; the LLM answers *actions* as the orchestrator's JSON. Uses an
+    already-claimed turn row so the cancel observer can read it.
+    """
+    import json
+
+    from pwnproxy.ai.llm.testing import FakeLLMClient
+
+    worker._llm = FakeLLMClient([json.dumps({"actions": actions})])
+    await PwnAgentService(engine).enqueue_turn(run_id, trigger="manual")
+    claimed = await PwnAgentService(engine).claim_turn()
+    assert claimed is not None
+    turn_id = int(claimed.item["id"])
+    result, error, _state = await worker._execute_turn(
+        turn_id=turn_id, run_id=run_id, trigger="manual", trigger_ref=None, session_name="a"
+    )
+    assert (result is None, error) == (False, None)
+    # What _run_claimed_turn does right after: close the turn row, so the
+    # next turn of the same run can be enqueued (one active turn per run).
+    await PwnAgentService(engine).finish_turn(
+        turn_id,
+        state="failed" if result.failed else "done",
+        cost=result.cost_usd,
+        cost_unknown_calls=result.cost_unknown_calls,
+        model=result.model,
+        error=result.error,
+    )
+
+
+def test_host_excluded_mid_run_rejects_the_next_decision_without_restarting(tmp_path, monkeypatch):
+    """Task 0.7/0.9: the worker built by the real wiring reads the LIVE scope.
+
+    Same worker object and deps across both turns (nothing restarted): the
+    person replaces the manager's scope (``SessionManager.update_scope``
+    replaces the instance), and the very next orchestrator decision sees it.
+    A copy taken at wiring time would still accept the now-excluded host.
+    """
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path / "cfg"))
+    (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
+
+    async def scenario() -> None:
+        from apps.api.server import install_pwnagent_worker_wiring
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'a.db').as_posix()}")
+        agents_engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'agents.db').as_posix()}")
+        manager = _FakeManager({"a": engine})
+        # The scope the person had when everything started: *.example.com in.
+        manager.scope = ScopeConfig(
+            {"enabled": True, "in_scope": ["*.example.com"], "out_of_scope": []}
+        )
+        agents = AgentsStorage(agents_engine)
+        app.state.agents_storage = agents
+        worker = None
+        try:
+            await HuntStorage(engine).create_table()
+            await PwnAgentStorage(engine).create_table()
+            await agents.create_table()
+            await agents.create_agent("api-audit", name="API Audit", description="checks APIs", enabled=True)
+            await agents.create_agent("orchestrator", name="Orchestrator", description="coord", enabled=True)
+            worker = await install_pwnagent_worker_wiring(manager, hook_bus=_RecordingBus(), llm=object())
+            assert worker is not None
+            run_id = str((await HuntService(engine).create_run()).item["id"])
+
+            # Turn 1: the orchestrator proposes a task for a host in scope.
+            await _run_worker_turn(
+                worker,
+                engine,
+                run_id,
+                [
+                    {
+                        "action": "create_task",
+                        "role": "api-audit",
+                        "title": "before exclusion",
+                        "host": "api.example.com",
+                    }
+                ],
+            )
+            tasks_1 = (await PwnAgentService(engine).list_tasks(run_id)).item["tasks"]
+
+            # The person excludes the host while the run is live: the manager
+            # replaces its scope instance, exactly like update_scope does.
+            manager.scope = ScopeConfig(
+                {
+                    "enabled": True,
+                    "in_scope": ["*.example.com"],
+                    "out_of_scope": ["api.example.com"],
+                }
+            )
+
+            # Turn 2: same worker, same deps, no restart -> the host is refused.
+            await _run_worker_turn(
+                worker,
+                engine,
+                run_id,
+                [
+                    {
+                        "action": "create_task",
+                        "role": "api-audit",
+                        "title": "after exclusion",
+                        "host": "api.example.com",
+                    }
+                ],
+            )
+            tasks_2 = (await PwnAgentService(engine).list_tasks(run_id)).item["tasks"]
+            events = (await HuntService(engine).list_events(run_id=run_id, limit=1000)).item["events"]
+
+            assert [(t["title"], t["host"]) for t in tasks_1] == [("before exclusion", "api.example.com")]
+            assert [(t["title"], t["host"]) for t in tasks_2] == [("before exclusion", "api.example.com")]
+            assert any(
+                "orchestrator_rejected" in str(e.get("payload") or "")
+                and "host out of scope (out_of_scope)" in str(e.get("payload") or "")
+                for e in events
+            )
+        finally:
+            if worker is not None:
+                await worker.stop()
+            for attribute in ("pwnagent_worker", "pwnagent_api", "agents_storage"):
+                if hasattr(app.state, attribute):
+                    delattr(app.state, attribute)
+            for eng in (engine, agents_engine):
+                await eng.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_session_switch_reads_the_new_sessions_scope(tmp_path, monkeypatch):
+    """After the switch the rebuilt worker judges hosts by the NEW session's scope."""
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path / "cfg"))
+    (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
+
+    async def scenario() -> None:
+        from apps.api.server import install_pwnagent_worker_wiring
+
+        engine_a = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'a.db').as_posix()}")
+        engine_b = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'b.db').as_posix()}")
+        agents_engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'agents.db').as_posix()}")
+        manager = _FakeManager({"a": engine_a, "b": engine_b})
+        manager.scope = ScopeConfig({"enabled": True, "in_scope": ["a.example.com"], "out_of_scope": []})
+        agents = AgentsStorage(agents_engine)
+        app.state.agents_storage = agents
+        worker_b = None
+        try:
+            for eng in (engine_a, engine_b):
+                await HuntStorage(eng).create_table()
+                await PwnAgentStorage(eng).create_table()
+            await agents.create_table()
+            await agents.create_agent("api-audit", name="API Audit", description="checks APIs", enabled=True)
+            await agents.create_agent("orchestrator", name="Orchestrator", description="coord", enabled=True)
+            worker_a = await install_pwnagent_worker_wiring(manager, hook_bus=_RecordingBus(), llm=object())
+            assert worker_a is not None
+
+            # Switch to session B, whose scope is a different host.
+            manager.active_name = "b"
+            manager.task_store = _NoopTaskStore()
+            manager.scope = ScopeConfig({"enabled": True, "in_scope": ["b.example.com"], "out_of_scope": []})
+            await manager._on_session_change("b")
+            worker_b = app.state.pwnagent_worker
+            run_b = str((await HuntService(engine_b).create_run()).item["id"])
+
+            # In session B, b.example.com is in scope and a.example.com is not.
+            await _run_worker_turn(
+                worker_b,
+                engine_b,
+                run_b,
+                [
+                    {
+                        "action": "create_task",
+                        "role": "api-audit",
+                        "title": "b host",
+                        "host": "b.example.com",
+                    },
+                    {
+                        "action": "create_task",
+                        "role": "api-audit",
+                        "title": "a host",
+                        "host": "a.example.com",
+                    },
+                ],
+            )
+            tasks = (await PwnAgentService(engine_b).list_tasks(run_b)).item["tasks"]
+            events = (await HuntService(engine_b).list_events(run_id=run_b, limit=1000)).item["events"]
+            assert [(t["title"], t["host"]) for t in tasks] == [("b host", "b.example.com")]
+            assert any("host out of scope (out_of_scope)" in str(e.get("payload") or "") for e in events)
+        finally:
+            if worker_b is not None:
+                await worker_b.stop()
+            for attribute in ("pwnagent_worker", "pwnagent_api", "agents_storage"):
+                if hasattr(app.state, attribute):
+                    delattr(app.state, attribute)
+            for eng in (engine_a, engine_b, agents_engine):
+                await eng.dispose()
 
     asyncio.run(scenario())
 

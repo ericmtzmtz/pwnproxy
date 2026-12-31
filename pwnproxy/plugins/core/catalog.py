@@ -456,6 +456,7 @@ async def build_scan_loader(
     scanners: set[str] | None = None,
     disabled_plugins: Iterable[str] | None = None,
     config: dict | None = None,
+    session_reader: Any = None,
 ) -> Any:
     """Build a throw-away loader for a one-shot scan.
 
@@ -494,6 +495,11 @@ async def build_scan_loader(
             ``disabled_names()`` so a runtime toggle is honoured.
         config: ``PluginContext.config`` for every plugin (see
             :func:`scan_config`).
+        session_reader: Read-only session window (``SessionReader``) handed to
+            every plugin loaded here, ``PluginContext.session_reader``. ``None``
+            keeps the historical behaviour: no reader, no live-scope verdicts.
+            The live loader's ``_session_manager`` is deliberately not touched,
+            so ``wire_client`` and the finding-store wiring stay as before.
 
     Returns:
         A ``PluginLoader`` with the requested plugins already loaded.
@@ -517,6 +523,7 @@ async def build_scan_loader(
         return record.name not in blocked and record_enabled(record, activation)
 
     loader = PluginLoader()
+    loader._scan_session_reader = session_reader
 
     if scanners:
         targets: list[PluginRecord] = []

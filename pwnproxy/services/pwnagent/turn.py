@@ -34,9 +34,15 @@ from pwnproxy.services.pwnagent.loop import (
     LoopOutcome,
     LoopProgress,
     LoopResult,
+    ScopeRefusal,
     SpecialistLoop,
 )
-from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps, run_orchestrator_turn
+from pwnproxy.services.pwnagent.orchestrator import (
+    OrchestratorDeps,
+    host_rejection_reason,
+    host_scope_refusal,
+    run_orchestrator_turn,
+)
 from pwnproxy.services.pwnagent.resume import APPROVAL_QUEUE_BUSY_SUMMARY, TaskToRun, scan_tasks_to_run
 from pwnproxy.services.pwnagent.service import PwnAgentService, PwnAgentTaskNotFound
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
@@ -171,6 +177,42 @@ def _make_on_progress(
     return _on_progress
 
 
+def _make_on_scope_refused(deps: OrchestratorDeps, run_id: str):
+    """One ``on_scope_refused`` callback: one hunt ``error`` event per refusal.
+
+    Capa 1 of design D0: an agent trying to reach out of scope is recorded in
+    ``hunt_events`` (``event_type="error"``, the role mapped to hunt's client
+    vocabulary, the bare refused host as ``target_host``, ``request_count``
+    left at 0 — nothing was sent). The payload carries only tool, host and
+    reason: no path, query or header, which could carry secrets. A failure to
+    record is logged: it never turns the refusal into a permit.
+    """
+
+    async def _on_scope_refused(refusal: ScopeRefusal) -> None:
+        try:
+            await deps.hunt.add_client_event(
+                run_id,
+                role=role_to_hunt_role(refusal.role),
+                event_type="error",
+                target_host=refusal.host or None,
+                payload={
+                    "error": "scope_refused",
+                    "tool": refusal.tool,
+                    "host": refusal.host,
+                    "reason": refusal.reason,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "on_scope_refused failed for task %s (tool=%s)",
+                refusal.task_id,
+                refusal.tool,
+                exc_info=True,
+            )
+
+    return _on_scope_refused
+
+
 async def _apply_result(
     deps: OrchestratorDeps, run_id: str, to_run: TaskToRun, result: LoopResult, task_item: dict[str, Any]
 ) -> bool:
@@ -263,7 +305,8 @@ async def run_turn(
     """Run the orchestrator (unless skippable) and every task to resume.
 
     Args:
-        deps: Board service, hunt service, role catalog and scope.
+        deps: Board service, hunt service, role catalog and the live scope
+            provider (read on every decision, never copied at startup).
         llm: The (already metered, when the worker wraps it) model client.
         run_id: The run this claimed turn belongs to.
         trigger: The turn row's trigger (drives the orchestrator-skip rule).
@@ -328,14 +371,29 @@ async def run_turn(
                     current["status"],
                 )
                 return None
+            # Last gate before a specialist starts (task 0.9): the host verdict
+            # is read from the scope in force NOW, so a host excluded while
+            # the task waited, a scope turned off, or any dispatch path that
+            # skipped the orchestrator still never starts a loop.
+            host = current.get("host")
+            refusal = host_scope_refusal(deps.get_scope(), str(host) if host else None)
+            if refusal is not None:
+                reason = host_rejection_reason("out of scope", refusal)
+                logger.warning("task %s blocked: %s", to_run.task_id, reason)
+                return (
+                    to_run,
+                    LoopResult(outcome=LoopOutcome.BLOCKED, reason=reason),
+                    current,
+                )
             loop = SpecialistLoop(
                 service=service,
                 agents=deps.agents,
-                scope=deps.scope,
+                get_scope=deps.get_scope,
                 llm=llm,
                 registry=registry or {},
                 limits=limits,
                 on_progress=_make_on_progress(deps, run_id, to_run, last_seen),
+                on_scope_refused=_make_on_scope_refused(deps, run_id),
             )
             try:
                 result = await loop.run(to_run.task_id, resume=to_run.resume)

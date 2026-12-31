@@ -16,10 +16,12 @@ the next plugin session starts from the truth.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from pwnproxy.plugins.scanners.authorization_matrix import messages_identity
+from pwnproxy.plugins.scanners.authorization_matrix import messages_identity, messages_stateful
 from pwnproxy.plugins.scanners.authorization_matrix.errors import IdentityConfigurationError
+from pwnproxy.plugins.scanners.authorization_matrix.hosts import host_key
 from pwnproxy.plugins.scanners.authorization_matrix.identities.models import TestIdentity
 from pwnproxy.plugins.scanners.authorization_matrix.identities.store import IdentityStore
 from pwnproxy.plugins.scanners.authorization_matrix.replay.refresh import refresh_identity
@@ -36,6 +38,9 @@ FAILED = "failed"
 #: The identity already used its single refresh attempt in this session.
 EXHAUSTED = "exhausted"
 
+#: The live scope refused the refresh URL: nothing was sent (not an expiry).
+SCOPE_BLOCKED = "scope-blocked"
+
 
 @dataclass(frozen=True)
 class Recovery:
@@ -43,11 +48,15 @@ class Recovery:
 
     Attributes:
         identity: The identity carrying the new credential, or ``None``.
-        reason: :data:`REFRESHED`, :data:`FAILED` or :data:`EXHAUSTED`.
+        reason: :data:`REFRESHED`, :data:`FAILED`, :data:`EXHAUSTED` or
+            :data:`SCOPE_BLOCKED`.
+        blocked: Scope reason that refused the refresh URL (only with
+            :data:`SCOPE_BLOCKED`).
     """
 
     identity: TestIdentity | None
     reason: str
+    blocked: str | None = None
 
 
 class IdentityLiveness:
@@ -102,19 +111,39 @@ class IdentityLiveness:
         replayer: RequestReplayer,
         *,
         timeout: float,
+        refusal: Callable[[str], str | None] | None = None,
     ) -> Recovery:
         """Try the identity's single refresh attempt.
+
+        The refresh URL is judged with the live scope before it is sent
+        (``refusal(url) -> reason | None``, the same rule a replay asks):
+        self-generated traffic respects the scope with any token, and a
+        refusal is reported as such, not as an expired credential.
 
         Args:
             identity: Identity that was refused.
             replayer: Session replayer (the core's client sends the refresh).
             timeout: Timeout of the refresh request.
+            refusal: Verdict of the live scope for a URL; ``None`` when no judge
+                is wired (older callers).
 
         Returns:
             A :class:`Recovery`; the caller expires the identity when it failed.
+            ``reason`` is :data:`SCOPE_BLOCKED` and ``blocked`` carries the
+            scope reason when the scope refused the refresh URL.
         """
         if identity.is_anonymous or identity.label in self._attempted:
             return Recovery(identity=None, reason=EXHAUSTED)
+        recipe_url = str(dict(identity.refresh_recipe or {}).get("url") or "").strip()
+        if refusal is not None and recipe_url:
+            blocked = refusal(recipe_url)
+            if blocked is not None:
+                logger.warning(
+                    messages_stateful.refresh_scope_blocked(
+                        identity.label, host_key(recipe_url) or recipe_url, blocked
+                    )
+                )
+                return Recovery(identity=None, reason=SCOPE_BLOCKED, blocked=blocked)
         self._attempted.add(identity.label)
         try:
             refreshed = await refresh_identity(replayer, identity, timeout=timeout)

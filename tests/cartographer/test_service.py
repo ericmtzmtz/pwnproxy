@@ -540,6 +540,156 @@ class TestStaticAssetFetchFiltering:
         assert refused == []
 
 
+class TestStrictHarvestInService:
+    """Strict static-asset harvest (task 0.6) through the service.
+
+    ``CartographerRunConfig(enforce_scope=True)`` makes the harvest download
+    only URLs the LIVE scope (``scope_provider``, read per asset) admits: a
+    referenced CDN is refused and counted, a missing scope fails closed, and
+    the run completes either way. Without the mark the harvest is unchanged
+    and no count appears.
+    """
+
+    @staticmethod
+    def _page(body: str) -> dict:
+        return {
+            "method": "GET",
+            "url": "https://app.example.com/",
+            "request_headers": {},
+            "status_code": 200,
+            "response_headers": {"Content-Type": "text/html"},
+            "response_body": body.encode(),
+        }
+
+    async def _run_service(self, tmp_path, html, *, enforce, provider, responder_paths):
+        traffic_engine = _make_engine(tmp_path / "traffic.db")
+        await _init_db(traffic_engine)
+        await _seed_traffic(traffic_engine, [self._page(html)])
+        cartographer_engine = _make_engine(tmp_path / "cartographer.db")
+        storage = CartographerStorage(cartographer_engine)
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            responder_paths.append(request.url.path)
+            return httpx.Response(
+                200,
+                content=b'fetch("/api/from-asset", {method: "GET"});\n',
+                headers={"content-type": "application/javascript"},
+            )
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        service = CartographerService(
+            traffic_engine,
+            storage,
+            "demo-session",
+            session_path=tmp_path,
+            scope=ScopeConfig(
+                {
+                    "enabled": True,
+                    "in_scope": ["https://app.example.com/*"],
+                    "out_of_scope": [],
+                }
+            ),
+            scope_provider=provider,
+            http_client=client,
+        )
+        summary = await service.run(
+            CartographerRunConfig(fetch_static_assets=True, enforce_scope=enforce)
+        )
+        await client.aclose()
+        await traffic_engine.dispose()
+        await cartographer_engine.dispose()
+        return summary, calls
+
+    @pytest.mark.asyncio
+    async def test_agent_strict_run_refuses_the_referenced_cdn_and_counts_it(self, tmp_path):
+        # The page references a CDN asset through a dynamic import — the
+        # manifest's lazy-chunk path, which is where a third-party CDN shows
+        # up as a hidden chunk. In strict mode the reference cannot rescue a
+        # host the scope does not include: the CDN gets zero requests and the
+        # omission is counted by reason.
+        paths: list[str] = []
+        scope = ScopeConfig(
+            {"enabled": True, "in_scope": ["https://app.example.com/*"], "out_of_scope": []}
+        )
+        summary, calls = await self._run_service(
+            tmp_path,
+            'import("https://cdn.example.net/vendor/lib.js");',
+            enforce=True,
+            provider=lambda: scope,
+            responder_paths=paths,
+        )
+        assert (summary.status, summary.static_assets_fetched) == ("completed", 0)
+        assert calls == []  # the CDN was not downloaded
+        assert summary.static_assets_skipped == {"out_of_scope": 1}
+        assert summary.to_dict()["static_assets_skipped"] == {"out_of_scope": 1}
+
+    @pytest.mark.asyncio
+    async def test_full_non_strict_run_downloads_the_same_cdn_as_before(self, tmp_path):
+        paths: list[str] = []
+        scope = ScopeConfig(
+            {"enabled": True, "in_scope": ["https://app.example.com/*"], "out_of_scope": []}
+        )
+        summary, calls = await self._run_service(
+            tmp_path,
+            'import("https://cdn.example.net/vendor/lib.js");',
+            enforce=False,
+            provider=lambda: scope,
+            responder_paths=paths,
+        )
+        assert (summary.status, summary.static_assets_fetched) == ("completed", 1), paths
+        assert paths == ["/vendor/lib.js"]
+        # Without the mark the count is None AND absent from the serialized
+        # summary (keeps every existing result shape intact).
+        assert summary.static_assets_skipped is None
+        assert "static_assets_skipped" not in summary.to_dict()
+
+    @pytest.mark.asyncio
+    async def test_strict_run_downloads_an_in_scope_asset(self, tmp_path):
+        paths: list[str] = []
+        scope = ScopeConfig(
+            {"enabled": True, "in_scope": ["https://app.example.com/*"], "out_of_scope": []}
+        )
+        summary, calls = await self._run_service(
+            tmp_path,
+            'import("/assets/app.js");',
+            enforce=True,
+            provider=lambda: scope,
+            responder_paths=paths,
+        )
+        assert (summary.status, summary.static_assets_fetched) == ("completed", 1)
+        assert paths == ["/assets/app.js"]
+        assert summary.static_assets_skipped == {}
+
+    @pytest.mark.asyncio
+    async def test_strict_run_with_scope_off_mid_run_completes_and_counts(self, tmp_path):
+        # Two hidden chunks; the provider turns the scope off after the first
+        # asset is fetched. The run still completes, the second asset is not
+        # sent, and the omission is counted.
+        paths: list[str] = []
+        state = {
+            "scope": ScopeConfig(
+                {"enabled": True, "in_scope": ["https://app.example.com/*"], "out_of_scope": []}
+            )
+        }
+
+        def provider():
+            scope = state["scope"]
+            if paths:  # one asset already went out -> scope goes off
+                scope = ScopeConfig({"enabled": False, "in_scope": []})
+                state["scope"] = scope
+            return scope
+
+        html = 'import("/assets/one.js");import("/assets/two.js");'
+        summary, calls = await self._run_service(
+            tmp_path, html, enforce=True, provider=provider, responder_paths=paths
+        )
+        assert (summary.status, summary.static_assets_fetched) == ("completed", 1)
+        assert paths == ["/assets/one.js"]
+        assert summary.static_assets_skipped == {"scope_off": 1}
+
+
 class TestStaticAssetHarvestRegression:
     """Regression for the ``replaced_urls`` bug in ``_fetch_static_assets``.
 

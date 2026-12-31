@@ -142,7 +142,7 @@ async def install_pwnagent_worker_wiring(
             ),
             hunt=HuntService(engine),
             agents=agents_storage,
-            scope=session_manager.scope,
+            get_scope=session_manager.get_scope,
             llm=llm,
             config=config,
             task_store=task_store,

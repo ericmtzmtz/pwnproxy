@@ -27,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -67,7 +67,10 @@ class PwnAgentWorker:
         service: The pwnagent board service of the active session.
         hunt: The hunt service over the same engine (approvals, runs).
         agents: The role catalog (prompts, skills, per-tool modes).
-        scope: The session scope handed to the orchestrator and the loops.
+        get_scope: The live scope **provider** (``SessionManager.get_scope``)
+            handed to the orchestrator and the loops. Never an instance: the
+            session scope is replaced on every edit or session switch, and
+            every decision must read the scope in force at that moment.
         llm: The model client; each turn wraps it in a
             :class:`~pwnproxy.services.pwnagent.metering.MeteredLLM` capped
             at ``config.max_cost_per_turn_usd``.
@@ -89,7 +92,7 @@ class PwnAgentWorker:
         service: PwnAgentService,
         hunt: HuntService,
         agents: AgentsStorage,
-        scope: ScopeConfig,
+        get_scope: Callable[[], ScopeConfig],
         llm: AgentLLM,
         config: PwnAgentConfig,
         task_store: TaskStore,
@@ -100,7 +103,7 @@ class PwnAgentWorker:
         self._service = service
         self._hunt = hunt
         self._agents = agents
-        self._scope = scope
+        self._get_scope = get_scope
         self._llm = llm
         self._config = config
         self._task_store = task_store
@@ -283,7 +286,10 @@ class PwnAgentWorker:
         """
         metered = MeteredLLM(self._llm, cap_usd=self._config.max_cost_per_turn_usd)
         deps = OrchestratorDeps(
-            pwnagent=self._service, hunt=self._hunt, agents=self._agents, scope=self._scope
+            pwnagent=self._service,
+            hunt=self._hunt,
+            agents=self._agents,
+            get_scope=self._get_scope,
         )
         limits = LoopLimits(
             max_steps=self._config.max_steps,

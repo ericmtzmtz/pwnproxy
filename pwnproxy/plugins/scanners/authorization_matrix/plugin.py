@@ -219,10 +219,13 @@ PluginConfiguration`.
         try:
             settings = MatrixSettings.from_plugin_config(config)
             session = MatrixSession(settings=settings, identities=IdentityStore())
+            reader = getattr(self.context, "session_reader", None) if self.context is not None else None
+            refusal = reader.target_blocked_reason if reader is not None else None
             self._session = session
             self._runner = MatrixRunner(
                 session=session,
                 replayer=IdentityReplayer(),
+                refusal=refusal,
             )
         except Exception as exc:  # plugin boundary: never leak a traceback to the core
             self._close_session()

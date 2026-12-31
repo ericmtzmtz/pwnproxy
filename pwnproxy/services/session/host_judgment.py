@@ -1,4 +1,4 @@
-"""Host-header judgment for the scope gate (Capa 2, the REST gate).
+"""Host-header judgment for both scope gates (Capa 1 and Capa 2, design D0).
 
 The scope gate judges the URL a request is *aimed* at; a request can also
 carry a ``Host`` header that differs from that URL's host, and a server that
@@ -17,11 +17,12 @@ like any other foreign host. The HTTP channel does not participate: its token
 lives in the path, not in the host, so every request of a given moment would
 share one tunnel host.
 
-**Where this runs today:** only the REST layer (Capa 2 of design D0) calls
-:func:`judge_host_header` — ``/scan`` and ``/tasks`` (scan), Repeater,
-Intruder. Capa 1 (the ``pwnagent`` loop pre-filter) does not have access to
-the live ``ScopeConfig`` yet; task 0.7 hands it over, and that task must
-reuse :func:`judge_host_header` instead of re-implementing the rule.
+**Where this runs:** both layers call :func:`judge_host_header` with the same
+verdict — Capa 2, the REST gates (``/scan`` and ``/tasks`` (scan), Repeater,
+Intruder, interceptor, cartographer capture) and Capa 1, the ``pwnagent``
+specialist loop pre-filter (task 0.8), which judges each ``request`` tool call
+before spending budget, asking a person or executing it. Neither layer
+re-implements the rule.
 """
 
 from __future__ import annotations
@@ -36,6 +37,22 @@ from pwnproxy.shared.canary import get_registry
 #: anyway (``POST /oob/canary`` answers ``503``), so this value only feeds the
 #: comparison for a Host that looks like a canary.
 DEFAULT_DNS_DOMAIN = "oob.pwnproxy.local"
+
+
+def resolve_dns_domain() -> str:
+    """Domain of the running DNS callback server, or :data:`DEFAULT_DNS_DOMAIN`.
+
+    The single source of the ``dns_domain`` argument both gates pass to
+    :func:`judge_host_header`: without a live server no DNS canary can be
+    minted (``POST /oob/canary`` answers ``503``), so the default only feeds
+    the comparison of a ``Host`` that looks like a canary. Imported lazily so
+    this module does not pull the DNS server (and its sockets) into every
+    process that only imports the session manager.
+    """
+    from pwnproxy.shared import dns_server as dns_server_module
+
+    server = dns_server_module._server
+    return server.domain if server is not None else DEFAULT_DNS_DOMAIN
 
 
 def host_part(value: str) -> str:
@@ -58,7 +75,7 @@ def host_part(value: str) -> str:
     return value.lower()
 
 
-def _url_host(url: str) -> str:
+def url_host(url: str) -> str:
     """Host of *url* as ``urlsplit`` sees it, lowercased (empty when absent)."""
     try:
         return (urlsplit(url).hostname or "").lower()
@@ -121,7 +138,7 @@ def judge_host_header(
     if not host_header or not host_header.strip():
         return None
     host = host_part(host_header)
-    if not host or host == _url_host(url):
+    if not host or host == url_host(url):
         return None
     if _is_live_dns_canary(host, dns_domain):
         return None
@@ -133,4 +150,6 @@ __all__ = [
     "DEFAULT_DNS_DOMAIN",
     "host_part",
     "judge_host_header",
+    "resolve_dns_domain",
+    "url_host",
 ]

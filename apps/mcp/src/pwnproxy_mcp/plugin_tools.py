@@ -113,6 +113,12 @@ def register_plugin_tools(mcp, *, get_client, _ok) -> None:
         `get_task`. A 403 means this resource is not covered by your token's scope
         (an action that requires `full` cannot be run by the `agent` token), and a
         `409` means the plugin is not loaded.
+
+        The two stateful actions of `authorization-matrix` (`probe_shadow_routes`,
+        `probe_ghost_fields`) judge every request they send against the live scope
+        (any token) and report `scope_blocked` (counts by reason) and `scope_off`;
+        a ghost-field run also reports `unreverted`, the writes that were not
+        restored, and `unreverted_scope_blocked`, those the scope left that way.
         """
         return _ok(
             await get_client().post(f"/plugins/{name}/actions/{action}", json={"parameters": parameters})

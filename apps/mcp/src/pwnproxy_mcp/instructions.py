@@ -20,8 +20,8 @@ CONNECTION & AUTH
 TACTICAL FLOW — 6 steps, in order, before guessing blind:
 
 Step 1 — Session & Scope: get_active_session + get_scope. Never launch active
-scans or fetch_static_assets=True outside scope (the API answers 409 target
-gate).
+scans or fetch_static_assets=True outside scope: the agent token is judged on
+target, Host, each hop and each static download (409 off, 422 out).
 
 Step 2 — App & JS Surface Map (Cartographer):
 run_cartographer(fetch_static_assets=False, use_llm=True) -> poll
@@ -49,7 +49,7 @@ Step 3 — Multi-Identity & Stateful Probes (authorization-matrix):
 - plugin_action(name="authorization-matrix", action="probe_shadow_routes",
   parameters={"dry_run": False, "max_routes": 50}) -> poll get_task. The
   sacred host rule needs >=1 authenticated identity declaring the host;
-  probe_ghost_fields requires full scope when dry_run=False.
+  probe_ghost_fields requires full scope when dry_run=False. Both judge each send live.
 
 Step 4 — Targeted Glass-Box Hunt (trigger_scan):
 - Find the real flows first: search_flows(host=..., path_contains=..., method=..., status_code=...).

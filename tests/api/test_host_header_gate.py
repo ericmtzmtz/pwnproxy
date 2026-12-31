@@ -158,6 +158,89 @@ class TestRepeaterRawHostGate:
             assert b"Host: evil.example" in server.records[0]
 
 
+# --- Repeater standard mode (httpx): absolute-form target + Host header ------
+#
+# The standard mode sends for real with an ``agent`` token (there is no 403
+# gate here). With an absolute-form request target the gate judges the URL
+# host, while httpx sends the ``Host`` header value as written — so the Host
+# verdict must run too, every Host header of the request.
+
+
+class TestRepeaterStandardHostGate:
+    def _absolute(self, port: int, host: str, header_name: str = "Host") -> str:
+        return f"GET http://127.0.0.1:{port}/a HTTP/1.1\r\n{header_name}: {host}\r\n\r\n"
+
+    def test_agent_absolute_form_with_a_foreign_host_is_refused_nothing_sent(self, agent_app):
+        client, store, mgr = agent_app
+        mgr.scope = _scope(True, ["127.0.0.1:*"])
+        with loopback() as server:
+            r = client.post(
+                "/api/v1/repeater/send", json={"raw_request": self._absolute(server.port, "evil.example")}
+            )
+            assert r.status_code == 422
+            assert r.json()["detail"] == _detail(
+                TARGET_OUT_OF_SCOPE, "Repeater", ["http://evil.example/a"]
+            )
+            assert server.connection_count == 0
+            assert store.creates == []
+
+    def test_agent_absolute_form_with_an_allowed_host_and_a_foreign_lowercase_host_is_refused(
+        self, agent_app
+    ):
+        client, store, mgr = agent_app
+        mgr.scope = _scope(True, ["127.0.0.1:*"])
+        with loopback() as server:
+            raw = (
+                f"GET http://127.0.0.1:{server.port}/a HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                "host: evil.example\r\n\r\n"
+            )
+            r = client.post("/api/v1/repeater/send", json={"raw_request": raw})
+            assert r.status_code == 422
+            assert r.json()["detail"] == _detail(
+                TARGET_OUT_OF_SCOPE, "Repeater", ["http://evil.example/a"]
+            )
+            assert server.connection_count == 0
+            assert store.creates == []
+
+    def test_agent_absolute_form_with_a_matching_host_is_sent(self, agent_app):
+        client, store, mgr = agent_app
+        mgr.scope = _scope(True, ["127.0.0.1:*"])
+        with loopback() as server:
+            raw = (
+                f"GET http://127.0.0.1:{server.port}/a HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n\r\n"
+            )
+            r = client.post("/api/v1/repeater/send", json={"raw_request": raw})
+            assert r.status_code == 200, r.text
+            assert server.connection_count == 1
+            assert server.records[0].startswith(b"GET /a HTTP/1.1\r\n")
+
+    def test_agent_absolute_form_with_a_live_canary_host_is_sent(self, agent_app):
+        client, store, mgr = agent_app
+        mgr.scope = _scope(True, ["127.0.0.1:*"])
+        host = _live_host()
+        with loopback() as server:
+            raw = (
+                f"GET http://127.0.0.1:{server.port}/a HTTP/1.1\r\n"
+                f"Host: {host}\r\n\r\n"
+            )
+            r = client.post("/api/v1/repeater/send", json={"raw_request": raw})
+            assert r.status_code == 200, r.text
+            assert server.connection_count == 1
+
+    def test_full_token_absolute_form_with_a_foreign_host_is_sent_as_before(self, raw_app):
+        client, store, mgr = raw_app
+        mgr.scope = _scope(True, ["127.0.0.1:*", "evil.example"])
+        with loopback() as server:
+            r = client.post(
+                "/api/v1/repeater/send", json={"raw_request": self._absolute(server.port, "evil.example")}
+            )
+            assert r.status_code == 200, r.text
+            assert server.connection_count == 1
+            assert b"Host: evil.example" in server.records[0]
+
+
 # --- Intruder per-payload gate (via _target_allowed) -------------------------
 
 

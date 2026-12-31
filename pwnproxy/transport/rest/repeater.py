@@ -177,6 +177,23 @@ def _target_blocked_detail(url: str) -> dict:
     ).model_dump()
 
 
+def _host_header_values(headers: object) -> tuple[str, ...]:
+    """Every ``Host`` value of a parsed header dict, whatever its casing.
+
+    ``parse_raw_request`` keys headers by the literal name written in the
+    request, so ``Host``, ``host`` and ``HOST`` are distinct keys and each one
+    is a value the request carries (httpx sends both ``Host`` and ``host``
+    when both are present). Blank values name no host and are kept out.
+    """
+    if not isinstance(headers, dict):
+        return ()
+    return tuple(
+        str(value).strip()
+        for key, value in headers.items()
+        if isinstance(key, str) and key.lower() == "host" and str(value).strip()
+    )
+
+
 def _raw_host_header(raw_request: str) -> str | None:
     """The literal ``Host`` value of a raw request, or ``None``.
 
@@ -336,14 +353,16 @@ async def repeater_send(request: Request, body: RepeaterSendRequest):
             parsed_for_gate = parse_raw_request(body.raw_request)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        # httpx derives the connection host from the same ``Host`` header the
-        # gate resolved above, so the URL verdict already covered where the
-        # request goes: no Host-vs-URL divergence exists in this mode (unlike
-        # raw_http1, where the bytes travel verbatim and the Host header can
-        # name a host other than the connection target).
-        enforce_single_target_policy(
-            request, resolve_request_url(parsed_for_gate), "repeater"
-        )
+        url = resolve_request_url(parsed_for_gate)
+        enforce_single_target_policy(request, url, "repeater")
+        # The URL verdict alone is not the whole story in this mode: with an
+        # absolute-form request target (``GET http://allowed/a HTTP/1.1``) the
+        # URL says one host while a ``Host`` header says another, and httpx
+        # sends the header value as written. Every ``Host`` header of the
+        # parsed request (any casing; ``Host`` and ``host`` can come together
+        # and httpx sends both) is judged too, same ``409``/``422`` as raw.
+        for header_value in _host_header_values(parsed_for_gate.get("headers")):
+            _enforce_host_header(request, url, header_value)
 
     config = {"raw_request": body.raw_request}
     task_id = await store.create("repeater", config, session_name=session_name)

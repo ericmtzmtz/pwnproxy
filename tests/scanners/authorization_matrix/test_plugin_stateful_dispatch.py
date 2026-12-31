@@ -118,7 +118,10 @@ async def test_the_host_and_risk_parameters_reach_the_session_reader(plugin_with
 
 
 async def test_probe_ghost_fields_defaults_to_a_dry_run_and_sends_nothing(plugin_with, lab):
-    reader = FakeSessionReader(ghosts=[ghost(write_host=lab.host, read_host=lab.host)])
+    reader = FakeSessionReader(
+        ghosts=[ghost(write_host=lab.host, read_host=lab.host)],
+        flows=[flow(1, lab.url("/api/orders"), method="POST", body='{"id": 42}'), flow(2, lab.url("/api/orders/42"))],
+    )
 
     async with plugin_with(reader, _ana(lab.host)) as (plugin, bus):
         result = await plugin.run_action("probe_ghost_fields", {})

@@ -395,11 +395,30 @@ class CartographerRunSummary:
     unconfirmed_endpoints_count: int | None = None
     traffic_rows_dropped: int | None = None
 
+    #: Strict static-asset harvest (task 0.6 of ``pwnagent-framework-gaps``):
+    #: URLs the LIVE scope refused, counted per target-policy reason. ``None``
+    #: for every run that was not strict (or did not ask for static assets) —
+    #: in that case the key is OMITTED from :meth:`to_dict`, so the result of
+    #: every non-strict run is byte-for-byte what it was. Present for a strict
+    #: run that asked for static assets: the dict itself (``{}`` when nothing
+    #: was omitted) — the shape of ``blocked_redirect`` from task 0.2.
+    #:
+    #: No migration: the count lives in the task result, never in a column.
+    #: ``static_assets_skipped`` is not a column of ``RunORM`` — ``save_run``
+    #: strips it before building the row.
+    static_assets_skipped: dict[str, int] | None = None
+
     def to_dict(self) -> dict[str, Any]:
-        return dataclasses.asdict(self)
+        data = dataclasses.asdict(self)
+        if data["static_assets_skipped"] is None:
+            data.pop("static_assets_skipped")
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CartographerRunSummary:
+        # A summary read back from ``cartographer_runs`` has no column for
+        # ``static_assets_skipped`` (a task-result counter, never a DB
+        # column), so a stored row gives it the empty default.
         known = _known_fields(cls)
         return cls(**{name: data[name] for name in known if name in data})
 

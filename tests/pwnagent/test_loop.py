@@ -40,6 +40,7 @@ from pwnproxy.services.pwnagent.storage import PwnAgentStorage
 from pwnproxy.services.pwnagent.tool_contract import (
     AskHumanArgs,
     FinishTaskArgs,
+    RequestTarget,
     ToolContext,
     ToolDefinition,
     ToolResult,
@@ -192,6 +193,7 @@ def _registry(recorder, *, contents: dict[str, str] | None = None, handlers: dic
         "repeater_send": ToolDefinition(
             name="repeater_send", description="Send a request.", tool_class="request",
             args_model=_UrlArgs, handler=make("repeater_send"),
+            targets=lambda model: (RequestTarget(url=model.url),),
         ),
         "set_password": ToolDefinition(
             name="set_password", description="Set a password.", tool_class="local",
@@ -207,11 +209,12 @@ def _registry(recorder, *, contents: dict[str, str] | None = None, handlers: dic
     }
 
 
-def _loop(env: _Env, fake: FakeLLMClient, *, limits=None, on_progress=None, registry=None):
+def _loop(env: _Env, fake: FakeLLMClient, *, limits=None, on_progress=None, registry=None, get_scope=None):
     return SpecialistLoop(
         service=env.service,
         agents=env.agents,
-        scope=ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": ["admin.example.com"]}),
+        get_scope=get_scope
+        or (lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": ["admin.example.com"]})),
         llm=fake,
         registry=registry if registry is not None else _registry(env.recorder),
         limits=limits if limits is not None else LoopLimits(),

@@ -43,6 +43,7 @@ import httpx
 
 from pwnproxy.plugins.core.session_reader import SessionReader
 from pwnproxy.plugins.scanners.authorization_matrix import messages_stateful as messages
+from pwnproxy.plugins.scanners.authorization_matrix import stateful_scope
 from pwnproxy.plugins.scanners.authorization_matrix import stateful_sender as sender
 from pwnproxy.plugins.scanners.authorization_matrix.findings import SCANNER_NAME
 from pwnproxy.plugins.scanners.authorization_matrix.hosts import host_key
@@ -208,7 +209,10 @@ async def probe_shadow_routes(
     Returns:
         ``{"dry_run": True, "planned_routes", "planned_requests", "hosts"}`` or
         ``{"dry_run": False, "routes_probed", "requests_sent", "findings_emitted",
-        "skipped_out_of_scope"}``. Counts, hosts and names only.
+        "skipped_out_of_scope"}`` plus ``"scope_blocked"`` (``{reason: count}`` of
+        the requests the live scope refused, judged right before each send) when
+        any was refused, and ``"scope_off": True`` when the scope is off. Counts,
+        hosts and names only.
     """
     endpoints = await reader.list_endpoints(
         kind="shadow",
@@ -218,6 +222,7 @@ async def probe_shadow_routes(
     safe = [endpoint for endpoint in endpoints if _effective_method(endpoint) in SAFE_METHODS]
     safe = safe[: max(1, max_routes)]
 
+    scope = stateful_scope.ScopeLedger(reader)
     planned_routes = 0
     planned_requests = 0
     routes_probed = 0
@@ -243,18 +248,33 @@ async def probe_shadow_routes(
             # declares the host. No claim, no probe.
             skipped_out_of_scope += 1
             continue
+        method = _effective_method(endpoint)
+        points = [sender.point_for_url(url, method, identity) for identity in attackers]
+        if dry_run:
+            # The plan is judged with the same live verdict a send would get, so a
+            # dry run reports the requests the scope would refuse, by reason.
+            planned = sum(1 for point in points if scope.counted(scope.refusal(point)))
+            planned_requests += planned
+            if not planned:
+                continue
         if endpoint.host not in hosts:
             hosts.append(endpoint.host)
         if dry_run:
             planned_routes += 1
-            planned_requests += len(attackers)
             continue
 
         routes_probed += 1
-        method = _effective_method(endpoint)
         confirmed: tuple[TestIdentity, httpx.Response] | None = None
-        for identity in attackers:
-            response = await sender.send(replayer, sender.point_for_url(url, method, identity))
+        refused_any = False
+        for point in points:
+            # Right before the send: the scope in force decides, with any token.
+            if not scope.counted(scope.refusal(point)):
+                refused_any = True
+                continue
+            identity = point.identity
+            if identity is None:  # pragma: no cover - point_for_url always binds the identity
+                continue
+            response = await sender.send(replayer, point)
             requests_sent += 1
             if response is None or not 200 <= response.status_code < 300 or _is_html(response):
                 continue
@@ -264,7 +284,9 @@ async def probe_shadow_routes(
             # An authenticated identity on a medium route without sink tags is its
             # own business: counted as probed, never a finding.
 
-        if confirmed is not None:
+        # Any refused request leaves the endpoint's sequence incomplete: a finding
+        # is never emitted from what was not (or could not be) sent.
+        if confirmed is not None and not refused_any:
             identity, response = confirmed
             if emit(_build_finding(endpoint=endpoint, url=url, path=path, response=response, identity=identity)):
                 findings_emitted += 1
@@ -275,6 +297,7 @@ async def probe_shadow_routes(
             "planned_routes": planned_routes,
             "planned_requests": planned_requests,
             "hosts": sorted(hosts),
+            **scope.scope_fields(),
         }
     return {
         "dry_run": False,
@@ -282,4 +305,5 @@ async def probe_shadow_routes(
         "requests_sent": requests_sent,
         "findings_emitted": findings_emitted,
         "skipped_out_of_scope": skipped_out_of_scope,
+        **scope.scope_fields(),
     }

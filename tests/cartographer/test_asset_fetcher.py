@@ -19,6 +19,7 @@ from pwnproxy.services.cartographer.asset_fetcher import (
     AssetTooLarge,
     StaticAssetFetcher,
     StaticAssetPolicyError,
+    StaticAssetScopeRefused,
     StaticRequestBudgetExceeded,
 )
 from pwnproxy.services.session.manager import ScopeConfig
@@ -345,3 +346,264 @@ class TestByteCapAndSourceMaps:
         result = await fetcher.get(f"{HTTPS_APP}/app.js")
         assert result.status_code == 403
         assert result.sourcemap_closed is False
+
+
+class TestStrictScopeMode:
+    """Strict harvest (task 0.6): the live scope is the only rule.
+
+    Everything the non-strict gate tolerates — the CDN reference exception,
+    ``is_in_scope`` with the scope off — is gone; the verdict comes from
+    ``ScopeConfig.target_blocked_reason`` read on a provider per request,
+    after the rate-limit wait and right before sending, and a refusal costs
+    neither a request nor a cache hit.
+    """
+
+    @pytest.mark.asyncio
+    async def test_strict_referenced_cdn_is_refused_and_counted(self, tmp_path):
+        # Same CDN the non-strict fetcher downloads (see
+        # test_referenced_cdn_passes_but_unknown_host_does_not): in strict
+        # mode no reference can rescue a host the scope does not include.
+        scope = make_scope()  # only https://app.example.com/*
+        fetcher, calls = make_fetcher(
+            tmp_path,
+            scope=scope,
+            strict_scope=True,
+            referenced_urls=("https://cdn.example.net/vendor/lib.js",),
+        )
+        with pytest.raises(StaticAssetScopeRefused) as excinfo:
+            await fetcher.get("https://cdn.example.net/vendor/lib.js")
+        assert excinfo.value.reason == "out_of_scope"
+        assert excinfo.value.url == "https://cdn.example.net/vendor/lib.js"
+        assert calls == []
+        assert fetcher.stats.requests_made == 0
+        assert fetcher.stats.skipped_by_reason == {"out_of_scope": 1}
+
+    @pytest.mark.asyncio
+    async def test_non_strict_referenced_cdn_is_still_downloaded(self, tmp_path):
+        # The contrast the strict case relies on: without the mark the
+        # CDN exception is untouched.
+        scope = make_scope()
+        fetcher, calls = make_fetcher(
+            tmp_path,
+            scope=scope,
+            referenced_urls=("https://cdn.example.net/vendor/lib.js",),
+        )
+        result = await fetcher.get("https://cdn.example.net/vendor/lib.js")
+        assert (result.status_code, len(calls)) == (200, 1)
+        assert fetcher.stats.skipped_by_reason == {}
+
+    @pytest.mark.asyncio
+    async def test_strict_in_scope_asset_is_downloaded(self, tmp_path):
+        fetcher, calls = make_fetcher(tmp_path, strict_scope=True)
+        result = await fetcher.get(f"{HTTPS_APP}/assets/app.js")
+        assert (result.status_code, result.body, len(calls)) == (200, JS_BODY, 1)
+        assert fetcher.stats.skipped_by_reason == {}
+
+    @pytest.mark.asyncio
+    async def test_strict_head_of_foreign_url_is_refused(self, tmp_path):
+        fetcher, calls = make_fetcher(
+            tmp_path,
+            strict_scope=True,
+            referenced_urls=("https://cdn.example.net/vendor/lib.js",),
+        )
+        with pytest.raises(StaticAssetScopeRefused) as excinfo:
+            await fetcher.head("https://cdn.example.net/vendor/lib.js")
+        assert (excinfo.value.reason, calls) == ("out_of_scope", [])
+        assert fetcher.stats.skipped_by_reason == {"out_of_scope": 1}
+
+    @pytest.mark.asyncio
+    async def test_strict_host_excluded_during_the_rate_limit_wait_is_not_sent(self, tmp_path):
+        # The live scope says "in scope" at construction; the second call's
+        # sleep is the moment the scope changes (the host gets excluded), and
+        # the verdict runs AFTER the wait, right before sending.
+        live = {"scope": make_scope()}
+        clock = FakeClock()
+
+        def provider():
+            return live["scope"]
+
+        original_sleep = clock.sleep
+
+        async def sleep_and_exclude(delay: float) -> None:
+            await original_sleep(delay)
+            if clock.sleeps == [0.25]:  # the SECOND request's wait
+                live["scope"] = make_scope(
+                    out_of_scope=("https://app.example.com/*",)
+                )
+
+        fetcher, calls = make_fetcher(
+            tmp_path,
+            strict_scope=True,
+            scope_provider=provider,
+            min_interval_s=0.25,
+            clock=clock,
+            sleep=sleep_and_exclude,
+        )
+        first = await fetcher.get(f"{HTTPS_APP}/a.js")
+        assert first.status_code == 200
+        with pytest.raises(StaticAssetScopeRefused) as excinfo:
+            await fetcher.get(f"{HTTPS_APP}/b.js")
+        assert excinfo.value.reason == "out_of_scope"
+        assert [c.url.path for c in calls] == ["/a.js"]
+        # The refused request took no slot: the budget still has room.
+        assert fetcher.stats.requests_made == 1
+        assert fetcher.stats.skipped_by_reason == {"out_of_scope": 1}
+
+    @pytest.mark.asyncio
+    async def test_strict_refusal_consumes_no_request_budget(self, tmp_path):
+        fetcher, calls = make_fetcher(tmp_path, strict_scope=True, max_requests=1)
+        with pytest.raises(StaticAssetScopeRefused):
+            await fetcher.get("https://other.example.org/app.js")
+        assert calls == []
+        assert fetcher.stats.requests_made == 0
+        # The single slot is still there for an in-scope asset.
+        result = await fetcher.get(f"{HTTPS_APP}/a.js")
+        assert (result.status_code, len(calls)) == (200, 1)
+
+    @pytest.mark.asyncio
+    async def test_strict_missing_scope_fails_closed_as_scope_off(self, tmp_path):
+        calls: list[httpx.Request] = []
+        recording = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda request: (calls.append(request), httpx.Response(200, content=JS_BODY))[1]
+            ),
+            follow_redirects=False,
+        )
+        fetcher = StaticAssetFetcher(
+            str(tmp_path / "cache_strict_none"),
+            scope=None,
+            strict_scope=True,
+            scope_provider=lambda: None,
+            client=recording,
+        )
+        with pytest.raises(StaticAssetScopeRefused) as excinfo:
+            await fetcher.get(f"{HTTPS_APP}/app.js")
+        assert (excinfo.value.reason, calls) == ("scope_off", [])
+        assert fetcher.stats.skipped_by_reason == {"scope_off": 1}
+
+    @pytest.mark.asyncio
+    async def test_strict_cached_url_later_excluded_is_refused(self, tmp_path):
+        live = {"scope": make_scope()}
+
+        def provider():
+            return live["scope"]
+
+        fetcher, calls = make_fetcher(
+            tmp_path, strict_scope=True, scope_provider=provider
+        )
+        first = await fetcher.get(f"{HTTPS_APP}/assets/app.js")
+        assert (first.from_cache, first.status_code) == (False, 200)
+        # The scope changes; the URL is now excluded but its body is cached.
+        live["scope"] = make_scope(out_of_scope=("https://app.example.com/*",))
+        with pytest.raises(StaticAssetScopeRefused) as excinfo:
+            await fetcher.get(f"{HTTPS_APP}/assets/app.js")
+        assert excinfo.value.reason == "out_of_scope"
+        assert len(calls) == 1  # nothing new went out
+        assert fetcher.stats.cache_hits == 0  # the cache never answered
+        assert fetcher.stats.skipped_by_reason == {"out_of_scope": 1}
+
+    @pytest.mark.asyncio
+    async def test_strict_scope_turned_off_mid_run_is_counted_scope_off(self, tmp_path):
+        live = {"scope": make_scope()}
+
+        def provider():
+            return live["scope"]
+
+        fetcher, calls = make_fetcher(
+            tmp_path, strict_scope=True, scope_provider=provider
+        )
+        await fetcher.get(f"{HTTPS_APP}/a.js")
+        live["scope"] = make_scope(enabled=False, in_scope=())
+        with pytest.raises(StaticAssetScopeRefused) as excinfo:
+            await fetcher.get(f"{HTTPS_APP}/b.js")
+        assert (excinfo.value.reason, len(calls)) == ("scope_off", 1)
+        assert fetcher.stats.skipped_by_reason == {"scope_off": 1}
+
+    @pytest.mark.asyncio
+    async def test_strict_head_from_cache_still_judged(self, tmp_path):
+        live = {"scope": make_scope()}
+
+        def provider():
+            return live["scope"]
+
+        fetcher, calls = make_fetcher(
+            tmp_path, strict_scope=True, scope_provider=provider
+        )
+        first = await fetcher.head(f"{HTTPS_APP}/assets/app.js")
+        assert first.status_code == 200
+        live["scope"] = make_scope(out_of_scope=("https://app.example.com/*",))
+        with pytest.raises(StaticAssetScopeRefused):
+            await fetcher.head(f"{HTTPS_APP}/assets/app.js")
+        assert len(calls) == 1
+        assert fetcher.stats.skipped_by_reason == {"out_of_scope": 1}
+
+    @pytest.mark.asyncio
+    async def test_strict_refused_urls_never_sleep_and_never_delay_the_next_download(
+        self, tmp_path
+    ):
+        # Each refusal is judged BEFORE the rate-limit wait: a run of refused
+        # CDN chunks costs no sleep, and the following admitted asset is
+        # downloaded without the refused ones having pushed the clock forward.
+        clock = FakeClock()
+        fetcher, calls = make_fetcher(
+            tmp_path,
+            strict_scope=True,
+            min_interval_s=0.25,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+        for index in range(5):
+            with pytest.raises(StaticAssetScopeRefused) as excinfo:
+                await fetcher.get(f"https://cdn.example.net/vendor/chunk{index}.js")
+            assert (excinfo.value.reason, excinfo.value.url) == (
+                "out_of_scope",
+                f"https://cdn.example.net/vendor/chunk{index}.js",
+            )
+        # Five refusals, zero sleeps, zero requests, zero budget used.
+        assert (clock.sleeps, calls, fetcher.stats.requests_made) == ([], [], 0)
+        assert fetcher.stats.skipped_by_reason == {"out_of_scope": 5}
+        # The admitted asset goes out at the clock's starting point: had any
+        # refusal slept 0.25s, the first slot would have waited out the rest.
+        result = await fetcher.get(f"{HTTPS_APP}/assets/app.js")
+        assert (result.status_code, len(calls), clock.sleeps, clock.now) == (
+            200,
+            1,
+            [],
+            0.0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_strict_refused_url_with_exhausted_budget_is_still_refused(
+        self, tmp_path
+    ):
+        # The budget check lives in ``_reserve_slot``: the verdict has to come
+        # first, or a refused URL would answer ``StaticRequestBudgetExceeded``
+        # instead of the refusal (and would be counted as neither).
+        fetcher, calls = make_fetcher(tmp_path, strict_scope=True, max_requests=1)
+        result = await fetcher.get(f"{HTTPS_APP}/assets/app.js")
+        assert (result.status_code, len(calls)) == (200, 1)
+        # Budget gone: an admitted URL now hits the cap...
+        with pytest.raises(StaticRequestBudgetExceeded):
+            await fetcher.get(f"{HTTPS_APP}/assets/second.js")
+        # ...but a refused one is still the scope's answer, and counted.
+        with pytest.raises(StaticAssetScopeRefused) as excinfo:
+            await fetcher.get("https://cdn.example.net/vendor/chunk.js")
+        assert excinfo.value.reason == "out_of_scope"
+        assert (len(calls), fetcher.stats.requests_made) == (1, 1)
+        assert fetcher.stats.skipped_by_reason == {"out_of_scope": 1}
+
+    @pytest.mark.asyncio
+    async def test_strict_head_refused_urls_never_sleep_either(self, tmp_path):
+        clock = FakeClock()
+        fetcher, calls = make_fetcher(
+            tmp_path,
+            strict_scope=True,
+            min_interval_s=0.25,
+            clock=clock,
+            sleep=clock.sleep,
+        )
+        for index in range(3):
+            with pytest.raises(StaticAssetScopeRefused):
+                await fetcher.head(f"https://cdn.example.net/vendor/chunk{index}.js")
+        assert (clock.sleeps, calls) == ([], [])
+        assert fetcher.stats.skipped_by_reason == {"out_of_scope": 3}

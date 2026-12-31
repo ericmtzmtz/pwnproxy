@@ -381,10 +381,12 @@ WITHOUT sending anything. That is the `agent` scope's safe output:
 raw_send(raw_request=raw, dry_run=True)
 ```
 
-**Target gate.** An out-of-scope target answers `409` with the structured `TargetBlockedDetail`
-(`reason`, `message`, `urls`) verbatim — the same wording as `trigger_scan` or `run_cartographer`
-— and opens no socket. `dry_run=true` is validated against the session scope too, so the same
-`409` comes back in both modes. A malformed request answers `400`.
+**Target gate.** A refused target answers with the structured `TargetBlockedDetail` (`reason`,
+`message`, `urls`) verbatim — the same wording as `trigger_scan` or `run_cartographer`
+— and opens no socket. With the `agent` token the codes are `409` when the scope is off or has no
+include rule, and `422` (`out_of_scope`) when the URL or a `Host` header is out of scope; a `full`
+token keeps `409` for any refusal. `dry_run=true` is validated against the session scope too, so
+the same verdict comes back in both modes. A malformed request answers `400`.
 
 ### `replay_flow`'s `keep_content_length`
 

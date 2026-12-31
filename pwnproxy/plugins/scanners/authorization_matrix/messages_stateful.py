@@ -31,3 +31,19 @@ def ghost_field_evidence(host: str, path: str, field_key: str, method: str, stat
         f"The field '{field_key}' written through {method} on {host}{path} persisted on "
         f"read (HTTP {status}): the write endpoint accepts it and the read model returns it."
     )
+
+
+def ghost_restore_scope_blocked(field_key: str, host: str, reason: str) -> str:
+    """A written ghost field whose restore the live scope refused (names only)."""
+    return (
+        f"The field '{field_key}' on {host} was written and its restore was NOT sent "
+        f"(scope refused it: {reason}): the change is left unreverted."
+    )
+
+
+def refresh_scope_blocked(label: str, host: str, reason: str) -> str:
+    """An identity's refresh recipe refused by the live scope, not an expired credential."""
+    return (
+        f"The refresh of '{label}' was NOT sent (scope refused {host}: {reason}): "
+        f"the credential is unverified, not expired."
+    )

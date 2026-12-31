@@ -11,12 +11,43 @@ CLI, MCP, TUI) re-implements the rule or rewords the rejection.
 The verdicts themselves live on ``ScopeConfig``
 (:meth:`~pwnproxy.services.session.manager.ScopeConfig.target_gate_code`,
 ``target_allowed``, ``target_blocked_reason``, ``targets_blocked``); capture,
-history and intercept deliberately keep using ``is_in_scope`` and are not part
-of this policy. ``POST /scan`` and ``POST /tasks`` with ``type="scan"`` stay
-exempt only for a ``full`` token (a person typing a target: decisión
-24-nov-2026); since task 0.1 of ``pwnagent-framework-gaps`` a non-``full``
-token (``agent``, driven by an LLM) passes the same gate as every other job,
-including the ``Host`` verdict of :mod:`pwnproxy.services.session.host_judgment`.
+history and intercept start-up keep using ``is_in_scope`` and are not part of
+this policy.
+
+Who gets the gate, by token (all of it lives in
+``pwnproxy.transport.rest``):
+
+- ``POST /repeater/send`` in standard (httpx) mode: **every** token except a
+  ``full`` one; a ``full`` token gets **no** scope check at all in this mode and
+  no ``Host`` verdict either.
+- ``POST /repeater/send`` in ``wire_mode="raw_http1"``: the same for any token
+  but ``full``; a ``full`` token *does* keep its own ``is_in_scope`` check there
+  and is refused ``409`` (never ``422``).
+- ``POST /interceptor/forward/{id}/edited``: a ``full``-only route, and a
+  ``full`` token gets the URL and ``Host`` verdict as ``409``
+  (``interceptor.py::_check_target``).
+- ``POST /api/v1/cartographer/capture``: a ``full``-only route and the strict
+  policy, so every token it lets through is judged with ``409``/``422``.
+- ``POST /scan`` and ``POST /tasks`` with ``type="scan"``: ``agent`` only
+  (task 0.1 of ``pwnagent-framework-gaps``); a ``full`` token stays exempt (a
+  person typing a target: decisión 24-nov-2026).
+- ``POST /repeater/replay-flow`` and ``POST /intruder/run`` (plus ``POST
+  /tasks`` with ``type="intruder"``): every token (``full`` included), per
+  payload too.
+
+Codes (strict policy): ``409`` when the gate is closed (``scope_off`` or
+``scope_no_rules``, or the live scope cannot be read), ``422`` when the URL or a
+``Host`` value is ``out_of_scope``. Both carry the same ``TargetBlockedDetail``.
+A scope that is off, or has no include rule, refuses everything.
+
+The ``Host`` header is judged exactly like the URL: as ``<url scheme>://<Host><url
+path>`` through the same ``target_blocked_reason`` (
+:mod:`pwnproxy.services.session.host_judgment`). The only exception is a
+``Host`` that is a live, freshly minted OOB DNS canary (``<token>.<dns domain>``
+via ``POST /api/v1/oob/canary``). Redirects of an agent scan, static assets of
+an agent cartographer run and the two stateful actions of authorization-matrix
+(``probe_shadow_routes``, ``probe_ghost_fields``) are judged against the live
+scope too; each of those is described where it lives.
 """
 
 from __future__ import annotations

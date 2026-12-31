@@ -877,6 +877,87 @@ class TestContractShape:
         assert (ghost.sample_write_flow_id, ghost.sample_read_flow_id) == (None, None)
 
 
+class TestTargetBlockedReason:
+    """``SessionReader.target_blocked_reason(url)``: the verdict of the live scope.
+
+    Task 0.4-1: read from the session manager on every call (never a copy),
+    the same rule every layer uses (``ScopeConfig.target_blocked_reason``),
+    failing closed with ``scope_off`` when there is no readable scope, and
+    never handing the ``ScopeConfig`` itself to a plugin.
+    """
+
+    @staticmethod
+    def _status(manager):
+        class _Manager:
+            def __init__(self):
+                self.scope = manager
+
+            def get_scope(self):
+                return self.scope
+
+        return SessionReader(_Manager())
+
+    def test_live_verdict_is_read_from_the_manager_on_every_call(self):
+        from pwnproxy.services.session.manager import ScopeConfig
+
+        manager = SimpleNamespace(scope=ScopeConfig({"enabled": True, "in_scope": ["app.client.test"]}))
+
+        class _M:
+            def get_scope(self):
+                return manager.scope
+
+        reader = SessionReader(_M())
+        url = "https://app.client.test/api/orders"
+        verdicts = [reader.target_blocked_reason(url)]
+        for scope in (
+            ScopeConfig({"enabled": True, "in_scope": ["app.client.test"], "out_of_scope": ["https://app.client.test/api/*"]}),
+            ScopeConfig({"enabled": True, "in_scope": ["other.client.test"]}),
+            ScopeConfig({"enabled": False, "in_scope": ["app.client.test"]}),
+            ScopeConfig({"enabled": True, "in_scope": []}),
+        ):
+            manager.scope = scope
+            verdicts.append(reader.target_blocked_reason(url))
+        assert verdicts == [None, "out_of_scope", "out_of_scope", "scope_off", "scope_no_rules"]
+
+    def test_no_manager_fails_closed_with_scope_off(self):
+        assert SessionReader(None).target_blocked_reason("https://app.client.test/x") == "scope_off"
+
+    def test_a_manager_without_get_scope_fails_closed_with_scope_off(self):
+        assert SessionReader(FakeSessionManager(name=None)).target_blocked_reason(
+            "https://app.client.test/x"
+        ) == "scope_off"
+
+    def test_a_scope_without_the_rule_fails_closed_with_scope_off(self):
+        class _IsInScopeOnly:
+            def is_in_scope(self, url: str) -> bool:
+                return True
+
+        reader = self._status(_IsInScopeOnly())
+        assert reader.target_blocked_reason("https://app.client.test/x") == "scope_off"
+
+    def test_a_manager_that_says_in_scope_is_never_asked_when_scope_is_off(self):
+        """``is_in_scope`` accepts everything with the scope off: the reader must not use it."""
+        from pwnproxy.services.session.manager import ScopeConfig
+
+        class _M:
+            def get_scope(self):
+                return ScopeConfig({"enabled": False, "in_scope": ["app.client.test"]})
+
+        reader = SessionReader(_M())
+        assert reader.target_blocked_reason("https://app.client.test/x") == "scope_off"
+
+    def test_the_scope_object_itself_is_never_exposed(self):
+        from pwnproxy.services.session.manager import ScopeConfig
+
+        class _M:
+            def get_scope(self):
+                return ScopeConfig({"enabled": True, "in_scope": ["app.client.test"]})
+
+        reader = SessionReader(_M())
+        exposed = [name for name in ("scope", "scope_config", "get_scope", "_scope") if hasattr(reader, name)]
+        assert exposed == []
+
+
 class TestCanTargetAttribute:
     @pytest.mark.asyncio
     async def test_can_target_is_false_for_placeholder_hosts_and_defaults_true(self, tmp_path):

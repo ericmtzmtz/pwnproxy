@@ -44,7 +44,7 @@ from typing import Any
 import httpx
 
 from pwnproxy.plugins.core.session_reader import SessionReader
-from pwnproxy.plugins.scanners.authorization_matrix import diff, stateful_values
+from pwnproxy.plugins.scanners.authorization_matrix import diff, stateful_scope, stateful_values
 from pwnproxy.plugins.scanners.authorization_matrix import messages_stateful as messages
 from pwnproxy.plugins.scanners.authorization_matrix import stateful_sender as sender
 from pwnproxy.plugins.scanners.authorization_matrix.findings import SCANNER_NAME, request_data
@@ -154,21 +154,57 @@ async def probe_ghost_fields(
 
     Returns:
         ``{"dry_run": True, "planned_fields", "hosts"}`` or
-        ``{"dry_run": False, "fields_probed", "requests_sent", "findings_emitted"}``.
-        Counts, hosts and field names only.
+        ``{"dry_run": False, "fields_probed", "requests_sent", "findings_emitted"}``
+        plus, when it happened: ``"scope_blocked"`` (``{reason: count}`` of the
+        requests the live scope refused right before each send), ``"scope_off":
+        True`` (the scope is off), ``"unreverted"`` (the field keys written and
+        whose restore was not sent or was refused — a change left behind) and
+        ``"unreverted_scope_blocked"`` (the subset left by the scope). Counts,
+        hosts and field names only.
     """
     ghosts = await reader.list_ghost_fields(host=host or None)
     if field_key:
         ghosts = [ghost for ghost in ghosts if ghost.field_key == field_key]
     ghosts = ghosts[: max(1, max_fields)]
 
+    scope = stateful_scope.ScopeLedger(reader)
     if dry_run:
         hosts = sorted({ghost.write_host for ghost in ghosts} | {ghost.read_host for ghost in ghosts})
-        return {"dry_run": True, "planned_fields": len(ghosts), "hosts": hosts}
+        planned_fields = 0
+        for ghost in ghosts:
+            write_flow = await reader.get_flow(ghost.sample_write_flow_id) if ghost.sample_write_flow_id else None
+            read_flow = await reader.get_flow(ghost.sample_read_flow_id) if ghost.sample_read_flow_id else None
+            if write_flow is None or read_flow is None:
+                continue  # no captured sample: no request would be sent.
+            write_attacker = _attacker(identities, write_flow.url)
+            read_attacker = _attacker(identities, read_flow.url)
+            if write_attacker is None or read_attacker is None:
+                continue  # a host no authenticated identity declares is never touched.
+            # The plan is judged with the same live verdict a send would get: the
+            # legs the scope refuses are counted, a field with none left is not a
+            # planned field.
+            read_point = sender.point_for_flow(read_flow, read_attacker)
+            write_point = sender.point_for_write(
+                write_flow,
+                write_attacker,
+                (ghost.write_method or write_flow.method or "POST").upper(),
+                "{}",
+            )
+            planned = sum(1 for point in (read_point, write_point, read_point) if scope.counted(scope.refusal(point)))
+            if planned:
+                planned_fields += 1
+        return {
+            "dry_run": True,
+            "planned_fields": planned_fields,
+            "hosts": hosts,
+            **scope.scope_fields(),
+        }
 
     fields_probed = 0
     requests_sent = 0
     findings_emitted = 0
+    unreverted: list[str] = []
+    unreverted_scope_blocked: list[str] = []
 
     for ghost in ghosts:
         write_flow = await reader.get_flow(ghost.sample_write_flow_id) if ghost.sample_write_flow_id else None
@@ -181,6 +217,8 @@ async def probe_ghost_fields(
             continue  # a host no authenticated identity declares is never touched.
 
         read_point = sender.point_for_flow(read_flow, read_attacker)
+        if not scope.counted(scope.refusal(read_point)):
+            continue
         before = await sender.send(replayer, read_point)
         requests_sent += 1
         if before is None:
@@ -205,6 +243,8 @@ async def probe_ghost_fields(
         if body is None:
             continue  # a non-object sits in the dotted path: the field is skipped, never clobbered.
         write_point = sender.point_for_write(write_flow, write_attacker, method, json.dumps(body))
+        if not scope.counted(scope.refusal(write_point)):
+            continue  # nothing was written, nothing to restore.
 
         accepted = await sender.send(replayer, write_point)
         requests_sent += 1
@@ -212,9 +252,13 @@ async def probe_ghost_fields(
             continue  # refused: the field is untouched, cut clean, nothing to restore.
         fields_probed += 1
 
-        after = await sender.send(replayer, read_point)
-        requests_sent += 1
-        persisted = False
+        after_refused = not scope.counted(scope.refusal(read_point))
+        after = None if after_refused else await sender.send(replayer, read_point)
+        if not after_refused:
+            requests_sent += 1
+        # An omitted or unanswered read-after leaves the sequence incomplete: the
+        # finding is not emitted from what is missing. An answered read-after
+        # without the value is the normal "200 that ignores the field".
         if after is not None:
             after_value = stateful_values.find_key(diff.parse_json(after.content) or stateful_values.MISSING, ghost.field_key)
             persisted = after_value is not stateful_values.MISSING and after_value == injected
@@ -231,21 +275,39 @@ async def probe_ghost_fields(
                 if emit(finding):
                     findings_emitted += 1
 
-        restored = await sender.send(
-            replayer, sender.point_for_write(write_flow, write_attacker, method, original)
-        )
+        # The restore is judged right before it is sent too: the scope may have
+        # changed since the write. When it is refused the change is left behind,
+        # and the result says so out loud (never hidden in a log line only).
+        restore_point = sender.point_for_write(write_flow, write_attacker, method, original)
+        restore_reason = scope.refusal(restore_point)
+        if restore_reason is not None:
+            scope.counted(restore_reason)
+            unreverted.append(ghost.field_key)
+            unreverted_scope_blocked.append(ghost.field_key)
+            logger.warning(
+                messages.ghost_restore_scope_blocked(ghost.field_key, ghost.write_host, restore_reason)
+            )
+            continue
+        restored = await sender.send(replayer, restore_point)
         requests_sent += 1
         if restored is None or restored.status_code >= 400:
             # Best-effort restore failed: the field key is a name, never a value.
+            unreverted.append(ghost.field_key)
             logger.warning(
                 "ghost field '%s' on %s was written and could not be restored",
                 ghost.field_key,
                 ghost.write_host,
             )
 
-    return {
+    result: dict[str, Any] = {
         "dry_run": False,
         "fields_probed": fields_probed,
         "requests_sent": requests_sent,
         "findings_emitted": findings_emitted,
     }
+    if unreverted:
+        result["unreverted"] = unreverted
+    if unreverted_scope_blocked:
+        result["unreverted_scope_blocked"] = unreverted_scope_blocked
+    result.update(scope.scope_fields())
+    return result

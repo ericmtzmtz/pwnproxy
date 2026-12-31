@@ -198,6 +198,13 @@ class UniversalPluginLoader:
         # the loader, not the queue, so it survives deactivate/activate and
         # queue replacement. Published by ``GET /workers``.
         self._dropped_flows: dict[str, int] = {}
+        # Read-only session window handed to every plugin loaded through this
+        # loader (``build_scan_loader(session_reader=...)``). ``None`` keeps the
+        # historical behaviour (reader built from ``_session_manager`` when one
+        # is wired, else none). Kept separate from ``_session_manager`` so a
+        # one-shot scan does not turn on ``wire_client`` or the finding-store
+        # wiring the live loader owns.
+        self._scan_session_reader: Any = None
 
     def record_plugin_failure(self, name: str, error: str) -> None:
         """Register why a scanner could not run in this scan.
@@ -274,7 +281,12 @@ class UniversalPluginLoader:
         from pwnproxy.plugins.core.session_reader import SessionReader
 
         sm = getattr(self, "_session_manager", None)
-        reader = SessionReader(sm) if sm is not None else None
+        # A one-shot scan may hand its own reader (``build_scan_loader``), which
+        # wins over the live loader's; without one the reader is built from the
+        # session manager exactly as before.
+        reader = self._scan_session_reader
+        if reader is None:
+            reader = SessionReader(sm) if sm is not None else None
         wire_client = self._build_wire_client(plugin, sm)
         ctx = PluginContext(
             config=config or {},

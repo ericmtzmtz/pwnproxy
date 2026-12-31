@@ -291,6 +291,10 @@ The opt-in `wire_mode="raw_http1"` sends the exact request bytes over its own so
 rewriting; byte-offset pause, early-response abort, optional follow-up) from the Web UI **Advanced
 raw** panel. It needs the `full` token (`agent` tokens may only pass `dry_run=true`) and an
 out-of-scope target answers `409` before any socket opens ([`docs/api.md`](docs/api.md#repeater)).
+With any token other than `full` the gate is the strict target policy: `409` when the scope is off
+or has no include rule, `422` when the URL or a `Host` header is out of scope (a `Host` that
+diverges from the URL is judged as `<scheme>://<Host><path>`, the only exemption being a live OOB
+DNS canary).
 
 ### JS Application Cartographer
 
@@ -305,7 +309,10 @@ custom event bridges, with `checks_origin`, `forwards_to_ipc`, `war_exposed`,
 `nullable_strict_equality_risk`).
 
 A run reads only captured traffic by default; `fetch_static_assets` needs the session scope on with
-an include rule, `extension_dir` needs the `full` token, and `use_llm` annotation is opt-in. Runs
+an include rule, `extension_dir` needs the `full` token, and `use_llm` annotation is opt-in. A run
+started with the `agent` token carries a server-set `enforce_scope` mark: every static download is
+judged against the live scope (the page, a bundle and a CDN alike — no reference exception), and
+the answer counts what was refused (`static_assets_skipped`). Runs
 are merged on read; the server computes `can_target` from the final host (never true for a
 placeholder) and lists `candidate_hosts`.
 
@@ -531,6 +538,14 @@ first `pwnproxy start`; `PWNPROXY_MCP_TOKEN` in the `env` block replaces it (`PW
 scope `full`, is ignored). With the `agent` scope the server refuses (`403`) to write a plugin's
 secret fields, run an action declared `requires_scope="full"`, send a raw request for real
 (`raw_send` accepts only `dry_run=true`) or point a cartographer run at a local `extension_dir`.
+The `agent` token is also held to the live session scope: a scan, repeater send, replay or
+intruder launch is refused (`409` when the scope is off or has no include rule, `422` when the
+target or a `Host` header is out of scope) before anything is sent, each redirect hop of an agent
+scan and each static download of an agent cartographer run is judged the same way, and the two
+stateful actions of authorization-matrix (`probe_shadow_routes`, `probe_ghost_fields`) judge every
+request they send against the live scope with any token (a plain matrix scan only judges the
+session-refresh URL, and only with the `agent` token). A `full` token keeps the old behaviour
+except on the routes that judge every token (see [`docs/api.md`](docs/api.md)).
 The `agent` scope keeps the credentials of your test accounts out of the agent's tools, but it
 does not contain an agent that has a shell on the same machine — see [`docs/mcp.md`](docs/mcp.md).
 

@@ -64,11 +64,12 @@ async def _make_env(tmp_path, *, subdir: str = "env") -> _Env:
     hunt = HuntService(engine)
     service = PwnAgentService(engine)
     run_id = (await hunt.create_run()).item["id"]
+    scope = ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []})
     deps = OrchestratorDeps(
         pwnagent=service,
         hunt=hunt,
         agents=agents,
-        scope=ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        get_scope=lambda: scope,
     )
     return _Env(service=service, hunt=hunt, deps=deps, run_id=run_id, engines=(engine, agents_engine))
 
@@ -96,8 +97,23 @@ class FakeLoop:
     concurrent: int = 0
     max_concurrent: int = 0
 
-    def __init__(self, *, service, agents, scope, llm, registry, limits, on_progress=None):
+    def __init__(
+        self,
+        *,
+        service,
+        agents,
+        get_scope,
+        llm,
+        registry,
+        limits,
+        on_progress=None,
+        on_scope_refused=None,
+        get_dns_domain=None,
+    ):
         self._on_progress = on_progress
+        self._on_scope_refused = on_scope_refused
+        self._get_dns_domain = get_dns_domain
+        self.get_scope = get_scope
         self.limits = limits
         self.registry = registry
 
