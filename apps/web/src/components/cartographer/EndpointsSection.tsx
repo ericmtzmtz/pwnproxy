@@ -22,6 +22,7 @@ import { DiscardedBadge, discardedRowClass } from "./cartographerDiscards";
 import { CategoryBadge, DataTable, EmptySection, Notes, RiskBadge, Snippet, TestedMark } from "./cartographerBits";
 import { testedBadgeText, testedDetailText, emptyHostText, emptyTestedText } from "./testedText";
 import { formatTimestamp } from "../../utils/formatTimestamp";
+import { methodChipKind, methodLabel, methodUnknownHint } from "./map/methodLabel";
 
 type EndpointAction = "repeater" | "scanner";
 
@@ -194,7 +195,17 @@ export function EndpointsSection({
               </td>
               <td class="break-all px-3 py-2">
                 <span class={`block font-mono text-[11px] ${discarded ? "text-neutral-300" : "text-neutral-200"}`}>
-                  {entry.method} {host}
+                  {/* UNKNOWN is not a method word: it reads as discreet text,
+                      never a method chip, and the value itself stays untouched
+                      (filters and actions still send `entry.method`). */}
+                  {methodChipKind(entry.method) === "method" ? (
+                    `${methodLabel(entry.method)} `
+                  ) : (
+                    <span class="text-neutral-400" title={methodUnknownHint()}>
+                      {methodLabel(entry.method)}{" "}
+                    </span>
+                  )}
+                  {host}
                   {entry.path_template}
                 </span>
                 {!host && (
