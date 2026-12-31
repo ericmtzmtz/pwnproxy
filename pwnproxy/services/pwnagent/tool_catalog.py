@@ -63,6 +63,7 @@ GROUPS: tuple[dict[str, str], ...] = (
     {"id": "send", "label": "Send requests"},
     {"id": "findings", "label": "Findings and candidates"},
     {"id": "memory", "label": "Lessons"},
+    {"id": "report", "label": "Reports"},
     {"id": "context", "label": "Scope and people"},
     {"id": "control", "label": "Task control"},
 )
@@ -217,6 +218,13 @@ TOOL_TEXTS: dict[str, dict[str, str]] = {
         "label": "Suggest a lesson",
         "description": "Suggests something worth remembering. A person must approve it.",
         "group": "memory",
+        "effect": "write",
+    },
+    # report - Saved reports
+    "save_report": {
+        "label": "Save a report",
+        "description": "Saves the Markdown report of a finding so a person can read it later.",
+        "group": "report",
         "effect": "write",
     },
     # context — Scope and people

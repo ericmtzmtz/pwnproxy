@@ -436,6 +436,7 @@ class TestCreateTask:
                     "closed_at": None,
                     "summary": None,
                     "agent_state": None,
+                    "report_id": None,
                 },
                 1,
             )

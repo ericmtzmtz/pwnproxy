@@ -321,7 +321,16 @@ class PwnAgentStorage:
 
     async def create_table(self) -> None:
         """Create every pwnagent table (idempotent), enable WAL and run the
-        additive migration for pre-existing tables missing columns."""
+        additive migration for pre-existing tables missing columns.
+
+        The saved-reports table (``hunt_reports``) lives on this same metadata
+        (D13): its model module is imported here, lazily, so the table is
+        always registered before ``create_all`` runs even when the caller never
+        touched :mod:`pwnproxy.services.pwnagent.reports` (that module imports
+        this one at module level, hence the deferred import).
+        """
+        import pwnproxy.services.pwnagent.reports  # noqa: F401  (registers hunt_reports)
+
         async with self._engine.begin() as conn:
             await conn.run_sync(
                 lambda sync_conn: PwnAgentBase.metadata.create_all(sync_conn, checkfirst=True)
@@ -343,8 +352,11 @@ class PwnAgentStorage:
             How many columns were added (0 when the schema was already current).
         """
         added = 0
+        from pwnproxy.services.pwnagent.reports import HuntReportORM  # registers hunt_reports
+
+        tables: tuple[Table, ...] = (*_ALL_TABLES, cast(Table, HuntReportORM.__table__))
         async with self._engine.begin() as conn:
-            for table in _ALL_TABLES:
+            for table in tables:
                 result = await conn.execute(
                     text(f"SELECT name FROM pragma_table_info('{table.name}')")
                 )

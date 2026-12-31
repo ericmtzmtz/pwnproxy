@@ -2472,6 +2472,67 @@ query parameter is ignored.
   before the recent human messages. A use is recorded only for the lessons that stay in the
   digest after trimming, once per lesson per run.
 
+### Saved reports (contract v1)
+
+Reports the agent saves (design D13). The store is **per-session** (`<session>/hunt.db`, table
+`hunt_reports`) and, unlike the lessons, **does apply the session gate**: with no active session
+the routes answer `409`, and a report that does not exist in the active session is `404`. Reads
+accept either token (`agent` or `full`); the save route accepts either scope too (that is how
+the `save_report` tool writes).
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/v1/pwnagent/reports` | - (query: `run_id`, `limit` = 50 (1..200), `offset` = 0) | `200 {items: [Resumen], total}` newest first, latest version only |
+| `GET /api/v1/pwnagent/reports/{id}` | - | `200` Resumen + `markdown` + `versions: [{id, version, created_at}]`; `404` unknown |
+| `GET /api/v1/pwnagent/reports/{id}/download` | - | `200` `text/markdown; charset=utf-8`, `Content-Disposition: attachment; filename="pwnagent-report-<id>.md"`, `X-Content-Type-Options: nosniff` |
+| `POST /api/v1/pwnagent/reports` | `{title, markdown, run_id, task_id, agent, finding_ids?, replaces_report_id?}` | `201 {id, version, series_id}`; body `422` on refusal, `404` unknown `replaces_report_id`, `409` version conflict |
+
+The **`POST /api/v1/pwnagent/reports`** route is the write route of the `save_report` tool
+(the same body the tool sends); it needs the active session (`409` without one), any token
+(`401` without a valid one) and the token's scope. Authorship is **required and never taken on
+trust**: `run_id`, `task_id` and `agent` are mandatory non-empty fields (`422` when missing or
+empty) and must describe a task that really exists in the active session's `hunt_tasks`
+(`422 unknown task_id: ...` otherwise; a task of another run or an `agent` that is not the
+task's role is likewise `422`). The request body cannot carry `validation` or a redacted
+field (`extra="forbid"`, `422`), and secrets are always redacted server-side before saving; the
+65536-byte cap is a `422` with a clear message.
+
+- A **Resumen** is `{id, version, title, run_id, task_id, agent, created_at, finding_ids,
+  source, validation, validation_label, may_be_truncated}`. `source` is `tool` (saved through
+  the tool/route) or `task_summary` (written automatically when a `pentest-report` task closes
+  `done` without a `save_report`, or recovered from an old `done` summary when the table is
+  first created; recovery is idempotent, stamps `created_at` from the task's close date and
+  never modifies or deletes a task row). A `task_summary` report takes the task's own `title`
+  (secrets redacted, cut to 512 UTF-8 bytes on a character boundary), or the fallback
+  `Task report <first 8 chars of the task id>` when the task title is empty.
+  `may_be_truncated` is true when the summary came within 32 bytes of the 8 KB cap, or when the
+  body was cut to the `markdown` limit, so the text may be incomplete. `false` is not a guarantee:
+  redacting a secret while the task closes can shorten a cut summary below that margin.
+- `markdown` is at most **65536 UTF-8 bytes**; one byte over is refused with a `422` whose
+  message states the byte count and the limit (never a silent cut). `title` is redacted and
+  trimmed to the same size rules as the other text fields. A body over 8000 characters is
+  stored whole: the cap is the only truncation boundary.
+- **Versions**: passing `replaces_report_id` of a report of the same run creates a new
+  version of that series (the previous row is kept and still readable by id); an id from
+  another run is refused (`422`), an unknown id is `404`. The listing shows only the latest
+  version of each series and its `total` counts series, not versions.
+- **`finding_ids`** must all exist in the session's finding store; any unknown id refuses the
+  whole report (`422 unknown finding_id(s): ...`).
+- **Secrets are redacted before saving** on all three paths (tool, automatic, recovery): the
+  same `redact_secrets` used for report exports covers `Authorization: Bearer ...`/`Basic`,
+  `Cookie:` lines (known session-cookie names), `curl -H 'Authorization: ...'`/`-H "Cookie:
+  ..."`, JSON `"Authorization"`/`"cookie"` members, any compact JWT standing alone (header,
+  payload and optional signature, including a bare `token eyJ...`) and a bare `token=value`
+  pair (`_token` and `csrf_token` are deliberately left intact).
+- **`validation` is computed on read** from the real triage state of the cited findings, never
+  stored: `rejected` if any cited finding has the `false_positive` verdict; else `confirmed`
+  if every cited finding is confirmed (`true_positive` verdict, or `confidence` `confirmed`
+  with no verdict); else `unvalidated` (also when no finding is cited, the verdict is
+  `uncertain`, or a cited finding is gone). `validation_label` is the human string:
+  `Confirmed`, `Rejected`, `Not validated`.
+- The board's task rows (`GET /api/v1/pwnagent/board`, `GET /tasks/{id}`) carry `report_id`:
+  the latest saved report of that task, or `null`.
+
 ### Notifications (outbound alerts)
 
 Three routes under `/api/v1/pwnagent/notifications` manage the outbound alerts of design D10

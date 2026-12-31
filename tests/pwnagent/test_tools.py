@@ -96,10 +96,10 @@ async def _run(registry, tool_name: str, **kwargs):
 
 
 class TestRegistryShape:
-    def test_exactly_the_26_tools_with_their_classes(self):
+    def test_exactly_the_27_tools_with_their_classes(self):
         registry = build_tool_registry(FakeApi(), sleep=_no_sleep)
         assert set(registry) == set(LOCAL_TOOLS) | set(REQUEST_TOOLS)
-        assert len(registry) == 26
+        assert len(registry) == 27
         for name in LOCAL_TOOLS:
             assert registry[name].tool_class == "local", name
         for name in REQUEST_TOOLS:
@@ -528,6 +528,64 @@ class TestLocalToolsFakeApi:
         assert api.calls[1][0] == "PATCH"
         assert api.calls[1][1] == "/api/v1/hunt/runs/run-1/candidates/11"
         assert api.calls[1][3] == {"status": "testing"}  # no outcome_finding_id when unset
+
+    @pytest.mark.asyncio
+    async def test_save_report_body_and_reply_projection(self):
+        api = FakeApi().queue(
+            "POST",
+            "/api/v1/pwnagent/reports",
+            ApiReply(
+                201,
+                {
+                    "id": 3,
+                    "version": 1,
+                    "series_id": "s-1",
+                    "title": "SQL injection on /search",
+                    "created_at": "2026-12-01T10:00:00+00:00",
+                },
+            ),
+        )
+        result = await _run(
+            _registry(api),
+            "save_report",
+            title="SQL injection on /search",
+            markdown="# Finding\n\nbody",
+            finding_ids=[9],
+        )
+        assert result.ok is True
+        assert api.calls == [
+            (
+                "POST",
+                "/api/v1/pwnagent/reports",
+                None,
+                {
+                    "title": "SQL injection on /search",
+                    "markdown": "# Finding\n\nbody",
+                    "finding_ids": [9],
+                    "run_id": "run-1",
+                    "task_id": "agent-task-1",
+                    "agent": "surface-cleaner",
+                },
+            )
+        ]
+        # Only id and version: the write route answers nothing else.
+        assert _json(result.content) == {"id": 3, "version": 1}
+
+    @pytest.mark.asyncio
+    async def test_save_report_without_replaces_omits_the_field(self):
+        api = FakeApi().queue(
+            "POST",
+            "/api/v1/pwnagent/reports",
+            ApiReply(201, {"id": 4, "version": 2, "series_id": "s-2"}),
+        )
+        await _run(
+            _registry(api),
+            "save_report",
+            title="t",
+            markdown="m",
+            replaces_report_id=3,
+        )
+        assert api.calls[0][3]["replaces_report_id"] == 3
 
     @pytest.mark.asyncio
     async def test_add_finding_body_and_reply_projection(self):

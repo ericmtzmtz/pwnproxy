@@ -185,7 +185,11 @@ class TestSingleRoleToolAllowlists:
     non-allow) from the other eleven seeds, ``pwnproxy`` included."""
 
     def test_single_role_tools_are_local_tools(self):
-        assert set(SINGLE_ROLE_TOOLS) == {"triage_candidate", "set_finding_cvss"}
+        assert set(SINGLE_ROLE_TOOLS) == {
+            "triage_candidate",
+            "set_finding_cvss",
+            "save_report",
+        }
         assert set(SINGLE_ROLE_TOOLS) <= set(LOCAL_TOOLS)
 
     def test_triage_candidate_only_for_triage_finder(self):
@@ -201,6 +205,13 @@ class TestSingleRoleToolAllowlists:
                 assert seed.tools.get("set_finding_cvss") == "allow"
             else:
                 assert "set_finding_cvss" not in seed.tools, seed.key
+
+    def test_save_report_only_for_pentest_report(self):
+        for seed in DEFAULT_AGENTS:
+            if seed.key == "pentest-report":
+                assert seed.tools.get("save_report") == "allow"
+            else:
+                assert "save_report" not in seed.tools, seed.key
 
     def test_triage_finder_still_has_no_write_tools(self):
         seed = next(s for s in DEFAULT_AGENTS if s.key == "triage-finder")
@@ -221,6 +232,10 @@ class TestSingleRoleToolAllowlists:
                 assert tools.get("set_finding_cvss") == "allow"
             else:
                 assert "set_finding_cvss" not in tools, key
+            if key == "pentest-report":
+                assert tools.get("save_report") == "allow"
+            else:
+                assert "save_report" not in tools, key
 
 
 class TestGetTaskGrant:
