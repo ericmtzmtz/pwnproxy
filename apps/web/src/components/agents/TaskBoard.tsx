@@ -1,0 +1,510 @@
+/** @jsxImportSource preact */
+import { useMemo, useState } from "preact/hooks";
+import type { PwnAgentTask } from "@/api/pwnagent/types";
+import { categoryOf, roleInitials } from "@/components/pwnagent/rolesCategory";
+import { LINK_BTN } from "./agentsUi";
+import {
+  BOARD_AREAS,
+  columnSummary,
+  countTasks,
+  groupAgents,
+  groupBoard,
+  specialistName,
+  taskStateOf,
+  taskUpdatedLabel,
+  type AgentSummary,
+  type BoardArea,
+  type BoardColumn,
+  type RoleNameMap,
+} from "./boardModel";
+import { useNow } from "./useNow";
+
+export type BoardGroupMode = "area" | "agent";
+
+export interface TaskBoardProps {
+  tasks: PwnAgentTask[];
+  mode: BoardGroupMode;
+  selectedTaskId: string | null;
+  onSelectTask: (taskId: string) => void;
+  /** True while the run is live: the cards' clock ticks only then. */
+  live: boolean;
+  /** Catalog display names by role key (`listAgents`), for specialist names. */
+  roleNames?: RoleNameMap;
+  loading: boolean;
+}
+
+/** Round initials badge of a specialist (its category colour, translucent chip). */
+export function SpecialistAvatar({ role, size }: { role: string; size: "sm" | "xs" }) {
+  const cat = categoryOf(role);
+  const box = size === "sm" ? "h-6 w-6 text-[10px]" : "h-5 w-5 text-[9px]";
+  return (
+    <span
+      aria-hidden="true"
+      class={`inline-flex flex-none items-center justify-center rounded-full font-semibold ${box} ${cat.badgeClass}`}
+    >
+      {roleInitials(role)}
+    </span>
+  );
+}
+
+/**
+ * The "Working" + "updated 6m ago" line of a card: only an in_progress task is
+ * Working, and the age is when the task was last updated (never "how long it
+ * has been working": the task row has no start of work). Invalid or missing
+ * stamps print nothing at all, not "0s". The clock is the shared one but only
+ * this leaf subscribes, so a tick re-renders this line and not the board.
+ */
+function TaskStateLine({
+  task,
+  live,
+}: {
+  task: PwnAgentTask;
+  live: boolean;
+}) {
+  const state = taskStateOf(task.status);
+  const tone =
+    state.id === "working"
+      ? "text-primary-300"
+      : state.id === "needs_you"
+        ? "text-warning-300"
+        : state.id === "blocked"
+          ? "text-danger-300"
+          : "text-neutral-400";
+  return (
+    <p class={`mt-1.5 flex min-w-0 items-center gap-1.5 text-[11px] ${tone}`}>
+      {state.id === "working" && (
+        <span class="inline-block h-1.5 w-1.5 flex-none rounded-full bg-primary-400" aria-hidden="true" />
+      )}
+      <span class="min-w-0 truncate font-medium">{state.label}</span>
+      <TaskAge task={task} live={live} />
+    </p>
+  );
+}
+
+/**
+ * The age of a card's task ("47m ago"), ticking only while the run is live.
+ * The short form keeps state + age on one line in a narrow column; the full
+ * "updated 47m ago" is the tooltip.
+ */
+function TaskAge({ task, live }: { task: PwnAgentTask; live: boolean }) {
+  const nowMs = useNow(live);
+  const label = taskUpdatedLabel(task.updated_at, nowMs);
+  if (label === null) return null;
+  const short = label.replace(/^updated /, "").replace(/ ago$/, "");
+  return (
+    <span class="ml-auto flex-none whitespace-nowrap font-normal text-muted-500" title={label}>
+      {short} ago
+    </span>
+  );
+}
+
+/** One active card: title as is, host, round avatar + specialist, state in words, updated age. */
+function ActiveCard({
+  task,
+  selected,
+  onSelect,
+  live,
+  roleNames,
+}: {
+  task: PwnAgentTask;
+  selected: boolean;
+  onSelect: (taskId: string) => void;
+  live: boolean;
+  roleNames?: RoleNameMap;
+}) {
+  const state = taskStateOf(task.status);
+  const specialist = specialistName(task.role, roleNames);
+  const ring =
+    state.id === "needs_you"
+      ? "border-warning-700 bg-warning-900/20"
+      : state.id === "blocked"
+        ? "border-danger-800"
+        : "border-neutral-700";
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(task.id)}
+      aria-pressed={selected ? "true" : "false"}
+      data-task-id={task.id}
+      aria-label={`${task.title} — ${state.label}`}
+      class={`block w-full min-w-0 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 ${
+        selected ? "bg-primary-900/20 ring-1 ring-primary-400" : `${ring} bg-neutral-900 hover:bg-neutral-800`
+      }`}
+    >
+      <p class="break-words text-sm font-medium leading-snug text-neutral-50">{task.title}</p>
+      {task.host && (
+        <p class="mt-0.5 truncate text-[11px] text-neutral-400" title={task.host}>
+          {task.host}
+        </p>
+      )}
+      <p class="mt-1.5 flex min-w-0 items-center gap-1.5 text-[11px] text-neutral-300">
+        <SpecialistAvatar role={task.role} size="sm" />
+        <span class="min-w-0 truncate" title={specialist}>
+          {specialist}
+        </span>
+      </p>
+      <TaskStateLine task={task} live={live} />
+    </button>
+  );
+}
+
+/** Compact finished card: title, specialist, result (summary or done/discarded); opens the detail. */
+function FinishedCard({
+  task,
+  selected,
+  onSelect,
+  roleNames,
+}: {
+  task: PwnAgentTask;
+  selected: boolean;
+  onSelect: (taskId: string) => void;
+  roleNames?: RoleNameMap;
+}) {
+  const state = taskStateOf(task.status);
+  const specialist = specialistName(task.role, roleNames);
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(task.id)}
+      aria-pressed={selected ? "true" : "false"}
+      data-task-id={task.id}
+      aria-label={`${task.title} — ${state.label}`}
+      class={`block w-full min-w-0 rounded-md border px-2 py-1.5 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 ${
+        selected ? "border-primary-400 bg-primary-900/20" : "border-neutral-800 bg-neutral-900 hover:bg-neutral-800"
+      }`}
+    >
+      <p class="truncate text-xs font-medium text-neutral-100" title={task.title}>
+        {task.title}
+      </p>
+      <p class="mt-0.5 flex items-center gap-1.5 text-[11px] text-neutral-400">
+        <SpecialistAvatar role={task.role} size="xs" />
+        <span class="truncate">{specialist}</span>
+        <span class="ml-auto flex-none">{state.label}</span>
+      </p>
+      {task.summary && (
+        <p class="mt-1 line-clamp-2 break-words text-[11px] text-neutral-300">{task.summary}</p>
+      )}
+    </button>
+  );
+}
+
+/** Completed / discarded tasks of one column, folded behind a toggle until asked for. */
+function FoldedFinished({
+  column,
+  showFinished,
+  selectedTaskId,
+  onSelectTask,
+  roleNames,
+}: {
+  column: BoardColumn;
+  showFinished: boolean;
+  selectedTaskId: string | null;
+  onSelectTask: (taskId: string) => void;
+  roleNames?: RoleNameMap;
+}) {
+  const [open, setOpen] = useState(false);
+  const expanded = showFinished || open;
+  const done = column.done;
+  const discarded = column.discarded;
+  // The column sub-line already carries "N done · N discarded", so the toggle
+  // says "Finished (N)" and the count is never printed twice in the column.
+  const total = done.length + discarded.length;
+  const label = `Finished (${total})`;
+  const listId = `agents-col-${column.area.id}-finished`;
+  // Nothing finished: no toggle and no empty block at the foot of the column.
+  if (total === 0) return null;
+  return (
+    <div class={showFinished ? "mt-2 space-y-1.5" : "mt-2"}>
+      {!showFinished && (
+        <button
+          type="button"
+          class={`${LINK_BTN} flex items-center gap-1 px-0.5 py-0.5`}
+          aria-expanded={expanded ? "true" : "false"}
+          aria-controls={listId}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span aria-hidden="true">{expanded ? "▾" : "▸"}</span> {label}
+        </button>
+      )}
+      {expanded && (
+        <div id={listId} class="space-y-1.5">
+          {[...done, ...discarded].map((task) => (
+            <FinishedCard
+              key={task.id}
+              task={task}
+              selected={selectedTaskId === task.id}
+              onSelect={onSelectTask}
+              roleNames={roleNames}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A column with active cards, scrollable inside itself. */
+function AreaColumn({
+  column,
+  showFinished,
+  selectedTaskId,
+  onSelectTask,
+  live,
+  roleNames,
+}: {
+  column: BoardColumn;
+  showFinished: boolean;
+  selectedTaskId: string | null;
+  onSelectTask: (taskId: string) => void;
+  live: boolean;
+  roleNames?: RoleNameMap;
+}) {
+  return (
+    <section
+      aria-label={column.area.label}
+      data-area={column.area.id}
+      class="flex min-h-0 min-w-0 flex-col"
+    >
+      <header class="flex flex-none flex-wrap items-baseline gap-x-2 gap-y-0.5 px-1 pb-1">
+        <h2 class="text-sm font-semibold text-neutral-50">{column.area.label}</h2>
+        <span class="ml-auto text-right text-[11px] text-muted-500" title={columnSummary(column)}>
+          {columnSummary(column)}
+        </span>
+      </header>
+      <div class="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-1">
+        {column.active.map((task) => (
+          <ActiveCard
+            key={task.id}
+            task={task}
+            selected={selectedTaskId === task.id}
+            onSelect={onSelectTask}
+            live={live}
+            roleNames={roleNames}
+          />
+        ))}
+        <FoldedFinished
+          column={column}
+          showFinished={showFinished}
+          selectedTaskId={selectedTaskId}
+          onSelectTask={onSelectTask}
+          roleNames={roleNames}
+        />
+      </div>
+    </section>
+  );
+}
+
+/** Narrow strip for a column without tasks. */
+function EmptyAreaStrip({ area }: { area: BoardArea }) {
+  return (
+    <section
+      aria-label={area.label}
+      data-area={area.id}
+      class="flex min-h-0 min-w-0 flex-col"
+    >
+      <header class="flex min-h-[2.25rem] flex-none items-baseline gap-2 px-1 pb-1">
+        <h2 class="break-words text-xs font-semibold leading-tight text-neutral-400">
+          {area.label}
+        </h2>
+      </header>
+      <div class="flex h-full items-center justify-center rounded-lg border border-dashed border-neutral-800 px-1 py-3 text-center text-[11px] leading-tight text-muted-500">
+        No tasks
+      </div>
+    </section>
+  );
+}
+
+/** Compact agent row: avatar, specialist, its active cards, counts. Never repeats the specialist per card. */
+function AgentRow({
+  agent,
+  selectedTaskId,
+  onSelectTask,
+  live,
+  roleNames,
+}: {
+  agent: AgentSummary;
+  selectedTaskId: string | null;
+  onSelectTask: (taskId: string) => void;
+  live: boolean;
+  roleNames?: RoleNameMap;
+}) {
+  const specialist = specialistName(agent.role, roleNames);
+  const counts = [
+    agent.needsYou > 0 ? `${agent.needsYou} needs you` : "",
+    agent.working > 0 ? `${agent.working} working` : "",
+    agent.blocked > 0 ? `${agent.blocked} blocked` : "",
+    agent.proposed > 0 ? `${agent.proposed} proposed` : "",
+    agent.done > 0 ? `${agent.done} done` : "",
+    agent.discarded > 0 ? `${agent.discarded} discarded` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <section aria-label={specialist} data-agent={agent.role} class="min-w-0">
+      <header class="flex items-center gap-2 border-b border-neutral-800 pb-1">
+        <SpecialistAvatar role={agent.role} size="sm" />
+        <h2 class="truncate text-xs font-semibold text-neutral-50">{specialist}</h2>
+        <span class="text-[11px] text-muted-500">{agent.area.label}</span>
+        <span class="ml-auto flex-none text-[11px] text-muted-500">{counts || "No active tasks"}</span>
+      </header>
+      {agent.active.length > 0 && (
+        <ul class="mt-1 space-y-1">
+          {agent.active.map((task) => {
+            const state = taskStateOf(task.status);
+            const tone =
+              state.id === "needs_you"
+                ? "border-warning-700 bg-warning-900/20"
+                : state.id === "blocked"
+                  ? "border-danger-800"
+                  : "border-neutral-800";
+            return (
+              <li key={task.id}>
+                <button
+                  type="button"
+                  onClick={() => onSelectTask(task.id)}
+                  aria-pressed={selectedTaskId === task.id ? "true" : "false"}
+                  data-task-id={task.id}
+                  aria-label={`${task.title} — ${state.label}`}
+                  class={`flex w-full min-w-0 items-center gap-2 rounded-md border px-2 py-1.5 text-left text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 ${
+                    selectedTaskId === task.id
+                      ? "border-primary-400 bg-primary-900/20"
+                      : `${tone} bg-neutral-900 hover:bg-neutral-800`
+                  }`}
+                >
+                  <span class="min-w-0 flex-1 truncate text-neutral-100" title={task.title}>
+                    {task.title}
+                  </span>
+                  {task.host && (
+                    <span class="hidden max-w-[12rem] truncate text-[11px] text-neutral-400 sm:inline" title={task.host}>
+                      {task.host}
+                    </span>
+                  )}
+                  <AgentTaskState task={task} live={live} />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/** State word of a row in the Agent view, with the updated age when working. */
+function AgentTaskState({ task, live }: { task: PwnAgentTask; live: boolean }) {
+  const state = taskStateOf(task.status);
+  const nowMs = useNow(live && state.id === "working");
+  const age = state.id === "working" ? taskUpdatedLabel(task.updated_at, nowMs) : null;
+  const tone =
+    state.id === "working"
+      ? "text-primary-300"
+      : state.id === "needs_you"
+        ? "text-warning-300"
+        : state.id === "blocked"
+          ? "text-danger-300"
+          : "text-neutral-400";
+  return (
+    <span class={`flex-none text-[11px] ${tone}`}>
+      {state.label}
+      {age !== null && ` · ${age}`}
+    </span>
+  );
+}
+
+/**
+ * The task board: one column per area of work (grouping by role, not a
+ * sequence: no numbers, arrows or lines), only the areas that have tasks.
+ * Done tasks fold at the foot of each column and open up by themselves when
+ * the run has no active task. `Area | Agent` switches the grouping; the Agent
+ * view is one compact row per specialist with a task.
+ */
+export function TaskBoard({
+  tasks,
+  mode,
+  selectedTaskId,
+  onSelectTask,
+  live,
+  roleNames,
+  loading,
+}: TaskBoardProps) {
+  const board = useMemo(() => groupBoard(tasks), [tasks]);
+  const agents = useMemo(() => groupAgents(tasks), [tasks]);
+  const counts = useMemo(() => countTasks(tasks), [tasks]);
+  const showFinished = board.noActive;
+
+  return (
+    <section class="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label="Task board">
+      {loading ? (
+        <p class="p-4 text-sm text-neutral-400">Loading the board…</p>
+      ) : board.empty ? (
+        <div class="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-6">
+          <div class="max-w-md rounded-lg border border-dashed border-neutral-800 bg-neutral-900 px-5 py-6 text-center">
+            <h3 class="text-sm font-semibold text-neutral-50">No tasks yet</h3>
+            <p class="mt-1 text-xs text-neutral-400">
+              The orchestrator creates tasks as it works. You can also add one yourself.
+            </p>
+          </div>
+        </div>
+      ) : mode === "area" && showFinished ? (
+        // No active task: finished columns come open and wrap into rows, so
+        // none of them has to scroll sideways at 1440 px.
+        <div class="grid min-h-0 flex-1 auto-rows-min grid-cols-[repeat(auto-fill,minmax(10.5rem,1fr))] items-start gap-2 overflow-y-auto p-2">
+          {board.columns.map((column) => (
+            <AreaColumn
+              key={column.area.id}
+              column={column}
+              showFinished
+              selectedTaskId={selectedTaskId}
+              onSelectTask={onSelectTask}
+              live={live}
+              roleNames={roleNames}
+            />
+          ))}
+        </div>
+      ) : mode === "area" ? (
+        <div
+          class="flex min-h-0 flex-1 items-stretch gap-2 overflow-x-auto overflow-y-auto p-2 xl:overflow-y-hidden"
+        >
+          {BOARD_AREAS.map((area) => {
+            const column = board.columns.find((c) => c.area.id === area.id);
+            // `other` is the catch-all: an empty one is not a column at all.
+            if (!column && area.id === "other") return null;
+            return column ? (
+              <div key={area.id} class="flex min-h-0 min-w-[10.5rem] flex-1 basis-[10.5rem] flex-col">
+                <AreaColumn
+                  column={column}
+                  showFinished={false}
+                  selectedTaskId={selectedTaskId}
+                  onSelectTask={onSelectTask}
+                  live={live}
+                  roleNames={roleNames}
+                />
+              </div>
+            ) : (
+              <div key={area.id} class="flex w-12 flex-none flex-col">
+                <EmptyAreaStrip area={area} />
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div class="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+          <p class="text-[11px] text-muted-500">
+            {counts.active} active · {counts.done} done
+            {counts.discarded > 0 ? ` · ${counts.discarded} discarded` : ""}
+          </p>
+          {agents.agents.map((agent) => (
+            <AgentRow
+              key={agent.role}
+              agent={agent}
+              selectedTaskId={selectedTaskId}
+              onSelectTask={onSelectTask}
+              live={live}
+              roleNames={roleNames}
+            />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}

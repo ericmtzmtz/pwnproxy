@@ -22,6 +22,7 @@ import {
   resolveRunId,
   runNotFoundNotice,
   runOptionLabel,
+  type AgentsLayout,
   type AgentsQuery,
   type AgentsView,
 } from "./agentsState";
@@ -128,7 +129,7 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
   } = useAgentRuns(sessionName);
   const { connected, subscribe } = useAgentsSocket(sessionName);
 
-  const [query, setQuery] = useState<AgentsQuery>({ view: null, run: null });
+  const [query, setQuery] = useState<AgentsQuery>({ view: null, run: null, layout: null });
   const [hydrated, setHydrated] = useState(false);
   const queryRef = useRef(query);
   queryRef.current = query;
@@ -171,8 +172,12 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
     () => runs.find((run) => run.id === selectedRunId) ?? null,
     [runs, selectedRunId],
   );
+  // PwnAgent runs open on the board; an external run has no board here, so it
+  // still opens in Activity unless a view is pinned in the URL. `?view=activity`
+  // keeps working for any run.
   const view: AgentsView =
     query.view ?? (selectedRun ? defaultViewForRun(selectedRun.origin) : "workspace");
+  const layout: AgentsLayout = query.layout ?? "board";
   const hasActiveRuns = useMemo(
     () => runs.some((run) => !isTerminalRunStatus(run.status)),
     [runs],
@@ -183,7 +188,7 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
   }, [runs]);
 
   const navigate = useCallback(
-    (patch: { view?: AgentsView | null; run?: string | null }): void => {
+    (patch: { view?: AgentsView | null; run?: string | null; layout?: AgentsLayout | null }): void => {
       const next = nextAgentsQuery(queryRef.current, patch);
       queryRef.current = next;
       setQuery(next);
@@ -206,16 +211,17 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
       if (query.run !== null && selectedRun !== null) {
         notify(runNotFoundNotice(selectedRun, formatDateTimeShort));
       }
-      const next: AgentsQuery = { view: query.view, run: selectedRunId };
+      const next: AgentsQuery = { view: query.view, run: selectedRunId, layout: query.layout };
       queryRef.current = next;
       setQuery(next);
     }
-  }, [hydrated, runsLoading, query.run, query.view, selectedRunId, selectedRun, notify]);
+  }, [hydrated, runsLoading, query.run, query.view, query.layout, selectedRunId, selectedRun, notify]);
 
   useEffect(() => {
     if (!hydrated || runsLoading) return;
     const expected = `${window.location.pathname}${buildAgentsQuery({
       view: query.view,
+      layout: query.layout,
       run: selectedRunId,
     })}`;
     const current = `${window.location.pathname}${window.location.search}`;
@@ -227,7 +233,7 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
         `${expected}${window.location.hash}`,
       );
     }
-  }, [hydrated, runsLoading, query.view, selectedRunId]);
+  }, [hydrated, runsLoading, query.view, query.layout, selectedRunId]);
 
   // Every system announcement (approval requested/decided, chain change,
   // run closed/abandoned) can move a run's status in the selector, and a
@@ -434,11 +440,14 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
               runId={selectedRunId}
               run={selectedRun}
               registerWsHandler={subscribe}
+              connected={connected}
               onRunsChanged={reload}
               onOpenActivity={onOpenActivity}
               notify={notify}
               fail={fail}
               clearStatus={clearStatus}
+              layout={layout}
+              onLayoutChange={(next) => navigate({ layout: next })}
             />
           ) : (
             <ActivityView

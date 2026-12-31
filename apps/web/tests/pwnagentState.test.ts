@@ -18,20 +18,13 @@ import assert from "node:assert/strict";
 
 import {
   formatPwnAgentMessageText,
-  formatPwnAgentRunCost,
-  groupPwnAgentTasksByStatus,
-  groupPwnAgentTasksForBoard,
   hasPwnAgentMessageGap,
   isTerminalPwnAgentRunStatus,
   mergePwnAgentMessages,
   mergePwnAgentTasks,
   pwnAgentMessageLinks,
 } from "../src/components/agents/pwnagentState.ts";
-import type {
-  PwnAgentMessage,
-  PwnAgentTask,
-  PwnAgentTurn,
-} from "../src/api/pwnagent/types.ts";
+import type { PwnAgentMessage, PwnAgentTask } from "../src/api/pwnagent/types.ts";
 
 function message(overrides: Partial<PwnAgentMessage> = {}): PwnAgentMessage {
   return {
@@ -88,25 +81,6 @@ function task(overrides: Partial<PwnAgentTask> = {}): PwnAgentTask {
     closed_at: null,
     summary: null,
     agent_state: null,
-    ...overrides,
-  };
-}
-
-function turn(overrides: Partial<PwnAgentTurn> = {}): PwnAgentTurn {
-  return {
-    id: 1,
-    run_id: "a1b2c3d4",
-    state: "done",
-    trigger: "kickoff",
-    trigger_ref: null,
-    created_at: "2026-12-29T10:00:00+00:00",
-    started_at: null,
-    ended_at: null,
-    cost: 0.1,
-    cost_unknown_calls: 0,
-    model: null,
-    error: null,
-    cancel_requested: false,
     ...overrides,
   };
 }
@@ -189,106 +163,6 @@ test("terminal run statuses are exactly the four closers", () => {
   for (const status of ["running", "awaiting_approval"]) {
     assert.equal(isTerminalPwnAgentRunStatus(status), false, status);
   }
-});
-
-test("run cost sums priced turns; unpriced data marks the total partial", () => {
-  assert.equal(
-    formatPwnAgentRunCost([turn({ cost: 0.1 }), turn({ id: 2, cost: 0.32 })]),
-    "$0.42",
-  );
-  assert.equal(
-    formatPwnAgentRunCost([
-      turn({ cost: 0.1 }),
-      turn({ id: 2, cost: 0.32, cost_unknown_calls: 2 }),
-    ]),
-    "~$0.42 (partial cost, 2 calls with no data)",
-  );
-  assert.equal(formatPwnAgentRunCost([turn({ cost: null })]), "~$0.00 (partial cost, 0 calls with no data)");
-  assert.equal(formatPwnAgentRunCost([]), "$0.00");
-});
-
-test("board grouping follows workflow order, urgent first inside a column", () => {
-  const columns = groupPwnAgentTasksByStatus([
-    task({ id: "a", status: "proposed", priority: 90 }),
-    task({ id: "b", status: "proposed", priority: 10 }),
-    task({ id: "c", status: "done", priority: 50 }),
-    task({ id: "d", status: "in_progress", priority: 50 }),
-  ]);
-  assert.deepEqual(
-    columns.map((c) => [c.status, c.tasks.map((t) => t.id)]),
-    [
-      ["proposed", ["b", "a"]],
-      ["in_progress", ["d"]],
-      ["awaiting_human", []],
-      ["blocked", []],
-      ["done", ["c"]],
-      ["discarded", []],
-    ],
-  );
-});
-
-test("board grouping for the vertical list: Needs you, In progress, Proposed, Blocked; Done/Discarded folded", () => {
-  const tasks = [
-    task({ id: "proposed-a", status: "proposed", priority: 90 }),
-    task({ id: "proposed-b", status: "proposed", priority: 10 }),
-    task({ id: "blocked-a", status: "blocked", priority: 20 }),
-    task({ id: "needs-a", status: "awaiting_human", priority: 40 }),
-    task({ id: "progress-a", status: "in_progress", priority: 30 }),
-    task({ id: "done-a", status: "done", priority: 5 }),
-    task({ id: "done-b", status: "done", priority: 15 }),
-    task({ id: "discarded-a", status: "discarded", priority: 25 }),
-  ];
-  const board = groupPwnAgentTasksForBoard(tasks);
-  assert.deepEqual(
-    board.open.map((group) => [group.status, group.tasks.map((item) => item.id)]),
-    [
-      ["awaiting_human", ["needs-a"]],
-      ["in_progress", ["progress-a"]],
-      ["proposed", ["proposed-b", "proposed-a"]],
-      ["blocked", ["blocked-a"]],
-    ],
-  );
-  assert.deepEqual(
-    board.folded.map((group) => [group.status, group.tasks.map((item) => item.id)]),
-    [
-      ["done", ["done-a", "done-b"]],
-      ["discarded", ["discarded-a"]],
-    ],
-  );
-  assert.equal(board.foldedCount, 3);
-  assert.equal(board.empty, false);
-});
-
-test("board grouping omits empty groups and flags a board with no tasks", () => {
-  const onlyProposed = groupPwnAgentTasksForBoard([task({ id: "p", status: "proposed" })]);
-  assert.deepEqual(
-    onlyProposed.open.map((group) => group.status),
-    ["proposed"],
-  );
-  assert.deepEqual(onlyProposed.folded, []);
-  assert.equal(onlyProposed.foldedCount, 0);
-  assert.equal(onlyProposed.empty, false);
-
-  const onlyDone = groupPwnAgentTasksForBoard([
-    task({ id: "d1", status: "done" }),
-    task({ id: "d2", status: "discarded" }),
-  ]);
-  assert.deepEqual(onlyDone.open, []);
-  assert.deepEqual(
-    onlyDone.folded.map((group) => [group.status, group.tasks.length]),
-    [
-      ["done", 1],
-      ["discarded", 1],
-    ],
-  );
-  assert.equal(onlyDone.foldedCount, 2);
-  assert.equal(onlyDone.empty, false);
-
-  const empty = groupPwnAgentTasksForBoard([]);
-  assert.deepEqual(empty.open, []);
-  assert.deepEqual(empty.folded, []);
-  assert.equal(empty.foldedCount, 0);
-  assert.equal(empty.empty, true);
 });
 
 test("merging tasks upserts by id (live notice replaces the row)", () => {
