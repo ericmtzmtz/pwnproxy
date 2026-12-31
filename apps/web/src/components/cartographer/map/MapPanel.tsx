@@ -30,7 +30,8 @@ import {
   formatCount,
   shortAsset,
 } from "../cartographerLabels";
-import { Notes, RiskBadge, Snippet, categoryLabel } from "../cartographerBits";
+import { Notes, RiskBadge, Snippet, TestedMark, categoryLabel } from "../cartographerBits";
+import { TESTED_LEGEND_NOTE } from "./MapLegend";
 import { formatTimestamp } from "../../../utils/formatTimestamp";
 import { testedBadgeText, testedDetailText, testedLine } from "../testedText";
 import { DiscardCardTrigger, DiscardControls } from "./discardControls";
@@ -413,7 +414,12 @@ function RouteRow({
       </p>
       {testedBadge !== null && (
         <>
-          <p class="mt-1 text-[11px] font-medium text-success-300">{testedBadge}</p>
+          <p class="mt-1 flex items-center gap-1 text-[11px] font-medium text-success-300" title={TESTED_LEGEND_NOTE}>
+            {/* The same check the map cards paint, with the legend's sentence
+                as its hover title. */}
+            <TestedMark size={11} title={TESTED_LEGEND_NOTE} />
+            <span>{testedBadge}</span>
+          </p>
           {testedDetail !== null && <p class="text-[11px] text-neutral-400">{testedDetail}</p>}
         </>
       )}

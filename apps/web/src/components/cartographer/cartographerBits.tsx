@@ -220,11 +220,16 @@ export function EmptySection({ text }: { text: string }) {
  * It paints the mark only; callers place an `<span class="sr-only">tested</span>`
  * beside it when screen readers must hear the word (a bare SVG is silent).
  */
-export function TestedMark({ size = 11 }: { size?: number }) {
+export function TestedMark({ size = 11, title }: { size?: number; title?: string }) {
+  /* `aria-hidden` keeps the glyph out of the reading flow; `title` is the
+     hover explanation (the legend's sentence), carried on a wrapper span so
+     it shows on the whole mark and not only on the stroke. */
   return (
-    <svg aria-hidden="true" viewBox="0 0 14 14" width={size} height={size} class="flex-none text-success-300">
-      <path d="M2.5 7.5 L5.5 10.5 L11.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-    </svg>
+    <span class="inline-flex flex-none items-center" title={title}>
+      <svg aria-hidden="true" focusable="false" viewBox="0 0 14 14" width={size} height={size} class="flex-none text-success-300">
+        <path d="M2.5 7.5 L5.5 10.5 L11.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </span>
   );
 }
 
