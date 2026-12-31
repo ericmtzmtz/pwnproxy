@@ -48,6 +48,11 @@ class UsageRecordORM(UsageBase):
     # means "cost unknown", never "free" — a call with no usable price must
     # not read back as a 0.0 spend.
     cost_usd = Column(Float, nullable=True)
+    # Hunt run that spent this call (``LLMRequest.run_id``, design D17).
+    # Nullable and appended LAST, after ``cost_usd``, for the same positional
+    # read reason: rows written before the column existed stay NULL, and the
+    # per-role metrics of a run read ONLY rows carrying its id.
+    run_id = Column(String(64), nullable=True)
 
 
 def default_ledger_engine() -> AsyncEngine:
@@ -93,7 +98,7 @@ class UsageLedger:
             existing = {row[0] for row in result.fetchall()}
             if not existing:
                 return
-            for column, ddl in (("agent", "TEXT"), ("cost_usd", "REAL")):
+            for column, ddl in (("agent", "TEXT"), ("cost_usd", "REAL"), ("run_id", "TEXT")):
                 if column not in existing:
                     await conn.execute(text(f"ALTER TABLE ai_usage ADD COLUMN {column} {ddl}"))
                     logger.info("Migrated ai_usage table: added %s column", column)
@@ -108,6 +113,7 @@ class UsageLedger:
         circuit_state: str = "",
         schema_retry: int = 0,
         agent: str = "",
+        run_id: str = "",
     ) -> None:
         await self._ensure_table()
         from sqlalchemy.ext.asyncio import AsyncSession
@@ -130,6 +136,7 @@ class UsageLedger:
             success=True,
             agent=agent or None,
             cost_usd=resp.cost_usd,
+            run_id=run_id or None,
         )
         async with factory() as session:
             session.add(row)
@@ -156,6 +163,7 @@ class UsageLedger:
         schema_retry: int = 0,
         agent: str = "",
         cost_usd: float | None = None,
+        run_id: str = "",
     ) -> None:
         await self._ensure_table()
         from sqlalchemy.ext.asyncio import AsyncSession
@@ -176,6 +184,7 @@ class UsageLedger:
             success=False,
             agent=agent or None,
             cost_usd=cost_usd,
+            run_id=run_id or None,
         )
         async with factory() as session:
             session.add(row)
@@ -186,3 +195,49 @@ class UsageLedger:
             "LLM call fail provider=%s status=%s workflow=%s fallback_from=%s error=%s",
             provider, status, workflow, fallback_from, message[:100],
         )
+
+    async def rows_for_run(self, run_id: str) -> list[dict[str, object]]:
+        """The calls ONE hunt run made, per role: ``[{"agent", "cost_usd"}]``.
+
+        Read-only. Only the rows a per-role cost can be built from are
+        returned, with the SAME rule ``hunt_turns.cost_unknown_calls`` uses
+        (see ``_RunContext.note`` in the loop and ``_CostAccumulator`` in
+        the turn): a call that ANSWERED was priced (``cost_usd`` float) or
+        not (``cost_usd`` NULL = unknown, counted as an unknown call); a
+        call that never answered -- ``error`` or ``rate_limit`` -- charged
+        nothing that the turn counts and is left out here too, so the two
+        numbers stay coherent. A ``timeout`` row IS counted as unknown,
+        exactly like ``MeteredLLM`` counts an ``LLMTimeout``.
+
+        A row with no ``agent`` (a caller that did not label its role) is
+        left out: it cannot be attributed to any role.
+
+        Args:
+            run_id: The hunt run to read (the ledger column is nullable, so
+                rows written before it existed are never returned).
+
+        Returns:
+            One mapping per counted call, in insertion order. Empty when
+            the run spent nothing or the ledger has no such rows.
+        """
+        await self._ensure_table()
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        factory = async_sessionmaker(self._engine, expire_on_commit=False)
+        async with factory() as session:
+            result = await session.execute(
+                select(
+                    UsageRecordORM.agent, UsageRecordORM.cost_usd, UsageRecordORM.status
+                ).where(UsageRecordORM.run_id == run_id)
+            )
+            rows = result.all()
+        counted: list[dict[str, object]] = []
+        for agent, cost_usd, status in rows:
+            if not agent:
+                continue
+            if status == "timeout":
+                counted.append({"agent": agent, "cost_usd": None})
+            elif status == "ok":
+                counted.append({"agent": agent, "cost_usd": cost_usd})
+        return counted

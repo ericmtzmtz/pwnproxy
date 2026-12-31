@@ -266,6 +266,8 @@ class UnifiedLLMClient:
         ``workflow``, ``operation`` and ``agent`` (the role key that is
         spending the call) only label the usage ledger rows: every attempt is
         recorded with them, including the failed and the rate-limited ones.
+        ``request.run_id`` (the hunt run) rides along on every one of those
+        rows the same way; it never reaches the provider.
 
         Raises:
             LLMTimeout: when the last provider tried ran out of time.
@@ -289,6 +291,7 @@ class UnifiedLLMClient:
                         workflow=workflow, operation=operation,
                         fallback_from=fallback_from, circuit_state=circuit,
                         schema_retry=schema_retry, agent=agent,
+                        run_id=request.run_id or "",
                     )
                 return resp
             except (LLMTimeout, LLMUnavailable) as e:
@@ -304,6 +307,7 @@ class UnifiedLLMClient:
                         fallback_to=self._next_candidate(name),
                         circuit_state=circuit,
                         schema_retry=schema_retry, agent=agent,
+                        run_id=request.run_id or "",
                     )
                 fallback_from = name
         if last_error is not None:
@@ -332,7 +336,7 @@ class UnifiedLLMClient:
                         workflow=workflow, operation=operation,
                         fallback_from="", fallback_to=name,
                         circuit_state=circuit_state, schema_retry=schema_retry,
-                        agent=agent,
+                        agent=agent, run_id=request.run_id or "",
                     )
                 await asyncio.sleep(wait)
 
