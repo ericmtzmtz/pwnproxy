@@ -385,3 +385,186 @@ main:focus { outline: none; }
 @media (forced-colors: active) {
   .theme-option input:checked + .theme-pill { forced-color-adjust: none; outline: 2px solid Highlight; }
 }
+
+/* ── Collapsible sidebar (desktop `lg` and up) ───────────────────────────────
+   The preference is <html data-collapsed="true"> (set before first paint by
+   the <head> script in Base.astro and kept in sync on every swap by
+   Sidebar.astro). Below `lg` every rule here is inert: the mobile drawer is
+   untouched and always shows the labels. Widths come from the two custom
+   properties below (`--sb-full-w` expanded, `--sb-rail-w` contracted); the
+   short transition animates the width without touching display.
+   Measured geometry: 56 px rail = 8 + 40 (icon row) + 8; the row's 40 px is
+   28 px target + 12 px horizontal padding (px-2). */
+:root { --sb-rail-w: 56px; --sb-full-w: 16rem; }
+
+#sidebar {
+  width: var(--sb-full-w);
+  transition: width 150ms ease;
+}
+/* Toggle icon: chevron pointing left when expanded (click collapses),
+   pointing right when collapsed (click expands). The panel frame is common. */
+#sidebar-collapse-toggle .sb-icon-show { display: none; }
+html[data-collapsed="true"] #sidebar-collapse-toggle .sb-icon-hide { display: none; }
+html[data-collapsed="true"] #sidebar-collapse-toggle .sb-icon-show { display: inline; }
+@media (prefers-reduced-motion: reduce) {
+  #sidebar { transition: none; }
+}
+
+@media (min-width: 64rem) {
+  html[data-collapsed="true"] #sidebar {
+    width: var(--sb-rail-w);
+  }
+  /* Visually hidden, NOT display: none: the text is the accessible name of
+     its link/button and of each group heading (every control in the rail has
+     an icon with no text alternative of its own). Out of flow (absolute, 1 px,
+     clipped) so it takes no space and adds no flex gap; the badge at zero and
+     the Sessions chevron are ornaments and do go to display: none. */
+  html[data-collapsed="true"] #sidebar .sb-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+  /* The header: the logo tile alone, centred, the toggle right under it. The
+     header is a column now, so the button's ml-auto would push it sideways
+     (it centred at x=33 instead of 28): no auto margin in the rail. */
+  html[data-collapsed="true"] #sidebar > div:first-child {
+    flex-direction: column-reverse;
+    gap: 8px;
+    padding: 8px;
+  }
+  html[data-collapsed="true"] #sidebar > div:first-child > span:first-child {
+    width: 28px;
+    height: 28px;
+    font-size: 11px;
+  }
+  html[data-collapsed="true"] #sidebar #sidebar-collapse-toggle {
+    margin-left: 0;
+  }
+  /* Rows: one centred icon per destination; the whole row is the target
+     (40 px wide, 32 px tall, above the 28 px minimum). */
+  html[data-collapsed="true"] #sidebar a[data-tip],
+  html[data-collapsed="true"] #sidebar #sidebar-command-palette,
+  html[data-collapsed="true"] #sidebar #sidebar-sessions-toggle {
+    justify-content: center;
+    padding-left: 0;
+    padding-right: 0;
+  }
+  /* Search: the text is a .sb-label span (1 px, out of flow, still the
+     button's name); any flex gap it could affect is gone because it leaves
+     the flow. The kbd hint and the Sessions chevron are ornaments: hidden. */
+  html[data-collapsed="true"] #sidebar #sidebar-command-palette kbd,
+  html[data-collapsed="true"] #sidebar #sidebar-sessions-chevron {
+    display: none;
+  }
+  /* The rail is 56 px: the reserved scrollbar gutter (8 px) would squeeze the
+     rows under the 28 px target, and the rail never scrolls sideways. */
+  html[data-collapsed="true"] #sidebar #sidebar-nav {
+    scrollbar-gutter: auto;
+  }
+  /* Badge sits over the icon's top-right corner instead of beside the text.
+     It is a .sb-label (visually hidden above) and carries `hidden` at zero;
+     the rule only re-shows it when the badge has a count — a zero badge must
+     not paint an empty dot. Scoped to the nav so the theme stack's options
+     (which carry data-tip too) are not touched. */
+  html[data-collapsed="true"] #sidebar #sidebar-nav a[data-tip] {
+    position: relative;
+  }
+  html[data-collapsed="true"] #sidebar #sidebar-nav a[data-tip] > span[id$="-badge"]:not(.hidden):not(:empty) {
+    display: inline-flex;
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: auto;
+    height: 14px;
+    min-width: 14px;
+    margin: 0;
+    overflow: visible;
+    clip-path: none;
+    padding: 0 3px;
+    font-size: 9px;
+    line-height: 1;
+  }
+  /* Group headings become one divider line. Their text lives in a .sb-label
+     span (visually hidden, still the heading's content, so the list's
+     aria-labelledby keeps its name); the h2 itself shrinks to a 1 px rule. */
+  html[data-collapsed="true"] #sidebar section > h2 {
+    position: relative;
+    display: block;
+    height: 1px;
+    margin: 0 6px 4px;
+    padding: 0;
+    overflow: hidden;
+    background: var(--color-neutral-800);
+  }
+  /* Footer: Settings row first, then Sessions, then the theme stack; all
+     centred with the same 8 px gutter. */
+  html[data-collapsed="true"] #sidebar #sidebar-nav + div {
+    padding-left: 8px;
+    padding-right: 8px;
+  }
+  html[data-collapsed="true"] #sidebar #sidebar-sessions-toggle {
+    min-height: 28px;
+  }
+  /* The footer already pads the rail by 8 px; the theme block's own px-2
+     would leave the stack 23 px wide (below the 28 px target). */
+  html[data-collapsed="true"] #sidebar .sb-theme {
+    padding-left: 0;
+    padding-right: 0;
+  }
+  html[data-collapsed="true"] #sidebar .theme-group {
+    flex-direction: column;
+    height: auto;
+    width: 100%;
+    gap: 2px;
+    padding: 2px;
+  }
+  /* <fieldset> defaults to min-inline-size: min-content, which would shrink
+     the stack; the segmented control spans the whole 40 px row. */
+  html[data-collapsed="true"] #sidebar .sb-theme fieldset {
+    min-width: 0;
+    border: 0;
+    padding: 0;
+    margin: 0;
+  }
+  html[data-collapsed="true"] #sidebar .theme-group .theme-option {
+    flex: none;
+    height: 28px;
+    width: 100%;
+  }
+  html[data-collapsed="true"] #sidebar .theme-group .theme-pill {
+    padding: 0;
+  }
+  html[data-collapsed="true"] #sidebar .theme-group .theme-pill-text {
+    display: none;
+  }
+}
+
+/* Tooltip for the icon-only rail: one shared <div role="tooltip"> appended to
+   <body> (outside the aside's overflow, so it is never clipped by the nav's
+   scroll or the sidebar's own overflow). Shown on hover and on keyboard
+   focus (focus-visible) of any [data-tip] control while the rail is shown. */
+#sidebar-tooltip {
+  position: fixed;
+  z-index: 60;
+  max-width: 16rem;
+  padding: 4px 8px;
+  border-radius: 0.3125rem;
+  border: 1px solid var(--color-neutral-700);
+  background: var(--color-neutral-900);
+  color: var(--color-neutral-100);
+  font-size: 0.75rem;
+  line-height: 1.25;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: var(--shadow-xl);
+  pointer-events: none;
+}
+#sidebar-tooltip[hidden] { display: none; }

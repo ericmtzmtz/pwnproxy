@@ -39,15 +39,34 @@ function linkClass(href: string): string {
   class="flex h-full flex-col border-r border-neutral-800 bg-neutral-900 transition-transform duration-200 max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:data-[open=false]:-translate-x-full lg:relative"
 >
   <div class="flex shrink-0 items-center gap-2 border-b border-neutral-800 px-4 py-3">
-    <span class="inline-flex h-5 w-5 items-center justify-center rounded-sm bg-solid text-[10px] font-bold text-white">
+    <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-sm bg-solid text-[10px] font-bold text-white">
       P
     </span>
-    <span class="text-base font-bold tracking-tight text-neutral-50">pwnproxy</span>
-    <span id="sidebar-session-name" class="ml-auto max-w-[100px] truncate rounded bg-primary-800/40 px-1.5 py-0.5 text-[10px] font-medium text-primary-200" title="Session">--</span>
+    <span class="sb-label text-base font-bold tracking-tight text-neutral-50">pwnproxy</span>
+    <!-- The session chip and the collapse toggle are ONE right-aligned group:
+         the chip takes the auto margin and the button follows it, so the chip
+         stays glued to the button (a long session name truncates at 100px; a
+         second ml-auto on the button would leave the chip floating alone). -->
+    <span id="sidebar-session-name" class="sb-label ml-auto min-w-0 max-w-[100px] truncate rounded bg-primary-800/40 px-1.5 py-0.5 text-[10px] font-medium text-primary-200" title="Session">--</span>
+    <!-- Desktop-only collapse toggle: visible in both states, hidden below
+         `lg` (the drawer always shows the labels). -->
+    <button
+      id="sidebar-collapse-toggle"
+      type="button"
+      aria-label="Collapse sidebar"
+      aria-expanded="true"
+      aria-controls="sidebar"
+      aria-keyshortcuts="Control+B Meta+B"
+      data-tip="Collapse sidebar (Ctrl+B)"
+      class="hidden h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 lg:inline-flex"
+    >
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/><path class="sb-icon-hide" d="m16 15-3-3 3-3"/><path class="sb-icon-show" d="m14 9 3 3-3 3"/></svg>
+    </button>
   </div>
 
   <!-- Command palette trigger: one compact row, pinned above the scrolling
-       nav so it is always reachable without moving the list. -->
+       nav so it is always reachable without moving the list. Collapsed, it
+       is the icon alone; the tooltip carries "Search commands (Ctrl+K)". -->
   <div class="shrink-0 px-2 pt-1.5">
     <button
       id="sidebar-command-palette"
@@ -56,10 +75,13 @@ function linkClass(href: string): string {
       aria-haspopup="dialog"
       aria-controls="command-palette"
       aria-keyshortcuts="Control+K Meta+K"
+      data-tip="Search commands (Ctrl+K)"
       class="flex w-full cursor-pointer items-center gap-2 rounded-md px-3 py-1.5 text-sm leading-5 font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
     >
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4 shrink-0" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      <span class="sb-label">
       Search
+      </span>
       <kbd class="ml-auto rounded border border-neutral-700 px-1 py-0.5 font-mono text-[10px] text-muted-500">Ctrl K</kbd>
     </button>
   </div>
@@ -67,28 +89,28 @@ function linkClass(href: string): string {
   <nav aria-label="Primary" id="sidebar-nav" class="min-h-0 flex-1 overflow-y-auto px-2 py-2">
     <ul class="space-y-0.5">
       <li>
-        <a href={DASHBOARD_ITEM.href} class={linkClass(DASHBOARD_ITEM.href)} aria-current={activeHref === DASHBOARD_ITEM.href ? "page" : undefined}>
+        <a href={DASHBOARD_ITEM.href} class={linkClass(DASHBOARD_ITEM.href)} aria-current={activeHref === DASHBOARD_ITEM.href ? "page" : undefined} data-tip={DASHBOARD_ITEM.label}>
           <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center">
             <NavIcon name={DASHBOARD_ITEM.icon} />
           </span>
-          {DASHBOARD_ITEM.label}
+          <span class="sb-label">{DASHBOARD_ITEM.label}</span>
         </a>
       </li>
     </ul>
 
     {NAV_GROUPS.map((group) => (
       <section aria-labelledby={groupHeadingId(group.heading)} class="mt-3">
-        <h2 id={groupHeadingId(group.heading)} class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-500">{group.heading}</h2>
+        <h2 id={groupHeadingId(group.heading)} class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-500"><span class="sb-label">{group.heading}</span></h2>
         <ul aria-labelledby={groupHeadingId(group.heading)} class="space-y-0.5">
           {group.items.map((item) => (
             <li>
-              <a href={item.href} class={linkClass(item.href)} aria-current={activeHref === item.href ? "page" : undefined}>
+              <a href={item.href} class={linkClass(item.href)} aria-current={activeHref === item.href ? "page" : undefined} data-tip={item.label}>
                 <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center">
                   <NavIcon name={item.icon} />
                 </span>
-                {item.label}
+                <span class="sb-label">{item.label}</span>
                 {item.badgeId && (
-                  <span id={item.badgeId} class="ml-auto hidden h-4 min-w-4 items-center justify-center rounded-full bg-solid px-1 text-[10px] font-bold text-white" />
+                  <span id={item.badgeId} class="sb-label ml-auto hidden h-4 min-w-4 items-center justify-center rounded-full bg-solid px-1 text-[10px] font-bold text-white" />
                 )}
               </a>
             </li>
@@ -99,11 +121,11 @@ function linkClass(href: string): string {
   </nav>
 
   <div class="shrink-0 border-t border-neutral-800 px-2 pt-1.5">
-    <a href={settings.href} class={linkClass(settings.href)} aria-current={activeHref === settings.href ? "page" : undefined}>
+    <a href={settings.href} class={linkClass(settings.href)} aria-current={activeHref === settings.href ? "page" : undefined} data-tip={settings.label}>
       <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center">
         <NavIcon name={settings.icon} />
       </span>
-      {settings.label}
+      <span class="sb-label">{settings.label}</span>
     </a>
 
     <div class="relative">
@@ -113,11 +135,16 @@ function linkClass(href: string): string {
         popovertarget="sidebar-sessions-pop"
         aria-expanded="false"
         aria-controls="sidebar-sessions-pop"
+        data-tip="Sessions"
         class="flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-sm leading-5 font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200"
       >
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
-        Sessions
-        <svg id="sidebar-sessions-chevron" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="ml-auto h-3 w-3 transition-transform"><polyline points="6 9 12 15 18 9"/></svg>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4 shrink-0" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+        <span class="sb-label">Sessions</span>
+        <!-- The active session makes up the control's accessible NAME in both
+             states: always sr-only (never painted, the chip in the header
+             shows it when there is room), because a data-tip is not a name. -->
+        <span id="sidebar-session-label" class="sr-only"></span>
+        <svg id="sidebar-sessions-chevron" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="sb-label ml-auto h-3 w-3 transition-transform" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
       </button>
       <div id="sidebar-sessions-pop" popover class="fixed bottom-32 left-2 z-40 w-48 space-y-0.5 rounded-md border border-neutral-700 bg-neutral-900 p-1.5 shadow-xl">
         <button id="sidebar-session-switch" type="button" class="w-full rounded px-3 py-1.5 text-left text-[13px] font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200">Switch session...</button>
@@ -147,6 +174,21 @@ function linkClass(href: string): string {
     var MARGIN = 8;
     var nav = document.getElementById("sidebar-nav");
     if (!nav) return;
+
+    // Collapsed state, applied to the toggle button before paint so the
+    // header shows the right icon/name from the very first frame (the layout
+    // itself is driven by <html data-collapsed>, set in <head> of Base.astro).
+    // Mirrors the key and values in src/navigation/sidebarCollapse.ts; the
+    // module script below re-applies it on every page-load and swap.
+    (function () {
+      var collapsed = false;
+      try { collapsed = localStorage.getItem("pwnproxy-sidebar-collapsed") === "true"; } catch (err) { collapsed = false; }
+      var btn = document.getElementById("sidebar-collapse-toggle");
+      if (btn) {
+        btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+        btn.setAttribute("aria-label", collapsed ? "Expand sidebar" : "Collapse sidebar");
+      }
+    })();
 
     function maxScroll() { return Math.max(0, nav.scrollHeight - nav.clientHeight); }
     function clamp(value, max) { return Math.min(Math.max(0, value), max); }
@@ -240,6 +282,18 @@ function linkClass(href: string): string {
   import { activeHrefForPath, applyNavHighlight, updateInterceptorBadge } from "@/navigation/nav";
   import { clickAction } from "@/navigation/delegatedClick";
   import { SIDEBAR_REVEAL_MARGIN, clampScrollTop, revealScrollTop } from "@/navigation/sidebarScroll";
+  import {
+    SIDEBAR_COLLAPSE_KEY,
+    SIDEBAR_DESKTOP_QUERY,
+    collapseButtonLabel,
+    collapseKeyAction,
+    isTypingTarget,
+    readSidebarCollapsedFrom,
+    sessionsPopoverPlacement,
+    toggleCollapsed,
+    writeSidebarCollapsedTo,
+  } from "@/navigation/sidebarCollapse";
+  import { isComposingKey } from "@/navigation/commandPalette";
   import { canSubmit, sessionErrorMessage, sessionListPlaceholder } from "@/ui/sessionModals";
 
   // The sidebar persists across client-side navigations (see the aside's
@@ -286,6 +340,74 @@ function linkClass(href: string): string {
     }
   });
 
+  /* ── Collapsible sidebar (desktop only) ── */
+  // The state lives in localStorage and is mirrored on <html data-collapsed>
+  // (set before first paint by the inline <head> script in Base.astro; the CSS
+  // only contracts the rail under `@media (min-width: 64rem)`). Below `lg`
+  // nothing changes: the drawer always shows the labels. The pure rules are
+  // in src/navigation/sidebarCollapse.ts.
+  const htmlEl = (): HTMLElement => document.documentElement;
+  const collapseBtn = (): HTMLElement | null => $("sidebar-collapse-toggle");
+
+  /** localStorage accessor that never throws: the getter itself can (sandboxed iframe, blocked cookies). */
+  const windowStorage = () => window.localStorage;
+
+  /** Mirrors the current state onto <html> and the toggle button (name + aria-expanded). */
+  function applyCollapsedState(collapsed: boolean): void {
+    htmlEl().dataset.collapsed = collapsed ? "true" : "false";
+    const btn = collapseBtn();
+    if (!btn) return;
+    btn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    btn.setAttribute("aria-label", collapseButtonLabel(collapsed));
+  }
+
+  /** Reads the stored preference through the guarded accessor. */
+  function currentCollapsed(): boolean {
+    return readSidebarCollapsedFrom(windowStorage);
+  }
+
+  function setCollapsed(collapsed: boolean): void {
+    writeSidebarCollapsedTo(windowStorage, collapsed);
+    applyCollapsedState(collapsed);
+  }
+
+  /** True when a modal is on screen: the same candidates as the palette's gate. */
+  function anyModalOpen(): boolean {
+    if (document.querySelector("dialog[open]")) return true;
+    for (const el of document.querySelectorAll<Element>('[role="dialog"], [aria-modal="true"]')) {
+      if (el.tagName === "DIALOG" && el.hasAttribute("open")) continue;
+      const shown =
+        typeof el.checkVisibility === "function"
+          ? el.checkVisibility({ checkVisibilityCSS: true, visibilityProperty: true })
+          : true;
+      if (shown) return true;
+    }
+    return false;
+  }
+
+  function onCollapseKeyDown(event: KeyboardEvent): void {
+    const decision = collapseKeyAction(
+      {
+        key: event.key,
+        ctrl: event.ctrlKey,
+        meta: event.metaKey,
+        alt: event.altKey,
+        shift: event.shiftKey,
+        composing: isComposingKey(event),
+      },
+      {
+        desktop: window.matchMedia(SIDEBAR_DESKTOP_QUERY).matches,
+        // Any <dialog open> (palette included) or visible role="dialog" panel
+        // blocks it: the same candidates as the palette's gate.
+        modalOpen: anyModalOpen(),
+        typing: isTypingTarget(event.target as HTMLElement | null),
+      },
+    );
+    if (decision !== "toggle") return;
+    event.preventDefault();
+    setCollapsed(toggleCollapsed(htmlEl().dataset.collapsed === "true"));
+  }
+
   // The popover sits inside the persisted aside; its node never leaves.
   const sessionsPop = $<HTMLElement>("sidebar-sessions-pop");
   sessionsPop?.addEventListener("toggle", (e) => {
@@ -295,15 +417,34 @@ function linkClass(href: string): string {
     toggle?.setAttribute("aria-expanded", String(open));
     $("sidebar-sessions-chevron")?.classList.toggle("rotate-180", open);
     if (open && toggle && sessionsPop) {
-      // Top-layer popover: place it directly above the trigger.
+      // Top-layer popover: above the trigger when expanded; beside the rail
+      // when collapsed so its entries are not covered by the rail itself.
       const trigger = toggle.getBoundingClientRect();
       const pop = sessionsPop.getBoundingClientRect();
-      sessionsPop.style.left = `${trigger.left}px`;
-      sessionsPop.style.top = `${Math.max(4, trigger.top - pop.height - 4)}px`;
+      const placement = sessionsPopoverPlacement({
+        collapsed: htmlEl().dataset.collapsed === "true",
+        triggerLeft: trigger.left,
+        triggerRight: trigger.right,
+        triggerTop: trigger.top,
+        triggerBottom: trigger.bottom,
+        popWidth: pop.width,
+        popHeight: pop.height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      });
+      sessionsPop.style.left = `${placement.left}px`;
+      sessionsPop.style.top = `${placement.top}px`;
       sessionsPop.style.right = "auto";
       sessionsPop.style.bottom = "auto";
     }
   });
+
+  // The toggle lives INSIDE the persisted aside, so its listener is bound
+  // once here (never duplicated across navigations).
+  collapseBtn()?.addEventListener("click", () => {
+    setCollapsed(toggleCollapsed(htmlEl().dataset.collapsed === "true"));
+  });
+  document.addEventListener("keydown", onCollapseKeyDown);
 
   /* ── Error / busy helpers (modals are re-resolved on every call) ── */
   function showError(errorEl: HTMLElement | null, message: string | null): void {
@@ -341,6 +482,16 @@ function linkClass(href: string): string {
         if (el) {
           el.textContent = data.name || "(none)";
           el.title = data.name ? `Session: ${data.name}` : "No session";
+        }
+        // Collapsed, the session name chip is hidden: the Sessions tooltip
+        // carries the active session name so nothing is lost, and a visually
+        // hidden span inside the button keeps the name in its accessible name.
+        const sessionLabel = $("sidebar-session-label");
+        if (sessionLabel) sessionLabel.textContent = data.name ? ` (${data.name})` : "";
+        const sessionsToggle = toggleBtn();
+        if (sessionsToggle) {
+          const label = data.name ? `Sessions · ${data.name}` : "Sessions";
+          sessionsToggle.dataset.tip = label;
         }
       }
     } catch {}
@@ -588,13 +739,19 @@ function linkClass(href: string): string {
     savedNavScroll = nav ? nav.scrollTop : null;
   });
   document.addEventListener("astro:after-swap", () => {
-    if (savedNavScroll === null) return;
-    const nav = document.getElementById("sidebar-nav");
-    if (nav) {
-      const max = nav.scrollHeight - nav.clientHeight;
-      nav.scrollTop = clampScrollTop(savedNavScroll, max);
+    // The router replaces <body> attributes and the server-rendered <html>
+    // attributes of the incoming page, so the collapse mark is restored from
+    // localStorage inside the transition's update step, before the new frame
+    // is painted: the swap never flashes the expanded menu.
+    applyCollapsedState(currentCollapsed());
+    if (savedNavScroll !== null) {
+      const nav = document.getElementById("sidebar-nav");
+      if (nav) {
+        const max = nav.scrollHeight - nav.clientHeight;
+        nav.scrollTop = clampScrollTop(savedNavScroll, max);
+      }
+      savedNavScroll = null;
     }
-    savedNavScroll = null;
   });
 
   function syncActiveLink(): void {
@@ -612,7 +769,13 @@ function linkClass(href: string): string {
   // state): every page-load, including the first, re-syncs the highlight and
   // refreshes the interceptor badge once - same as a full page load did.
   document.addEventListener("astro:page-load", () => {
+    applyCollapsedState(currentCollapsed());
     syncActiveLink();
     refreshBadgeWhenSessionReady();
+  });
+
+  window.addEventListener("storage", (event) => {
+    if (event.key !== SIDEBAR_COLLAPSE_KEY) return;
+    applyCollapsedState(event.newValue === "true");
   });
 </script>
