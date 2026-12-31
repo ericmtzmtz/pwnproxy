@@ -8,6 +8,7 @@ import type { RawOptions } from "./AdvancedRawPanel";
 import { RequestEditor } from "./RequestEditor";
 import { ResponseViewer } from "./ResponseViewer";
 import type { HttpResponse } from "./ResponseViewer";
+import { urlFromRawRequest } from "@/components/shared/safeHtml";
 import { RepeaterHistory } from "./RepeaterHistory";
 import { CommandPalette } from "./CommandPalette";
 import type { PaletteCommand } from "./CommandPalette";
@@ -491,7 +492,11 @@ export function RepeaterPage() {
                   <span class="text-[10px] font-semibold uppercase tracking-wider text-muted-500">Response</span>
                 </div>
                 <div class="min-h-0 flex-1">
-                  <ResponseViewer response={activeTab.response} loading={activeTab.loading} />
+                  <ResponseViewer
+                    response={activeTab.response}
+                    loading={activeTab.loading}
+                    url={urlFromRawRequest(activeTab.meta.raw_request)}
+                  />
                 </div>
               </div>
             )}

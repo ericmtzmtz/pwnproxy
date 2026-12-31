@@ -295,6 +295,26 @@ dialog::backdrop { background: light-dark(rgba(15, 23, 42, 0.45), rgba(0, 0, 0, 
    The sandbox attribute itself is untouched. */
 .target-frame { color-scheme: only light; background: var(--color-target-canvas); }
 
+/* Traffic table while the flow detail is open: the panel takes roughly half
+   the width, so the secondary columns (Time, Duration, Findings, Notes) are
+   hidden by CSS and the URL column keeps the room. Done with selectors so no
+   row re-renders when the detail opens or closes; with the detail closed the
+   table is exactly what it always was. Column order in FlowTable: 1 ID,
+   2 Method, 3 URL, 4 Status, 5 Time, 6 Duration, 7 Findings, 8 Notes,
+   9 Actions. */
+.flows-table[data-detail-open="true"] { min-width: 0; }
+/* Hiding a cell with display:none renumbers the remaining cells onto the
+   first grid columns, so the widths those columns get have to match what is
+   left: ID, Method, URL, Status, Actions land in columns 1..5 and the rest
+   collapse to nothing. */
+.flows-table[data-detail-open="true"] th:nth-child(n + 5):nth-child(-n + 8),
+.flows-table[data-detail-open="true"] td:nth-child(n + 5):nth-child(-n + 8) { display: none; }
+.flows-table[data-detail-open="true"] col:nth-child(1) { width: 2.75rem; }
+.flows-table[data-detail-open="true"] col:nth-child(2) { width: 3.75rem; }
+.flows-table[data-detail-open="true"] col:nth-child(4) { width: 2.75rem; }
+.flows-table[data-detail-open="true"] col:nth-child(5) { width: 1.75rem; }
+.flows-table[data-detail-open="true"] col:nth-child(n + 6):nth-child(-n + 8) { width: 0; }
+
 /* View transitions: the ClientRouter swaps section content in the same
    document, and the sidebar (transition:persist) is taken out of the root
    snapshot by its own view-transition-name, so only the content cross-fades in

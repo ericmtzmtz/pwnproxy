@@ -19,6 +19,8 @@ import { outscopeMessage } from "./flowActions";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ActionMenu, type MenuItem } from "./Menu";
 import { useFlowActions } from "./useFlowActions";
+import { SafeHtmlFrame } from "@/components/shared/SafeHtmlFrame";
+import { headerValue, renderModes, type RenderMode } from "@/components/shared/safeHtml";
 
 interface FlowDetailProps {
   flowId: number;
@@ -55,6 +57,21 @@ function HeadersTable({ headers }: { headers: Record<string, string> | null }) {
 }
 
 /**
+ * Pretty prints a JSON body with indentation (one JSON.stringify round-trip).
+ * Everything else, and any body that does not parse, stays exactly as
+ * received: HTML is already legible, and inventing a formatter for it would
+ * change what the target sent.
+ */
+function prettyJson(body: string, contentType: string): string {
+  if (!contentType.toLowerCase().includes("json")) return body;
+  try {
+    return JSON.stringify(JSON.parse(body), null, 2);
+  } catch {
+    return body;
+  }
+}
+
+/**
  * A body rendered as text nodes only — never raw HTML: captured content is
  * hostile.
  *
@@ -80,8 +97,10 @@ function BodyView({
    *  resumes the scan there instead of re-reading the body from the top. */
   const anchorRef = useRef<{ term: string; body: string; index: number; offset: number } | null>(null);
 
+  const shownBody = body ?? "";
+
   const view = useMemo(() => {
-    const text = body ?? "";
+    const text = shownBody;
     const prev = anchorRef.current;
     const anchor =
       prev && prev.term === term && prev.body === text && prev.index === activeMatch - 1
@@ -101,7 +120,7 @@ function BodyView({
       anchorRef.current = { term, body: text, index: activeMatch, offset: v.start + activeMark.start };
     }
     return v;
-  }, [body, term, activeMatch, expanded, count]);
+  }, [shownBody, term, activeMatch, expanded, count]);
   const searchActive = term !== "";
 
   useEffect(() => {
@@ -346,6 +365,7 @@ export function FlowDetail({ flowId, findings, onClose, onDeleted }: FlowDetailP
   const [side, setSide] = useState<Side>("response");
   const [term, setTerm] = useState("");
   const [activeMatch, setActiveMatch] = useState(0);
+  const [responseMode, setResponseMode] = useState<RenderMode>("pretty");
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<"outscope" | "delete" | null>(null);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
@@ -377,6 +397,7 @@ export function FlowDetail({ flowId, findings, onClose, onDeleted }: FlowDetailP
   useEffect(() => {
     setTerm("");
     setActiveMatch(0);
+    setResponseMode("pretty");
     load();
     return () => {
       // Any answer in flight belongs to the flow we just left.
@@ -419,7 +440,15 @@ export function FlowDetail({ flowId, findings, onClose, onDeleted }: FlowDetailP
     resolveFull,
   );
 
-  const bodyText = side === "request" ? flow?.request_body ?? "" : flow?.response_body ?? "";
+  const rawBodyText = side === "request" ? flow?.request_body ?? "" : flow?.response_body ?? "";
+  const flowContentType = flow ? headerValue(flow.response_headers, "content-type") : "";
+  // Search runs over what is on screen: Pretty indents JSON, Raw and the
+  // request side show the body as received.
+  const prettyActive = side === "response" && responseMode === "pretty";
+  const bodyText = useMemo(
+    () => (prettyActive ? prettyJson(rawBodyText, flowContentType) : rawBodyText),
+    [prettyActive, rawBodyText, flowContentType],
+  );
   const found = useMemo(() => (flow ? findingsForFlow(findings, flow) : []), [findings, flow]);
 
   // Count over the whole body once per body+term (one regex pass, no
@@ -687,12 +716,49 @@ export function FlowDetail({ flowId, findings, onClose, onDeleted }: FlowDetailP
         </section>
 
         <section aria-label="Body">
-          <h3 class="mb-1 text-xs font-semibold uppercase tracking-wider text-neutral-400">
-            {side === "request" ? "Request body" : "Response body"}
-          </h3>
-          {/* Keyed by flow and side: "Show all" and the match anchor are per
-              body, so switching tab or flow starts from the compact view. */}
-          <BodyView key={`${flow.id}-${side}`} body={bodyText} term={term} activeMatch={active} count={count} />
+          <div class="mb-1 flex items-center gap-2">
+            <h3 class="text-xs font-semibold uppercase tracking-wider text-neutral-400">
+              {side === "request" ? "Request body" : "Response body"}
+            </h3>
+            {side === "response" && (
+              <div role="tablist" aria-label="Response body view" class="ml-auto flex gap-0.5">
+                {renderModes(flowContentType).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    role="tab"
+                    aria-selected={responseMode === m}
+                    onClick={() => setResponseMode(m)}
+                    class={`cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium capitalize transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 ${
+                      responseMode === m
+                        ? "bg-neutral-700 text-neutral-200"
+                        : "text-muted-500 hover:text-neutral-300"
+                    }`}
+                  >
+                    {m === "pretty" ? "Pretty" : m === "raw" ? "Raw" : "Render"}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          {side === "response" && responseMode === "render" ? (
+            <SafeHtmlFrame
+              key={flow.id}
+              body={flow.response_body ?? ""}
+              contentType={flowContentType}
+              baseUrl={flow.url}
+              title={`Rendered response for flow ${flow.id}`}
+              class="h-[420px] rounded border border-neutral-800 bg-white"
+            />
+          ) : (
+            <BodyView
+              key={`${flow.id}-${side}-${side === "response" ? responseMode : "plain"}`}
+              body={bodyText}
+              term={term}
+              activeMatch={active}
+              count={count}
+            />
+          )}
         </section>
       </div>
 
