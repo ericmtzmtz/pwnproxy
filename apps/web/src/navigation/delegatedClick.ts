@@ -26,7 +26,8 @@ export type ClickAction =
   | "submit-new"
   | "close-switch"
   | "close-new"
-  | "retry-list";
+  | "retry-list"
+  | "open-palette";
 
 /** Minimal shape the decision reads; a real Element satisfies it. */
 export interface ClickTarget {
@@ -43,6 +44,7 @@ const BUTTON_ACTIONS: Record<string, ClickAction> = {
   "modal-switch-close": "close-switch",
   "modal-new-close": "close-new",
   "modal-switch-retry": "retry-list",
+  "sidebar-command-palette": "open-palette",
 };
 
 /** The action for a delegated click whose deepest node is `target`. */

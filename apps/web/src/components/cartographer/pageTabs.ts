@@ -65,6 +65,25 @@ export type CartographerTabKey =
   | "websockets"
   | "chunks";
 
+/**
+ * Whether a non-Map section tab renders its table body (notices, sub-filters,
+ * rows or their own "nothing here" message) alongside the map.
+ *
+ * With NO run recorded (`map.has_run === false`) the empty state already
+ * explains everything: the section's sub-filters and its own message would
+ * contradict it, so only the empty state shows on any non-Map tab. With a run
+ * — or before the map has loaded / after it failed — the body renders as
+ * always. The Map tab is not this function's business: it keeps its own body.
+ */
+export function sectionBodyVisible(
+  tab: CartographerTabKey,
+  map: CartographerMapResponse | null,
+): boolean {
+  if (tab === "map") return false;
+  if (map === null) return true;
+  return map.has_run !== false;
+}
+
 /** Badge counts per tab: `undefined` = show no number. */
 export type TabCounts = Record<CartographerTabKey, number | undefined>;
 

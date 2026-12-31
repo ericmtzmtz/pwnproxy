@@ -96,6 +96,10 @@ export function FindingsSection() {
   const range = total === null ? null : pageRange(page, PER_PAGE, total);
   const totalLabel =
     phase === "loading" ? "…" : phase === "unavailable" ? "Unavailable" : `${total} total`;
+  const clearFilters = () => {
+    setSeverity(null);
+    setVerdict(null);
+  };
   const filtersActive = severity !== null || verdict !== null;
   const emptyMessage = filtersActive
     ? "No findings match these filters"
@@ -147,7 +151,33 @@ export function FindingsSection() {
       )}
 
       {phase === "ready" && (
-        <FindingsTable findings={items} onDeleted={handleDeleted} emptyMessage={emptyMessage} />
+        <FindingsTable
+          findings={items}
+          onDeleted={handleDeleted}
+          emptyMessage={emptyMessage}
+          emptyHint=
+            {filtersActive
+              ? "Clear the severity or verdict filter to see every finding again."
+              : "Findings come from scans: run one from Scanners, or pick a flow in Proxy and send it there."}
+          emptyAction={
+            filtersActive ? (
+              <button
+                type="button"
+                onClick={clearFilters}
+                class="cursor-pointer rounded-md border border-neutral-700 px-3 py-1 text-xs font-medium text-neutral-200 transition-colors hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+              >
+                Clear filters
+              </button>
+            ) : (
+              <a
+                href="/scanners"
+                class="inline-flex items-center rounded-md border border-neutral-700 px-3 py-1 text-xs font-medium text-neutral-200 transition-colors hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+              >
+                Open Scanners
+              </a>
+            )
+          }
+        />
       )}
 
       {phase === "ready" && range !== null && range.total > 0 && (

@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 import {
   filtersSignature,
   publishedEndpointTotal,
+  sectionBodyVisible,
   tabCounts,
 } from "../src/components/cartographer/pageTabs.ts";
 import type { CartographerMapResponse } from "../src/api/cartographer/types.ts";
@@ -145,4 +146,31 @@ test("tabCounts uses the kind the loaded map was asked with", () => {
   assert.equal(tabCounts(map, true, "shadow").endpoints, 3);
   // A kind whose counter is missing falls back to the loaded row count.
   assert.equal(tabCounts(map, true, "missing-kind").endpoints, 2);
+});
+/* ---------- sectionBodyVisible ---------- */
+
+test("with no run recorded, a non-Map tab renders only the empty state (no table body)", () => {
+  const noRun = mapResponse({ has_run: false, run_id: null });
+  // Every section tab hides its notices, sub-filters and own empty message so
+  // they cannot contradict the empty state shown above them.
+  for (const tab of ["boundaries", "ghost_fields", "endpoints", "websockets", "chunks"] as const) {
+    assert.equal(sectionBodyVisible(tab, noRun), false, tab);
+  }
+  // The Map tab is never this helper's concern.
+  assert.equal(sectionBodyVisible("map", noRun), false);
+});
+
+test("with a run recorded, every section tab renders its table body as before", () => {
+  const withRun = mapResponse({ has_run: true });
+  for (const tab of ["boundaries", "ghost_fields", "endpoints", "websockets", "chunks"] as const) {
+    assert.equal(sectionBodyVisible(tab, withRun), true, tab);
+  }
+  assert.equal(sectionBodyVisible("map", withRun), false);
+});
+
+test("before the map loads (null) the body renders; the tab decides, not this helper", () => {
+  // map === null: nothing loaded yet (loading or failed): the section body is
+  // not hidden by this rule.
+  assert.equal(sectionBodyVisible("endpoints", null), true);
+  assert.equal(sectionBodyVisible("map", null), false);
 });

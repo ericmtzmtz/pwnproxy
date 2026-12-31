@@ -144,7 +144,7 @@ export function Dashboard() {
       </div>
 
       <div class="mt-8">
-        <DiscoveredSection />
+        <DiscoveredSection showCrawlerLink />
       </div>
 
       <div class="mt-6">

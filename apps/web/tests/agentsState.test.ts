@@ -12,6 +12,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   activeBlockingRun,
@@ -33,6 +34,7 @@ import {
   defaultRunId,
   defaultViewForRun,
   endpointSummary,
+  emptyRunsAction,
   errorMessage,
   eventsLabel,
   eventTypeLabel,
@@ -615,4 +617,33 @@ test("terminal statuses, system event types and error messages", () => {
   assert.equal(errorMessage("  plain text ", "fallback"), "plain text");
   assert.equal(errorMessage(null, "fallback"), "fallback");
   assert.equal(errorMessage(new Error(""), "fallback"), "fallback");
+});
+
+test("the empty-runs next step: Workspace starts a run, Activity only points to the Workspace", () => {
+  // The Workspace is where a run begins: its next step is the new-run dialog.
+  assert.equal(emptyRunsAction("workspace"), "new-run");
+  // Activity is a read-only monitor: nothing is started there; its next step
+  // is opening the Workspace, never a "New run" button.
+  assert.equal(emptyRunsAction("activity"), "open-workspace");
+});
+
+test("AgentsPage's empty Activity view offers Open Workspace, never New run", () => {
+  const src = readFileSync(new URL("../src/components/agents/AgentsPage.tsx", import.meta.url), "utf8");
+  // The Activity branch of EmptyRuns renders "Open Workspace" and calls the
+  // callback that switches the view; the "New run" button lives only in the
+  // Workspace branch (the second return of EmptyRuns).
+  const start = src.indexOf('action === "open-workspace"');
+  const marker = src.indexOf("Open Workspace", start);
+  assert.ok(start > 0 && marker > start, "the Activity branch must exist");
+  // The Activity branch is the first `return (...)` of EmptyRuns, which ends
+  // where the Workspace branch's `return (` begins.
+  const workspaceReturn = src.indexOf("return (", src.indexOf("</div>", marker));
+  const stripComments = (s: string) => s.replace(/\/\/[^\n]*/g, "");
+  const activityBranch = stripComments(src.slice(start, workspaceReturn));
+  assert.match(activityBranch, /Open Workspace/);
+  assert.doesNotMatch(activityBranch, /New run/);
+  // ...and the Workspace branch still carries the primary New run button.
+  const workspaceBranch = stripComments(src.slice(workspaceReturn));
+  assert.match(workspaceBranch, /onNewRun/);
+  assert.match(workspaceBranch, /New run/);
 });

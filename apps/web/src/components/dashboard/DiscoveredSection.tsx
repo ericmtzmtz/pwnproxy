@@ -4,6 +4,7 @@ import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import { createLatestGuard } from "@/utils/latestOnly";
 import { failureDetail } from "@/utils/sourceResult";
 import type { DiscoveredUrl } from "@/api/crawler/types";
+import { EmptyState } from "@/components/EmptyState";
 
 const SOURCE_BADGE: Record<string, string> = {
   a: "bg-blue-900/40 text-blue-400",
@@ -36,8 +37,12 @@ function truncateUrl(url: string, max = 60): string {
  * Discovered URLs for the Dashboard. The counter starts unknown (never 0):
  * until the server answers there is no total to show, and a failed request
  * says "Unavailable" with a Retry instead of "No URLs discovered yet".
+ *
+ * `showCrawlerLink` adds the one real next step when the empty list is
+ * somewhere else (Dashboard, Bruteforce): the Crawler page. On the Crawler
+ * page itself the link is left out - it would point at the page one is on.
  */
-export function DiscoveredSection() {
+export function DiscoveredSection({ showCrawlerLink = false }: { showCrawlerLink?: boolean }) {
   const [phase, setPhase] = useState<"loading" | "ready" | "unavailable">("loading");
   const [urls, setUrls] = useState<DiscoveredUrl[]>([]);
   const [total, setTotal] = useState<number | null>(null);
@@ -122,10 +127,12 @@ export function DiscoveredSection() {
 
       {phase === "ready" &&
         (urls.length === 0 ? (
-          <p class="text-xs text-muted-600">
-            No URLs discovered yet. Traffic passing through the proxy will be scanned for
-            endpoints.
-          </p>
+          <EmptyState
+            compact
+            title="No URLs discovered yet."
+            hint="Traffic passing through the proxy is scanned for endpoints, and the crawler adds what it finds."
+            action={showCrawlerLink ? { kind: "link", label: "Open Crawler", href: "/crawler" } : null}
+          />
         ) : (
           <div class="max-h-64 space-y-1 overflow-y-auto pr-1">
             {urls.map((u) => (

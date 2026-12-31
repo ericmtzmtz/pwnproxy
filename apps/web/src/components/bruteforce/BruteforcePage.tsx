@@ -258,7 +258,7 @@ export function BruteforcePage() {
 
       {/* Discovered URLs */}
       <div class="rounded-lg border border-neutral-700 bg-neutral-900 p-4">
-        <DiscoveredSection />
+        <DiscoveredSection showCrawlerLink />
       </div>
     </div>
   );

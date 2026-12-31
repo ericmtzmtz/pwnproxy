@@ -23,7 +23,7 @@ import { MapNotices, PendingDiscardsNotice } from "./cartographerDiscards";
 import { toast } from "./cartographerActions";
 import { endpointKindLabel, endpointKindTitle, formatCount } from "./cartographerLabels";
 import { consumeEcho, echoKey, nextProposal } from "./map/discardState";
-import { filtersSignature, publishedEndpointTotal, tabCounts } from "./pageTabs";
+import { filtersSignature, publishedEndpointTotal, sectionBodyVisible, tabCounts } from "./pageTabs";
 import type { AppliedFiltersShape } from "./pageTabs";
 import { activeFilterChips, appliedFromDrafts, clearFilterPatch, draftsFromApplied, emptyFilterDrafts } from "./cartographerFilters";
 import type { FilterChipKey, FilterDrafts } from "./cartographerFilters";
@@ -701,6 +701,8 @@ export function CartographerPage() {
   const counts = tabCounts(map, tablesCurrent, mapKind);
 
   const chips = activeFilterChips(appliedFilters);
+  // No run recorded yet: every non-Map tab shows only the shared empty state.
+  const noRun = map !== null && map.has_run === false;
   const lastRunAt = map?.has_run && map.summary ? (map.summary.finished_at || map.summary.started_at) : null;
   const running = activeTaskId !== null;
   const pct = Math.min(100, Math.max(0, Math.round(task?.progress ?? 0)));
@@ -955,7 +957,13 @@ export function CartographerPage() {
           <div class="mx-4 my-2 flex-none rounded-md border border-red-800 bg-red-900/20 px-3 py-2 text-xs text-red-400" role="alert">{mapError}</div>
         )}
         {mapLoading && !map && tab !== "map" && <p class="flex-none px-4 py-2 text-xs text-muted-500">Loading application map…</p>}
-        {map && !map.has_run && tab !== "map" && <div class="flex-none"><CartographerEmptyState /></div>}
+        {noRun && tab !== "map" && (
+          <div class="flex-none">
+            <CartographerEmptyState
+              onRun={running ? undefined : () => runDialogRef.current?.showModal()}
+            />
+          </div>
+        )}
 
         {/* Table tabs run facts: run status, LLM pass and the traffic-budget
             caveat that the old summary cards carried. */}
@@ -1002,10 +1010,11 @@ export function CartographerPage() {
             }}
             foreignSessionSeq={foreignSessionSeq}
             jumpRequest={jumpRequest}
+            onRun={running ? undefined : () => runDialogRef.current?.showModal()}
           />
         </div>
 
-        {map && tab !== "map" && (
+        {map && tab !== "map" && sectionBodyVisible(tab, map) && (
           <div class="flex min-h-0 flex-1 flex-col">
             <div class="flex-none">
               <MapNotices

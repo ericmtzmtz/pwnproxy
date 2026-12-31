@@ -35,8 +35,11 @@ import Card from "@/ui/Card.astro";
   <div id="pending-list">
     <div class="flex flex-col items-center justify-center rounded-lg border border-dashed border-neutral-800 py-16 text-muted-600">
       <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="mb-3 h-10 w-10"><rect x="2" y="2" width="20" height="20" rx="2.5"/><path d="M8 7v10"/><path d="M12 7v10"/><path d="M16 7v10"/></svg>
-      <p class="text-sm">No intercepted requests</p>
-      <p class="mt-1 text-xs">Enable the interceptor and browse to a target</p>
+      <p id="pending-empty-title" class="text-sm">No intercepted requests</p>
+      <!-- Replaced by the script with the line for the current state: a
+           paused interceptor is not "waiting", and one that is on is not
+           "enable the interceptor". -->
+      <p id="pending-empty-hint" class="mt-1 text-xs">Checking the interceptor state.</p>
     </div>
   </div>
 </Base>
@@ -46,6 +49,7 @@ import Card from "@/ui/Card.astro";
   import type { PendingFlow, InterceptStatus } from "@/api/interceptor/types";
   import { applyBadge, interceptorPendingLabel, scannersBadgeText } from "@/navigation/nav";
   import { mountPage } from "@/navigation/routerPage";
+  import { interceptorEmptyText } from "@/components/emptyStateModel";
   import { el, svgIcon } from "@/utils/dom";
 
   // Module scripts run once per document under the ClientRouter, so every DOM
@@ -74,9 +78,21 @@ import Card from "@/ui/Card.astro";
 
     let expandedId: string | null = null;
     let currentStatus: InterceptStatus = { enabled: false, pending_count: 0 };
+    // Whether the first status answer has arrived: until it does, the empty
+    // block does not claim the interceptor is paused or waiting.
+    let statusKnown = false;
     // Set by the cleanup: a response that lands after the page was left must
     // not render into the new page or the persisted sidebar badge.
     let disposed = false;
+
+    /** The line under the empty block, true for the state the server reported. */
+    function paintEmptyHint(): void {
+      // The live clone in #pending-list, not the template: the template keeps
+      // the server-rendered placeholder text for the next clone.
+      const hint = pendingList.querySelector<HTMLElement>("#pending-empty-hint");
+      if (!hint) return;
+      hint.textContent = statusKnown ? interceptorEmptyText(currentStatus.enabled) : "Checking the interceptor state.";
+    }
 
   function toast(title: string, severity: string, message = "") {
     window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
@@ -86,6 +102,8 @@ import Card from "@/ui/Card.astro";
 
   function renderStatus(status: InterceptStatus) {
     currentStatus = status;
+    statusKnown = true;
+    paintEmptyHint();
     // Same count, same badge as the Sidebar's one-shot read: assign, so
     // forwarding/dropping down to 0 hides it again.
     const sidebarBadge = document.getElementById("sidebar-interceptor-badge");
@@ -160,6 +178,7 @@ import Card from "@/ui/Card.astro";
     if (flows.length === 0) {
       if (emptyStateTemplate) pendingList.replaceChildren(emptyStateTemplate.cloneNode(true));
       else pendingList.replaceChildren();
+      paintEmptyHint();
       forwardAllBtn.classList.add("hidden");
       dropAllBtn.classList.add("hidden");
       pendingBadge.classList.add("hidden");

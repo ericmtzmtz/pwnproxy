@@ -1,5 +1,6 @@
 /** @jsxImportSource preact */
 import { useCallback, useEffect, useState } from "preact/hooks";
+import { EmptyState } from "@/components/EmptyState";
 import {
   createAgent,
   createAgentSkill,
@@ -414,12 +415,14 @@ export function RolesPage() {
       )}
 
       {loading ? (
-        <p class="text-sm text-neutral-400">Loading roles…</p>
+        <p class="text-sm text-neutral-400" role="status" aria-busy="true">Loading roles…</p>
       ) : agents.length === 0 ? (
         <>
-          <p class="rounded-lg border border-neutral-800 bg-neutral-900 px-4 py-6 text-sm text-neutral-400">
-            No roles in the catalog yet. Create the first one:
-          </p>
+          <EmptyState
+            compact
+            title="No roles in the catalog yet."
+            hint="The catalog is global: a role defines a prompt, skills and tool grants that agents can run. Fill in the form below to create the first one."
+          />
           <div class="mt-4">{newRoleForm}</div>
         </>
       ) : (

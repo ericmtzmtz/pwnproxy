@@ -3,6 +3,7 @@ import "@/style.css";
 import { ClientRouter } from "astro:transitions";
 import Sidebar from "@/ui/Sidebar.astro";
 import { NotificationLayer } from "@/components/notification/NotificationLayer";
+import { CommandPalette } from "@/components/CommandPalette";
 import { TokenGate } from "@/components/session/TokenGate";
 import { TOKEN_STORAGE_KEY } from "@/api/client";
 
@@ -169,6 +170,9 @@ const { title, page, fullBleed = false } = Astro.props;
     <!-- One WebSocket and toast stack for the whole document: it persists, so
          live toasts survive section changes and never open a second socket. -->
     <NotificationLayer client:load transition:persist="notification-layer" />
+    <!-- One command palette for the whole document: it persists, so the router
+         never leaves a second <dialog> or a second keyboard listener behind. -->
+    <CommandPalette client:idle transition:persist="command-palette" />
     <!-- Not persisted on purpose: its whole state derives from localStorage,
          and each page must re-arm the gate before anything behind it shows. -->
     <TokenGate client:load />
