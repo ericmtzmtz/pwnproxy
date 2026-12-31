@@ -13,7 +13,9 @@ const activeHref = activeHrefFor(current);
 const settings = NAV_ITEMS.find((item) => item.href === "/settings")!;
 
 function linkClass(href: string): string {
-  return `flex items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium transition-colors ${
+  // Compact rows (py-1.5 + leading-5 = 32px tall, above the 28px target) so
+  // the whole list fits the viewport without scrolling on a 900px window.
+  return `flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm leading-5 font-medium transition-colors ${
     activeHref === href
       ? "bg-primary-800/40 text-primary-200"
       : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
@@ -26,7 +28,7 @@ function linkClass(href: string): string {
   data-open={open}
   class="flex h-full flex-col border-r border-neutral-800 bg-neutral-900 transition-transform duration-200 max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:data-[open=false]:-translate-x-full lg:relative"
 >
-  <div class="flex shrink-0 items-center gap-2 border-b border-neutral-800 px-4 py-4">
+  <div class="flex shrink-0 items-center gap-2 border-b border-neutral-800 px-4 py-3">
     <span class="inline-flex h-5 w-5 items-center justify-center rounded-sm bg-solid text-[10px] font-bold text-white">
       P
     </span>
@@ -34,7 +36,7 @@ function linkClass(href: string): string {
     <span id="sidebar-session-name" class="ml-auto max-w-[100px] truncate rounded bg-primary-800/40 px-1.5 py-0.5 text-[10px] font-medium text-primary-200" title="Session">--</span>
   </div>
 
-  <nav aria-label="Primary" class="min-h-0 flex-1 overflow-y-auto px-2 py-3">
+  <nav aria-label="Primary" id="sidebar-nav" class="min-h-0 flex-1 overflow-y-auto px-2 py-2">
     <ul class="space-y-0.5">
       <li>
         <a href={DASHBOARD_ITEM.href} class={linkClass(DASHBOARD_ITEM.href)} aria-current={activeHref === DASHBOARD_ITEM.href ? "page" : undefined}>
@@ -47,8 +49,8 @@ function linkClass(href: string): string {
     </ul>
 
     {NAV_GROUPS.map((group) => (
-      <section aria-labelledby={groupHeadingId(group.heading)} class="mt-4">
-        <h2 id={groupHeadingId(group.heading)} class="px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-500">{group.heading}</h2>
+      <section aria-labelledby={groupHeadingId(group.heading)} class="mt-3">
+        <h2 id={groupHeadingId(group.heading)} class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-500">{group.heading}</h2>
         <ul aria-labelledby={groupHeadingId(group.heading)} class="space-y-0.5">
           {group.items.map((item) => (
             <li>
@@ -68,7 +70,7 @@ function linkClass(href: string): string {
     ))}
   </nav>
 
-  <div class="shrink-0 border-t border-neutral-800 px-2 pt-2">
+  <div class="shrink-0 border-t border-neutral-800 px-2 pt-1.5">
     <a href={settings.href} class={linkClass(settings.href)} aria-current={activeHref === settings.href ? "page" : undefined}>
       <span class="inline-flex h-4 w-4 shrink-0 items-center justify-center">
         <NavIcon name={settings.icon} />
@@ -83,7 +85,7 @@ function linkClass(href: string): string {
         popovertarget="sidebar-sessions-pop"
         aria-expanded="false"
         aria-controls="sidebar-sessions-pop"
-        class="flex w-full items-center gap-2.5 rounded-md px-3 py-2 text-sm font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200"
+        class="flex w-full items-center gap-2.5 rounded-md px-3 py-1.5 text-sm leading-5 font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200"
       >
         <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
         Sessions
@@ -97,6 +99,70 @@ function linkClass(href: string): string {
     <ThemeToggle />
   </div>
 </aside>
+
+<script is:inline>
+  // Sidebar scroll memory. Each section is its own HTML document, so the nav
+  // would otherwise start at the top on every click. This inline script runs
+  // before first paint: it restores the saved offset, then nudges the nav
+  // just enough to keep the current link fully visible.
+  // It sits AFTER </aside> on purpose: the nav is a flex child of the
+  // sidebar, and its height only settles once the footer below it is parsed.
+  // Read any earlier, the nav measures taller than it ends up (measured
+  // 551px instead of 432px on a 600px window) and the restored offset gets
+  // clamped to the wrong range.
+  // Mirrors src/navigation/sidebarScroll.ts (guarded by
+  // tests/sidebarScroll.test.ts); keep the key and the rules in sync.
+  (function () {
+    var KEY = "pwnproxy-sidebar-scroll";
+    var MARGIN = 8;
+    var nav = document.getElementById("sidebar-nav");
+    if (!nav) return;
+
+    function maxScroll() { return Math.max(0, nav.scrollHeight - nav.clientHeight); }
+    function clamp(value, max) { return Math.min(Math.max(0, value), max); }
+
+    function parse(raw) {
+      if (typeof raw !== "string") return null;
+      var trimmed = raw.trim();
+      if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return null;
+      var value = Number(trimmed);
+      return isFinite(value) ? value : null;
+    }
+
+    var stored = null;
+    try { stored = sessionStorage.getItem(KEY); } catch (err) { stored = null; }
+    var saved = parse(stored);
+    var max = maxScroll();
+    if (saved !== null) nav.scrollTop = clamp(saved, max);
+
+    // Only nav.scrollTop moves: no element-wide scroll API is used, because
+    // it can also move the page or other scrolling containers.
+    var active = nav.querySelector('a[aria-current="page"]');
+    if (active) {
+      var navRect = nav.getBoundingClientRect();
+      var linkRect = active.getBoundingClientRect();
+      var itemTop = linkRect.top - navRect.top + nav.scrollTop;
+      var itemBottom = itemTop + linkRect.height;
+      var current = nav.scrollTop;
+      var next = current;
+      if (itemTop - MARGIN < current) next = itemTop - MARGIN;
+      else if (itemBottom + MARGIN > current + nav.clientHeight) next = itemBottom + MARGIN - nav.clientHeight;
+      next = clamp(next, max);
+      if (next !== current) nav.scrollTop = next;
+    }
+
+    function save() {
+      try { sessionStorage.setItem(KEY, String(Math.round(nav.scrollTop))); } catch (err) { /* storage blocked: this page only */ }
+    }
+    var pending = false;
+    nav.addEventListener("scroll", function () {
+      if (pending) return;
+      pending = true;
+      requestAnimationFrame(function () { pending = false; save(); });
+    }, { passive: true });
+    window.addEventListener("pagehide", save);
+  })();
+</script>
 
 <!-- Switch session modal -->
 <div id="modal-switch" class="fixed inset-0 z-50 hidden flex items-center justify-center bg-black/60">
