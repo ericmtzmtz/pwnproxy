@@ -3,49 +3,63 @@ import type { PwnAgentTurn } from "@/api/pwnagent/types";
 import { LINK_BTN } from "./agentsUi";
 import { orchestratorState } from "./boardModel";
 
-export interface OrchestratorStripProps {
+export interface OrchestratorLineProps {
   turns: PwnAgentTurn[];
   runStatus: string;
   approvesPending: number;
   terminal: boolean;
   /** Opens the participant and turn detail (participants live there). */
   onOpenDetail: () => void;
-  turnsOpen?: boolean;
+  /**
+   * The turn's error is already shown elsewhere on screen (the run's failure
+   * notice): it is not repeated in this line.
+   */
+  hideError?: boolean;
 }
 
 /**
- * Thin strip under the band: the orchestrator's derived state (the last
- * turn), the turn count and the way into the turn detail.
+ * The orchestrator's derived state in the board's toolbar: one truncated
+ * line — the last turn's state in words, its error when it failed (unless the
+ * failure notice already shows it), the turn count and «Detail» into the
+ * participants & turns list. It used to be a strip of its own;
+ * the strip is gone and the line lives with the layout controls so the board
+ * gets that row back.
+ *
+ * The text truncates (`min-w-0 truncate` on its own span) and «Detail» is
+ * `flex-none`: the button is NEVER clipped at the end of the line.
  */
-export function OrchestratorStrip({
+export function OrchestratorLine({
   turns,
   runStatus,
   approvesPending,
   terminal,
   onOpenDetail,
-}: OrchestratorStripProps) {
+  hideError = false,
+}: OrchestratorLineProps) {
   const state = orchestratorState(turns, runStatus, approvesPending, terminal);
+  const error = hideError ? null : state.error;
   return (
-    <div class="flex flex-none items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-3 py-1">
-      <span
-        aria-hidden="true"
-        class="inline-flex h-5 w-5 flex-none items-center justify-center rounded-full bg-neutral-800 text-[9px] font-semibold text-neutral-300"
-      >
-        OR
-      </span>
-      <span class="flex-none text-xs font-medium text-neutral-200">Orchestrator</span>
-      <span class="flex-none text-xs text-primary-300">{state.label}</span>
-      {state.error && (
-        <span class="min-w-0 truncate text-[11px] text-danger-300" title={state.error}>
-          {state.error}
+    <div
+      class="flex min-w-0 flex-1 items-baseline gap-1.5 text-[11px] text-neutral-300"
+      data-orchestrator-line="true"
+    >
+      <span class="flex min-w-0 flex-1 items-baseline gap-1.5 truncate">
+        <span class="flex-none font-medium text-neutral-400">Orchestrator</span>
+        <span class="flex-none text-primary-300" data-orchestrator-state="true">
+          {state.label}
         </span>
-      )}
-      <span class="ml-auto flex-none text-[11px] text-muted-500">
-        {state.turns === 0 ? "No turns yet" : state.turns === 1 ? "1 turn" : `${state.turns} turns`}
+        {error !== null && (
+          <span class="min-w-0 truncate text-danger-300" title={error}>
+            · {error}
+          </span>
+        )}
+        <span class="flex-none text-muted-500">
+          · {state.turns === 0 ? "No turns yet" : state.turns === 1 ? "1 turn" : `${state.turns} turns`}
+        </span>
       </span>
       <button
         type="button"
-        class={`${LINK_BTN} flex-none`}
+        class={`${BTN_DETAIL} flex-none`}
         onClick={onOpenDetail}
         aria-label="Participants and turns"
       >
@@ -54,3 +68,6 @@ export function OrchestratorStrip({
     </div>
   );
 }
+
+/** The «Detail» link: a neutral, underlined text button with `flex-none` sizing. */
+const BTN_DETAIL = `${LINK_BTN} whitespace-nowrap`;

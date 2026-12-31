@@ -44,8 +44,9 @@ test("an unlisted key is custom, never undefined and never a throw", () => {
 });
 
 test("badge and accent classes come from the documented table", () => {
-  assert.equal(categoryOf("web-vulns").badgeClass, "bg-red-900/40 text-red-400");
-  assert.equal(categoryOf("web-vulns").accentClass, "bg-red-400");
+  // Offensive is pink (not red: red reads as an error next to the danger tones).
+  assert.equal(categoryOf("web-vulns").badgeClass, "bg-pink-900/40 text-pink-400");
+  assert.equal(categoryOf("web-vulns").accentClass, "bg-pink-400");
   assert.equal(categoryOf("binary-auditor").badgeClass, "bg-blue-900/40 text-blue-400");
   assert.equal(categoryOf("binary-auditor").accentClass, "bg-blue-400");
   assert.equal(categoryOf("taxonomy-planner").badgeClass, "bg-purple-900/40 text-purple-400");

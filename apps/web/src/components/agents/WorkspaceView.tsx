@@ -16,20 +16,35 @@ import type { PwnAgentTask, PwnAgentTaskStatus } from "@/api/pwnagent/types";
 import { formatDateTimeShort } from "@/utils/formatTimestamp";
 import { ActivityView } from "./ActivityView";
 import { AddTaskDialog, type AddTaskInput } from "./AddTaskDialog";
+import { AskModal } from "./AskModal";
+import { AskNotice } from "./AskNotice";
 import { BottomDrawer } from "./BottomDrawer";
 import { ChatPanel } from "./ChatPanel";
 import { EndRunDialog } from "./EndRunDialog";
 import { FindingsStrip } from "./FindingsStrip";
-import { OrchestratorStrip } from "./OrchestratorStrip";
+import { OrchestratorLine } from "./OrchestratorStrip";
 import { ParticipantsTurns, TaskDetail } from "./RightPanel";
-import { RunBand } from "./RunBand";
+import { StatusRegions } from "./StatusRegions";
+import { runStateView, type RunStateView } from "./runState";
+import { useElementBox } from "./useObstacleEndPadding";
 import { TaskBoard, type BoardGroupMode } from "./TaskBoard";
 import { TaskGraph } from "./TaskGraph";
 import { TurnDialog } from "./TurnDialog";
 import {
+  approvalAskId,
+  askDeparture,
+  askId,
+  buildAsks,
+  departureLatchAfter,
+  questionAskId,
+  resolveQuestionLink,
+  selectionIndex,
+  type QuestionAsk,
+  type ShownAsks,
+} from "./asks";
+import {
   chatComposerState,
   effectiveRunStatus,
-  endpointSummary,
   errorMessage,
   formatStopResult,
   isTerminalRunStatus,
@@ -39,13 +54,12 @@ import {
   runTitle,
   taskStatusLabel,
   workspaceCapabilities,
+  workspaceNotice,
 } from "./agentsState";
-import { BTN, BTN_DANGER, LINK_BTN, SEG_OFF, SEG_ON } from "./agentsUi";
+import { BTN, BTN_DANGER, SEG_OFF, SEG_ON } from "./agentsUi";
 import {
   TASK_MOVE_OPTIONS,
   areaOf,
-  countTasks,
-  footerCounts,
   specialistName,
   type RoleNameMap,
 } from "./boardModel";
@@ -53,6 +67,30 @@ import { useWorkspaceRun, type RegisterWsHandler } from "./useWorkspaceRun";
 
 /** Board (task by task) or Graph (who takes part, what came from what). */
 export type WorkspaceLayout = "board" | "graph";
+
+/**
+ * Whether the conversation was collapsed: remembered across visits (per
+ * browser, not per run — the person wants the room, not one run's room).
+ * Storage can throw (private mode, quota): collapse works either way.
+ */
+const CHAT_COLLAPSED_KEY = "agents-chat-collapsed";
+
+export function readChatCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(CHAT_COLLAPSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeChatCollapsed(collapsed: boolean): void {
+  try {
+    if (collapsed) window.localStorage.setItem(CHAT_COLLAPSED_KEY, "1");
+    else window.localStorage.removeItem(CHAT_COLLAPSED_KEY);
+  } catch {
+    // Storage unavailable: the toggle still works for this visit.
+  }
+}
 
 const LAYOUTS: ReadonlyArray<{ id: WorkspaceLayout; label: string }> = [
   { id: "board", label: "Board" },
@@ -86,7 +124,6 @@ export interface WorkspaceViewProps {
   /** The shared room socket is connected: a reconnect re-reads run and findings. */
   connected: boolean;
   onRunsChanged: () => void | Promise<void>;
-  onOpenActivity: () => void;
   notify: (message: string) => void;
   fail: (message: string) => void;
   clearStatus: () => void;
@@ -95,10 +132,33 @@ export interface WorkspaceViewProps {
   onLayoutChange: (layout: WorkspaceLayout) => void;
   /** Open the page's New run dialog (the chat's ending note offers it). */
   onNewRun: () => void;
+  /**
+   * The compact run state (word, tone, detail, metrics) for the page header:
+   * the workspace owns tasks, turns and approvals, so it derives it here and
+   * sends it up (null when there is no run state to show yet).
+   */
+  onRunState: (state: RunStateView | null) => void;
+  /** A request from the page's state dialog to open a task (new seq each time). */
+  openTaskRequest?: { taskId: string; seq: number } | null;
+  /** The page's notice and error, shown in the board's own stack while the workspace is on screen. */
+  notice: string | null;
+  error: string | null;
+  onDismissNotice: () => void;
+  onDismissError: () => void;
+  /**
+   * The failed-run notice key already closed by the person (owned by the page
+   * so going to Activity and back does not bring a closed failure back) and
+   * the setter to remember a new one.
+   */
+  failureClosedKey: string | null;
+  onDismissFailure: (key: string | null) => void;
+  /** The runs-list read failure the page paints in this workspace's stack (same row as the page's error). */
+  runsError: string | null;
+  onRetryRuns: () => void;
 }
 
 /**
- * Interactive run view, laid out around the task board: the band on top
+ * Interactive run view, laid out around the task board: the state chip in the page header
  * says what is going on now (headline derived from the active tasks, or from
  * the orchestrator's turn when there is none), the ORDER of the middle is a
  * Board (task by task, grouped by area of work or by agent) or a Graph (who
@@ -107,14 +167,14 @@ export interface WorkspaceViewProps {
  * findings strip and a hidden drawer (full task list + Activity) close the
  * page.
  *
- * Both layouts share the band, the orchestrator strip, the chat, the findings
+ * Both layouts share the orchestrator line, the chat, the findings
  * strip, the drawer and ONE selection: `openTask` is the single function every
- * path (board card, graph node, drawer row, the band's waiting button and the
+ * path (board card, graph node, drawer row, the notice's wait button and the
  * orchestrator's Detail) goes through, so a click never lands on a closed or
  * unrelated panel.
  *
  * PwnAgent runs get everything; external and unknown-origin runs only get
- * the band and their approvals (approvals stay decidable while the run is
+ * their approvals (approvals stay decidable while the run is
  * live), which is also where their Activity view opens.
  */
 export function WorkspaceView({
@@ -124,13 +184,22 @@ export function WorkspaceView({
   registerWsHandler,
   connected,
   onRunsChanged,
-  onOpenActivity,
   notify,
   fail,
   clearStatus,
   layout,
   onLayoutChange,
   onNewRun,
+  onRunState,
+  openTaskRequest = null,
+  notice,
+  error,
+  onDismissNotice,
+  onDismissError,
+  failureClosedKey,
+  onDismissFailure,
+  runsError,
+  onRetryRuns,
 }: WorkspaceViewProps) {
   const pwnagent = normalizeRunOrigin(run.origin) === "pwnagent";
   const ws = useWorkspaceRun({
@@ -145,18 +214,22 @@ export function WorkspaceView({
   const terminal = caps.terminal;
 
   // Selection and layout: owned here so the board, the graph, the drawer and
-  // the band all share one selection and one open/close rule.
+  // the notice all share one selection and one open/close rule.
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [mode, setMode] = useState<BoardGroupMode>("area");
   const [revealSelection, setRevealSelection] = useState(0);
-  const [chatCollapsed, setChatCollapsed] = useState(false);
+  const [chatCollapsed, setChatCollapsedState] = useState<boolean>(readChatCollapsed);
+  const setChatCollapsed = useCallback((collapsed: boolean): void => {
+    setChatCollapsedState(collapsed);
+    writeChatCollapsed(collapsed);
+  }, []);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [peopleOpen, setPeopleOpen] = useState(false);
   const [candidates, setCandidates] = useState<HuntCandidateItem[]>([]);
   const [candidatesLoading, setCandidatesLoading] = useState(false);
   const [candidatesError, setCandidatesError] = useState<string | null>(null);
   // Requests sent in this run, from the run's budget (declared by agents, not
-  // measured by the proxy); null until known -> the band reads "No data".
+  // measured by the proxy); null until known -> the chip reads "No data".
   const [totalRequests, setTotalRequests] = useState<number | null>(null);
 
   const [participantId, setParticipantId] = useState("");
@@ -167,7 +240,53 @@ export function WorkspaceView({
   const [stopping, setStopping] = useState(false);
 
   const [decidingId, setDecidingId] = useState<number | null>(null);
+  // Sync guard: a second click on Approve/Reject (double click, or the same
+  // handler firing twice before React re-renders the disabled button) is
+  // rejected here, not only by the `disabled` attribute.
+  const decidingRef = useRef<Set<number>>(new Set());
+  const answeringRef = useRef(false);
   const [decisionReasons, setDecisionReasons] = useState<Record<number, string>>({});
+  // The floating notice's own state: WHICH ask it shows (by identity, not by
+  // position — the list can change while the person is looking at it), the
+  // last position it was at (fallback when the ask is gone), whether it is a
+  // pill, whether the modal is open (ONLY a click opens it) and what went
+  // wrong deciding (kept until the next try; the reason typed survives).
+  const [selectedAskId, setSelectedAskId] = useState<string | null>(null);
+  const [askIndex, setAskIndex] = useState(0);
+  const [noticeMinimized, setNoticeMinimized] = useState(false);
+  const [askModalOpen, setAskModalOpen] = useState(false);
+  const [askActionError, setAskActionError] = useState<string | null>(null);
+  // Question answer drafts, keyed by task id: kept across navigation and
+  // modal close, cleared only when the answer is sent successfully.
+  const [answerDrafts, setAnswerDrafts] = useState<Record<string, string>>({});
+  // What the notice/modal were showing on the LAST render (ids of every ask,
+  // whether the modal was open and on which ask): the one rule for an ask
+  // that disappears (`askDeparture`) reads it to tell «decided elsewhere»
+  // from one that was simply never on screen, or decided here.
+  const shownAsksRef = useRef<ShownAsks | null>(null);
+  // Selection the last departure fixed: the «decided/answered elsewhere» note
+  // is latched to it (see `departureLatchAfter`).
+  const noteSelectionAfterRef = useRef<string | null>(null);
+  const [decidedElsewhere, setDecidedElsewhere] = useState<{
+    approvalId: number;
+    approval: HuntApprovalItem | null;
+  } | null>(null);
+  // A question the person was looking at that was answered elsewhere (its
+  // task left `awaiting_human`, or a reply landed): the modal keeps the
+  // question's text and says so, offering no text field.
+  const [questionElsewhere, setQuestionElsewhere] = useState<{
+    taskId: string;
+    title: string;
+    question: string;
+  } | null>(null);
+  // While the modal switches from one approval to another its decision
+  // buttons are briefly disabled, so the second click of a double click can
+  // never land on the next approval (`decidingId` alone only covers the
+  // approval that is being decided). Set during RENDER (the new ask is
+  // already disabled on its first paint) and cleared 700 ms after.
+  const [switching, setSwitching] = useState(false);
+  const lastSwitchedIdRef = useRef<string>("");
+  const switchTimerRef = useRef<number | null>(null);
 
   const [roleKeys, setRoleKeys] = useState<string[]>([]);
   const [roleNames, setRoleNames] = useState<RoleNameMap>({});
@@ -179,16 +298,126 @@ export function WorkspaceView({
     () => ws.approvals.filter((approval) => approval.status === "pending"),
     [ws.approvals],
   );
+  // Everything the run waits on the person for: approvals first, then
+  // questions. Approvals only when this page may decide them (a read-only or
+  // external run keeps its current rules); questions only when the run can
+  // take messages at all (chat composer state "compose": ours and live).
+  const canAnswerQuestions = chatComposerState(run.origin, effectiveStatus).kind === "compose";
+  const askMessages = useMemo(
+    () =>
+      ws.messages.map((m) => ({
+        id: m.id,
+        kind: m.kind,
+        task_id: m.task_id,
+        in_reply_to: m.in_reply_to,
+        body: m.body,
+        payload: m.payload as Record<string, unknown> | null,
+      })),
+    [ws.messages],
+  );
+  const asks = useMemo(
+    () => buildAsks(ws.approvals, ws.tasks, caps.canDecideApprovals, canAnswerQuestions, askMessages),
+    [ws.approvals, ws.tasks, caps.canDecideApprovals, canAnswerQuestions, askMessages],
+  );
+  const askCount = asks.all.length;
+  // Selection is by IDENTITY: the ask on display is the one with
+  // `selectedAskId`, wherever it moved in the list; arrivals or departures
+  // elsewhere never change what the notice/modal show. Only when the
+  // selected one is gone does the fallback slot (clamped) decide.
+  const safeAskIndex = selectionIndex(asks, selectedAskId, askIndex);
+  const selectedAsk = safeAskIndex >= 0 ? asks.all[safeAskIndex] : null;
+  const shownAskId = selectedAsk !== null ? askId(selectedAsk) : "";
+  const onIndexChange = useCallback(
+    (next: number): void => {
+      const ask = asks.all[next];
+      if (ask === undefined) return;
+      setSelectedAskId(askId(ask));
+      setAskIndex(next);
+      // Moving to another ask by hand drops a note about a departed one
+      // (a "decided elsewhere" view belongs to the ask it was raised for).
+      setDecidedElsewhere(null);
+      setQuestionElsewhere(null);
+    },
+    [asks],
+  );
+  // Keep the selected id in sync when the person has not chosen one yet
+  // (first render) so the first ask on screen is identified and stays put
+  // when others arrive before it.
+  useEffect(() => {
+    if (selectedAskId === null && selectedAsk !== null) {
+      setSelectedAskId(askId(selectedAsk));
+    }
+  }, [selectedAskId, selectedAsk]);
+  // Switching to another approval (or question) disables its decision buttons
+  // for 700 ms: a fast second click aimed at the old button can never land on
+  // the new one. The flag is set DURING RENDER (the very first paint of the
+  // new ask is already disabled — no window after paint) and cleared 700 ms
+  // later by a timer.
+  if (shownAskId !== "" && shownAskId !== lastSwitchedIdRef.current) {
+    lastSwitchedIdRef.current = shownAskId;
+    if (!switching) setSwitching(true);
+  }
+  useEffect(() => {
+    if (!switching) return undefined;
+    if (switchTimerRef.current !== null) window.clearTimeout(switchTimerRef.current);
+    switchTimerRef.current = window.setTimeout(() => {
+      switchTimerRef.current = null;
+      setSwitching(false);
+    }, 700);
+    return () => {
+      if (switchTimerRef.current !== null) {
+        window.clearTimeout(switchTimerRef.current);
+        switchTimerRef.current = null;
+      }
+    };
+  }, [switching, shownAskId]);
   const title = runTitle(run, formatDateTimeShort);
   const selectedTask = useMemo(
     () => ws.tasks.find((task) => task.id === selectedTaskId) ?? null,
     [ws.tasks, selectedTaskId],
   );
-  const counts = useMemo(() => countTasks(ws.tasks), [ws.tasks]);
+  // Compact run state for the page header (word + tone + detail + metrics):
+  // derived here because this view owns tasks, turns, approvals and the
+  // request count; sent up once per change of the DATA. No clock here: the
+  // time readouts are computed in the leaf that prints them (RunStateChip and
+  // its dialog, RunStateMetrics), so a second passing never re-renders this
+  // view, the board, the graph or the chat.
+  const runState = useMemo(
+    () =>
+      runStateView({
+        run,
+        runStatus: effectiveStatus,
+        tasks: ws.tasks,
+        turns: ws.turns,
+        loading: ws.loading,
+        terminal,
+        pwnagent,
+        totalRequests,
+        pendingApprovals,
+        waitingForPerson: askCount,
+        originNote: workspaceNotice(run.origin),
+        formatDate: formatDateTimeShort,
+      }),
+    [
+      run,
+      effectiveStatus,
+      ws.tasks,
+      ws.turns,
+      ws.loading,
+      terminal,
+      pwnagent,
+      totalRequests,
+      pendingApprovals,
+      askCount,
+    ],
+  );
+  useEffect(() => {
+    onRunState(runState);
+  }, [runState, onRunState]);
 
   /**
    * ONE selection/open rule used by every path: picking a task (board card,
-   * graph node, drawer row, band button) selects it, closes the turns view
+   * graph node, drawer row, notice button) selects it, closes the turns view
    * and — critical — opens the conversation panel when it was collapsed, so a
    * click can never select a task that stays hidden behind the collapsed rail.
    */
@@ -205,25 +434,160 @@ export function WorkspaceView({
     setChatCollapsed(false);
   }, []);
 
-  // Announce a pending approval that arrives live through the always-mounted
-  // `role="status"` region of the page (the banner itself mounts abruptly).
-  // Approvals already pending on load are part of the page, not an arrival.
-  const announcedApprovalsRef = useRef<Set<number>>(new Set());
-  const approvalsSeededRef = useRef(false);
+  // The page's state dialog asked to open a task (the one waiting for the
+  // person when no notice offers it): same ONE selection rule as any click.
+  const lastOpenSeqRef = useRef(0);
+  useEffect(() => {
+    if (openTaskRequest === null || openTaskRequest.seq === lastOpenSeqRef.current) return;
+    lastOpenSeqRef.current = openTaskRequest.seq;
+    openTask(openTaskRequest.taskId);
+  }, [openTaskRequest, openTask]);
+
+  // A pending approval that ARRIVES is announced by the floating notice only
+  // (its own title and count, one place on screen). If the notice is a pill
+  // the count updates and the pill does NOT reopen: the person may be typing
+  // in the chat and the notice never takes focus.
+  //
+  // Height of the bottom bars (findings strip + footer): the floating notice
+  // and its pill are raised above them by measuring, never by a fixed number,
+  // so they never cover the results strip nor the board's last card.
+  const bottomBarRef = useRef<HTMLDivElement | null>(null);
+  const bottomBarObserver = useRef<ResizeObserver | null>(null);
+  const [bottomBarHeight, setBottomBarHeight] = useState(0);
+  // Callback ref (not an effect): the bar is not in the DOM while the run is
+  // loading, so a one-shot effect would measure nothing. Attaching the node
+  // measures it then and keeps measuring on resize.
+  const attachBottomBar = useCallback((node: HTMLDivElement | null): void => {
+    bottomBarRef.current = node;
+    if (bottomBarObserver.current !== null) {
+      bottomBarObserver.current.disconnect();
+      bottomBarObserver.current = null;
+    }
+    if (node === null) return;
+    const measure = (): void =>
+      setBottomBarHeight(Math.round(node.getBoundingClientRect().height));
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    bottomBarObserver.current = observer;
+  }, []);
+  const noticeBottomPx = bottomBarHeight + 8;
+  // The approval notice's own element: the board and the graph measure its
+  // REAL box to know where a column's content must keep a padding so the last
+  // card can be scrolled above it (never a fixed number, never shrinking the
+  // columns), and the toast stack reads its height to sit above it when the
+  // board is too narrow for both.
+  const [askNoticeEl, setAskNoticeEl] = useState<HTMLElement | null>(null);
+  const [askBox, setAskBox] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const onAskBox = useCallback((box: { width: number; height: number } | null): void => {
+    setAskBox((prev) => {
+      const next = box ?? { width: 0, height: 0 };
+      return prev.width === next.width && prev.height === next.height ? prev : next;
+    });
+  }, []);
+  const [overlayWidth, setOverlayWidth] = useState(0);
+  const [toastWidth, setToastWidth] = useState(0);
+  // The toast stack floats bottom-right of the board column (left of the
+  // conversation, open or collapsed, above the bottom row). When the column
+  // is too narrow to hold the stack beside the approval notice, the stack is
+  // lifted above the notice instead of covering it.
+  const toastLift =
+    askBox.height > 0 &&
+    toastWidth > 0 &&
+    overlayWidth > 0 &&
+    overlayWidth - 12 - toastWidth < 12 + askBox.width;
+  const toastBottom = toastLift ? askBox.height + 16 : 8;
+
+  // Every approval and question-task the page has SEEN, by id: an ask that
+  // leaves the pending list has to keep its data for the «decided/answered
+  // elsewhere» view. A list ref would not do: by the time the departure is
+  // noticed, the list already holds the new data (the departed one is gone).
+  const knownApprovalsRef = useRef<Map<number, HuntApprovalItem>>(new Map());
+  useEffect(() => {
+    for (const approval of ws.approvals) knownApprovalsRef.current.set(approval.id, approval);
+  }, [ws.approvals]);
+  const knownQuestionsRef = useRef<Map<string, QuestionAsk>>(new Map());
+  useEffect(() => {
+    for (const question of asks.questions) knownQuestionsRef.current.set(question.taskId, question);
+  }, [asks.questions]);
+  // An ask that WAS on screen in the modal and has left the list without a
+  // decision from here was decided elsewhere: the modal keeps the LAST DATA
+  // it was showing (no Approve/Reject, only Close/Next). The snapshot of what
+  // was shown is updated on EVERY render (modal open or not), so an ask that
+  // left while the modal was closed is never mistaken for one that was being
+  // looked at (`askDeparture` is the one rule, for approvals and questions).
+  // The selection is fixed up the same way: it never names an ask that no
+  // longer exists, so opening the modal later shows the ask the notice shows.
   useEffect(() => {
     if (ws.loading) return;
-    if (!approvalsSeededRef.current) {
-      approvalsSeededRef.current = true;
-      for (const approval of pendingApprovals) announcedApprovalsRef.current.add(approval.id);
+    const currentIds = asks.all.map(askId);
+    const decidedHere =
+      decidingId !== null
+        ? approvalAskId(decidingId)
+        : postingChat || answeringRef.current
+          ? shownAskId !== "" && shownAskId.startsWith("q:")
+            ? shownAskId
+            : null
+          : null;
+    const res = askDeparture({
+      previous: shownAsksRef.current,
+      currentIds,
+      selectedId: selectedAskId,
+      shownId: shownAskId,
+      modalOpen: askModalOpen,
+      decidedHere,
+    });
+    shownAsksRef.current = res.next;
+    if (res.selection !== selectedAskId) setSelectedAskId(res.selection);
+    if (res.gone === null || res.gone.reason !== "elsewhere") return;
+    const id = res.gone.id;
+    // The note is latched to the selection the departure just fixed (the
+    // next ask on display): it lives while the selection stays there and is
+    // dropped by a person's own move (Next/Previous, reopen/close, decide,
+    // answer) — never by the derived ask shown, which is the same rule in
+    // `departureLatchAfter`.
+    noteSelectionAfterRef.current = res.selection;
+    if (id.startsWith("a:")) {
+      const approvalId = Number(id.slice(2));
+      const last = knownApprovalsRef.current.get(approvalId) ?? null;
+      setDecidedElsewhere({ approvalId, approval: last });
       return;
     }
-    const fresh = pendingApprovals.filter(
-      (approval) => !announcedApprovalsRef.current.has(approval.id),
+    if (id.startsWith("q:")) {
+      const taskId = id.slice(2);
+      const gone = knownQuestionsRef.current.get(taskId);
+      if (gone === undefined) return;
+      setQuestionElsewhere({
+        taskId: gone.taskId,
+        title: gone.task.title ?? "",
+        question: gone.question,
+      });
+    }
+  }, [
+    asks,
+    askModalOpen,
+    shownAskId,
+    selectedAskId,
+    decidingId,
+    postingChat,
+    ws.loading,
+  ]);
+  // A «decided/answered elsewhere» note is latched to the selection the
+  // departure left (`departureLatchAfter`): it survives the fix-up of the
+  // selection, and a person's own move to another ask drops it.
+  useEffect(() => {
+    const latch = departureLatchAfter(
+      decidedElsewhere !== null ? { note: decidedElsewhere, selectionAfter: noteSelectionAfterRef.current } : null,
+      selectedAskId,
     );
-    if (fresh.length === 0) return;
-    for (const approval of fresh) announcedApprovalsRef.current.add(approval.id);
-    notify(`Approval needed: ${endpointSummary(fresh[0].action)}.`);
-  }, [pendingApprovals, ws.loading, notify]);
+    if (decidedElsewhere !== null && latch === null) setDecidedElsewhere(null);
+    const qlatch = departureLatchAfter(
+      questionElsewhere !== null ? { note: questionElsewhere, selectionAfter: noteSelectionAfterRef.current } : null,
+      selectedAskId,
+    );
+    if (questionElsewhere !== null && qlatch === null) setQuestionElsewhere(null);
+  }, [decidedElsewhere, questionElsewhere, selectedAskId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -248,7 +612,7 @@ export function WorkspaceView({
     };
   }, []);
 
-  // Chain candidates and request budget of this run (Findings strip + band).
+  // Chain candidates and request budget of this run (Findings strip + state chip).
   // Reload is driven by things that actually change them (a hunt event about
   // a candidate/budget/approval, a task closing, a turn ending) and grouped
   // with a short debounce, so a board notice alone never triggers two
@@ -429,8 +793,18 @@ export function WorkspaceView({
     approval: HuntApprovalItem,
     decision: "approved" | "rejected",
   ): Promise<void> => {
+    // Synchronous guard: while ANY decision is in flight every other decision
+    // is rejected — also one for a different approval (double click, or a
+    // click that lands before React re-rendered the disabled button) — not
+    // only by the `disabled` attribute.
+    if (decidingRef.current.size > 0) return;
+    decidingRef.current.add(approval.id);
     setDecidingId(approval.id);
     clearStatus();
+    setAskActionError(null);
+    // A decision from here moves on from any note about a departed ask.
+    setDecidedElsewhere(null);
+    setQuestionElsewhere(null);
     try {
       const reason = decisionReasons[approval.id]?.trim() || undefined;
       await decideHuntApproval(approval.id, decision, reason);
@@ -438,11 +812,77 @@ export function WorkspaceView({
       await ws.refresh();
       await onRunsChanged();
     } catch (err) {
-      fail(errorMessage(err, "Failed to decide the approval."));
+      const message = errorMessage(err, "Failed to decide the approval.");
+      // Shown ONCE, in the notice and the modal (never repeated in the page's
+      // StatusRegions); the reason typed stays put.
+      setAskActionError(message);
     } finally {
+      decidingRef.current.delete(approval.id);
       setDecidingId(null);
     }
   };
+
+  // Answer a task waiting on the person: the SAME call the chat uses for a
+  // reply (`post/page` chat with `in_reply_to`), only when the question
+  // message can be told with certainty (see `resolveQuestionLink`). A second
+  // answer while one is in flight (or before the button disables) is refused
+  // by the sync ref.
+  const onAnswer = async (
+    taskId: string,
+    text: string,
+    replyToId: number | null,
+  ): Promise<string | null> => {
+    if (answeringRef.current || postingChat) return "Sending…";
+    answeringRef.current = true;
+    setPostingChat(true);
+    clearStatus();
+    setAskActionError(null);
+    // An answer from here moves on from any note about a departed ask.
+    setQuestionElsewhere(null);
+    try {
+      const res = await postPwnAgentChat(
+        {
+          text,
+          run_id: runId,
+          ...(replyToId !== null ? { in_reply_to: replyToId } : {}),
+        },
+        participantId || undefined,
+      );
+      ws.applyMessage(res.message);
+      ws.applyTurn(res.turn);
+      // Sent: the draft for this task is cleared (only on success).
+      setAnswerDrafts((prev) => {
+        if (!(taskId in prev)) return prev;
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+      notify("Answer sent.");
+      void ws.refresh();
+      return null;
+    } catch (err) {
+      const message = errorMessage(err, "Failed to post the answer.");
+      // Shown ONCE, in the modal (never repeated in the page's StatusRegions).
+      setAskActionError(message);
+      return message;
+    } finally {
+      answeringRef.current = false;
+      setPostingChat(false);
+    }
+  };
+
+  const chatMessages = useMemo(
+    () =>
+      ws.messages.map((m) => ({
+        id: m.id,
+        kind: m.kind,
+        task_id: m.task_id,
+        in_reply_to: m.in_reply_to,
+        body: m.body,
+        payload: m.payload as Record<string, unknown> | null,
+      })),
+    [ws.messages],
+  );
 
   const onAddParticipant = async (name: string): Promise<string | null> => {
     if (addingParticipant) return "Adding…";
@@ -500,9 +940,68 @@ export function WorkspaceView({
     await onRunsChanged();
   };
 
-  const activityHref = `/agents?view=activity&run=${encodeURIComponent(runId)}`;
+  // The failed-run notice (the run's literal failure) lives in the ONE stack
+  // at the bottom-right of the board, on top of the status regions. Closing
+  // it is remembered by failure key in the PAGE (not here: this view unmounts
+  // on a view switch, and a closed failure must never come back on Activity
+  // and back). It is remembered per key, so another failure of another run
+  // (or another text) still opens.
+  const failure =
+    runState.failure !== null && runState.failure.key !== failureClosedKey ? runState.failure : null;
+  // The runs-list read failure (the page's error while some runs are already
+  // on screen) floats in this same stack with its Retry instead of a band in
+  // the flow: the board starts at the top, always.
+  const noticesStack = (
+    <StatusRegions
+      notice={notice}
+      error={error}
+      onDismissNotice={onDismissNotice}
+      onDismissError={onDismissError}
+      bottom={toastBottom}
+      onWidth={setToastWidth}
+      noticeMs={undefined}
+    >
+      {runsError !== null && (
+        <div
+          role="alert"
+          data-runs-error-notice="true"
+          title={runsError}
+          class="pointer-events-auto flex max-w-full items-start gap-2 rounded-lg border border-danger-800 bg-neutral-900 px-3 py-1.5 text-xs text-danger-300 shadow-lg"
+        >
+          <span class="line-clamp-3 min-w-0 break-words [overflow-wrap:anywhere]">{runsError}</span>
+          <button
+            type="button"
+            onClick={onRetryRuns}
+            class="flex-none rounded border border-danger-700 px-1.5 py-0.5 text-[11px] font-medium text-danger-300 hover:bg-danger-900/30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+          >
+            Retry
+          </button>
+        </div>
+      )}
+      {failure !== null && (
+        <p
+          role="alert"
+          data-run-failed-notice="true"
+          title={failure.text}
+          class="pointer-events-auto flex max-w-full items-start gap-2 rounded-lg border border-danger-800 bg-neutral-900 px-3 py-1.5 text-xs text-danger-300 shadow-lg"
+        >
+          <span class="line-clamp-3 min-w-0 break-words [overflow-wrap:anywhere]">{failure.text}</span>
+          <button
+            type="button"
+            aria-label="Close failure notice"
+            onClick={() => onDismissFailure(failure.key)}
+            class="flex-none rounded border border-danger-700 px-1.5 py-0.5 text-[11px] font-medium text-danger-300 hover:bg-danger-900/30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+          >
+            Close
+          </button>
+        </p>
+      )}
+    </StatusRegions>
+  );
+  const overlayRef = useElementBox<HTMLDivElement>((box) => {
+    setOverlayWidth(box === null ? 0 : box.width);
+  });
 
-  const onBandShown = !pwnagent || ws.error === null;
   const drawerPanel = (
     <BottomDrawer
       tasks={ws.tasks}
@@ -528,55 +1027,6 @@ export function WorkspaceView({
 
   return (
     <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-      {onBandShown && (
-        <RunBand
-          run={run}
-          runStatus={effectiveStatus}
-          tasks={ws.tasks}
-          turns={ws.turns}
-          loading={ws.loading}
-          terminal={terminal}
-          pwnagent={pwnagent}
-          totalRequests={totalRequests}
-          pendingApprovals={pendingApprovals}
-          canDecideApprovals={caps.canDecideApprovals}
-          decidingId={decidingId}
-          decisionReasons={decisionReasons}
-          onReasonChange={(approvalId, value) =>
-            setDecisionReasons((prev) => ({ ...prev, [approvalId]: value }))
-          }
-          onDecide={(approval, decision) => void onDecide(approval, decision)}
-          onOpenWaitingTask={(taskId) => openTask(taskId)}
-        />
-      )}
-
-      {caps.notice !== null && (
-        <div
-          role="note"
-          class="mx-3 mt-2 flex flex-none flex-wrap items-center gap-2 rounded-lg border border-warning-700 bg-warning-900/20 px-3 py-2 text-xs text-neutral-100"
-        >
-          <span class="font-medium">{caps.notice}</span>
-          <a
-            href={activityHref}
-            class={LINK_BTN}
-            onClick={(event) => {
-              if (
-                event.button === 0 &&
-                !event.metaKey &&
-                !event.ctrlKey &&
-                !event.shiftKey &&
-                !event.altKey
-              ) {
-                event.preventDefault();
-                onOpenActivity();
-              }
-            }}
-          >
-            Open Activity
-          </a>
-        </div>
-      )}
-
       {ws.error !== null && (
         <div
           id="agents-run-error"
@@ -604,40 +1054,42 @@ export function WorkspaceView({
       )}
 
       {!pwnagent ? (
+        // A run this page does not drive: its status lives in the header chip
+        // (and its dialog), its origin sentence where the chat box would be.
+        // Nothing here is editable; Activity is one click away.
         <>
-          <div class="min-h-0 flex-1 overflow-y-auto p-3">
-            <section class="rounded-lg border border-neutral-800 bg-neutral-900 p-3">
-              <h2 class="text-sm font-medium text-neutral-50">{title}</h2>
-              <p class="mt-0.5 text-xs text-neutral-400">
-                {runStatusLabel(effectiveStatus)} · started {formatDateTimeShort(run.started_at)}
-                {run.ended_at && ` · ended ${formatDateTimeShort(run.ended_at)}`}
-              </p>
-              <p class="mt-2 text-xs text-neutral-400">
-                {caps.terminal
-                  ? "This run is closed: no further writes are accepted."
-                  : "Monitoring only: the agent client that owns this run drives it, and its conversation and board are not shown here."}
-              </p>
-              <button type="button" class={`${BTN} mt-2`} onClick={() => setDrawerOpen(true)}>
-                Open Activity
-              </button>
-            </section>
+          <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div class="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-6">
+              <div class="max-w-md rounded-lg border border-dashed border-neutral-800 bg-neutral-900 px-5 py-6 text-center">
+                <p class="text-sm font-medium text-neutral-100">{caps.notice}</p>
+                <p class="mt-1 text-xs text-neutral-400">
+                  {caps.terminal
+                    ? "This run is closed: no further writes are accepted."
+                    : "Monitoring only: the agent client that owns this run drives it, and its conversation and board are not shown here."}
+                </p>
+                <button type="button" class={`${BTN} mt-4`} onClick={() => setDrawerOpen(true)}>
+                  Open Activity
+                </button>
+              </div>
+            </div>
+            {/* The one stack of notices and errors: bottom-right of the area, above the bottom row. */}
+            <div ref={overlayRef} class="pointer-events-none absolute inset-0">
+              {noticesStack}
+            </div>
+            {drawerOpen && drawerPanel}
           </div>
-          {drawerOpen && drawerPanel}
         </>
       ) : ws.loading && ws.state === null && ws.error === null ? (
         <p class="p-4 text-sm text-neutral-400">Loading run…</p>
       ) : (
         <>
-          <OrchestratorStrip
-            turns={ws.turns}
-            runStatus={effectiveStatus}
-            approvesPending={pendingApprovals.length}
-            terminal={terminal}
-            onOpenDetail={openTurns}
-          />
-
           <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden lg:flex-row">
             <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+              {/* Relative anchor for the notice/error stack: bottom-right of
+                  the board column — left of the conversation (open or
+                  collapsed), above the bottom row, never over the approval
+                  notice (the stack lifts above it when they would overlap). */}
+              <div class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               <div class="flex flex-none items-center gap-2 border-b border-neutral-800 px-3 py-1.5">
                 <div
                   role="group"
@@ -660,11 +1112,17 @@ export function WorkspaceView({
                     );
                   })}
                 </div>
-                <span class="min-w-0 flex-1 truncate text-[11px] text-muted-500">
-                  {layout === "board"
-                    ? `Grouped by ${mode === "area" ? "area of work" : "agent"}`
-                    : "Areas, specialists and what came from what"}
-                </span>
+                {/* The orchestrator's state lives in the board's own toolbar
+                    (one truncated line) instead of a strip of its own: the
+                    detail (participants & turns) opens from «Detail». */}
+                <OrchestratorLine
+                  turns={ws.turns}
+                  runStatus={effectiveStatus}
+                  approvesPending={pendingApprovals.length}
+                  terminal={terminal}
+                  onOpenDetail={openTurns}
+                  hideError={runState.failure !== null}
+                />
                 {layout === "board" ? (
                   <div class="flex flex-none items-center gap-2">
                     <div
@@ -718,6 +1176,7 @@ export function WorkspaceView({
                   live={!terminal}
                   roleNames={roleNames}
                   loading={ws.loading && ws.state === null}
+                  obstacle={askNoticeEl}
                 />
               ) : (
                 <TaskGraph
@@ -728,8 +1187,16 @@ export function WorkspaceView({
                   roleNames={roleNames}
                   loading={ws.loading && ws.state === null}
                   runId={run.id}
+                  obstacle={askNoticeEl}
                 />
               )}
+              {/* The one stack of notices and errors (the failed-run notice +
+                  the page's notice/error), absolute inside the board column:
+                  it never covers the conversation nor the bottom row. */}
+              <div ref={overlayRef} class="pointer-events-none absolute inset-0">
+                {noticesStack}
+              </div>
+              </div>
             </div>
 
             <aside
@@ -846,49 +1313,116 @@ export function WorkspaceView({
             {drawerOpen && drawerPanel}
           </div>
 
-          <FindingsStrip
-            candidates={candidates}
-            loading={candidatesLoading}
-            error={candidatesError}
-            tasks={ws.tasks}
-            closed={terminal}
-          />
-
-          <div class="flex flex-none items-center gap-3 border-t border-neutral-800 bg-neutral-900 px-3 py-1">
-            <span class="min-w-0 flex-1 truncate text-[11px] text-muted-500">
-              {footerCounts(counts)}
-            </span>
-            <button
-              type="button"
-              class={BTN}
-              aria-expanded={drawerOpen ? "true" : "false"}
-              aria-controls="agents-bottom-drawer"
-              onClick={() => setDrawerOpen((open) => !open)}
+          {/* One row at the foot: findings + tasks done + actions. The notice
+              measures this bar's height so it floats above it, never over the
+              results or the buttons. */}
+          <div ref={attachBottomBar} class="flex flex-none flex-col">
+            <FindingsStrip
+              candidates={candidates}
+              loading={candidatesLoading}
+              error={candidatesError}
+              tasks={ws.tasks}
+              closed={terminal}
             >
-              {drawerOpen ? "Hide tasks & activity" : "Tasks & activity"}
-            </button>
-            {caps.canRunTurn && (
-              <button type="button" class={BTN} onClick={() => setTurnOpen(true)}>
-                Run a turn
+              <button
+                type="button"
+                class={BTN}
+                aria-expanded={drawerOpen ? "true" : "false"}
+                aria-controls="agents-bottom-drawer"
+                onClick={() => setDrawerOpen((open) => !open)}
+              >
+                {drawerOpen ? "Hide tasks & activity" : "Tasks & activity"}
               </button>
-            )}
-            {caps.canStop && (
-              <button type="button" class={BTN} disabled={stopping} onClick={() => void onStop()}>
-                {stopping ? "Stopping…" : "Stop"}
-              </button>
-            )}
-            {caps.canEndRun && (
-              <button type="button" class={BTN_DANGER} onClick={() => setEndOpen(true)}>
-                End run
-              </button>
-            )}
-            {caps.terminal && (
-              <span class="flex-none text-[11px] text-neutral-400">Run ended — read-only.</span>
-            )}
+              {caps.canRunTurn && (
+                <button type="button" class={BTN} onClick={() => setTurnOpen(true)}>
+                  Run a turn
+                </button>
+              )}
+              {caps.canStop && (
+                <button type="button" class={BTN} disabled={stopping} onClick={() => void onStop()}>
+                  {stopping ? "Stopping…" : "Stop"}
+                </button>
+              )}
+              {caps.canEndRun && (
+                <button type="button" class={BTN_DANGER} onClick={() => setEndOpen(true)}>
+                  End run
+                </button>
+              )}
+            </FindingsStrip>
           </div>
         </>
       )}
 
+      {/* The floating notice and its modal: fixed size, never in the flow,
+          never focused, only a click opens the modal. Hidden while the
+          AddTask/Turn/End dialogs are open so they never stack on a dialog. */}
+      {!taskOpen && !turnOpen && !endOpen && (
+        <AskNotice
+          asks={asks}
+          index={safeAskIndex}
+          onIndexChange={onIndexChange}
+          minimized={noticeMinimized}
+          onMinimize={() => setNoticeMinimized(true)}
+          onRestore={() => setNoticeMinimized(false)}
+          onOpenDetails={() => {
+            // Opening the modal always shows the ask the notice is showing:
+            // a "decided elsewhere" note from an earlier look never sticks.
+            setDecidedElsewhere(null);
+            setQuestionElsewhere(null);
+            setAskModalOpen(true);
+            setAskActionError(null);
+          }}
+          decidingId={decidingId}
+          switching={switching}
+          onDecide={(approval, decision) => void onDecide(approval, decision)}
+          onOpenTask={(taskId) => {
+            setNoticeMinimized(true);
+            openTask(taskId);
+          }}
+          actionError={askActionError}
+          questionLink={(taskId) => resolveQuestionLink(taskId, chatMessages)}
+          bottomPx={noticeBottomPx}
+          nodeRef={setAskNoticeEl}
+          onBox={onAskBox}
+        />
+      )}
+      <AskModal
+        open={askModalOpen}
+        onClose={() => {
+          setAskModalOpen(false);
+          setAskActionError(null);
+          setDecidedElsewhere(null);
+          setQuestionElsewhere(null);
+        }}
+        asks={asks}
+        index={safeAskIndex}
+        onIndexChange={(next) => {
+          setDecidedElsewhere(null);
+          setQuestionElsewhere(null);
+          onIndexChange(next);
+        }}
+        decidingId={decidingId}
+        decisionReasons={decisionReasons}
+        onReasonChange={(approvalId, value) =>
+          setDecisionReasons((prev) => ({ ...prev, [approvalId]: value }))
+        }
+        onDecide={(approval, decision) => void onDecide(approval, decision)}
+        decidedElsewhere={decidedElsewhere}
+        onDismissDecidedElsewhere={() => {
+          setDecidedElsewhere(null);
+          setQuestionElsewhere(null);
+        }}
+        questionElsewhere={questionElsewhere}
+        onOpenTask={(taskId) => openTask(taskId)}
+        onAnswer={onAnswer}
+        messages={chatMessages}
+        answerDrafts={answerDrafts}
+        onAnswerDraft={(taskId, value) =>
+          setAnswerDrafts((prev) => ({ ...prev, [taskId]: value }))
+        }
+        actionError={askActionError}
+        busy={decidingId !== null || postingChat || switching}
+      />
       <AddTaskDialog
         open={taskOpen}
         onClose={() => setTaskOpen(false)}

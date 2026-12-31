@@ -29,7 +29,6 @@ import {
   runCostSummary,
   filterCount,
   filterTasks,
-  footerCounts,
   formatDuration,
   groupAgents,
   groupBoard,
@@ -194,7 +193,6 @@ test("an unknown status is opened, not counted as working nor proposed, and keep
   assert.equal(isActiveTask({ status: "done" }), false);
   // Never "Working" and never "Proposed".
   assert.equal(taskStateOf("awaiting_review").label, "awaiting_review");
-  assert.equal(footerCounts(counts), "1 working · 1 proposed · 2 with no known state");
 });
 
 test("reviewer is a Validation role", () => {
@@ -265,7 +263,7 @@ test("unknown role goes to Other; Other is the last column", () => {
   assert.equal(board.columns[1].area.label, "Other");
 });
 
-test("columnSummary and footerCounts count every state and discarded apart", () => {
+test("columnSummary counts every state and discarded apart", () => {
   const board = groupBoard([
     task({ id: "1", role: "api-audit", status: "in_progress" }),
     task({ id: "2", role: "api-audit", status: "in_progress" }),
@@ -273,16 +271,6 @@ test("columnSummary and footerCounts count every state and discarded apart", () 
     task({ id: "4", role: "api-audit", status: "discarded" }),
   ]);
   assert.equal(columnSummary(board.columns[0]), "2 working · 1 done · 1 discarded");
-  assert.equal(footerCounts(countTasks([])), "No tasks");
-  assert.equal(
-    footerCounts(countTasks([
-      task({ id: "a", status: "in_progress" }),
-      task({ id: "b", status: "awaiting_human" }),
-      task({ id: "c", status: "done" }),
-      task({ id: "d", status: "discarded" }),
-    ])),
-    "1 needs you · 1 working · 1 done · 1 discarded",
-  );
 });
 
 test("countTasks counts every state once and counts active areas", () => {

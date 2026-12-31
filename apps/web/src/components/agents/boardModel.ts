@@ -1,6 +1,6 @@
 /**
  * Pure model of the Agents board redesign: which area of work a role belongs
- * to, the board grouping, every count (one owner shared by the band, the
+ * to, the board grouping, every count (one owner shared by the run state chip, the
  * columns, the bottom drawer and the Findings strip), the state of a task and
  * of an agent, and the headline that must answer "what is going on" in two
  * seconds.
@@ -313,7 +313,7 @@ export interface BoardCounts {
   activeAreas: number;
 }
 
-/** The one count used by the band, the columns, the drawer tabs and the Findings strip. */
+/** The one count used by the run state chip, the columns, the drawer tabs and the Findings strip. */
 export function countTasks(tasks: PwnAgentTask[]): BoardCounts {
   const counts: BoardCounts = {
     active: 0,
@@ -554,7 +554,7 @@ export function workingTitle(tasks: PwnAgentTask[]): string {
 }
 
 /**
- * Second line of the band: the first tasks being worked on (`in_progress`
+ * Second line of the run state chip: the first tasks being worked on (`in_progress`
  * only), each as "<Specialist>: <task title>" in reading order ("API audit:
  * test order endpoints · Web vulns: check X"), at most 3 (+N more).
  *
@@ -638,7 +638,7 @@ export function terminalReason(
   return "No reason recorded";
 }
 
-/** What the band says, derived from the task board first and the run second. */
+/** What the run state chip says, derived from the task board first and the run second. */
 export function boardBanner(input: BannerInput): BoardBanner {
   if (input.noRun) {
     return {
@@ -654,7 +654,7 @@ export function boardBanner(input: BannerInput): BoardBanner {
   const status = (input.runStatus ?? "").trim();
 
   // Chronic: a closed run stays closed even if a stale approval is still
-  // pending (the page stops offering the approval controls then, and the band
+  // pending (the page stops offering the approval controls then, and the chip
   // must not claim work can "continue"). Same wording as before this change.
   const terminalBanner = (): BoardBanner | null => {
     const titles: Record<string, [BannerKind, string]> = {
@@ -847,7 +847,7 @@ export interface RunCostSummary {
 }
 
 /**
- * The one cost summary of a run: the band's cost text and the orchestrator
+ * The one cost summary of a run: the run state chip's cost text and the orchestrator
  * strip both read this, so the two can never disagree. A turn contributes
  * its `cost` when priced, plus its `cost_unknown_calls`, and a turn with
  * `cost === null` counts as one unpriced call (never twice).
@@ -865,7 +865,7 @@ export function runCostSummary(turns: PwnAgentTurn[]): RunCostSummary {
 }
 
 /**
- * Time on the right of the band: elapsed while live (whole seconds), total
+ * Time on the right of the run state chip: elapsed while live (whole seconds), total
  * between start and end when terminal, or "No data" when there is no start.
  */
 export function elapsedSeconds(
@@ -892,8 +892,8 @@ function parseIso(ts: string | null | undefined): number | null {
 /**
  * Seconds between a task's `updated_at` and the clock, or null when the stamp
  * is missing or not a date (nothing is printed then: an invalid date is not
- * "0s"). The stamp is read by the SAME rule as the band's own times (a value
- * without a zone is UTC, never the browser's local time), so the band and the
+ * "0s"). The stamp is read by the SAME rule as the chip's own times (a value
+ * without a zone is UTC, never the browser's local time), so the chip and the
  * cards can never disagree about one timestamp.
  */
 export function taskAgeSeconds(updatedAt: string | null | undefined, nowMs: number): number | null {
@@ -943,7 +943,7 @@ export function formatDuration(seconds: number | null | undefined): string {
 }
 
 /**
- * Cost text for the band: "No data" without turns (never $0.00), the sum
+ * Cost text for the run state chip: "No data" without turns (never $0.00), the sum
  * when every call is priced, and "~$0.41 (3 calls with no price)" otherwise.
  */
 export function costLabel(turns: PwnAgentTurn[]): string {
@@ -956,7 +956,7 @@ export function costLabel(turns: PwnAgentTurn[]): string {
 }
 
 /**
- * Requests text for the band: just the run's total ("214"), or "No data".
+ * Requests text for the run state chip: just the run's total ("214"), or "No data".
  *
  * The run's `host_request_budget` is a limit PER HOST, so it can never be
  * divided against the run-wide total (that would read "214 / 400" for a total
@@ -989,19 +989,6 @@ export function countFindings(candidates: ReadonlyArray<{ status: string }>): Fi
   return counts;
 }
 
-/** Footer counter line: "2 working · 1 queued · 7 done". */
-export function footerCounts(counts: BoardCounts): string {
-  const parts: string[] = [];
-  if (counts.needsYou > 0) parts.push(`${counts.needsYou} needs you`);
-  if (counts.working > 0) parts.push(`${counts.working} working`);
-  if (counts.blocked > 0) parts.push(`${counts.blocked} blocked`);
-  if (counts.proposed > 0) parts.push(`${counts.proposed} proposed`);
-  if (counts.unknown > 0) parts.push(`${counts.unknown} with no known state`);
-  if (counts.done > 0) parts.push(`${counts.done} done`);
-  if (counts.discarded > 0) parts.push(`${counts.discarded} discarded`);
-  return parts.length > 0 ? parts.join(" · ") : "No tasks";
-}
-
 export type TaskFilterId = "open" | "needs_you" | "done" | "all";
 
 export const TASK_FILTERS: ReadonlyArray<{ id: TaskFilterId; label: string }> = [
@@ -1014,7 +1001,7 @@ export const TASK_FILTERS: ReadonlyArray<{ id: TaskFilterId; label: string }> = 
 /**
  * Tasks of the full list under one filter, in reading order (open first,
  * then finished). `needs_you` is only `awaiting_human`, so its count matches
- * the band's "needs you" counter (`countTasks().needsYou`). `done` covers
+ * the run state chip's "needs you" counter (`countTasks().needsYou`). `done` covers
  * every finished task: done first, discarded after, so discarded is visibly
  * apart (and labelled Discarded on its row). `open` is every task still
  * open: needs you, working, blocked, proposed, unknown (= countTasks().active).
@@ -1035,7 +1022,7 @@ export function filterTasks(tasks: PwnAgentTask[], filter: TaskFilterId): PwnAge
   }
 }
 
-/** Count shown on a filter chip; it is the same number the band/columns use for that state. */
+/** Count shown on a filter chip; it is the same number the chip/columns use for that state. */
 export function filterCount(tasks: PwnAgentTask[], filter: TaskFilterId): number {
   return filterTasks(tasks, filter).length;
 }

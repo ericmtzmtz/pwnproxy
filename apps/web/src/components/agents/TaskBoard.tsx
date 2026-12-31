@@ -3,6 +3,8 @@ import { useMemo, useState } from "preact/hooks";
 import type { PwnAgentTask } from "@/api/pwnagent/types";
 import { categoryOf, roleInitials } from "@/components/pwnagent/rolesCategory";
 import { LINK_BTN } from "./agentsUi";
+import { taskStatePaint } from "./asks";
+import { useObstacleEndPadding } from "./useObstacleEndPadding";
 import {
   BOARD_AREAS,
   columnSummary,
@@ -31,6 +33,13 @@ export interface TaskBoardProps {
   /** Catalog display names by role key (`listAgents`), for specialist names. */
   roleNames?: RoleNameMap;
   loading: boolean;
+  /**
+   * The floating obstacle over the board (the ask notice), or null when
+   * there is none. Each scroll container computes the padding at the end of
+   * its content from the obstacle's REAL box: the columns keep their full
+   * height and a column whose content fits shows no scroll.
+   */
+  obstacle?: Element | null;
 }
 
 /** Round initials badge of a specialist (its category colour, translucent chip). */
@@ -62,22 +71,32 @@ function TaskStateLine({
   live: boolean;
 }) {
   const state = taskStateOf(task.status);
-  const tone =
-    state.id === "working"
-      ? "text-primary-300"
-      : state.id === "needs_you"
-        ? "text-warning-300"
-        : state.id === "blocked"
-          ? "text-danger-300"
-          : "text-neutral-400";
+  const paint = taskStatePaint(state.id);
   return (
-    <p class={`mt-1.5 flex min-w-0 items-center gap-1.5 text-[11px] ${tone}`}>
+    <p class={`mt-1.5 flex min-w-0 items-center gap-1.5 text-[11px] ${paint.text}`}>
       {state.id === "working" && (
         <span class="inline-block h-1.5 w-1.5 flex-none rounded-full bg-primary-400" aria-hidden="true" />
       )}
+      {state.id === "blocked" && <BlockedMark />}
       <span class="min-w-0 truncate font-medium">{state.label}</span>
       <TaskAge task={task} live={live} />
     </p>
+  );
+}
+
+/** The pause mark of a `blocked` task: two bars in the state's own tone, never the "×" of a failure. */
+function BlockedMark() {
+  return (
+    <svg
+      class="h-2.5 w-2.5 flex-none"
+      viewBox="0 0 10 10"
+      fill="currentColor"
+      aria-hidden="true"
+      data-blocked-mark="true"
+    >
+      <rect x="1.5" y="2" width="2.4" height="6" rx="0.6" />
+      <rect x="6.1" y="2" width="2.4" height="6" rx="0.6" />
+    </svg>
   );
 }
 
@@ -114,12 +133,7 @@ function ActiveCard({
 }) {
   const state = taskStateOf(task.status);
   const specialist = specialistName(task.role, roleNames);
-  const ring =
-    state.id === "needs_you"
-      ? "border-warning-700 bg-warning-900/20"
-      : state.id === "blocked"
-        ? "border-danger-800"
-        : "border-neutral-700";
+  const ring = taskStatePaint(state.id).ring;
   return (
     <button
       type="button"
@@ -194,21 +208,29 @@ function FinishedCard({
   );
 }
 
-/** Completed / discarded tasks of one column, folded behind a toggle until asked for. */
+/**
+ * Completed / discarded tasks of one column, folded behind a toggle until
+ * asked for. The open state is owned by the board (`open`, `onToggle`): a
+ * column that only had finished tasks is a narrow strip until it opens, and
+ * grows into a full column when it does.
+ */
 function FoldedFinished({
   column,
   showFinished,
+  open,
+  onToggle,
   selectedTaskId,
   onSelectTask,
   roleNames,
 }: {
   column: BoardColumn;
   showFinished: boolean;
+  open: boolean;
+  onToggle: () => void;
   selectedTaskId: string | null;
   onSelectTask: (taskId: string) => void;
   roleNames?: RoleNameMap;
 }) {
-  const [open, setOpen] = useState(false);
   const expanded = showFinished || open;
   const done = column.done;
   const discarded = column.discarded;
@@ -227,7 +249,7 @@ function FoldedFinished({
           class={`${LINK_BTN} flex items-center gap-1 px-0.5 py-0.5`}
           aria-expanded={expanded ? "true" : "false"}
           aria-controls={listId}
-          onClick={() => setOpen((v) => !v)}
+          onClick={onToggle}
         >
           <span aria-hidden="true">{expanded ? "▾" : "▸"}</span> {label}
         </button>
@@ -253,23 +275,33 @@ function FoldedFinished({
 function AreaColumn({
   column,
   showFinished,
+  openFinished,
+  onToggleFinished,
   selectedTaskId,
   onSelectTask,
   live,
   roleNames,
+  obstacle = null,
 }: {
   column: BoardColumn;
   showFinished: boolean;
+  openFinished: boolean;
+  onToggleFinished: () => void;
   selectedTaskId: string | null;
   onSelectTask: (taskId: string) => void;
   live: boolean;
   roleNames?: RoleNameMap;
+  obstacle?: Element | null;
 }) {
+  // The extra space for the floating notice goes at the END of the content
+  // inside the scroll, measured from the notice's real box: the column keeps
+  // its full height and a column whose content fits shows no scrollbar.
+  const { ref, endPadding } = useObstacleEndPadding<HTMLDivElement>(obstacle);
   return (
     <section
       aria-label={column.area.label}
       data-area={column.area.id}
-      class="flex min-h-0 min-w-0 flex-col"
+      class="flex min-h-0 min-w-0 flex-1 flex-col"
     >
       <header class="flex flex-none flex-wrap items-baseline gap-x-2 gap-y-0.5 px-1 pb-1">
         <h2 class="text-sm font-semibold text-neutral-50">{column.area.label}</h2>
@@ -277,7 +309,13 @@ function AreaColumn({
           {columnSummary(column)}
         </span>
       </header>
-      <div class="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-1">
+      <div
+        ref={ref}
+        class="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-1"
+        style={endPadding > 0 ? { paddingBottom: `${endPadding}px` } : undefined}
+        data-column-scroller="true"
+        data-end-padding={endPadding}
+      >
         {column.active.map((task) => (
           <ActiveCard
             key={task.id}
@@ -291,10 +329,65 @@ function AreaColumn({
         <FoldedFinished
           column={column}
           showFinished={showFinished}
+          open={openFinished}
+          onToggle={onToggleFinished}
           selectedTaskId={selectedTaskId}
           onSelectTask={onSelectTask}
           roleNames={roleNames}
         />
+      </div>
+    </section>
+  );
+}
+
+/**
+ * A column that only has finished tasks, folded: a narrow strip with the
+ * area's heading and its "Finished (N)" toggle reading vertically. Opening it
+ * turns it into a normal column; it can be closed again.
+ */
+function FinishedOnlyStrip({
+  column,
+  open,
+  onToggle,
+  selectedTaskId,
+  onSelectTask,
+  roleNames,
+}: {
+  column: BoardColumn;
+  open: boolean;
+  onToggle: () => void;
+  selectedTaskId: string | null;
+  onSelectTask: (taskId: string) => void;
+  roleNames?: RoleNameMap;
+}) {
+  const total = column.done.length + column.discarded.length;
+  const listId = `agents-col-${column.area.id}-finished`;
+  return (
+    <section
+      aria-label={column.area.label}
+      data-area={column.area.id}
+      data-finished-only="true"
+      class="flex min-h-0 min-w-0 flex-1 flex-col"
+    >
+      <header class="flex min-h-[2.25rem] flex-none items-start justify-center px-1 pb-1">
+        <h2
+          class="text-xs font-semibold leading-tight text-neutral-400 [writing-mode:vertical-rl]"
+          title={column.area.label}
+        >
+          {column.area.label}
+        </h2>
+      </header>
+      <div class="flex min-h-0 flex-1 items-start justify-center overflow-y-auto rounded-lg border border-dashed border-neutral-800 px-0.5 py-2">
+        <button
+          type="button"
+          class={`${LINK_BTN} whitespace-nowrap px-0.5 py-0.5 [writing-mode:vertical-rl]`}
+          aria-expanded={open ? "true" : "false"}
+          aria-controls={listId}
+          onClick={onToggle}
+          title={`${column.area.label} — Finished (${total})`}
+        >
+          <span aria-hidden="true">{open ? "▾" : "▸"}</span> {`Finished (${total})`}
+        </button>
       </div>
     </section>
   );
@@ -306,17 +399,20 @@ function EmptyAreaStrip({ area }: { area: BoardArea }) {
     <section
       aria-label={area.label}
       data-area={area.id}
-      class="flex min-h-0 min-w-0 flex-col"
+      class="flex min-h-0 min-w-0 flex-1 flex-col"
     >
-      <header class="flex min-h-[2.25rem] flex-none items-baseline gap-2 px-1 pb-1">
-        {/* The strip is 48 px wide: a heading longer than that ("Validation")
-            breaks inside the word rather than running past the strip. */}
-        <h2 class="min-w-0 text-xs font-semibold leading-tight text-neutral-400 [overflow-wrap:anywhere]">
+      {/* The strip is narrow, so the heading reads vertically (`writing-mode`)
+          instead of breaking inside the word ("Surfac/e", "Validat/ion"). */}
+      <header class="flex min-h-[2.25rem] flex-none items-start justify-center px-1 pb-1">
+        <h2
+          class="text-xs font-semibold leading-tight text-neutral-400 [writing-mode:vertical-rl]"
+          title={area.label}
+        >
           {area.label}
         </h2>
       </header>
       <div class="flex h-full items-center justify-center rounded-lg border border-dashed border-neutral-800 px-1 py-3 text-center text-[11px] leading-tight text-muted-500">
-        No tasks
+        <span class="[writing-mode:vertical-rl]">No tasks</span>
       </div>
     </section>
   );
@@ -359,12 +455,11 @@ function AgentRow({
         <ul class="mt-1 space-y-1">
           {agent.active.map((task) => {
             const state = taskStateOf(task.status);
+            const paint = taskStatePaint(state.id);
+            // A row's resting border stays quiet: only a state that has its
+            // own ring (needs you, blocked) brings a coloured edge.
             const tone =
-              state.id === "needs_you"
-                ? "border-warning-700 bg-warning-900/20"
-                : state.id === "blocked"
-                  ? "border-danger-800"
-                  : "border-neutral-800";
+              state.id === "needs_you" || state.id === "blocked" ? paint.ring : "border-neutral-800";
             return (
               <li key={task.id}>
                 <button
@@ -403,16 +498,10 @@ function AgentTaskState({ task, live }: { task: PwnAgentTask; live: boolean }) {
   const state = taskStateOf(task.status);
   const nowMs = useNow(live && state.id === "working");
   const age = state.id === "working" ? taskUpdatedLabel(task.updated_at, nowMs) : null;
-  const tone =
-    state.id === "working"
-      ? "text-primary-300"
-      : state.id === "needs_you"
-        ? "text-warning-300"
-        : state.id === "blocked"
-          ? "text-danger-300"
-          : "text-neutral-400";
+  const tone = taskStatePaint(state.id).text;
   return (
-    <span class={`flex-none text-[11px] ${tone}`}>
+    <span class={`flex flex-none items-center gap-1 text-[11px] ${tone}`}>
+      {state.id === "blocked" && <BlockedMark />}
       {state.label}
       {age !== null && ` · ${age}`}
     </span>
@@ -434,11 +523,24 @@ export function TaskBoard({
   live,
   roleNames,
   loading,
+  obstacle = null,
 }: TaskBoardProps) {
   const board = useMemo(() => groupBoard(tasks), [tasks]);
   const agents = useMemo(() => groupAgents(tasks), [tasks]);
   const counts = useMemo(() => countTasks(tasks), [tasks]);
   const showFinished = board.noActive;
+  // Which finished-only columns are open (width grows into a normal column).
+  const [openFinished, setOpenFinished] = useState<ReadonlySet<string>>(new Set());
+  const toggleFinished = (areaId: string): void => {
+    setOpenFinished((prev) => {
+      const next = new Set(prev);
+      if (next.has(areaId)) next.delete(areaId);
+      else next.add(areaId);
+      return next;
+    });
+  };
+  const agentScroll = useObstacleEndPadding<HTMLDivElement>(obstacle);
+  const finishedGridScroll = useObstacleEndPadding<HTMLDivElement>(obstacle);
 
   return (
     <section class="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label="Task board">
@@ -456,47 +558,81 @@ export function TaskBoard({
       ) : mode === "area" && showFinished ? (
         // No active task: finished columns come open and wrap into rows, so
         // none of them has to scroll sideways at 1440 px.
-        <div class="grid min-h-0 flex-1 auto-rows-min grid-cols-[repeat(auto-fill,minmax(10.5rem,1fr))] items-start gap-2 overflow-y-auto p-2">
+        <div
+          ref={finishedGridScroll.ref}
+          class="grid min-h-0 flex-1 auto-rows-min grid-cols-[repeat(auto-fill,minmax(10.5rem,1fr))] items-start gap-2 overflow-y-auto p-2"
+          style={finishedGridScroll.endPadding > 0 ? { paddingBottom: `${finishedGridScroll.endPadding}px` } : undefined}
+        >
           {board.columns.map((column) => (
             <AreaColumn
               key={column.area.id}
               column={column}
               showFinished
+              openFinished={false}
+              onToggleFinished={() => {}}
               selectedTaskId={selectedTaskId}
               onSelectTask={onSelectTask}
               live={live}
               roleNames={roleNames}
+              obstacle={obstacle}
             />
           ))}
         </div>
       ) : mode === "area" ? (
-        <div
-          class="flex min-h-0 flex-1 items-stretch gap-2 overflow-x-auto overflow-y-auto p-2 xl:overflow-y-hidden"
-        >
+        <div class="flex min-h-0 flex-1 items-stretch gap-2 overflow-x-auto overflow-y-auto p-2 xl:overflow-y-hidden">
           {BOARD_AREAS.map((area) => {
             const column = board.columns.find((c) => c.area.id === area.id);
             // `other` is the catch-all: an empty one is not a column at all.
             if (!column && area.id === "other") return null;
-            return column ? (
+            if (!column) {
+              return (
+                <div key={area.id} class="flex w-12 flex-none flex-col">
+                  <EmptyAreaStrip area={area} />
+                </div>
+              );
+            }
+            const finishedOnly = column.active.length === 0;
+            const open = openFinished.has(area.id);
+            if (finishedOnly && !open) {
+              // A column that only has finished tasks stays a narrow strip
+              // (readable, vertical) so active columns keep their width and
+              // 1440 px with the conversation open needs no sideways scroll.
+              return (
+                <div key={area.id} class="flex w-14 flex-none flex-col">
+                  <FinishedOnlyStrip
+                    column={column}
+                    open={false}
+                    onToggle={() => toggleFinished(area.id)}
+                    selectedTaskId={selectedTaskId}
+                    onSelectTask={onSelectTask}
+                    roleNames={roleNames}
+                  />
+                </div>
+              );
+            }
+            return (
               <div key={area.id} class="flex min-h-0 min-w-[10.5rem] flex-1 basis-[10.5rem] flex-col">
                 <AreaColumn
                   column={column}
                   showFinished={false}
+                  openFinished={open}
+                  onToggleFinished={() => toggleFinished(area.id)}
                   selectedTaskId={selectedTaskId}
                   onSelectTask={onSelectTask}
                   live={live}
                   roleNames={roleNames}
+                  obstacle={obstacle}
                 />
-              </div>
-            ) : (
-              <div key={area.id} class="flex w-12 flex-none flex-col">
-                <EmptyAreaStrip area={area} />
               </div>
             );
           })}
         </div>
       ) : (
-        <div class="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+        <div
+          ref={agentScroll.ref}
+          class="min-h-0 flex-1 space-y-3 overflow-y-auto p-3"
+          style={agentScroll.endPadding > 0 ? { paddingBottom: `${agentScroll.endPadding}px` } : undefined}
+        >
           <p class="text-[11px] text-muted-500">
             {counts.active} active · {counts.done} done
             {counts.discarded > 0 ? ` · ${counts.discarded} discarded` : ""}

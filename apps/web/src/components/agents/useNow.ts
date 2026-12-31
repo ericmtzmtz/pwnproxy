@@ -3,12 +3,15 @@ import { useEffect, useState } from "preact/hooks";
 /**
  * One shared one-second clock for the whole page.
  *
- * Only the leaf components that actually print a time subscribe (the band's
- * elapsed and the "updated Nm ago" line of a card): one `setInterval` for the
- * whole page, one tick that fans out to the live subscribers, and nothing
- * re-renders when nobody is subscribed (a terminal run, a page with no time on
- * screen). WorkspaceView, the board, the chat and the detail never re-render
- * with the clock.
+ * ONLY the leaf components that actually print a time call this: the run
+ * state chip (and its dialog), the header metrics line, and the "updated Nm
+ * ago" line of a board card. One `setInterval` for the whole page, one tick
+ * that fans out to the live subscribers, and nothing re-renders when nobody
+ * is subscribed (a terminal run, a closed dialog, a page with no time on
+ * screen). `WorkspaceView`, the board component itself, the chat and the
+ * detail panel never call it, so they never re-render with the clock — a
+ * caller that needs a time inside a big component puts the clock in a child
+ * leaf instead.
  */
 
 type Listener = (nowMs: number) => void;
