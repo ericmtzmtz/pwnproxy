@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -595,3 +596,151 @@ class TestEditedForward:
             r = client.post(f"{API}/interceptor/{path}", headers=h)
             assert (r.status_code, r.json()) == (403, FORBIDDEN), path
         assert addon.pending_count() == 1
+
+
+class TestHostHeaderGateEveryHostLine:
+    """Every ``Host`` line of the edit is judged, not only the first one."""
+
+    def _edit(self, client, flow_id, body):
+        return client.post(f"{API}/interceptor/forward/{flow_id}/edited", json=body)
+
+    def test_second_out_of_scope_host_header_is_refused(self, interceptor):
+        client, addon, q, controller, _ = interceptor
+        f = _hold_request(addon, q, controller, flow_id="ed-2host", body=b"amount=10")
+        r = self._edit(client, "ed-2host", {
+            "phase": "request",
+            "request_headers": [
+                ["Host", "in-scope.test"],
+                ["X-A", "1"],
+                ["Host", "evil.test"],
+            ],
+        })
+        assert r.status_code == 422, r.text
+        assert r.json()["detail"]["reason"] == "out_of_scope"
+        assert r.json()["detail"]["urls"] == ["https://evil.test/api/orders"]
+        assert addon.pending_count() == 1
+        assert addon.get_held("ed-2host") is f
+        assert (f.request.url, list(f.request.headers.items(multi=True))) == (
+            "https://in-scope.test/api/orders", [("Host", "in-scope.test"), ("content-length", "9")],
+        )
+
+    def test_every_in_scope_host_header_is_allowed(self, interceptor):
+        client, addon, q, controller, _ = interceptor
+        f = _hold_request(addon, q, controller, flow_id="ed-2host-ok", body=b"a=1")
+        r = self._edit(client, "ed-2host-ok", {
+            "phase": "request",
+            "request_headers": [
+                ["Host", "in-scope.test"],
+                ["X-Dup", "1"],
+                ["host", "sub.in-scope.test"],
+            ],
+        })
+        assert (r.status_code, r.json()) == (200, {"status": "forwarded"})
+        assert list(f.request.headers.items(multi=True)) == [
+            ("Host", "in-scope.test"), ("X-Dup", "1"), ("host", "sub.in-scope.test"),
+        ]
+
+
+class TestSurrogateCharacters:
+    """A lone UTF-16 surrogate cannot be encoded by mitmproxy: 422, flow intact."""
+
+    BAD = "\ud800"
+
+    def _edit(self, client, flow_id, body):
+        return self._edit_raw(client, flow_id, json.dumps(body))
+
+    def _edit_raw(self, client, flow_id, body_json: str):
+        """POST the JSON text as-is: httpx refuses to encode a lone surrogate."""
+        return client.post(
+            f"{API}/interceptor/forward/{flow_id}/edited",
+            content=body_json.encode("ascii"),
+            headers={"Content-Type": "application/json"},
+        )
+
+    def test_surrogate_in_edited_url_is_422_and_flow_intact(self, interceptor):
+        client, addon, q, controller, _ = interceptor
+        f = _hold_request(addon, q, controller, flow_id="ed-sur-u", body=b"a=1")
+        r = self._edit(client, "ed-sur-u", {
+            "phase": "request", "url": "https://in-scope.test/x" + self.BAD,
+        })
+        assert r.status_code == 422, r.text
+        assert "surrogate" in r.json()["detail"].lower() or "unicode" in r.json()["detail"].lower(), r.json()
+        assert addon.pending_count() == 1 and addon.get_held("ed-sur-u") is f
+        assert (f.request.url, list(f.request.headers.items(multi=True))) == (
+            "https://in-scope.test/api/orders", [("Host", "in-scope.test"), ("content-length", "3")],
+        )
+
+    def test_surrogate_in_edited_header_is_422_and_flow_intact(self, interceptor):
+        client, addon, q, controller, _ = interceptor
+        f = _hold_request(addon, q, controller, flow_id="ed-sur-h", body=b"a=1")
+        r = self._edit(client, "ed-sur-h", {
+            "phase": "request",
+            "request_headers": [["Host", "in-scope.test"], ["X-A", "v" + self.BAD]],
+        })
+        assert r.status_code == 422, r.text
+        assert addon.pending_count() == 1 and addon.get_held("ed-sur-h") is f
+        assert list(f.request.headers.items(multi=True)) == [
+            ("Host", "in-scope.test"), ("content-length", "3"),
+        ]
+
+    def test_surrogate_in_edited_body_is_422_and_flow_intact(self, interceptor):
+        client, addon, q, controller, _ = interceptor
+        f = _hold_request(addon, q, controller, flow_id="ed-sur-b", body=b"a=1")
+        r = self._edit(client, "ed-sur-b", {
+            "phase": "request", "request_body": "body" + self.BAD,
+        })
+        assert r.status_code == 422, r.text
+        assert addon.pending_count() == 1 and addon.get_held("ed-sur-b") is f
+        assert (f.request.text, f.request.headers["Content-Length"]) == ("a=1", "3")
+
+    def test_surrogate_in_response_body_is_422_and_flow_intact(self, interceptor):
+        client, addon, q, controller, _ = interceptor
+        f = _hold_response(addon, q, controller, flow_id="ed-sur-rb", body=b"old")
+        r = self._edit(client, "ed-sur-rb", {
+            "phase": "response", "response_body": "new" + self.BAD,
+        })
+        assert r.status_code == 422, r.text
+        assert addon.pending_count() == 1 and addon.get_held("ed-sur-rb") is f
+        assert f.response.text == "old"
+
+    def test_surrogate_in_response_header_is_422_and_flow_intact(self, interceptor):
+        client, addon, q, controller, _ = interceptor
+        f = _hold_response(addon, q, controller, flow_id="ed-sur-rh", body=b"old")
+        r = self._edit(client, "ed-sur-rh", {
+            "phase": "response",
+            "response_headers": [["Content-Type", "text/plain"], ["X-A", self.BAD]],
+        })
+        assert r.status_code == 422, r.text
+        assert addon.pending_count() == 1 and addon.get_held("ed-sur-rh") is f
+        assert f.response.headers["Content-Type"] == "text/plain"
+
+
+class TestApplyFailureLeavesTheFlowIntact:
+    """If ``apply`` fails halfway, the held flow is rolled back as it was."""
+
+    def test_apply_failure_leaves_the_flow_held_and_unchanged(self, interceptor, monkeypatch):
+        from pwnproxy.services.proxy.interceptor import editing as editing_mod
+
+        client, addon, q, controller, _ = interceptor
+        f = _hold_request(addon, q, controller, flow_id="ed-atomic", body=b"amount=10")
+        before_request = (
+            f.request.method, f.request.url, list(f.request.headers.items(multi=True)), f.request.raw_content,
+        )
+        real_set_body = editing_mod._set_body
+
+        def boom(message, text):
+            raise RuntimeError("simulated failure halfway")
+
+        monkeypatch.setattr(editing_mod, "_set_body", boom)
+        try:
+            with pytest.raises(RuntimeError, match="simulated failure halfway"):
+                client.post(f"{API}/interceptor/forward/ed-atomic/edited", json={
+                    "phase": "request", "method": "PUT", "request_body": "amount=99",
+                })
+        finally:
+            monkeypatch.setattr(editing_mod, "_set_body", real_set_body)
+        assert addon.pending_count() == 1 and addon.get_held("ed-atomic") is f
+        after_request = (
+            f.request.method, f.request.url, list(f.request.headers.items(multi=True)), f.request.raw_content,
+        )
+        assert after_request == before_request

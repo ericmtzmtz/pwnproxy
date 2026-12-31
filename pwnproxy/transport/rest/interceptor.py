@@ -205,7 +205,26 @@ async def interceptor_drop_all(
     return {"status": "dropped", "count": count}
 
 
-def _check_target(request: Request, url: str, host_header: str | None) -> None:
+def _host_headers(request_headers: list[list[str]] | None, held: Any) -> list[str | None]:
+    """Every ``Host`` header value the flow will carry, in wire order.
+
+    An edited header list is read line by line: two ``Host`` lines are two
+    destinations, not one (a server may route on the second). Without a
+    header edit the flow keeps its current ``Host`` header (all of its
+    lines, read from the held request). ``None``/empty when there is none.
+    """
+    values: list[str | None]
+    if request_headers is None:
+        values = [
+            value for name, value in held.request.headers.items(multi=True)
+            if name.lower() == "host"
+        ]
+        return values or [None]
+    values = [value for name, value in request_headers if name.lower() == "host"]
+    return values or [None]
+
+
+def _check_target(request: Request, url: str, host_headers: list[str | None]) -> None:
     """The same target gate Repeater applies, for an edited interceptor URL.
 
     A ``full`` token gets the session scope verdict (``409`` with the
@@ -216,10 +235,15 @@ def _check_target(request: Request, url: str, host_header: str | None) -> None:
     :func:`enforce_scan_scope` does for the scan gate. Any other token gets
     the strict single-target policy (``409``/``422``). Both are the existing
     helpers -- the policy is reused, not re-implemented.
+
+    Every ``Host`` line of the edit is judged: one out-of-scope ``Host`` in
+    the list refuses the whole edit (the flow stays held), so a second line
+    cannot smuggle a destination past the first.
     """
     if _scope(request) != SCOPE_FULL:
         enforce_single_target_policy(request, url, "repeater")
-        _enforce_host_header(request, url, host_header)
+        for host_header in host_headers:
+            _enforce_host_header(request, url, host_header)
         return
     scope = _target_policy_scope(request)
     if scope is None:
@@ -228,15 +252,17 @@ def _check_target(request: Request, url: str, host_header: str | None) -> None:
     from pwnproxy.services.session.host_judgment import judge_host_header
     from pwnproxy.transport.rest.plugins import _dns_domain
 
-    reason = judge_host_header(scope, url, host_header, _dns_domain())
-    if reason is None:
-        return
-    blocked: list[str] = []
-    if reason == TARGET_OUT_OF_SCOPE:
-        blocked = [url]
-        if host_header and host_header.strip() and scope.target_blocked_reason(url) is None:
-            blocked = [f"{urlparse(url).scheme}://{host_header.strip()}{urlparse(url).path}"]
-    _raise_target_blocked(request, "repeater", reason, blocked)
+    dns_domain = _dns_domain()
+    for host_header in host_headers:
+        reason = judge_host_header(scope, url, host_header, dns_domain)
+        if reason is None:
+            continue
+        blocked: list[str] = []
+        if reason == TARGET_OUT_OF_SCOPE:
+            blocked = [url]
+            if host_header and host_header.strip() and scope.target_blocked_reason(url) is None:
+                blocked = [f"{urlparse(url).scheme}://{host_header.strip()}{urlparse(url).path}"]
+        _raise_target_blocked(request, "repeater", reason, blocked)
 
 
 @router.post("/interceptor/forward/{flow_id}/edited", response_model=InterceptorActionResponse)
@@ -293,15 +319,7 @@ async def interceptor_forward_edited(
         _raise_edit_error(exc)
     if phase == Phase.REQUEST and (payload.url is not None or payload.request_headers is not None):
         url = payload.url if payload.url is not None else held.request.pretty_url
-        host_header = None
-        for name, value in payload.request_headers or []:
-            if name.lower() == "host":
-                host_header = value
-                break
-        if payload.request_headers is None:
-            # No header edit: the flow keeps its current Host header.
-            host_header = held.request.headers.get("Host")
-        _check_target(request, url, host_header)
+        _check_target(request, url, _host_headers(payload.request_headers, held))
 
     try:
         controller.apply_edits(flow_id, phase, payload)

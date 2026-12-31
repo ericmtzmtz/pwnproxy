@@ -76,16 +76,6 @@ class InterceptorController:
         return len(self._pending)
 
     @property
-    def held_count(self) -> int:
-        """Flows the addon is actually holding right now.
-
-        The Resume table in the addon is the truth after a response hook
-        re-publishes a flow that was already in the queue: the queue itself
-        only grows. The sidebar badge and the editor read this.
-        """
-        return self._addon.pending_count()
-
-    @property
     def enabled(self) -> bool:
         return self._addon.enabled
 

@@ -263,3 +263,78 @@ def test_validate_accepts_a_spaces_less_https_url():
     f = _flow()
     validate(f, Phase.REQUEST, EditPayload(url="https://example.test:8443/p?q=1#f"))
 
+
+@pytest.mark.parametrize("bad", ["\ud800", "a\udc00b"])
+def test_validate_rejects_a_lone_surrogate_in_url_method_headers_and_body(bad):
+    f = _flow(b"hello")
+    for payload in (
+        EditPayload(url="https://example.test/x" + bad),
+        EditPayload(method="GET" + bad),
+        EditPayload(request_headers=[["X-A", "v" + bad]]),
+        EditPayload(request_headers=[["X" + bad, "v"]]),
+        EditPayload(request_body="body" + bad),
+    ):
+        with pytest.raises(EditError, match="UTF-8|surrogate"):
+            validate(f, Phase.REQUEST, payload)
+    assert (f.request.method, f.request.url, f.request.text) == (
+        "POST", "https://example.test/a?b=1", "hello",
+    )
+
+
+def test_validate_rejects_a_lone_surrogate_in_the_response_phase():
+    f = tflow.tflow()
+    f.response = tflow.tresp()
+    f.response.content = b"old"
+    for payload in (
+        EditPayload(response_body="new\ud800"),
+        EditPayload(response_headers=[["X-A", "\ud800"]]),
+    ):
+        with pytest.raises(EditError, match="UTF-8|surrogate"):
+            validate(f, Phase.RESPONSE, payload)
+    assert f.response.text == "old"
+
+
+def test_apply_failure_midway_restores_the_request_as_it_was(monkeypatch):
+    from pwnproxy.services.proxy.interceptor import editing as editing_mod
+
+    f = _flow(b"hello")
+    before = (
+        f.request.method, f.request.url, list(f.request.headers.items(multi=True)), f.request.raw_content,
+    )
+
+    def boom(message, text):
+        raise RuntimeError("midway")
+
+    monkeypatch.setattr(editing_mod, "_set_body", boom)
+    with pytest.raises(RuntimeError, match="midway"):
+        apply(f, Phase.REQUEST, EditPayload(
+            method="PUT", url="https://other.test:8443/x",
+            request_headers=[["Host", "other.test"], ["X-A", "1"]], request_body="new body",
+        ))
+    after = (f.request.method, f.request.url, list(f.request.headers.items(multi=True)), f.request.raw_content)
+    assert after == before
+
+
+def test_apply_failure_midway_restores_the_response_as_it_was(monkeypatch):
+    from pwnproxy.services.proxy.interceptor import editing as editing_mod
+
+    f = tflow.tflow()
+    f.response = tflow.tresp()
+    f.response.status_code = 200
+    f.response.headers["Content-Type"] = "text/plain"
+    f.response.content = b"old"
+    before = (
+        f.response.status_code, list(f.response.headers.items(multi=True)), f.response.raw_content,
+    )
+
+    def boom(message, text):
+        raise RuntimeError("midway")
+
+    monkeypatch.setattr(editing_mod, "_set_body", boom)
+    with pytest.raises(RuntimeError, match="midway"):
+        apply(f, Phase.RESPONSE, EditPayload(
+            status_code=418, response_headers=[["Content-Type", "application/json"]], response_body="new body",
+        ))
+    after = (f.response.status_code, list(f.response.headers.items(multi=True)), f.response.raw_content)
+    assert after == before
+

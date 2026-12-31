@@ -144,7 +144,7 @@ def test_pending_summary_reports_the_held_phase(scene):
 def test_forward_after_a_response_hold_removes_the_row(scene):
     controller, addon, q = scene
     _hold(addon, q, controller, flow_id="f3", phase="response")
-    assert controller.held_count == 1
+    assert addon.pending_count() == 1
     controller.forward("f3")
-    assert controller.held_count == 0
+    assert addon.pending_count() == 0
     assert controller.pending_summaries() == []

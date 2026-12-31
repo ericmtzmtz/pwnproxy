@@ -15,7 +15,6 @@ import {
   parseHeaders,
   phaseLabel,
   rawRequestFromDraft,
-  reconcilePoll,
   splitUrl,
 } from "../src/components/interceptor/editorModel.ts";
 import type { PendingFlowDetail } from "../src/api/interceptor/types.ts";
@@ -183,69 +182,6 @@ test("buildEditBody sends an empty string when the body is cleared", () => {
   });
 });
 
-test("reconcilePoll picks the first row when nothing is selected", () => {
-  const rows = [{ id: "a" }, { id: "b" }];
-  const detail = requestDetail({ id: "a" });
-  assert.deepEqual(reconcilePoll(rows, { selectedId: null, detail: null, dirty: false }, detail), {
-    selectedId: "a",
-    detail,
-    keepDraft: false,
-    gone: false,
-  });
-});
-
-test("reconcilePoll keeps the selection when the queue grows", () => {
-  const rows = [{ id: "b" }, { id: "a" }];
-  const detail = requestDetail({ id: "b" });
-  assert.deepEqual(reconcilePoll(rows, { selectedId: "b", detail, dirty: false }, detail), {
-    selectedId: "b",
-    detail,
-    keepDraft: false,
-    gone: false,
-  });
-});
-
-test("reconcilePoll never overwrites an edit in progress", () => {
-  const detail = requestDetail({ id: "a" });
-  const fresh = requestDetail({ id: "a", phase: "response", status_code: 200, response_headers: [], response_body: "ok" });
-  assert.deepEqual(reconcilePoll([{ id: "a" }], { selectedId: "a", detail, dirty: true }, fresh), {
-    selectedId: "a",
-    detail,
-    keepDraft: true,
-    gone: false,
-  });
-});
-
-test("reconcilePoll takes the fresh detail when the draft is clean", () => {
-  const detail = requestDetail({ id: "a" });
-  const fresh = responseDetail({ id: "a" });
-  assert.deepEqual(reconcilePoll([{ id: "a" }], { selectedId: "a", detail, dirty: false }, fresh), {
-    selectedId: "a",
-    detail: fresh,
-    keepDraft: false,
-    gone: false,
-  });
-});
-
-test("reconcilePoll reports a vanished selection and keeps the old detail", () => {
-  const detail = requestDetail({ id: "a" });
-  assert.deepEqual(reconcilePoll([{ id: "b" }], { selectedId: "a", detail, dirty: true }, null), {
-    selectedId: "a",
-    detail,
-    keepDraft: true,
-    gone: true,
-  });
-});
-
-test("reconcilePoll with an empty queue clears the selection", () => {
-  assert.deepEqual(reconcilePoll([], { selectedId: null, detail: null, dirty: false }, null), {
-    selectedId: null,
-    detail: null,
-    keepDraft: false,
-    gone: false,
-  });
-});
-
 test("phase label says Request or Response with the status", () => {
   assert.equal(phaseLabel("request", null), "Request");
   assert.equal(phaseLabel("response", 404), "Response 404");
@@ -270,9 +206,96 @@ test("formatBodySize shows bytes then KiB then MiB", () => {
 test("raw request for Repeater uses the edited fields and headers", () => {
   const detail = requestDetail();
   const draft = { ...draftFromDetail(detail), method: "PUT", body: "amount=99" };
-  assert.equal(
-    rawRequestFromDraft(detail, draft),
-    "PUT https://in-scope.test/api/orders HTTP/1.1\n" +
+  assert.deepEqual(rawRequestFromDraft(detail, draft), {
+    raw:
+      "PUT https://in-scope.test/api/orders HTTP/1.1\n" +
       "Host: in-scope.test\nX-Dup: 1\nx-dup: 2\nSet-Cookie: a=1\nset-cookie: b=2\n\namount=99",
-  );
+    method: "PUT",
+    url: "https://in-scope.test/api/orders",
+    error: null,
+  });
+});
+
+test("raw request on a held RESPONSE is the request, never the response", () => {
+  const detail = responseDetail();
+  const draft = {
+    ...draftFromDetail(detail),
+    statusCode: "404",
+    headers: "Content-Type: text/html",
+    body: "not the request",
+  };
+  const result = rawRequestFromDraft(detail, draft);
+  assert.deepEqual(result, {
+    raw:
+      "POST https://in-scope.test/api/orders HTTP/1.1\n" +
+      "Host: in-scope.test\n\namount=10",
+    method: "POST",
+    url: "https://in-scope.test/api/orders",
+    error: null,
+  });
+  assert.ok(result.raw !== null && !result.raw.includes("404"));
+  assert.ok(result.raw !== null && !result.raw.includes("Content-Type"));
+});
+
+test("raw request on a held response uses the request even when the response body is uneditable", () => {
+  const detail = responseDetail({ body_editable: false, response_body: null, body_size: 4096 });
+  const draft = draftFromDetail(detail);
+  assert.deepEqual(rawRequestFromDraft(detail, draft), {
+    raw:
+      "POST https://in-scope.test/api/orders HTTP/1.1\n" +
+      "Host: in-scope.test\n\namount=10",
+    method: "POST",
+    url: "https://in-scope.test/api/orders",
+    error: null,
+  });
+});
+
+test("raw request uses the edited request headers when they are valid", () => {
+  const detail = requestDetail();
+  const draft = { ...draftFromDetail(detail), headers: "Host: in-scope.test\nX-New: 1" };
+  assert.deepEqual(rawRequestFromDraft(detail, draft), {
+    raw: "POST https://in-scope.test/api/orders HTTP/1.1\nHost: in-scope.test\nX-New: 1\n\namount=10",
+    method: "POST",
+    url: "https://in-scope.test/api/orders",
+    error: null,
+  });
+});
+
+test("raw request refuses a malformed edited header line instead of dropping it", () => {
+  const detail = requestDetail();
+  const draft = { ...draftFromDetail(detail), headers: "Host: in-scope.test\nbroken line" };
+  assert.deepEqual(rawRequestFromDraft(detail, draft), {
+    raw: null,
+    method: "POST",
+    url: "https://in-scope.test/api/orders",
+    error: "Header line 2: Write each header as Name: value",
+  });
+});
+
+test("raw request tells the truth when the request body is not text", () => {
+  const detail = requestDetail({ body_editable: false, request_body: null, body_size: 2048 });
+  const draft = { ...draftFromDetail(detail), body: "" };
+  assert.deepEqual(rawRequestFromDraft(detail, draft), {
+    raw: null,
+    method: "POST",
+    url: "https://in-scope.test/api/orders",
+    error:
+      "The request body is not text (it is binary, incomplete or larger than 1 MiB), " +
+      "so Repeater cannot be given it from here.",
+  });
+  const onResponse = responseDetail({ request_body: null });
+  assert.equal(rawRequestFromDraft(onResponse, draftFromDetail(onResponse)).raw, null);
+  assert.equal(rawRequestFromDraft(onResponse, draftFromDetail(onResponse)).error?.includes("request body is not text"), true);
+});
+
+test("raw request with an empty request body has no body after the blank line", () => {
+  const detail = requestDetail({ request_body: "", body_size: 0 });
+  assert.deepEqual(rawRequestFromDraft(detail, draftFromDetail(detail)), {
+    raw:
+      "POST https://in-scope.test/api/orders HTTP/1.1\n" +
+      "Host: in-scope.test\nX-Dup: 1\nx-dup: 2\nSet-Cookie: a=1\nset-cookie: b=2\n",
+    method: "POST",
+    url: "https://in-scope.test/api/orders",
+    error: null,
+  });
 });

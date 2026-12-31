@@ -226,6 +226,24 @@ def _check_method(method: str) -> None:
         )
 
 
+def _check_unicode(value: str, field_name: str) -> None:
+    """Refuse text that cannot be encoded as UTF-8 (a lone surrogate).
+
+    A JSON string may carry an unpaired UTF-16 surrogate (``"\\ud800"``).
+    Python holds it, but mitmproxy writes headers, URLs and bodies as UTF-8
+    bytes and raises ``UnicodeEncodeError`` midway through ``apply``: a 500
+    with the flow half-edited. Checking it here turns that into a 422 before
+    anything is touched.
+    """
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise EditError(
+            f"{field_name} contains characters that cannot be encoded as UTF-8 "
+            "(unpaired surrogate)"
+        ) from exc
+
+
 def check_url(url: str) -> None:
     """Validate an edited request URL with mitmproxy's own parser.
 
@@ -262,12 +280,16 @@ def _check_headers(headers: Sequence[Sequence[str]]) -> None:
 
     A newline in either side would turn mitmproxy's serialised header block
     into an extra header line (request smuggling), so it is refused before
-    anything is written. Duplicates are kept as given.
+    anything is written. Duplicates are kept as given. Text that cannot be
+    encoded as UTF-8 (a lone surrogate) is refused too: mitmproxy would raise
+    while writing, halfway through the edit.
     """
     for item in headers:
         if not isinstance(item, Sequence) or isinstance(item, (str, bytes)) or len(item) != 2:
             raise EditError("Each header must be a [name, value] pair")
         name, value = item[0], item[1]
+        _check_unicode(name, "Header name")
+        _check_unicode(value, f"Header {name} value")
         if not name or any(ch not in _TOKEN_CHARS for ch in name):
             raise EditError(f"Invalid header name {name!r}")
         if any(ch in _FORBIDDEN_VALUE_CHARS for ch in value):
@@ -279,6 +301,7 @@ def _check_body(text: str, editable: bool) -> None:
         raise EditError(
             "This body is binary, incomplete or larger than 1 MiB; it cannot be edited."
         )
+    _check_unicode(text, "Body")
     if len(text.encode("utf-8")) > BODY_LIMIT:
         raise EditError("The edited body is larger than 1 MiB.")
 
@@ -292,8 +315,10 @@ def validate(flow: mitmproxy.http.HTTPFlow, phase: str, payload: EditPayload) ->
     """
     if phase == Phase.REQUEST:
         if payload.method is not None:
+            _check_unicode(payload.method, "method")
             _check_method(payload.method)
         if payload.url is not None:
+            _check_unicode(payload.url, "url")
             check_url(payload.url)
         if payload.request_headers is not None:
             _check_headers(payload.request_headers)
@@ -336,6 +361,47 @@ def _set_body(message: mitmproxy.http.Message, text: str) -> None:
         message.headers["content-type"] = sent_type
 
 
+@dataclass
+class _MessageState:
+    """Everything :func:`apply` can write on a message, for a rollback.
+
+    The raw content as-is (not decoded, so a rollback does not re-encode),
+    the header lines in wire order (duplicates and original case included),
+    the method and URL of a request and the status code of a response.
+    """
+
+    raw: bytes
+    headers: list[tuple[str, str]]
+    method: str | None = None
+    url: str | None = None
+    status_code: int | None = None
+
+
+def _message_state(message: mitmproxy.http.Message) -> _MessageState:
+    state = _MessageState(raw=bytes(message.raw_content or b""),
+                          headers=list(message.headers.items(multi=True)))
+    if isinstance(message, mitmproxy.http.Request):
+        state.method = message.method
+        state.url = message.url
+    elif isinstance(message, mitmproxy.http.Response):
+        state.status_code = message.status_code
+    return state
+
+
+def _restore_message(message: mitmproxy.http.Message, state: _MessageState) -> None:
+    """Put *message* back to *state* (raw content first: no re-encoding)."""
+    message.raw_content = state.raw
+    _set_headers(message, state.headers)
+    if isinstance(message, mitmproxy.http.Request):
+        if state.method is not None:
+            message.method = state.method
+        if state.url is not None:
+            message.url = state.url
+    elif isinstance(message, mitmproxy.http.Response):
+        if state.status_code is not None:
+            message.status_code = state.status_code
+
+
 def apply(flow: mitmproxy.http.HTTPFlow, phase: str, payload: EditPayload) -> None:
     """Apply a validated payload onto the flow's real mitmproxy message.
 
@@ -343,27 +409,42 @@ def apply(flow: mitmproxy.http.HTTPFlow, phase: str, payload: EditPayload) -> No
     names another host), headers and body. Response: status, headers, body.
     A payload field of the phase that is not current is ignored (the API
     refused it already).
+
+    All or nothing: the message is snapshotted before the first write and
+    restored if any write raises, so a failure midway (a character mitmproxy
+    cannot encode, an unexpected error in its setters) leaves the held flow
+    exactly as it was for a retry.
     """
     if phase == Phase.REQUEST:
         request = flow.request
-        if payload.method is not None:
-            request.method = payload.method
-        if payload.url is not None:
-            request.url = payload.url
-        if payload.request_headers is not None:
-            _set_headers(request, payload.request_headers)
-        if payload.request_body is not None:
-            _set_body(request, payload.request_body)
+        before = _message_state(request)
+        try:
+            if payload.method is not None:
+                request.method = payload.method
+            if payload.url is not None:
+                request.url = payload.url
+            if payload.request_headers is not None:
+                _set_headers(request, payload.request_headers)
+            if payload.request_body is not None:
+                _set_body(request, payload.request_body)
+        except BaseException:
+            _restore_message(request, before)
+            raise
         return
     response = flow.response
     if response is None:
         return
-    if payload.status_code is not None:
-        response.status_code = payload.status_code
-    if payload.response_headers is not None:
-        _set_headers(response, payload.response_headers)
-    if payload.response_body is not None:
-        _set_body(response, payload.response_body)
+    before = _message_state(response)
+    try:
+        if payload.status_code is not None:
+            response.status_code = payload.status_code
+        if payload.response_headers is not None:
+            _set_headers(response, payload.response_headers)
+        if payload.response_body is not None:
+            _set_body(response, payload.response_body)
+    except BaseException:
+        _restore_message(response, before)
+        raise
 
 
 def _header_le(headers: mitmproxy.http.Headers, name: str) -> str | None:

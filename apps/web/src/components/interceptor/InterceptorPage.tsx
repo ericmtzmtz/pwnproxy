@@ -6,8 +6,11 @@
  * The person sees the whole held message (headers as pairs, body decoded),
  * edits the current phase and forwards it: "Forward" when nothing changed,
  * "Forward edited" when it did. A 1 s poll refreshes the queue and the
- * selected flow's detail, but never overwrites text the person is typing:
- * the draft is only replaced when it is clean (see `reconcilePoll`).
+ * selected flow's detail, but never overwrites text the person is typing and
+ * never lands on another flow: every decision about the editor's state is
+ * taken by `editorMachine.ts`, synchronously, and every in-flight answer is
+ * dropped when its ticket (selection generation + flow id) is no longer the
+ * current one.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
@@ -22,7 +25,7 @@ import {
   toggleIntercept,
 } from "@/api/interceptor/calls";
 import { createTab } from "@/api/repeater/calls";
-import type { InterceptStatus, PendingFlow, PendingFlowDetail } from "@/api/interceptor/types";
+import type { InterceptStatus, PendingFlow } from "@/api/interceptor/types";
 import { applyBadge, interceptorPendingLabel, scannersBadgeText } from "@/navigation/nav";
 import { interceptorEmptyText } from "@/components/emptyStateModel";
 import { ConfirmDialog } from "@/components/proxy/ConfirmDialog";
@@ -30,15 +33,20 @@ import { EmptyState } from "@/components/EmptyState";
 import { formatTimestamp } from "@/utils/formatTimestamp";
 import {
   buildEditBody,
-  draftFromDetail,
   formatBodySize,
   isChanged,
   phaseLabel,
   rawRequestFromDraft,
-  reconcilePoll,
   splitUrl,
   type EditorDraft,
 } from "./editorModel";
+import {
+  applyPollRows,
+  createEditorMachine,
+  selectFlow,
+  type EditorMachine,
+  type EditorState,
+} from "./editorMachine";
 
 function toast(title: string, severity: string, message = "") {
   window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
@@ -68,11 +76,6 @@ export function InterceptorPage() {
   const [lastUpdated, setLastUpdated] = useState<string>("");
   const [pollError, setPollError] = useState<string | null>(null);
 
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<PendingFlowDetail | null>(null);
-  const [draft, setDraft] = useState<EditorDraft | null>(null);
-  const [detailError, setDetailError] = useState<string | null>(null);
-  const [gone, setGone] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // A ref mirrors `busy` synchronously: three clicks in the same tick all see
@@ -80,69 +83,50 @@ export function InterceptorPage() {
   const busyRef = useRef(false);
   const [dialog, setDialog] = useState<DialogKind>(null);
 
-  // A ref mirrors the state the async poll needs: the poll runs every second
-  // and must see the newest selection and draft without being re-created.
-  const stateRef = useRef({ selectedId, detail, draft, dirty: false });
-  const dirty = detail !== null && draft !== null && isChanged(draft, detail);
-  stateRef.current.dirty = dirty;
+  // The editor's state lives in the machine, not in React state: every edit,
+  // selection and poll answer goes through it synchronously, so an await in
+  // the poll can never decide with a stale copy of the selection or draft.
+  const [machine] = useState<EditorMachine>(() => createEditorMachine());
+  const [editor, setEditor] = useState<EditorState>(() => machine.getState());
+  useEffect(() => {
+    const unsubscribe = machine.subscribe(() => setEditor(machine.getState()));
+    setEditor(machine.getState());
+    return () => unsubscribe();
+  }, [machine]);
 
-  const setSelection = useCallback((id: string | null, d: PendingFlowDetail | null) => {
-    setSelectedId(id);
-    setDetail(d);
-    setDraft(d ? draftFromDetail(d) : null);
-    setDetailError(null);
-    setGone(false);
-  }, []);
+  const { selectedId, detail, draft, dirty, gone, detailError, movedPhase } = editor;
 
-  /** One poll round: queue + status, and the selected flow's detail if clean. */
+  const api = useMemo(() => ({ getDetail: getPendingDetail }), []);
+
+  // One poll at a time: a slow round must finish before the next starts.
+  const pollInFlightRef = useRef(false);
+
+  /** One poll round: queue + status, then the editor's part of the same read. */
   const poll = useCallback(async () => {
-    let pending: PendingFlow[];
-    let nextStatus: InterceptStatus;
+    if (pollInFlightRef.current) return;
+    pollInFlightRef.current = true;
     try {
-      [nextStatus, pending] = await Promise.all([getStatus(), getPending()]);
-    } catch {
-      setPollError("Could not reach the server. Showing the queue as it was last read.");
-      return;
-    }
-    setPollError(null);
-    setStatus(nextStatus);
-    setStatusKnown(true);
-    const sidebarBadge = document.getElementById("sidebar-interceptor-badge");
-    if (sidebarBadge) applyBadge(sidebarBadge, nextStatus.pending_count, interceptorPendingLabel, scannersBadgeText);
-    setRows(pending);
-    setLastUpdated(new Date().toISOString());
-
-    const current = stateRef.current;
-    let fresh: PendingFlowDetail | null = null;
-    const candidate = current.selectedId ?? (pending.length > 0 ? pending[0].id : null);
-    if (candidate !== null && pending.some((r) => r.id === candidate)) {
-      if (current.selectedId !== candidate || !current.dirty) {
-        try {
-          fresh = await getPendingDetail(candidate);
-        } catch {
-          fresh = null;
-        }
+      const ticket = machine.rowsTicket();
+      let pending: PendingFlow[];
+      let nextStatus: InterceptStatus;
+      try {
+        [nextStatus, pending] = await Promise.all([getStatus(), getPending()]);
+      } catch {
+        setPollError("Could not reach the server. Showing the queue as it was last read.");
+        return;
       }
+      setPollError(null);
+      setStatus(nextStatus);
+      setStatusKnown(true);
+      const sidebarBadge = document.getElementById("sidebar-interceptor-badge");
+      if (sidebarBadge) applyBadge(sidebarBadge, nextStatus.pending_count, interceptorPendingLabel, scannersBadgeText);
+      setRows(pending);
+      setLastUpdated(new Date().toISOString());
+      await applyPollRows(machine, ticket, pending, api);
+    } finally {
+      pollInFlightRef.current = false;
     }
-    const outcome = reconcilePoll(
-      pending,
-      { selectedId: current.selectedId, detail: current.detail, dirty: current.dirty },
-      fresh,
-    );
-    if (outcome.gone) {
-      setGone(true);
-      return;
-    }
-    if (outcome.selectedId !== current.selectedId) {
-      setSelection(outcome.selectedId, outcome.detail);
-      return;
-    }
-    if (!outcome.keepDraft && outcome.detail !== current.detail) {
-      setDetail(outcome.detail);
-      setDraft(outcome.detail ? draftFromDetail(outcome.detail) : null);
-    }
-    stateRef.current = { ...stateRef.current, selectedId: outcome.selectedId, detail: outcome.detail };
-  }, [setSelection]);
+  }, [machine, api]);
 
   useEffect(() => {
     void poll();
@@ -150,24 +134,10 @@ export function InterceptorPage() {
     return () => clearInterval(timer);
   }, [poll]);
 
-  // Keep the ref in sync after every render so the next poll sees fresh state.
-  useEffect(() => {
-    stateRef.current = { selectedId, detail, draft, dirty };
-  });
-
   const select = useCallback(async (id: string) => {
     setActionError(null);
-    setSelection(id, null);
-    try {
-      const d = await getPendingDetail(id);
-      setDetail(d);
-      setDraft(draftFromDetail(d));
-      setDetailError(null);
-      setGone(false);
-    } catch (err) {
-      setDetailError(err instanceof Error ? err.message : "Failed to load the held flow");
-    }
-  }, [setSelection]);
+    await selectFlow(machine, id, api);
+  }, [machine, api]);
 
   const changed = dirty;
   const headerError = useMemo(() => {
@@ -190,23 +160,29 @@ export function InterceptorPage() {
   };
 
   async function send() {
-    if (!detail || !draft || !beginBusy()) return;
-    const built = buildEditBody(detail, draft);
-    if (built.error || !built.body) {
-      setActionError(built.error ?? "Nothing to send");
+    // Read the machine right now: what is sent is the flow that is selected
+    // and shown at this moment, never one an answer changed meanwhile.
+    const current = machine.getState();
+    const shown = current.detail;
+    const shownDraft = current.draft;
+    if (!shown || !shownDraft || !beginBusy()) return;
+    const built = buildEditBody(shown, shownDraft);
+    if (built.error) {
+      setActionError(built.error);
       endBusy();
       return;
     }
+    const changedNow = isChanged(shownDraft, shown);
     setActionError(null);
     try {
-      if (isChanged(draft, detail)) {
-        await forwardEdited(detail.id, built.body);
+      if (changedNow) {
+        await forwardEdited(shown.id, built.body!);
         toast("Forwarded with edits", "success");
       } else {
-        await forwardFlow(detail.id);
+        await forwardFlow(shown.id);
         toast("Forwarded", "success");
       }
-      setSelection(null, null);
+      machine.clear(shown.id);
       await poll();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Failed to forward");
@@ -221,7 +197,7 @@ export function InterceptorPage() {
     try {
       await dropFlow(id);
       toast("Dropped", "info");
-      if (selectedId === id) setSelection(null, null);
+      machine.clear(id);
       await poll();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Failed to drop");
@@ -231,10 +207,20 @@ export function InterceptorPage() {
   }
 
   async function sendToRepeater() {
-    if (!detail || !draft) return;
-    const raw = rawRequestFromDraft(detail, draft);
+    const current = machine.getState();
+    const shown = current.detail;
+    const shownDraft = current.draft;
+    if (!shown || !shownDraft) return;
+    const built = rawRequestFromDraft(shown, shownDraft);
+    if (built.error || built.raw === null) {
+      setActionError(built.error ?? "This request cannot be sent to Repeater");
+      return;
+    }
     try {
-      const tab = await createTab({ name: `${detail.method} ${splitUrl(draft.url || detail.url).path || "/"}`, raw_request: raw });
+      const tab = await createTab({
+        name: `${built.method} ${splitUrl(built.url).path || "/"}`,
+        raw_request: built.raw,
+      });
       toast("Done", "success", `Tab #${tab.id} created in Repeater. The flow is still held here.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Failed to send to Repeater");
@@ -248,7 +234,7 @@ export function InterceptorPage() {
       const next = await toggleIntercept();
       setStatus(next);
       toast(next.enabled ? "Interceptor enabled" : "Interceptor disabled", "info");
-      setSelection(null, null);
+      machine.clear();
       await poll();
     } catch (err) {
       toast("Failed to toggle interceptor", "error", err instanceof Error ? err.message : "");
@@ -282,7 +268,7 @@ export function InterceptorPage() {
     try {
       const { count } = await forwardAll();
       toast(`Forwarded all ${count} requests`, "success");
-      setSelection(null, null);
+      machine.clear();
       await poll();
     } catch (err) {
       toast("Failed to forward all", "error", err instanceof Error ? err.message : "");
@@ -297,7 +283,7 @@ export function InterceptorPage() {
     try {
       const { count } = await dropAll();
       toast(`Dropped all ${count} requests`, "info");
-      setSelection(null, null);
+      machine.clear();
       await poll();
     } catch (err) {
       toast("Failed to drop all", "error", err instanceof Error ? err.message : "");
@@ -310,6 +296,9 @@ export function InterceptorPage() {
     if (id === selectedId) return;
     void select(id);
   };
+
+  const rowPhase = selectedId === null ? null : rows.find((row) => row.id === selectedId)?.phase ?? null;
+  const showMovedPhase = movedPhase !== null || (rowPhase !== null && detail !== null && rowPhase !== detail.phase);
 
   const statusDot = status.enabled ? "bg-success-500" : "bg-neutral-600";
   const statusText = statusKnown ? (status.enabled ? "Intercepting" : "Paused") : "Checking…";
@@ -434,8 +423,28 @@ export function InterceptorPage() {
             <div class="space-y-3 rounded-lg border border-neutral-800 bg-neutral-950 p-4">
               {gone && (
                 <div role="alert" class="rounded-md border border-warning-800 bg-warning-900/20 px-3 py-2 text-xs text-warning-300">
-                  This flow is no longer held (it was forwarded, dropped, or interception turned off). Your edits
-                  are kept here, but sending is disabled.
+                  {changed
+                    ? "This flow is no longer held (it was forwarded, dropped, or interception turned off). Your edits are kept here, but sending is disabled."
+                    : "This flow is no longer held (it was forwarded, dropped, or interception turned off)."}
+                </div>
+              )}
+              {showMovedPhase && (
+                <div role="alert" class="flex flex-wrap items-center gap-2 rounded-md border border-warning-800 bg-warning-900/20 px-3 py-2 text-xs text-warning-300">
+                  <span>
+                    This flow has moved on: the queue now shows it as{" "}
+                    <span class="font-semibold">{phaseLabel(movedPhase ?? rowPhase ?? detail.phase, null)}</span>
+                    {detail.phase === "request" ? " (the request was forwarded and its response is held now)." : "."}{" "}
+                    Your edits below are still against the {phaseLabel(detail.phase, detail.status_code)} and cannot be
+                    forwarded as they are.
+                  </span>
+                  <button
+                    type="button"
+                    class={SUBTLE}
+                    onClick={() => selectedId !== null && void select(selectedId)}
+                    disabled={busy}
+                  >
+                    Load current phase
+                  </button>
                 </div>
               )}
               {actionError && (
@@ -468,7 +477,7 @@ export function InterceptorPage() {
                       class={`${INPUT} font-mono uppercase`}
                       value={draft.method}
                       disabled={gone}
-                      onInput={(e) => setDraft({ ...draft, method: (e.currentTarget as HTMLInputElement).value })}
+                      onInput={(e) => machine.edit({ method: (e.currentTarget as HTMLInputElement).value })}
                     />
                   </div>
                   <div>
@@ -478,7 +487,7 @@ export function InterceptorPage() {
                       class={`${INPUT} font-mono`}
                       value={draft.url}
                       disabled={gone}
-                      onInput={(e) => setDraft({ ...draft, url: (e.currentTarget as HTMLInputElement).value })}
+                      onInput={(e) => machine.edit({ url: (e.currentTarget as HTMLInputElement).value })}
                     />
                   </div>
                 </div>
@@ -493,7 +502,7 @@ export function InterceptorPage() {
                       class={`${INPUT} font-mono`}
                       value={draft.statusCode}
                       disabled={gone}
-                      onInput={(e) => setDraft({ ...draft, statusCode: (e.currentTarget as HTMLInputElement).value })}
+                      onInput={(e) => machine.edit({ statusCode: (e.currentTarget as HTMLInputElement).value })}
                     />
                   </div>
                   <div class="flex items-end">
@@ -515,7 +524,7 @@ export function InterceptorPage() {
                   class={`${INPUT} font-mono leading-5`}
                   value={draft.headers}
                   disabled={gone}
-                  onInput={(e) => setDraft({ ...draft, headers: (e.currentTarget as HTMLTextAreaElement).value })}
+                  onInput={(e) => machine.edit({ headers: (e.currentTarget as HTMLTextAreaElement).value })}
                 />
                 <p class="mt-1 text-[11px] text-muted-500">One header per line as Name: value. Repeated headers stay as separate lines.</p>
                 {headerError && (
@@ -533,7 +542,7 @@ export function InterceptorPage() {
                     class={`${INPUT} font-mono leading-5`}
                     value={draft.body}
                     disabled={gone}
-                    onInput={(e) => setDraft({ ...draft, body: (e.currentTarget as HTMLTextAreaElement).value })}
+                    onInput={(e) => machine.edit({ body: (e.currentTarget as HTMLTextAreaElement).value })}
                   />
                 ) : (
                   <p class="rounded-md border border-neutral-800 bg-neutral-900 px-3 py-2 text-xs text-muted-500">
@@ -557,7 +566,7 @@ export function InterceptorPage() {
                 <button
                   type="button"
                   class={SUBTLE}
-                  onClick={() => detail && setDraft(draftFromDetail(detail))}
+                  onClick={() => machine.reset()}
                   disabled={!changed || busy}
                 >
                   Reset changes
