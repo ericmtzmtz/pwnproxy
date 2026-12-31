@@ -5,7 +5,8 @@ import type { DetectionDepth } from "@/api/scan/types";
 import { listPlugins } from "@/api/plugins/calls";
 import type { PluginInfo } from "@/api/plugins/types";
 import { getWorkers } from "@/api/workers/calls";
-import { PluginToggle } from "@/components/plugins/PluginToggle";
+import { PluginList } from "./PluginList";
+import { DEFAULT_TARGET_URL, scanLaunchError, scanSummary } from "./scannersModel";
 import { listTasks, pollTask, cancelTask, deleteTask } from "@/api/task/calls";
 import { coverageNeedsAttention, scanCoverage, scanVerdict } from "@/api/task/types";
 import type { ScanVerdictKind, TaskStatus, TaskSummary } from "@/api/task/types";
@@ -98,7 +99,9 @@ export function parseHeadersInput(raw: string): Record<string, string> {
 
 export function ScannersPage() {
   const init = useRef(readScanTargetFromCurrentLocation());
-  const [targetUrl, setTargetUrl] = useState(init.current.url || "https://httpbin.org/get");
+  // The form starts empty (placeholder only): an example URL is never a
+  // pre-filled target. The Proxy handoff ("Send to Scanner") still fills it.
+  const [targetUrl, setTargetUrl] = useState(init.current.url || DEFAULT_TARGET_URL);
   const [method, setMethod] = useState(init.current.method);
   const [body, setBody] = useState(init.current.body);
   const [contentType, setContentType] = useState(init.current.content_type);
@@ -284,7 +287,15 @@ export function ScannersPage() {
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
     const url = targetUrl.trim();
-    if (!url) return;
+    // Blank URL and an obvious typo are rejected before any request; the
+    // server's own refusal (out-of-scope target, 409/422) is shown as-is.
+    const precheck = scanLaunchError(url);
+    if (precheck !== null) {
+      window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
+        detail: { title: "Scan error", message: precheck, severity: "error" },
+      }));
+      return;
+    }
     let headers: Record<string, string>;
     try {
       headers = parseHeadersInput(headersText);
@@ -318,8 +329,9 @@ export function ScannersPage() {
         detail: { title: "Scan started", message: url, severity: "info" },
       }));
     } catch (err: any) {
+      const message = scanLaunchError(url, err?.message ?? "Unknown error") ?? "Unknown error";
       window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
-        detail: { title: "Scan error", message: err.message ?? "Unknown error", severity: "error" },
+        detail: { title: "Scan error", message, severity: "error" },
       }));
     } finally {
       setScanning(false);
@@ -352,6 +364,9 @@ export function ScannersPage() {
   const paged = history.slice(safePage * PER_PAGE, (safePage + 1) * PER_PAGE);
   // Only plugins the server reports as enabled can be targeted by a new scan.
   const enabledPlugins = plugins.filter((p) => p.enabled);
+  // What the server will really run, from the catalog it published (null while
+  // it loads or after a failed load — no number is invented).
+  const summary = scanSummary(plugins, selectedScanner, detectionDepth, pluginsError);
 
   return (
     <div>
@@ -360,11 +375,11 @@ export function ScannersPage() {
         <p class="mt-0.5 text-sm text-neutral-400">Run vulnerability scans against targets</p>
       </div>
 
-      <div class="rounded-lg border border-neutral-800 bg-neutral-950 p-4">
-        <h3 class="mb-3 text-sm font-semibold text-neutral-200">New Scan</h3>
-        <form onSubmit={handleSubmit}>
+      <section class="rounded-lg border border-neutral-800 bg-neutral-950 p-4">
+        <h2 class="mb-3 text-sm font-semibold text-neutral-200">New Scan</h2>
+        <form onSubmit={handleSubmit} class="min-w-0 max-w-full">
           <div class="flex flex-wrap items-end gap-3">
-            <div class="flex-1">
+            <div class="min-w-0 flex-1 basis-full sm:basis-0">
               <label for="target-url" class="mb-1 block text-xs font-medium text-neutral-400">Target URL</label>
               <input
                 id="target-url"
@@ -375,24 +390,24 @@ export function ScannersPage() {
                 class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-muted-500 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
               />
             </div>
-            <div>
+            <div class="min-w-0">
               <label for="method-select" class="mb-1 block text-xs font-medium text-neutral-400">Method</label>
               <select
                 id="method-select"
                 value={method}
                 onChange={(e) => setMethod((e.target as HTMLSelectElement).value)}
-                class="rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
               >
                 {HTTP_METHODS.map((m) => <option value={m}>{m}</option>)}
               </select>
             </div>
-            <div>
+            <div class="min-w-0">
               <label for="scanner-select" class="mb-1 block text-xs font-medium text-neutral-400">Scanners</label>
               <select
                 id="scanner-select"
                 value={selectedScanner}
                 onChange={(e) => setSelectedScanner((e.target as HTMLSelectElement).value)}
-                class="rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
               >
                 <option value="">All scanners</option>
                 {enabledPlugins.map((p) => (
@@ -400,13 +415,13 @@ export function ScannersPage() {
                 ))}
               </select>
             </div>
-            <div>
+            <div class="min-w-0 max-w-full flex-1 basis-full sm:basis-0">
               <label for="depth-select" class="mb-1 block text-xs font-medium text-neutral-400">Detection depth</label>
               <select
                 id="depth-select"
                 value={detectionDepth}
                 onChange={(e) => setDetectionDepth((e.target as HTMLSelectElement).value as DetectionDepth)}
-                class="rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
+                class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 transition-colors focus:border-primary-500 focus:outline-none focus:ring-1 focus:ring-primary-500"
               >
                 {DETECTION_DEPTHS.map((d) => (
                   <option key={d} value={d}>{DETECTION_DEPTH_LABELS[d]}</option>
@@ -489,44 +504,16 @@ export function ScannersPage() {
               </div>
             </div>
           </details>
-        </form>
-      </div>
-
-      <div class="mt-4">
-        <div class="mb-2 flex items-center justify-between gap-3">
-          <h3 class="text-sm font-semibold text-neutral-200">Plugins</h3>
-          {pluginsError === null && plugins.length > 0 ? (
-            <span class="text-[11px] text-muted-500">
-              {enabledPlugins.length} of {plugins.length} active
-            </span>
+          {summary !== null ? (
+            <p class="mt-3 text-xs text-neutral-400" role="status" aria-live="polite">
+              {summary}
+            </p>
           ) : null}
-        </div>
+        </form>
+      </section>
 
-        {pluginsError !== null ? (
-          <div role="alert" class="rounded-md border border-danger-800 bg-danger-900/20 px-3 py-2">
-            <p class="text-xs font-medium text-danger-400">Plugin catalog unavailable</p>
-            <p class="mt-0.5 break-words text-[11px] text-neutral-400">{pluginsError}</p>
-          </div>
-        ) : plugins.length === 0 ? (
-          <div class="rounded-md border border-dashed border-neutral-800 px-3 py-6 text-center text-xs text-muted-500">
-            {pluginsLoaded ? "No plugins discovered" : "Loading plugins..."}
-          </div>
-        ) : (
-          <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-            {plugins.map((p) => (
-              <PluginToggle
-                key={p.name}
-                plugin={p}
-                onChanged={loadPlugins}
-                droppedFlows={droppedFlows[p.name] ?? 0}
-              />
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Scan history */}
-      <div class="mt-6">
+      {/* Scan history — the section consulted most, right under the form. */}
+      <section class="mt-6">
         <h2 class="mb-3 text-sm font-semibold text-neutral-200">Scan History ({history.length})</h2>
 
         {history.length === 0 && (
@@ -761,7 +748,31 @@ export function ScannersPage() {
             )}
           </>
         )}
-      </div>
+      </section>
+
+      <section class="mt-6">
+        <div class="mb-2 flex items-center justify-between gap-3">
+          <h2 class="text-sm font-semibold text-neutral-200">Plugins</h2>
+          {pluginsError === null && plugins.length > 0 ? (
+            <span class="text-[11px] text-muted-500">
+              {enabledPlugins.length} of {plugins.length} active
+            </span>
+          ) : null}
+        </div>
+        <p class="mb-2 text-xs text-neutral-400">
+          Each switch decides whether a plugin scans new traffic. A scan only runs the plugins
+          that are on.
+        </p>
+        <div class="rounded-lg border border-neutral-800 bg-neutral-950 px-4">
+          <PluginList
+            plugins={plugins}
+            pluginsLoaded={pluginsLoaded}
+            pluginsError={pluginsError}
+            droppedFlows={droppedFlows}
+            onChanged={loadPlugins}
+          />
+        </div>
+      </section>
     </div>
   );
 }
