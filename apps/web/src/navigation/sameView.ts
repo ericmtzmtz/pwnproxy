@@ -17,6 +17,9 @@
 /** Query keys a page owns for its own in-page view state. */
 export const VIEW_QUERY_KEYS: Record<string, readonly string[]> = {
   "/proxy": ["q", "method", "status_class", "status", "host", "flow"],
+  // The saved-reports reader keeps the open report and the run filter in the
+  // query; Back/Forward between two reports must not swap the page.
+  "/reports": ["report", "run_id"],
 };
 
 function normalizePath(pathname: string): string {
