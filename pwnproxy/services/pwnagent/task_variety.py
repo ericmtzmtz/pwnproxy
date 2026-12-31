@@ -53,27 +53,6 @@ __all__ = [
     "task_variety",
 ]
 
-#: Fixed class vocabulary, in precedence order: the first class that matches
-#: a field is the class of that field (a task always counts once). The order
-#: is not cosmetic: the most specific class goes first so a broader one
-#: never swallows it (``misconfiguration`` before ``injection`` and
-#: ``authentication``, so ``"host header injection"`` is not read as
-#: ``injection`` and ``"open redirect en /login"`` is not read as
-#: ``authentication``; ``access_control`` before ``authentication`` because
-#: ``"autorización ... con sesión B"`` is an authorization test, not a
-#: session test).
-VARIETY_CLASSES: tuple[str, ...] = (
-    "access_control",
-    "misconfiguration",
-    "injection",
-    "xss",
-    "authentication",
-    "ssrf",
-    "file_handling",
-    "business_logic",
-    "information_disclosure",
-)
-
 #: Tasks of these roles are coordination, mapping or paperwork, not testing of
 #: a weakness class, so they are left out of the counts entirely: ``pwnproxy``
 #: only maps captured traffic and JavaScript (a title like "Mapear la
@@ -102,6 +81,16 @@ NON_TESTING_ROLES: frozenset[str] = frozenset(
 #: ("basket", "cesta", "cart", "enumeración", "login" alone name no class).
 #: A phrase that begins with a word of another class is absent on purpose
 #: ("header injection" would be unreachable behind the "injection" class).
+#:
+#: The keys are also the antenna of the classification, in precedence order:
+#: the first class that matches a field is the class of that field (a task
+#: always counts once). The order is not cosmetic: the most specific class
+#: goes first so a broader one never swallows it (``misconfiguration`` before
+#: ``injection`` and ``authentication``, so ``"host header injection"`` is not
+#: read as ``injection`` and ``"open redirect en /login"`` is not read as
+#: ``authentication``; ``access_control`` before ``authentication`` because
+#: ``"autorización ... con sesión B"`` is an authorization test, not a session
+#: test).
 _VOCABULARY: dict[str, tuple[str, ...]] = {
     "access_control": (
         "idor",
@@ -132,6 +121,28 @@ _VOCABULARY: dict[str, tuple[str, ...]] = {
         "ajeno",
         "ajenas",
         "ajenos",
+    ),
+    "misconfiguration": (
+        "cors",
+        "misconfiguration",
+        "misconfig",
+        "configuracion incorrecta",
+        "security header",
+        "security headers",
+        "cabeceras de seguridad",
+        "host header injection",
+        "header injection",
+        "host header",
+        "clickjacking",
+        "csp",
+        "tls",
+        "ssl",
+        "directory listing",
+        "default credentials",
+        "credenciales por defecto",
+        "open s3 bucket",
+        "open redirect",
+        "redireccion abierta",
     ),
     "injection": (
         "sqli",
@@ -247,29 +258,13 @@ _VOCABULARY: dict[str, tuple[str, ...]] = {
         "api key",
         "secret key",
     ),
-    "misconfiguration": (
-        "cors",
-        "misconfiguration",
-        "misconfig",
-        "configuracion incorrecta",
-        "security header",
-        "security headers",
-        "cabeceras de seguridad",
-        "host header injection",
-        "header injection",
-        "host header",
-        "clickjacking",
-        "csp",
-        "tls",
-        "ssl",
-        "directory listing",
-        "default credentials",
-        "credenciales por defecto",
-        "open s3 bucket",
-        "open redirect",
-        "redireccion abierta",
-    ),
 }
+
+
+#: Fixed class vocabulary, in precedence order: the keys of
+#: :data:`_VOCABULARY`, in the order they were declared (see the comment
+#: there for why the order is load-bearing).
+VARIETY_CLASSES: tuple[str, ...] = tuple(_VOCABULARY)
 
 
 def _fold(text: str) -> str:

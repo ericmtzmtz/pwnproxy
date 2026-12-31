@@ -1704,6 +1704,16 @@ class TestF11VarietyInDigest:
 
         assert parsed["variety"] == {"tested": {}, "untested": _ALL_CLASSES}
 
+    def test_variety_classes_keep_the_exact_precedence_order(self):
+        """The order is load-bearing: it is derived from the vocabulary keys."""
+        from pwnproxy.services.pwnagent.task_variety import (
+            _VOCABULARY,
+            VARIETY_CLASSES,
+        )
+
+        assert list(VARIETY_CLASSES) == _ALL_CLASSES
+        assert tuple(_VOCABULARY) == VARIETY_CLASSES
+
     @pytest.mark.asyncio
     async def test_triage_and_report_tasks_do_not_inflate_a_class(self, make_env):
         env = await make_env()
