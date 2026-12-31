@@ -38,6 +38,12 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from pwnproxy.services.hunt.sanitize import sanitize_value
+from pwnproxy.services.pwnagent.anonymous_control import (
+    ACCESS_CONTROL_CLASS,
+    access_control_class,
+    check_anonymous_control,
+    gated_method,
+)
 from pwnproxy.services.pwnagent.api_client import AgentApi, ApiReply
 from pwnproxy.services.pwnagent.response_excerpt import response_excerpt
 from pwnproxy.services.pwnagent.tool_contract import (
@@ -248,6 +254,34 @@ def _pick(row: Mapping[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
     return {key: row[key] for key in keys if key in row}
 
 
+def _error_text(message: str) -> ToolResult:
+    """A refusal that carries an actionable message for the model."""
+    return ToolResult(ok=False, content=_render({"error": message}))
+
+
+def _needs_anonymous_control(args: AddFindingArgs) -> bool:
+    """Whether *args* is a confirmed access-control finding the gate applies to.
+
+    Mirrors :func:`anonymous_control.check_anonymous_control`'s own predicate
+    so the gate only reads tasks when it will actually enforce the rule.
+    """
+    if str(args.confidence).lower() != "confirmed":
+        return False
+    if not gated_method(args.method):
+        return False
+    return access_control_class(args.technique, args.scanner) == ACCESS_CONTROL_CLASS
+
+
+async def _read_task(_call: Any, task_id: str | None) -> dict[str, Any] | None:
+    """Read one replay task server-side; ``None`` when the id is missing/unknown."""
+    if not isinstance(task_id, str) or not task_id.strip():
+        return None
+    reply = await _call("GET", f"/api/v1/tasks/{task_id.strip()}")
+    if _is_error(reply.status):
+        return None
+    return reply.data if isinstance(reply.data, dict) else None
+
+
 def _scalar_fields(row: Mapping[str, Any]) -> dict[str, Any]:
     """Keep scalar and list-of-scalar fields (ids, hosts, counts, flags)."""
     out: dict[str, Any] = {}
@@ -277,6 +311,10 @@ def _compact_flow(flow: Mapping[str, Any]) -> dict[str, Any]:
         "content_type": content_type,
         "response_length": len(body) if isinstance(body, (str, bytes)) else None,
         "timestamp": flow.get("timestamp"),
+        # Session identity (31-dic-2026): a label decoded from the flow's
+        # request headers (never a credential), so a model can tell which flows
+        # belong to the same user. The server computes it; opaque -> None.
+        "session_identity": flow.get("session_identity"),
     }
 
 
@@ -440,8 +478,23 @@ _TASK_CONFIG_KEYS = (
 
 #: Keys a ``repeater`` task's result carries for the model (F9): the status
 #: and the bounded body of the request that was actually sent, never the
-#: headers (a response can carry ``Set-Cookie``).
-_REPEATER_RESULT_KEYS = ("status_code", "body", "body_truncated", "duration_ms", "error")
+#: headers (a response can carry ``Set-Cookie``). Session identity labels
+#: (31-dic-2026) ride along so a cross-user test sent with the owner's own
+#: session is visible from ``get_task`` too (labels only, never a credential).
+_REPEATER_RESULT_KEYS = (
+    "status_code",
+    "body",
+    "body_truncated",
+    "duration_ms",
+    "error",
+    "template_identity",
+    "used_identity",
+    "same_identity",
+    "session_sent",
+    "target_changed",
+    "body_sha256",
+    "request_sha256",
+)
 
 #: Body kept from a repeater task result (characters), same cap ``replay_flow``
 #: applies before ``_render`` cuts the whole answer to ``MAX_CONTENT_BYTES``.
@@ -708,6 +761,12 @@ class AddFindingArgs(_Args):
     evidence: str = Field(max_length=65536, description="Observed evidence.")
     timestamp: str | None = Field(default=None, max_length=64, description="ISO timestamp.")
     extra: dict[str, Any] = Field(default_factory=dict, description="Extra JSON fields.")
+    #: Anonymous control (31-dic-2026): replay task ids of the same request
+    #: sent with the session (access) and with ``without_session=true``
+    #: (anonymous). Required for a confirmed access-control finding on GET/HEAD;
+    #: the server reads both tasks itself.
+    access_task_id: str | None = Field(default=None, max_length=128, description="replay_flow task id of the access answer.")
+    anonymous_task_id: str | None = Field(default=None, max_length=128, description="replay_flow task id of the anonymous control.")
     request_data: dict[str, Any] | None = Field(
         default=None,
         description=(
@@ -764,6 +823,21 @@ class ReplayFlowArgs(_Args):
     headers (``Cookie``/``Authorization``) of that other flow, same origin
     only; without it the template's own session is used. Its values never
     appear in the answer.
+
+    Session identity (31-dic-2026): choose ``session_flow_id`` by the
+    ``session_identity`` field of ``search_flows``/``get_flow``. A login flow
+    is not a session -- its token is in the response body, not in the request
+    headers -- and choosing one for a template that sends ``Authorization`` is
+    refused with ``422`` (a later flow of that user is named when one exists).
+    The answer carries ``template_identity``, ``used_identity`` and
+    ``same_identity`` (labels only): a replay of an unchanged template whose
+    ``same_identity`` is ``true`` sent the owner's own session to the owner's
+    own resource, so it proves nothing about another user's access. A replay
+    whose URL, path, query or body changed reports ``target_changed: true``
+    and ``same_identity: null`` (the owner of the new target is unknown): a
+    changed path with the owner's own session is a valid cross-user test. A
+    ``401`` on the user's own resource means the session was not usable, not
+    that access was denied.
     """
 
     flow_id: int = Field(ge=1, description="Template flow to re-send (its URL/method/body).")
@@ -782,10 +856,21 @@ class ReplayFlowArgs(_Args):
         ge=1,
         description=(
             "Send flow_id's request with the session (Cookie/Authorization) of this "
-            "other flow of the same origin, captured with that login."
+            "other flow of the same origin, chosen by its `session_identity`. A login "
+            "flow is not a session (422); pick a later flow of that user."
         ),
     )
     keep_content_length: bool = Field(default=False, description="Send the captured Content-Length as written.")
+    without_session: bool = Field(
+        default=False,
+        description=(
+            "Anonymous control: send the template with no session (Authorization, "
+            "Proxy-Authorization and Cookie removed). Mutually exclusive with "
+            "session_flow_id and with a header_overrides entry for those headers (422). "
+            "The answer has session_sent=false, used_identity=null, same_identity=null, "
+            "plus body_sha256 (canonical full body) and request_sha256 (method+URL+body)."
+        ),
+    )
 
 
 class RepeaterSendArgs(_Args):
@@ -1043,6 +1128,9 @@ def build_tool_registry(
                 "comment_count",
                 "request_body_truncated",
                 "response_body_truncated",
+                # Session identity label (31-dic-2026): computed by the server,
+                # never a credential; None for an opaque session.
+                "session_identity",
             ),
         )
         for source, target in (
@@ -1395,6 +1483,28 @@ def build_tool_registry(
         ``FlowRecord`` (``save_tab`` only adds a Repeater tab for a person).
         """
         args = AddFindingArgs.model_validate(model)
+        # Anonymous control (31-dic-2026): a confirmed access-control finding
+        # on GET/HEAD must cite the access and anonymous replays. The server
+        # reads both tasks itself (never the model's pasted data). No-op for
+        # tentative/inferred findings, other classes and mutating methods.
+        if _needs_anonymous_control(args):
+            access_task = await _read_task(_call, args.access_task_id)
+            anonymous_task = await _read_task(_call, args.anonymous_task_id)
+            outcome = check_anonymous_control(
+                finding={
+                    "confidence": args.confidence,
+                    "method": args.method,
+                    "url": args.url,
+                    "technique": args.technique,
+                    "scanner": args.scanner,
+                },
+                access_task=access_task,
+                anonymous_task=anonymous_task,
+                access_task_id=args.access_task_id,
+                anonymous_task_id=args.anonymous_task_id,
+            )
+            if not outcome.ok:
+                return _error_text(outcome.message or "anonymous control refused")
         body: dict[str, Any] = {
             "scanner": args.scanner,
             "url": args.url,
@@ -1411,6 +1521,15 @@ def build_tool_registry(
             body["timestamp"] = args.timestamp
         if args.extra:
             body["extra"] = args.extra
+        if args.access_task_id or args.anonymous_task_id:
+            # Cited replay task ids ride along in `extra` so a finding can be
+            # audited back to the two replays without a schema change.
+            extra = dict(args.extra or {})
+            if args.access_task_id:
+                extra["access_task_id"] = args.access_task_id
+            if args.anonymous_task_id:
+                extra["anonymous_task_id"] = args.anonymous_task_id
+            body["extra"] = extra
         if args.request_data is not None:
             body["request_data"] = args.request_data
         if args.response_data is not None:
@@ -1616,6 +1735,8 @@ def build_tool_registry(
             body["save_tab"] = True
         if args.keep_content_length:
             body["keep_content_length"] = True
+        if args.without_session:
+            body["without_session"] = True
         reply = await _call("POST", "/api/v1/repeater/replay-flow", json_body=body)
         if _is_error(reply.status):
             return _error(reply)
@@ -1630,6 +1751,20 @@ def build_tool_registry(
                 "url_sent",
                 "method_sent",
                 "session_flow_id",
+                # Session identity labels (31-dic-2026): on an unchanged
+                # template, same_identity true means the owner's own session
+                # was sent, so the answer proves nothing about another user's
+                # access; a changed target reports same_identity null.
+                "template_identity",
+                "used_identity",
+                "same_identity",
+                # Anonymous control (31-dic-2026): whether a session really
+                # went out, and the canonical hash of the full body used to
+                # compare the access and anonymous replays.
+                "session_sent",
+                "target_changed",
+                "body_sha256",
+                "request_sha256",
             ),
         )
         if isinstance(data.get("headers"), dict):
@@ -1763,8 +1898,28 @@ def build_tool_registry(
         )
 
     definitions: list[ToolDefinition] = [
-        _local("search_flows", "Search captured flows by host, path, method or status. Compact rows, no bodies.", SearchFlowsArgs, search_flows),
-        _local("get_flow", "Read one captured flow: headers and bodies (sanitized, truncated).", GetFlowArgs, get_flow),
+        _local(
+            "search_flows",
+            (
+                "Search captured flows by host, path, method or status. Compact rows, no "
+                "bodies. Each row carries `session_identity` (subject/email/username, a label "
+                "decoded from the flow's request token, never a credential; null when the "
+                "session is opaque): choose session_flow_id by it. A login flow has no "
+                "session_identity and is not a session -- pick a later flow of that user."
+            ),
+            SearchFlowsArgs,
+            search_flows,
+        ),
+        _local(
+            "get_flow",
+            (
+                "Read one captured flow: headers and bodies (sanitized, truncated). Carries "
+                "`session_identity`, the label of the user behind that flow (null when opaque): "
+                "use it to pick session_flow_id; never a login flow."
+            ),
+            GetFlowArgs,
+            get_flow,
+        ),
         _local("get_app_map", "Read the cartographer map section of the active session.", GetAppMapArgs, get_app_map),
         _local("get_app_tree", "Read one level of the application endpoint tree.", GetAppTreeArgs, get_app_tree),
         _local("list_findings", "List stored findings, optionally for one scanner.", ListFindingsArgs, list_findings),
@@ -1776,7 +1931,11 @@ def build_tool_registry(
                 "A replay_flow call is cited by its task_id: this returns what was actually "
                 "sent (method_sent, url_sent, flow_id, session_flow_id), status_code and the "
                 "bounded body. flow_id is the template the replay started from, not the "
-                "request that was sent."
+                "request that was sent. A replay's result also carries template_identity, "
+                "used_identity and same_identity (labels only): same_identity=true means the "
+                "owner's own session was sent to the owner's own unchanged resource, not a "
+                "cross-user test; a replay that changed the URL/path/query or body reports "
+                "target_changed=true and same_identity=null."
             ),
             GetTaskArgs,
             get_task,
@@ -1796,7 +1955,17 @@ def build_tool_registry(
                 "request_data/response_data are free-form JSON: paste the payload "
                 "replay_flow or repeater_send already answered in this same turn "
                 "(status_code, headers, body, url_sent, method_sent). No flow_id or "
-                "FlowRecord row is needed for a request you sent yourself."
+                "FlowRecord row is needed for a request you sent yourself. A confirmed "
+                "access-control finding (IDOR/BOLA/cross-user) on GET/HEAD must also cite "
+                "access_task_id (replay_flow task sent with the session) and "
+                "anonymous_task_id (the same request with without_session=true): the "
+                "server reads both replays and refuses the finding if the anonymous one "
+                "answers 2xx with the same body (the resource is public -- report missing "
+                "authentication instead), if the access one replayed the template unchanged "
+                "with the owner's own session (same_identity true with target_changed "
+                "false) or did not answer 2xx, or if the two replays are not the same request "
+                "(different request_sha256). Never replay a mutating "
+                "request (POST/PUT/PATCH/DELETE) without a session as a control."
             ),
             AddFindingArgs,
             add_finding,
@@ -1820,9 +1989,28 @@ def build_tool_registry(
                 "Re-send a captured flow with mutations. Reuses its session server-side "
                 "(or another flow's with session_flow_id, same origin only). flow_id is the "
                 "template, not the request sent: cite a replay by its task_id (get_task "
-                "shows method_sent, url_sent, status_code and the body). Stores no new "
-                "flow: paste this answer as add_finding.response_data to cite the evidence "
-                "(no flow_id needed)."
+                "shows method_sent, url_sent, status_code and the body). Choose "
+                "session_flow_id by `session_identity` (search_flows/get_flow): a login "
+                "flow is not a session (it carries no Authorization; it is refused with 422 "
+                "and a later flow of that user is named). The answer carries "
+                "template_identity, used_identity and same_identity: an unchanged template "
+                "with same_identity=true sent the owner's own session to the owner's own "
+                "resource, so the answer proves nothing about cross-user access; a replay "
+                "whose URL/path/query or body changed reports target_changed=true and "
+                "same_identity=null (a changed path with the owner's own session IS a valid "
+                "cross-user test). A 401 on the user's own resource means the session was "
+                "not usable, not that access was denied. Anonymous control: send the same "
+                "flow with without_session=true (removes Authorization, Proxy-Authorization "
+                "and Cookie) and compare its answer with the access one; a confirmed "
+                "access-control finding cites both task ids. without_session cannot be "
+                "combined with session_flow_id or a header_overrides entry for those "
+                "headers (422), and the answer then carries session_sent=false, "
+                "used_identity=null, same_identity=null, body_sha256 (canonical hash of "
+                "the full body) and request_sha256 (method+full URL+body, so both replays "
+                "can be proven to be the same request). Never replay a mutating request (POST/PUT/PATCH/DELETE) "
+                "without a session as a control. Stores no new flow: paste this "
+                "answer as add_finding.response_data to cite the evidence (no flow_id "
+                "needed)."
             ),
             ReplayFlowArgs,
             replay_flow,

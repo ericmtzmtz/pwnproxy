@@ -988,6 +988,12 @@ gate above runs first, before any credential is read or assembled, so an
 out-of-scope final URL is refused without touching the session flow. Without
 `session_flow_id`, the template's own session is used as before.
 
+**`without_session`** (boolean, default `false`) and the identity fields are in
+the "Anonymous control" and "Session identity" sections below: the template is
+sent with no `Authorization`/`Proxy-Authorization`/`Cookie`, the answer and the
+task result carry `session_sent`, `target_changed`, `body_sha256`,
+`request_sha256`, `template_identity`, `used_identity` and `same_identity`.
+
 ## Intruder
 
 #### Run fuzzing attack
@@ -2669,6 +2675,93 @@ The settings payload is exactly:
   stored sanitized in the row and sent only if `include_details` is on at delivery time. An
   outbox row never stores a secret. A failure on one channel never stops the other channels, the
   turn or the hunt close; the outbound log never shows a token or webhook URL.
+
+## Session identity (additive, 31-dic-2026)
+
+Who is behind a captured session, as a **label only**. It is derived from a
+JWT-shaped value in the flow's *request* headers (`Authorization`, or a `Cookie`
+value); the payload is decoded **without verifying the signature** and only
+three claim families are read — the subject id (`sub`/`id`/`user_id`/`uid`),
+an email (`email`/`email_address`) and a username (`username`/`user_name`/
+`name`), also when nested in `data`/`user`. Nothing else comes back: never the
+token, a cookie, a password hash or another claim (Juice Shop nests a hash in
+`data`). Labels are sanitized and length-capped. An opaque session (a random
+cookie, an opaque bearer token) produces `null`; nothing is guessed.
+
+- **`GET /api/v1/flows` and `GET /api/v1/flows/{id}`** carry an additive
+  `session_identity` field: `{"subject": str|null, "email": str|null,
+  "username": str|null, "expired": bool|null}`. `expired` is `null` when the
+  token has no `exp`. On a list page without bodies (`include_bodies=false`) the
+  headers were not loaded, so the field is `null`.
+- **`POST /api/v1/repeater/replay-flow`** answers `template_identity`,
+  `used_identity`, `same_identity` and `target_changed`: labels of the template
+  flow and of the flow whose session was actually sent, and `true`/`false` when
+  both name a user (`null` when either is unknown). `target_changed` is `true`
+  when the replay changed what it targets (the final URL with its query differs
+  from the template's, or the body was replaced/patched). `same_identity` is
+  only meaningful when `target_changed` is `false`: an unchanged template with
+  `same_identity: true` sent the owner's own session to the owner's own
+  resource, so the answer proves nothing about another user's access. With a
+  changed target the owner of the new resource is unknown, so `same_identity`
+  is `null` — a changed path with the owner's own session *is* a valid
+  cross-user test. The same keys are stored in the replay's task result
+  (`GET /api/v1/tasks/{id}`).
+- **`session_flow_id` refusal**: when the template sends `Authorization` and the
+  chosen `session_flow_id` carries none (a login request — its token is in the
+  response body), the route answers `422` **before sending**, naming a later
+  same-origin flow of that user when one exists. A `header_overrides` entry
+  that sets `Authorization` allows it. The token is never extracted from the
+  login body and sent. Existing same-origin, scope and Host rules run first and
+  are unchanged.
+- **Orchestrator digest**: a bounded `session_identities` block (at most 10
+  identities per in-scope origin, `latest_flow_id` = newest flow that carries
+  that session) built from a column-only query over the flow table — never a
+  flow body — and fenced as untrusted data. Two listed identities on one origin
+  mean cross-user tests are possible without asking a person for a session.
+
+## Anonymous control (additive, 31-dic-2026)
+
+A validator stored a "confirmed BOLA" high-severity finding on a **public**
+list: the same request without any session answered the same body. The
+control is now enforced by code.
+
+- **`POST /api/v1/repeater/replay-flow`** gains `without_session: bool = false`.
+  When true the server removes `Authorization`, `Proxy-Authorization` and
+  `Cookie` from the template and sends the request that way. Mutually exclusive
+  with `session_flow_id` and with a `header_overrides` entry for any of those
+  three headers (`422` before sending; scope, Host and approval rules still run
+  first). The answer carries `session_sent: false`, `used_identity: null`,
+  `same_identity: null`; a normal replay reports `session_sent` from the headers
+  really sent.
+- The replay's **task result** gains `body_sha256`: SHA-256 of the full
+  response body before any truncation, over a canonical form when it is valid
+  JSON (sorted keys, no extra whitespace), so two answers with the same data but
+  a different key order hash equal. `null` when the body could not be hashed.
+  It also gains `request_sha256`: SHA-256 of the request actually sent (method +
+  full final URL with its query + body, never a header), so the access and
+  anonymous replays of one finding can be proven to be the same request
+  (`url_sent` is stored without its query, so it cannot do that alone). The same
+  `session_sent`/`target_changed`/`body_sha256`/`request_sha256` keys are in
+  `GET /api/v1/tasks/{id}`.
+- **`add_finding`** gains `access_task_id` and `anonymous_task_id` (API replay
+  task ids). The gate applies only when `confidence` is `confirmed`, the method
+  is `GET`/`HEAD`, and the finding is an access-control one (IDOR/BOLA/cross-user,
+  decided by the shared `task_variety` vocabulary). Then: both ids are required;
+  the server reads both tasks itself (never the model's data) and requires
+  completed replays of the same method and URL (normalized like `url_sent`, so a
+  finding on `/x?id=5` matches its replay) as each other and the finding, an
+  equal `request_sha256` on both (same request, query included), the access one
+  with `session_sent` true, the anonymous one with `session_sent` false, the
+  access one 2xx and not an unchanged-template `same_identity: true`; and
+  refuses when the anonymous answer is 2xx with the same `body_sha256` (the
+  resource is public — the message says the right finding is missing
+  authentication). Tentative or inferred findings, other classes and mutating
+  methods are not blocked; a mutating request is never suggested to be replayed
+  without a session.
+- **Known limit**: only `Authorization`, `Proxy-Authorization` and `Cookie` count
+  as a session. An API that identifies the user through another header (for
+  example `X-API-Key`) reports `session_sent: false`, so its finding cannot pass
+  this control as `confirmed` and is stored as tentative instead.
 
 ## Health
 

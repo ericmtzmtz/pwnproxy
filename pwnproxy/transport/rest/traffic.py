@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, sessionmaker
 
+from pwnproxy.services.pwnagent.session_identity import flow_identity
 from pwnproxy.shared.db import FlowCommentORM, FlowRecord
 from pwnproxy.transport.rest.flow_filters import (
     STATUS_CLASSES,
@@ -37,6 +38,9 @@ class FlowOut(BaseModel):
     error: str | None = None
     tls: bool | None = None
     comment_count: int | None = None
+    #: Additive (session identity, 31-dic-2026): a label decoded from a
+    #: JWT-shaped session value of the request headers -- never a credential.
+    session_identity: dict[str, Any] | None = None
 
 
 class OutscopeResponse(BaseModel):
@@ -103,6 +107,9 @@ def _flow_to_dict(f: FlowRecord, comment_count: int = 0, include_bodies: bool = 
         "error": f.error,
         "tls": f.tls,
         "comment_count": comment_count,
+        # Additive (session identity): a label, not a credential; None when the
+        # headers were not loaded (include_bodies=False) or the session is opaque.
+        "session_identity": flow_identity(f) if payload else None,
     }
 
 

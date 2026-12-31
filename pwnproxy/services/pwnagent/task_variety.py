@@ -50,6 +50,7 @@ __all__ = [
     "NON_TESTING_ROLES",
     "VARIETY_CLASSES",
     "classify_task",
+    "classify_text",
     "task_variety",
 ]
 
@@ -298,8 +299,13 @@ _CLASSIFIABLE_FIELDS: tuple[str, ...] = ("title", "hypothesis", "request")
 _TEXT_CUT_CHARS = 2048
 
 
-def _classify_text(text: str) -> str | None:
-    """First class of :data:`VARIETY_CLASSES` matching *text*, or ``None``."""
+def classify_text(text: str) -> str | None:
+    """First class of :data:`VARIETY_CLASSES` matching *text*, or ``None``.
+
+    The single public entry point for classifying one free text in the shared
+    vocabulary (a finding's technique or scanner, a task field). The same
+    regexes and precedence as :func:`classify_task`.
+    """
     folded = _fold(text[:_TEXT_CUT_CHARS])
     for name in VARIETY_CLASSES:
         if _PATTERNS[name].search(folded):
@@ -326,7 +332,7 @@ def classify_task(task: Mapping[str, Any]) -> str:
         value = task.get(field_name)
         if not isinstance(value, str) or not value:
             continue
-        matched = _classify_text(value)
+        matched = classify_text(value)
         if matched is not None:
             return matched
     return "other"
