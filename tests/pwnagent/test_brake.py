@@ -17,10 +17,12 @@ from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntApprovalORM, HuntStorage
 from pwnproxy.services.pwnagent import service as pwnagent_service_module
 from pwnproxy.services.pwnagent.brake import (
+    COST_BRAKE_NOTICE_MARK,
     BrakeStatus,
     SuggestStopResult,
     brake_status,
     engage_brake,
+    post_cost_brake_notice,
     record_suggest_stop,
 )
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
@@ -626,3 +628,271 @@ class TestSuggestStopBrake:
             assert await _messages_of(service, run_id) == []
         finally:
             await engine.dispose()
+
+
+# ── plain human message as an answer (bug: brake stuck after "continúa") ─────
+
+
+async def _cold_brake_by_turns(service: PwnAgentService, engine, run_id: str) -> int:
+    """Drive the run to a due ``turns`` brake and post its question.
+
+    Returns the brake question's message id.
+    """
+    config = _config()
+    for _ in range(3):
+        await _run_one_turn(service, run_id, trigger="task_result", cost=0.25)
+    status = await brake_status(engine, run_id, config)
+    assert (status.due, status.engaged) == ("turns", False)
+    change = await engage_brake(service, status, run_id)
+    return int(change.item["id"])
+
+
+class TestPlainMessageAnswer:
+    @pytest.mark.asyncio
+    async def test_a_plain_human_message_lifts_a_turns_brake(self, tmp_path, frozen_clock):
+        """The real run: the person typed in the chat (in_reply_to null)."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            question_id = await _cold_brake_by_turns(service, engine, run_id)
+            status = await brake_status(engine, run_id, _config())
+            assert (status.engaged, status.question_id) == (True, question_id)
+
+            message = (
+                await service.post_human_message(run_id, participant="eric", text="continúa")
+            ).message.item
+            assert message["in_reply_to"] is None
+
+            status = await brake_status(engine, run_id, _config())
+            assert (status.engaged, status.question_id) == (False, None)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_plain_human_message_lifts_a_suggest_stop_brake(self, tmp_path, frozen_clock):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await record_suggest_stop(service, run_id, "first")
+            engaged = await record_suggest_stop(service, run_id, "second")
+            assert engaged.question_id is not None
+            await service.post_human_message(run_id, participant="eric", text="continúa")
+            status = await brake_status(engine, run_id, _config())
+            assert (status.engaged, status.question_id) == (False, None)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_message_older_than_the_question_never_lifts_it(
+        self, tmp_path, frozen_clock
+    ):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            question_id = await _cold_brake_by_turns(service, engine, run_id)
+            # A human message with a LOWER id than the question (a row that
+            # predates it) must not count: the question is still open.
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            from pwnproxy.services.pwnagent.storage import HuntMessageORM
+
+            async with factory() as session:
+                session.add(
+                    HuntMessageORM(
+                        id=question_id - 1,
+                        run_id=run_id,
+                        ts=frozen_clock(),
+                        author_kind="human",
+                        author="eric",
+                        kind="text",
+                        body="earlier",
+                        payload=None,
+                        in_reply_to=None,
+                        task_id=None,
+                    )
+                )
+                await session.commit()
+            status = await brake_status(engine, run_id, _config())
+            assert (status.engaged, status.question_id) == (True, question_id)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_human_message_of_another_run_never_lifts_it(self, tmp_path, frozen_clock):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            question_id = await _cold_brake_by_turns(service, engine, run_id)
+            other_run_id = (await hunt.create_run()).item["id"]
+            await service.post_human_message(other_run_id, participant="eric", text="continúa")
+            status = await brake_status(engine, run_id, _config())
+            assert (status.engaged, status.question_id) == (True, question_id)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("author_kind", "author"),
+        [("agent", "api-audit"), ("system", "system"), ("external", "external:cli")],
+    )
+    async def test_a_non_human_message_never_lifts_it(
+        self, tmp_path, frozen_clock, author_kind, author
+    ):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            question_id = await _cold_brake_by_turns(service, engine, run_id)
+            await service.post_message(
+                run_id, author_kind=author_kind, author=author, kind="text", body="continúa"
+            )
+            status = await brake_status(engine, run_id, _config())
+            assert (status.engaged, status.question_id) == (True, question_id)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_second_turns_brake_after_the_first_was_lifted_needs_a_new_answer(
+        self, tmp_path, frozen_clock
+    ):
+        """A message lifts only the questions older than it: a question
+        posted AFTER the message is open again until another answer."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            first_question_id = await _cold_brake_by_turns(service, engine, run_id)
+            await service.post_human_message(run_id, participant="eric", text="continúa")
+            assert (await brake_status(engine, run_id, _config())).engaged is False
+
+            # Claim the human_message turn the plain message enqueued (it is
+            # the newest human signal), then three automatic turns bring the
+            # measure to the limit again.
+            claimed = await service.claim_turn()
+            assert claimed is not None
+            assert claimed.item["trigger"] == "human_message"
+            await service.finish_turn(claimed.item["id"], state="done", cost=0.25)
+            assert (await brake_status(engine, run_id, _config())).turns_without_human == 0
+            for _ in range(3):
+                await _run_one_turn(service, run_id, trigger="task_result", cost=0.25)
+            due = await brake_status(engine, run_id, _config())
+            assert (due.engaged, due.due) == (False, "turns")
+            second_question = await engage_brake(service, due, run_id)
+            second_question_id = int(second_question.item["id"])
+            assert second_question_id > first_question_id
+
+            status = await brake_status(engine, run_id, _config())
+            assert (status.engaged, status.question_id) == (True, second_question_id)
+            # A NEW message (after the second question) lifts it.
+            await service.post_human_message(run_id, participant="eric", text="sigue")
+            status = await brake_status(engine, run_id, _config())
+            assert (status.engaged, status.question_id) == (False, None)
+        finally:
+            await engine.dispose()
+
+
+class TestCostBrakeNeedsReply:
+    @pytest.mark.asyncio
+    async def test_a_plain_message_leaves_a_cost_brake_open_and_unconfirmed(
+        self, tmp_path, frozen_clock
+    ):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            config = _config()
+            await _run_one_turn(service, run_id, cost=5.0)
+            question = await engage_brake(service, await brake_status(engine, run_id, config), run_id)
+            question_id = int(question.item["id"])
+
+            await service.post_human_message(run_id, participant="eric", text="continúa")
+
+            status = await brake_status(engine, run_id, config)
+            assert (status.engaged, status.question_id, status.cost_limit_usd) == (
+                True,
+                question_id,
+                5.0,
+            )
+        finally:
+            await engine.dispose()
+
+
+class TestCostBrakeNotice:
+    @pytest.mark.asyncio
+    async def test_a_plain_message_on_a_cost_brake_gets_exactly_one_notice(
+        self, tmp_path, frozen_clock
+    ):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            config = _config()
+            await _run_one_turn(service, run_id, cost=5.0)
+            question = await engage_brake(service, await brake_status(engine, run_id, config), run_id)
+            question_id = int(question.item["id"])
+            message = (
+                await service.post_human_message(run_id, participant="eric", text="continúa")
+            ).message.item
+
+            posted = await post_cost_brake_notice(service, run_id, config)
+            assert posted == [message["id"]]
+            # A second call does NOT duplicate the notice.
+            assert await post_cost_brake_notice(service, run_id, config) == []
+
+            messages = await _messages_of(service, run_id)
+            notices = [
+                m
+                for m in messages
+                if m["author_kind"] == "system"
+                and m["kind"] == "system"
+                and isinstance(m.get("payload"), dict)
+                and m["payload"].get("mark") == COST_BRAKE_NOTICE_MARK
+            ]
+            assert len(notices) == 1
+            assert notices[0]["author"] == "system"
+            assert notices[0]["payload"] == {
+                "mark": COST_BRAKE_NOTICE_MARK,
+                "question_id": question_id,
+                "for_message_id": message["id"],
+            }
+            body = notices[0]["body"]
+            assert "$5.00" in body
+            assert f"question #{question_id}" in body
+            assert "cost limit" in body
+            assert "still stopped" in body
+            # The brake stays engaged and the limit did not move.
+            status = await brake_status(engine, run_id, config)
+            assert (status.engaged, status.question_id, status.cost_limit_usd) == (
+                True,
+                question_id,
+                5.0,
+            )
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_no_notice_without_a_plain_message(self, tmp_path, frozen_clock):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            config = _config()
+            await _run_one_turn(service, run_id, cost=5.0)
+            await engage_brake(service, await brake_status(engine, run_id, config), run_id)
+            assert await post_cost_brake_notice(service, run_id, config) == []
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_no_notice_on_a_turns_brake(self, tmp_path, frozen_clock):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await _cold_brake_by_turns(service, engine, run_id)
+            await service.post_human_message(run_id, participant="eric", text="continúa")
+            assert await post_cost_brake_notice(service, run_id, _config()) == []
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_an_explicit_reply_on_a_cost_brake_works_and_needs_no_notice(
+        self, tmp_path, frozen_clock
+    ):
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            config = _config()
+            await _run_one_turn(service, run_id, cost=5.0)
+            question = await engage_brake(service, await brake_status(engine, run_id, config), run_id)
+            await service.post_human_message(
+                run_id, participant="eric", text="continue", in_reply_to=question.item["id"]
+            )
+            status = await brake_status(engine, run_id, config)
+            assert (status.cost_limit_usd, status.engaged, status.due) == (10.0, False, None)
+            assert await post_cost_brake_notice(service, run_id, config) == []
+        finally:
+            await engine.dispose()
+
