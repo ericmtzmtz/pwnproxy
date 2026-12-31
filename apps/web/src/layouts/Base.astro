@@ -110,7 +110,7 @@ const { title, page, fullBleed = false } = Astro.props;
       // Mirrors VIEW_QUERY_KEYS in src/navigation/sameView.ts (kept in sync by
       // tests/sameView.test.ts): "<pathname>": "<comma separated keys>".
       (function () {
-        var VIEW_KEYS = { "/proxy": "q,method,status_class,status,host,flow" };
+        var VIEW_KEYS = { "/proxy": "q,method,status_class,status,host,flow", "/reports": "report,run_id" };
         function norm(p) {
           var t = p.replace(/\/+$/, "");
           return t === "" ? "/" : t;

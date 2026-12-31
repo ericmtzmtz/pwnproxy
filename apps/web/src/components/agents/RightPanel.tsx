@@ -235,6 +235,17 @@ export function TaskDetail({
             </p>
           </section>
         )}
+        {typeof task.report_id === "number" && task.report_id > 0 ? (
+          <section aria-label="Report">
+            <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Report</h3>
+            <a
+              href={`/reports?report=${task.report_id}`}
+              class="mt-1.5 inline-block rounded text-xs font-medium text-primary-300 hover:underline"
+            >
+              View report
+            </a>
+          </section>
+        ) : null}
         <section aria-label="Move task">
           <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">State</h3>
           {canEditBoard ? (

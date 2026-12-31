@@ -2,18 +2,25 @@
 import Base from "@/layouts/Base.astro";
 import Card from "@/ui/Card.astro";
 import { ReportGenerator } from "@/components/reports/ReportGenerator";
+import { SavedReports } from "@/components/reports/SavedReports";
 ---
 
 <Base title="Reports" page="/reports">
   <div class="mb-6">
     <h1 class="text-xl font-bold text-neutral-50">Reports</h1>
-    <p class="mt-0.5 text-sm text-neutral-400">AI-written reports from session findings, or export raw data</p>
+    <p class="mt-0.5 text-sm text-neutral-400">Reports saved by the agents, AI-written reports from session findings, or export raw data</p>
   </div>
 
   <Card>
-    <div slot="title">Generate report</div>
-    <ReportGenerator client:load />
+    <SavedReports client:load />
   </Card>
+
+  <div class="mt-4">
+    <Card>
+      <div slot="title">Generate report</div>
+      <ReportGenerator client:load />
+    </Card>
+  </div>
 
   <div class="mb-4 mt-6 flex flex-wrap items-center gap-2">
     <span class="text-xs font-semibold uppercase tracking-wider text-neutral-400">Raw findings</span>

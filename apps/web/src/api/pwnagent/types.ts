@@ -91,6 +91,11 @@ export interface PwnAgentTask {
   closed_at: string | null;
   summary: string | null;
   agent_state: unknown;
+  /**
+   * Latest saved report of this task (D13), or null. Absent on older servers:
+   * treat a missing value as "no report", never invent an id.
+   */
+  report_id?: number | null;
 }
 
 export interface PwnAgentParticipant {
