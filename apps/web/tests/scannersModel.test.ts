@@ -107,7 +107,7 @@ test("scanLaunchError: the server's out-of-scope refusal is shown as-is", () => 
 
 test("scanLaunchError: no server error and a valid URL is no error", () => {
   assert.equal(scanLaunchError("https://example.com/", ""), null);
-  assert.equal(scanLaunchError("http://127.0.0.1:8080/", null), null);
+  assert.equal(scanLaunchError("http://127.0.0.1:9443/", null), null);
 });
 
 test("DEFAULT_TARGET_URL: the form starts empty, never with an example target", () => {
