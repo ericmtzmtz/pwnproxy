@@ -37,6 +37,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import urllib.parse
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,12 +47,33 @@ from pwnproxy.services.session.target_policy import TARGET_OUT_OF_SCOPE
 
 #: Schemes that carry a ``//host`` authority form.
 _AUTHORITY_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.\-]{1,15}://[^\s\"'<>]+")
-#: A bare token that could be ``host[:port][/...]`` or ``user@host``. The
-#: leading alternation grabs a whole path (``/tmp/report.txt``) so the token
+#: A bare token that could be ``host[:port][/...]`` or ``user@host``: what
+#: :func:`_iter_host_tokens` yields. Kept as a *specification* string (not
+#: compiled) so the tests can check the scanner against it; the scanner exists
+#: because this pattern has an optional prefix whose backtracking is quadratic
+#: on a long run of prefix characters (``'-' * n``). Do not compile it on user
+#: text again:
+#:
+#:     (?:[a-z0-9:_@\-]*[\\/])?[a-z0-9][a-z0-9.\-]{0,252}(?::\d{1,5})?(?:/[^\s"'<>]*)?
+#:
+#: The leading alternation grabs a whole path (``/tmp/report.txt``) so the token
 #: is judged as the last segment of that path, not its first.
-_HOST_TOKEN_RE = re.compile(
+_HOST_TOKEN_GRAMMAR = (
     r"(?i)(?:[a-z0-9:_@\-]*[\\/])?[a-z0-9][a-z0-9.\-]{0,252}(?::\d{1,5})?(?:/[^\s\"'<>]*)?"
 )
+#: The same grammar split in two: the *body* (what :func:`_token_end` asks for)
+#: and the *prefix run* (the ``[a-z0-9:_@\-]*`` part, before the separator).
+#: ``re`` decides the classes so ``(?i)``, ``\d`` and ``\s`` keep their Unicode
+#: meaning; a hand-rolled ASCII table is what made an earlier version lose
+#: tokens around ``ı``/``ſ``/``K``/``١``/``\u00a0``.
+_TOKEN_BODY_RE = re.compile(
+    r"(?i)[a-z0-9][a-z0-9.\-]{0,252}(?::\d{1,5})?(?:/[^\s\"'<>]*)?"
+)
+_PREFIX_RUN_RE = re.compile(r"(?i)[a-z0-9:_@\-]+")
+#: A prefix run or a single separator: the only places a match can begin. The
+#: body's first character is ``[a-z0-9]``, a subset of the prefix class, so a
+#: token never begins outside one of these.
+_TOKEN_START_RE = re.compile(r"(?i)[a-z0-9:_@\-]+|[\\/]")
 #: A single label of a host name.
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?$")
 
@@ -102,6 +124,91 @@ def _decoded_variants(text: str) -> list[str]:
         variants.append(nxt)
         current = nxt
     return variants
+
+
+def _token_end(text: str, start: int) -> int | None:
+    """End of the token whose body begins at *start*, or ``None``.
+
+    ``re`` decides the character classes (``(?i)``, ``\\d`` and ``\\s`` keep
+    their Unicode meaning); ``match`` is anchored at *start*, so a miss costs
+    one character. The body is bounded to 253 plus the path tail, and the scan
+    only calls this at a position where a token can begin (a prefix run start
+    or the position right after a separator), which is what keeps it linear.
+    """
+    match = _TOKEN_BODY_RE.match(text, start)
+    return None if match is None else match.end()
+
+
+def _prefix_ends(text: str) -> dict[int, int]:
+    """For each position that can start a prefix, the index just past it.
+
+    The grammar's optional ``(?:[a-z0-9:_@\\-]*[\\\\/])?`` prefix is a run of
+    class characters followed by one separator; the class excludes the
+    separators themselves, so a prefix starting anywhere inside a run ends at
+    the separator right after that run. The prefix can also be *empty* before
+    its separator: a separator position is itself a prefix ending right after
+    it. One ``finditer`` of :data:`_PREFIX_RUN_RE` gives every run, and one of
+    :data:`_TOKEN_START_RE` every separator, so the map is built in a single
+    pass and no run is re-walked from each of its positions.
+    """
+    ends: dict[int, int] = {}
+    size = len(text)
+    for run in _PREFIX_RUN_RE.finditer(text):
+        stop = run.end()
+        if stop < size and text[stop] in "\\/":
+            for start in range(run.start(), stop):
+                ends[start] = stop + 1
+    for block in _TOKEN_START_RE.finditer(text):
+        if text[block.start()] in "\\/":
+            ends[block.start()] = block.end()
+    return ends
+
+
+def _host_token_at(text: str, start: int, prefix_end: int | None) -> int | None:
+    """End of the token the grammar matches starting exactly at *start*.
+
+    *prefix_end* is the index just past the separator that ends the prefix run
+    that *start* sits in (``None`` when there is no such separator). When the
+    body after that separator matches the grammar keeps the prefix; when it
+    does not, the ``?`` in the grammar makes it fall back to the body at
+    *start*.
+    """
+    if prefix_end is not None:
+        with_prefix = _token_end(text, prefix_end)
+        if with_prefix is not None:
+            return with_prefix
+    return _token_end(text, start)
+
+
+def _iter_host_tokens(text: str) -> Iterator[tuple[int, int]]:
+    """Yield ``(start, end)`` spans the token grammar matches, left to right.
+
+    Same spans, same order as ``re.finditer(_HOST_TOKEN_GRAMMAR, text)`` would
+    return, but linear in ``len(text)``. A token can only begin at a position
+    of a prefix run or at a separator (:data:`_TOKEN_START_RE` enumerates
+    those), and once a token is matched the scan resumes at its end; the
+    optional prefix is answered from the precomputed :func:`_prefix_ends` map,
+    so a long run is never retried from each of its positions the way the
+    retired pattern did (``'-' * 20000`` took seconds there — the CodeQL
+    "polynomial regular expression" finding this replaces).
+    """
+    size = len(text)
+    prefix_ends = _prefix_ends(text)
+    position = 0
+    for block in _TOKEN_START_RE.finditer(text):
+        start = max(block.start(), position)
+        while start < block.end():
+            end = _host_token_at(text, start, prefix_ends.get(start))
+            if end is None:
+                start += 1
+                continue
+            yield (start, end)
+            position = end
+            start = end
+        if position >= size:
+            return
+        # The next block may begin before a match's end (a separator inside a
+        # matched path tail): the `max` above skips those lazily.
 
 
 def _is_ip_like(token: str) -> bool:
@@ -196,9 +303,9 @@ def _candidate_hosts(text: str) -> list[str]:
             host = parsed.hostname or ""
             if host:
                 seen.append(host.lower())
-        for match in _HOST_TOKEN_RE.finditer(variant):
-            token = match.group(0)
-            if "://" in variant[max(0, match.start() - 3) : match.start()]:
+        for start, end in _iter_host_tokens(variant):
+            token = variant[start:end]
+            if "://" in variant[max(0, start - 3) : start]:
                 continue
             found = _token_host(token)
             if found is None:
