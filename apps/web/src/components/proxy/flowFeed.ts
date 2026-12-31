@@ -234,3 +234,82 @@ export function rowIndexFor(flows: WithId[], id: number | null): number {
   if (id === null) return -1;
   return flows.findIndex((f) => f.id === id);
 }
+
+/**
+ * A batching queue for bursts of live rows (flows or findings).
+ *
+ * A burst of 50 rows must cost one state update, not 50: each arrival is
+ * pushed into the queue and a single flush is scheduled through the clock
+ * the caller hands in. The caller uses a 100 ms `setTimeout` — not
+ * `requestAnimationFrame`, which is paused completely in a hidden tab — so a
+ * burst is never stuck waiting for the tab to become visible and there are at
+ * most about ten redraws per second. The flush empties the queue in one go —
+ * nothing is dropped — and a second flush is only scheduled once the first
+ * has run, so a burst never overlaps its own updates.
+ *
+ * `dispose` stops any scheduled flush and makes later pushes a no-op: a
+ * component that unmounted must not update its state.
+ */
+export interface FlushQueue<T> {
+  push: (item: T) => void;
+  /** Drop everything and stop scheduling. */
+  dispose: () => void;
+}
+
+export interface FlushQueueOptions<T> {
+  /** Schedule a callback on the next tick (setTimeout, ...). */
+  schedule: (callback: () => void) => number;
+  /** Cancel a scheduled callback. */
+  cancel: (handle: number) => void;
+  /** Receive the queued items in the order they were pushed. */
+  onFlush: (items: T[]) => void;
+}
+
+export function createFlushQueue<T>(options: FlushQueueOptions<T>): FlushQueue<T> {
+  const { schedule, cancel, onFlush } = options;
+  let queue: T[] = [];
+  let handle: number | null = null;
+  let disposed = false;
+
+  const run = () => {
+    handle = null;
+    if (disposed) return;
+    if (queue.length === 0) return;
+    const items = queue;
+    queue = [];
+    onFlush(items);
+  };
+
+  return {
+    push(item) {
+      if (disposed) return;
+      queue.push(item);
+      if (handle === null) handle = schedule(run);
+    },
+    dispose() {
+      disposed = true;
+      queue = [];
+      if (handle !== null) {
+        cancel(handle);
+        handle = null;
+      }
+    },
+  };
+}
+
+/**
+ * Whether a batch of incoming live rows adds any id not already loaded.
+ * Used to raise the "N new" notice: it counts rows that would be new to the
+ * list, so a repeated id (the server publishing the same flow twice) does
+ * not inflate it.
+ */
+export function countFresh(loadedIds: ReadonlySet<number>, incoming: readonly WithId[]): number {
+  let fresh = 0;
+  const seen = new Set<number>();
+  for (const row of incoming) {
+    if (loadedIds.has(row.id) || seen.has(row.id)) continue;
+    seen.add(row.id);
+    fresh += 1;
+  }
+  return fresh;
+}

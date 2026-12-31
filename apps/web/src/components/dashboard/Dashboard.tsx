@@ -13,7 +13,7 @@ import { failureDetail } from "@/utils/sourceResult";
 import type { SourceResult } from "@/utils/sourceResult";
 import { createLatestGuard } from "@/utils/latestOnly";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
-import type { FlowRecord } from "@/api/traffic/types";
+import type { FlowSummary } from "@/api/traffic/types";
 import type { StatsSummary } from "@/api/stats/types";
 
 /** How many of the newest flows Recent Activity lists. */
@@ -26,7 +26,7 @@ export function Dashboard() {
   const [summary, setSummary] = useState<SourceResult<StatsSummary> | null>(null);
   const [plugins, setPlugins] = useState<SourceResult<PluginsFacts> | null>(null);
   const [scope, setScope] = useState<SourceResult<ScopeFacts> | null>(null);
-  const [recent, setRecent] = useState<SourceResult<FlowRecord[]> | null>(null);
+  const [recent, setRecent] = useState<SourceResult<FlowSummary[]> | null>(null);
 
   const summaryGuard = useRef(createLatestGuard());
   const pluginsGuard = useRef(createLatestGuard());

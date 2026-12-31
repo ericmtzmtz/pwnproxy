@@ -1,18 +1,16 @@
 /** @jsxImportSource preact */
 import { memo } from "preact/compat";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
-import type { FlowRecord } from "@/api/traffic/types";
+import type { FlowSummary } from "@/api/traffic/types";
 
 interface FlowRowProps {
-  flow: FlowRecord;
+  flow: FlowSummary;
   selected: boolean;
-  /** 1-based position in the visible list, for the accessibility label. */
-  position: number;
   /** Findings matching this flow (from the page's Map), shown as a badge. */
   findingCount: number;
-  onOpen: (flow: FlowRecord) => void;
+  onOpen: (flow: FlowSummary) => void;
   /** Open the row action menu at viewport coordinates (⋯ button or right-click). */
-  onMenu: (flow: FlowRecord, x: number, y: number) => void;
+  onMenu: (flow: FlowSummary, x: number, y: number) => void;
   /**
    * Whether this row is the Tab stop of the list (roving tabindex). It is
    * ONLY the tab stop: moving the DOM focus is done by whoever navigates
@@ -21,7 +19,7 @@ interface FlowRowProps {
    * steal it from the search box while the person types.
    */
   tabStop: boolean;
-  onFocus: (flow: FlowRecord) => void;
+  onFocus: (flow: FlowSummary) => void;
 }
 
 const methodColors: Record<string, string> = {
@@ -55,7 +53,6 @@ function statusColor(code: number | null): string {
 export const FlowRow = memo(function FlowRow({
   flow,
   selected,
-  position,
   findingCount,
   onOpen,
   onMenu,
@@ -99,7 +96,6 @@ export const FlowRow = memo(function FlowRow({
         selected ? "bg-primary-900/30" : "hover:bg-neutral-800/40"
       }`}
     >
-      <td class="px-2 py-1.5 text-xs text-muted-500 tabular-nums">{position}</td>
       <td class="px-2 py-1.5 text-xs text-muted-500 tabular-nums">{flow.id}</td>
       <td class={`px-2 py-1.5 text-xs font-semibold ${methodColors[flow.method] ?? "text-neutral-300"}`}>
         {flow.method}

@@ -17,6 +17,8 @@ import {
   appendOlder,
   bandCounts,
   catchUpAction,
+  countFresh,
+  createFlushQueue,
   endOfListLabel,
   fresherThanPage,
   liveArrival,
@@ -242,4 +244,88 @@ test("catch-up: a short page with no overlap means the server ran out; reload", 
   assert.deepEqual(catchUpAction(loaded, pageOf(500, 3), 1, 100), { kind: "reload" });
   // An empty page with rows loaded is the same case.
   assert.deepEqual(catchUpAction(loaded, [], 1, 100), { kind: "reload" });
+});
+
+
+// ---- Live bursts: one flush every 100 ms, nothing dropped ----------------
+
+/** A fake frame clock: `schedule` only records the pending callback. */
+function fakeClock() {
+  const pending = new Map<number, () => void>();
+  let next = 0;
+  return {
+    schedule(callback: () => void) {
+      const id = ++next;
+      pending.set(id, callback);
+      return id;
+    },
+    cancel(id: number) {
+      pending.delete(id);
+    },
+    /** Run the one pending callback, as a frame would. */
+    tick() {
+      const entries = [...pending.entries()];
+      pending.clear();
+      for (const [, cb] of entries) cb();
+    },
+    pendingCount: () => pending.size,
+  };
+}
+
+test("a burst of 50 live rows costs one flush, in arrival order, nothing dropped", () => {
+  const clock = fakeClock();
+  const flushes: number[][] = [];
+  const queue = createFlushQueue<number>({
+    schedule: clock.schedule,
+    cancel: clock.cancel,
+    onFlush: (items) => flushes.push(items),
+  });
+  for (let i = 1; i <= 50; i += 1) queue.push(i);
+  // Nothing flushed until the frame runs; only one frame is scheduled.
+  assert.deepEqual(flushes, []);
+  assert.equal(clock.pendingCount(), 1);
+  clock.tick();
+  assert.deepEqual(flushes, [Array.from({ length: 50 }, (_, i) => i + 1)]);
+  assert.equal(clock.pendingCount(), 0);
+});
+
+test("a second burst after a flush is a second flush, never merged with the first", () => {
+  const clock = fakeClock();
+  const flushes: number[][] = [];
+  const queue = createFlushQueue<number>({
+    schedule: clock.schedule,
+    cancel: clock.cancel,
+    onFlush: (items) => flushes.push(items),
+  });
+  queue.push(1);
+  clock.tick();
+  queue.push(2);
+  queue.push(3);
+  clock.tick();
+  assert.deepEqual(flushes, [[1], [2, 3]]);
+});
+
+test("disposing the queue cancels the pending flush and ignores later pushes", () => {
+  const clock = fakeClock();
+  const flushes: number[][] = [];
+  const queue = createFlushQueue<number>({
+    schedule: clock.schedule,
+    cancel: clock.cancel,
+    onFlush: (items) => flushes.push(items),
+  });
+  queue.push(1);
+  queue.dispose();
+  assert.equal(clock.pendingCount(), 0);
+  clock.tick();
+  queue.push(2);
+  clock.tick();
+  assert.deepEqual(flushes, []);
+});
+
+test("countFresh counts only ids not already loaded, and a repeated id once", () => {
+  const loaded = new Set([100, 101]);
+  // 102 and 103 are new; 100 is loaded; 102 repeats within the batch.
+  assert.equal(countFresh(loaded, [{ id: 102 }, { id: 100 }, { id: 103 }, { id: 102 }]), 2);
+  assert.equal(countFresh(loaded, []), 0);
+  assert.equal(countFresh(loaded, [{ id: 100 }, { id: 101 }]), 0);
 });

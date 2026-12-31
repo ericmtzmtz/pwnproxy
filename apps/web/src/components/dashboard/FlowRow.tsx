@@ -1,10 +1,10 @@
 import { useState } from "preact/hooks";
 import { FlowDetail } from "./FlowDetail";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
-import type { FlowRecord } from "@/api/traffic/types";
+import type { FlowSummary } from "@/api/traffic/types";
 
 interface FlowRowProps {
-  flow: FlowRecord;
+  flow: FlowSummary;
   findingCount: number;
 }
 

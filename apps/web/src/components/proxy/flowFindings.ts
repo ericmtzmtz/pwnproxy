@@ -6,7 +6,7 @@
  * drawing N rows with M findings costs O(N + M) instead of O(N × M).
  */
 import type { Finding } from "@/api/findings/types";
-import type { FlowRecord } from "@/api/traffic/types";
+import type { FlowSummary } from "@/api/traffic/types";
 
 /** The part of a flow the matching needs. */
 export interface FlowIdentity {
@@ -35,7 +35,7 @@ export function addFinding(list: readonly Finding[], next: Finding, limit = 200)
 /** Number of findings per flow id, keyed by the loaded flows' (method, url).
  *  A finding that matches no loaded flow is simply not counted. */
 export function findingsByFlowId(
-  flows: readonly FlowRecord[],
+  flows: readonly FlowSummary[],
   findings: readonly Finding[],
 ): Record<number, number> {
   // One flow per (method, url): the newest loaded row wins, as the old

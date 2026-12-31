@@ -7,10 +7,10 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { API_HOST } from "@/core";
 import { wsUrl } from "@/api/client";
 import { useWebSocket } from "@/hooks/useWebSocket";
-import { listFlowPage } from "@/api/traffic/calls";
+import { getFlow, listFlowPage } from "@/api/traffic/calls";
 import { getProxyStatus, ProxyActionError, startProxy, stopProxy } from "@/api/proxy/calls";
 import { ApiRequestError } from "@/api/requestError";
-import type { FlowRecord } from "@/api/traffic/types";
+import type { FlowSummary } from "@/api/traffic/types";
 import type { Finding } from "@/api/findings/types";
 import {
   applyStatus,
@@ -43,6 +43,8 @@ import {
   appendOlder,
   bandCounts,
   catchUpAction,
+  countFresh,
+  createFlushQueue,
   endOfListLabel,
   fresherThanPage,
   liveArrival,
@@ -88,7 +90,7 @@ function readFlowParam(): number | null {
 }
 
 export function ProxyPage() {
-  const [flows, setFlows] = useState<FlowRecord[]>([]);
+  const [flows, setFlows] = useState<FlowSummary[]>([]);
   // Start empty so the first client render matches the static HTML; the URL is
   // read right after mount (hydrate: Preact does not diff props on the initial
   // pass, so starting from the URL would leave the chips stale until a change).
@@ -104,14 +106,14 @@ export function ProxyPage() {
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [noMoreOlder, setNoMoreOlder] = useState(false);
   const [pendingNew, setPendingNew] = useState({ count: 0 });
-  const [menu, setMenu] = useState<{ flow: FlowRecord; x: number; y: number } | null>(null);
-  const [confirm, setConfirm] = useState<{ kind: "outscope" | "delete"; flow: FlowRecord } | null>(null);
+  const [menu, setMenu] = useState<{ flow: FlowSummary; x: number; y: number } | null>(null);
+  const [confirm, setConfirm] = useState<{ kind: "outscope" | "delete"; flow: FlowSummary } | null>(null);
   const [busyRow, setBusyRow] = useState<number | null>(null);
 
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const statusSeqRef = useRef(0);
   const atTopRef = useRef(true);
-  const flowsRef = useRef<FlowRecord[]>([]);
+  const flowsRef = useRef<FlowSummary[]>([]);
   const filtersRef = useRef(filters);
   const headSeqRef = useRef(0);
   const olderSeqRef = useRef(0);
@@ -121,6 +123,7 @@ export function ProxyPage() {
   const searchTextRef = useRef(searchText);
   /** A catch-up is in flight: a new tick is skipped instead of overlapping. */
   const catchUpBusyRef = useRef(false);
+
   flowsRef.current = flows;
   filtersRef.current = filters;
   selectedIdRef.current = selectedId;
@@ -201,14 +204,38 @@ export function ProxyPage() {
   /** Put a batch of live flows in the list and update the "N new" notice.
    *  Pure state updates only: the notice is computed here, never inside a
    *  `setFlows` updater (updaters must stay pure). */
-  const ingestLive = useCallback((incoming: FlowRecord[]) => {
+  const ingestLive = useCallback((incoming: FlowSummary[]) => {
     if (incoming.length === 0) return;
     const existing = new Set(flowsRef.current.map((f) => f.id));
-    const freshCount = incoming.filter((f) => !existing.has(f.id)).length;
+    const freshCount = countFresh(existing, incoming);
     setFlows((prev) => mergeLiveMany(prev, incoming));
     const arrival = liveArrival(atTopRef.current, { count: pendingNewRef.current }, freshCount);
     pendingNewRef.current = arrival.pending.count;
     setPendingNew(arrival.pending);
+  }, []);
+
+  /** A burst of live flows is queued and flushed every 100 ms: fifty rows in
+   *  one second cost about ten state updates instead of fifty (each one
+   *  re-renders the table). A 100 ms timer, not requestAnimationFrame: rAF
+   *  is paused completely in a hidden tab, so a burst would sit in the queue
+   *  until the tab became visible; a timer keeps running. Nothing is dropped:
+   *  the flush empties the whole queue. */
+  const liveQueueRef = useRef<ReturnType<typeof createFlushQueue<FlowSummary>> | null>(null);
+  if (liveQueueRef.current === null) {
+    liveQueueRef.current = createFlushQueue<FlowSummary>({
+      schedule: (callback) => window.setTimeout(callback, 100),
+      cancel: (handle) => window.clearTimeout(handle),
+      onFlush: (items) => {
+        const from = filtersRef.current;
+        // Filters may have changed while the burst was queued: each row is
+        // tested against the filters in force at flush time.
+        const kept = items.filter((f) => flowMatchesFilters(f, from));
+        ingestLive(kept);
+      },
+    });
+  }
+  const queueLive = useCallback((flow: FlowSummary) => {
+    liveQueueRef.current?.push(flow);
   }, []);
 
   /**
@@ -232,7 +259,7 @@ export function ProxyPage() {
     const stale = () => !filtersEqual(filtersRef.current, snapshot);
     try {
       let beforeId: number | undefined;
-      let collected: FlowRecord[] = [];
+      let collected: FlowSummary[] = [];
       for (let pages = 1; ; pages += 1) {
         const page = await listFlowPage({
           limit: FLOW_PAGE_SIZE,
@@ -273,15 +300,30 @@ export function ProxyPage() {
   }, []);
 
   const findingToastRef = useRef(new Map<string, number>());
+  /** Findings arrive in bursts too (a scan finishing emits many at once):
+   *  the same 100 ms flush queue (a timer, not rAF: rAF is paused in a hidden
+   *  tab) keeps a burst from re-rendering the page on every single finding. */
+  const findingQueueRef = useRef<ReturnType<typeof createFlushQueue<Finding>> | null>(null);
+  if (findingQueueRef.current === null) {
+    findingQueueRef.current = createFlushQueue<Finding>({
+      schedule: (callback) => window.setTimeout(callback, 100),
+      cancel: (handle) => window.clearTimeout(handle),
+      onFlush: (items) => {
+        setFindings((prev) => items.reduce((list, item) => addFinding(list, item), prev));
+      },
+    });
+  }
   const onWsMessage = useCallback(
     (msg: { type: string; [key: string]: unknown }) => {
       if (msg.type === "flow") {
-        const f = msg as unknown as FlowRecord;
+        // The socket row is only a summary (id, method, url, status_code):
+        // the FlowSummary type documents that there are no headers or body.
+        const f = msg as unknown as FlowSummary;
         if (!flowMatchesFilters(f, filtersRef.current)) return;
-        ingestLive([f]);
+        queueLive(f);
       } else if (msg.type === "finding") {
         const finding = msg as unknown as Finding;
-        setFindings((prev) => addFinding(prev, finding));
+        findingQueueRef.current?.push(finding);
         const scanner = finding.scanner ?? "scanner";
         const now = Date.now();
         const last = findingToastRef.current.get(scanner) ?? 0;
@@ -299,7 +341,7 @@ export function ProxyPage() {
         );
       }
     },
-    [ingestLive],
+    [queueLive],
   );
 
   const { connected } = useWebSocket({ url: wsUrl("/ws/events"), onMessage: onWsMessage });
@@ -328,7 +370,9 @@ export function ProxyPage() {
 
   // Live socket down → fall back to polling; socket up → stop it and catch
   // up once (every connection, the first included): what landed between the
-  // last tick and the connection would otherwise never appear.
+  // head answer and the socket being up (a slow handshake, a failed first
+  // attempt, a reconnect seconds later) would otherwise never appear. With
+  // `include_bodies=false` a catch-up page is a few tens of KB.
   useEffect(() => {
     if (!ready) return;
     if (connected) {
@@ -339,8 +383,16 @@ export function ProxyPage() {
     }
   }, [connected, ready, startPolling, stopPolling, catchUp]);
 
-  // Leaving the page: stop the poller and the status timer.
-  useEffect(() => () => stopPolling(), [stopPolling]);
+  // Leaving the page: stop the poller and the status timer, and drop any
+  // queued live burst so a flush can never update an unmounted page.
+  useEffect(
+    () => () => {
+      stopPolling();
+      liveQueueRef.current?.dispose();
+      findingQueueRef.current?.dispose();
+    },
+    [stopPolling],
+  );
 
   useEffect(() => {
     const t = setInterval(() => void refreshStatus(), 5000);
@@ -413,7 +465,7 @@ export function ProxyPage() {
     updateFilters({ q: "", method: "", statusClass: null, status: null, host: "" });
   };
 
-  const openDetail = (flow: FlowRecord) => {
+  const openDetail = (flow: FlowSummary) => {
     setSelectedId(flow.id);
     writeUrl(filtersRef.current, flow.id, "push");
   };
@@ -466,14 +518,14 @@ export function ProxyPage() {
 
   // An outscoped flow stays in the list: it is still stored, and it would
   // reappear on reload if the row were dropped here.
-  const onOutscoped = useCallback((_flow: FlowRecord) => {}, []);
+  const onOutscoped = useCallback((_flow: { id: number }) => {}, []);
 
-  const actions = useFlowActions({ onDeleted: (f) => onDeleted(f.id), onOutscoped }, setBusyRow);
+  const actions = useFlowActions({ onDeleted: (f) => onDeleted(f.id), onOutscoped }, setBusyRow, getFlow);
 
-  const menuItems = (flow: FlowRecord): MenuItem[] => [
+  const menuItems = (flow: FlowSummary): MenuItem[] => [
     { id: "repeater", label: "Send to Repeater", onSelect: () => void actions.sendToRepeater(flow) },
-    { id: "intruder", label: "Send to Intruder", onSelect: () => actions.sendToIntruder(flow) },
-    { id: "scanner", label: "Send to Scanner", onSelect: () => actions.sendToScanner(flow) },
+    { id: "intruder", label: "Send to Intruder", onSelect: () => void actions.sendToIntruder(flow) },
+    { id: "scanner", label: "Send to Scanner", onSelect: () => void actions.sendToScanner(flow) },
     { id: "copy-url", label: "Copy URL", onSelect: () => void actions.copyUrl(flow) },
     { id: "copy-curl", label: "Copy as cURL (bash)", onSelect: () => void actions.copyCurl(flow) },
     { id: "outscope", label: "Outscope", onSelect: () => setConfirm({ kind: "outscope", flow }) },
