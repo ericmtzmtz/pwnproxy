@@ -152,12 +152,14 @@ class TestDigestCollection:
                     "budget",
                     "candidates",
                     "capacity",
+                    "findings",
                     "messages",
                     "pending_approvals",
                     "run",
                     "scope",
                     "tasks",
                     "trigger",
+                    "variety",
                 ],
             )
         finally:
@@ -316,12 +318,14 @@ class TestDigestCollection:
                     "budget",
                     "candidates",
                     "capacity",
+                    "findings",
                     "messages",
                     "pending_approvals",
                     "run",
                     "scope",
                     "tasks",
                     "trigger",
+                    "variety",
                 ],
             )
         finally:

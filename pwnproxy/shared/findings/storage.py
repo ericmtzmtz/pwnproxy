@@ -19,7 +19,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 
-from sqlalchemy import JSON, Column, DateTime, Float, Index, Integer, String, Text, case, select, update
+from sqlalchemy import (
+    JSON,
+    Column,
+    DateTime,
+    Float,
+    Index,
+    Integer,
+    String,
+    Text,
+    case,
+    func,
+    select,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
@@ -140,6 +153,57 @@ class TriageHistoryORM(Base):
     score = Column(Float, default=None)
     reason = Column(String(255), default=None)
     timestamp = Column(DateTime, default=lambda: datetime.now(UTC))
+
+
+#: Columns the orchestrator digest reads (F8). Fixed: no ``payload``,
+#: ``evidence``, ``request_data`` or ``response_data`` is ever selected.
+DIGEST_COLUMNS: tuple[str, ...] = (
+    "id",
+    "scanner",
+    "method",
+    "url",
+    "severity",
+    "confidence",
+    "triage_verdict",
+)
+
+#: The "confirmed" vocabulary (F8). One definition, shared by the SQL
+#: ordering (:data:`CONFIRMED_SQL`) and the Python predicate
+#: (:func:`is_confirmed_finding`): a finding is confirmed when its
+#: ``confidence`` is ``confirmed`` or triage verdict is ``true_positive``
+#: (case-insensitive), EXCEPT when triage said ``false_positive`` -- triage
+#: wins, so a scanner-confirmed finding later triaged false positive is not.
+CONFIRMED_CONFIDENCE = "confirmed"
+TRUE_POSITIVE_VERDICT = "true_positive"
+FALSE_POSITIVE_VERDICT = "false_positive"
+
+CONFIRMED_SQL = case(
+    (
+        func.lower(func.coalesce(FindingORM.triage_verdict, "")) == FALSE_POSITIVE_VERDICT,
+        0,
+    ),
+    (
+        (func.lower(func.coalesce(FindingORM.confidence, "")) == CONFIRMED_CONFIDENCE)
+        | (func.lower(func.coalesce(FindingORM.triage_verdict, "")) == TRUE_POSITIVE_VERDICT),
+        1,
+    ),
+    else_=0,
+)
+
+
+def is_confirmed_finding(finding: dict) -> bool:
+    """True when a finding row is confirmed, per the digest's one rule.
+
+    Mirrors :data:`CONFIRMED_SQL` exactly: triage ``false_positive`` vetoes
+    everything; otherwise ``confidence`` ``confirmed`` or ``triage_verdict``
+    ``true_positive`` counts (case-insensitive). Never raise on missing or
+    non-string values.
+    """
+    verdict = str(finding.get("triage_verdict") or "").strip().lower()
+    if verdict == FALSE_POSITIVE_VERDICT:
+        return False
+    confidence = str(finding.get("confidence") or "").strip().lower()
+    return confidence == CONFIRMED_CONFIDENCE or verdict == TRUE_POSITIVE_VERDICT
 
 
 def _rank_case(column, ranks) -> "object":
@@ -424,6 +488,43 @@ class FindingStorage:
             await self.on_saved(row)
         except Exception:
             logger.exception("post-save triage callback failed for finding %s", row.get("id"))
+
+    async def digest_rows(self, limit: int) -> tuple[list[dict], int]:
+        """Rows the orchestrator digest shows, and the total number stored.
+
+        F8: selects ONLY the seven digest columns (``DIGEST_COLUMNS``) --
+        never ``request_data``/``response_data``, ``evidence`` or ``payload``
+        -- orders confirmed findings first and then ``id DESC``, and applies
+        *limit*. Returns ``(rows, total)`` so the caller can report the
+        real number of omitted findings: ``total - rows shown``, including
+        rows never read because of *limit*.
+
+        "Confirmed" (:data:`CONFIRMED_SQL`) is ``confidence = 'confirmed'``
+        or ``triage_verdict = 'true_positive'`` (case-insensitive), unless
+        triage said ``false_positive``: triage wins, so a finding confirmed
+        by a scanner but later triaged false positive is NOT confirmed.
+        The ranking is done in SQL, so the newest tentative rows cannot
+        hide an older confirmed one from *limit*.
+        """
+        from sqlalchemy import func, select
+
+        columns = [getattr(FindingORM, name) for name in DIGEST_COLUMNS]
+        ordered = (
+            select(*columns)
+            .order_by(CONFIRMED_SQL.desc(), FindingORM.id.desc())
+            .limit(limit)
+        )
+        # Same cast as ``save``/``list`` above: ``sessionmaker(class_=AsyncSession)``
+        # is a sync-typed factory to the checker, so the async context manager
+        # only type-checks after the cast (the runtime object is the same).
+        session = cast(AsyncSession, self._factory())
+        async with session:
+            rows = [
+                dict(zip(DIGEST_COLUMNS, row, strict=True))
+                for row in (await session.execute(ordered)).all()
+            ]
+            total = (await session.execute(select(func.count(FindingORM.id)))).scalar() or 0
+        return rows, int(total)
 
     async def list(self, scanner: str | None = None, limit: int = 100, offset: int = 0) -> list[dict]:
         from sqlalchemy import select

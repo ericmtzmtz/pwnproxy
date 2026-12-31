@@ -966,6 +966,28 @@ Additive flag `keep_content_length` (default `false`): with the default the
 captured `Content-Length` is dropped so httpx recomputes it; with `true` the
 captured value travels as written.
 
+**`flow_id` is the template, not the request sent.** The replay creates its
+own `repeater` **task**: cite it by `task_id` (`GET /api/v1/tasks/{task_id}`;
+the PwnAgent `get_task` tool projects it to `config.method_sent`,
+`config.url_sent`, `config.flow_id`, `config.session_flow_id`,
+`result.status_code` and a bounded, header-less body). The response now also
+carries `session_flow_id`: the id of the flow whose request secrets were sent
+(the template `flow_id` unless `session_flow_id` was given). The task's params
+hold only those ids, `method_sent` and `url_sent` (query string stripped) —
+never a cookie, `Authorization`, header or body value.
+
+**`session_flow_id`** (integer ≥ 1, optional): send the template flow's
+request with the session of **another flow captured with that login**. The
+server drops the template's own `Cookie`/`Authorization` (any casing), puts
+the other flow's in their place, then applies `header_overrides`; the values
+are re-sent server-side and never appear in the response, task params, logs
+or error messages. Rules: the other flow must exist (`404`, `"Session flow
+not found"`); it must share the final URL's origin — scheme, host and port
+(`422`); and it must carry a `Cookie` or `Authorization` (`422`). The scope
+gate above runs first, before any credential is read or assembled, so an
+out-of-scope final URL is refused without touching the session flow. Without
+`session_flow_id`, the template's own session is used as before.
+
 ## Intruder
 
 #### Run fuzzing attack
@@ -988,7 +1010,7 @@ Supported modes: `sniper` (default), `cluster_bomb`.
 
 | Route | Token | Requirement |
 |---|---|---|
-| `POST /repeater/replay-flow` | any, `full` included | scope on, at least one include rule, final URL in scope |
+| `POST /repeater/replay-flow` | any, `full` included | scope on, at least one include rule, final URL in scope (checked before `session_flow_id` credentials are read) |
 | `POST /intruder/run`, `POST /tasks` with `type="intruder"` | any, `full` included | same, on the request with its markers at their base values |
 | `POST /repeater/send`, both wire modes | anything but `full` | same, on the resolved URL and every `Host` header (judged as `<scheme>://<Host><path>`; only a live OOB DNS canary `Host` is exempt) |
 | `POST /repeater/send` | `full` | none in the standard mode; `raw_http1` keeps its own `is_in_scope` check (`409`) |

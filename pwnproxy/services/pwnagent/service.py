@@ -1714,6 +1714,58 @@ class PwnAgentService:
             return None
         return PwnAgentChange(item=_message_item(row))
 
+    async def first_human_message(self, run_id: str) -> PwnAgentChange | None:
+        """The run's first human ``text`` message, or ``None``.
+
+        This is the run's goal: ``kick`` posts the title and goal as the
+        first human message of the run (``POST /pwnagent/kick``), and it
+        stays the goal for every later turn -- the digest keeps it separate
+        and never trims it, because a long run's chat window (last 20
+        messages, 300 chars each) would otherwise drop it. Pure read: an
+        unknown run id or a run with no human message yields ``None``.
+        """
+        async with self._factory() as session:
+            row = (
+                (
+                    await session.execute(
+                        select(HuntMessageORM)
+                        .where(
+                            HuntMessageORM.run_id == run_id,
+                            HuntMessageORM.author_kind == "human",
+                            HuntMessageORM.kind == MessageKind.TEXT.value,
+                        )
+                        .order_by(HuntMessageORM.id.asc())
+                        .limit(1)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+        if row is None:
+            return None
+        return PwnAgentChange(item=_message_item(row))
+
+    async def list_task_questions(self, task_id: str) -> PwnAgentChange:
+        """Every ``question`` message for *task_id*, oldest first.
+
+        :meth:`latest_question` is only the newest one; the approval link
+        (``payload["approval_id"]``) may live in an older question when a
+        later question -- the orchestrator's ``ask_human`` -- was posted on
+        the same task without one. A pure read: an unknown task id yields an
+        empty list, never a 404.
+        """
+        async with self._factory() as session:
+            result = await session.execute(
+                select(HuntMessageORM)
+                .where(
+                    HuntMessageORM.task_id == task_id,
+                    HuntMessageORM.kind == MessageKind.QUESTION.value,
+                )
+                .order_by(HuntMessageORM.id.asc())
+            )
+            rows = list(result.scalars().all())
+        return PwnAgentChange(item={"messages": [_message_item(row) for row in rows]})
+
     async def reply_to(self, message_id: int) -> PwnAgentChange | None:
         """The newest HUMAN reply to *message_id*, or ``None``.
 

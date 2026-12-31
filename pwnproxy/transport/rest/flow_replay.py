@@ -7,6 +7,16 @@ and only the pieces the agent explicitly overrides are mutated — the request
 secrets (``Cookie``/``Authorization``) are re-used server-side and never
 appear in the answer.
 
+Two additions on top (F9/F10, 31-dic-2026):
+
+- **F9**: the ``repeater`` task the replay creates records what was actually
+  sent (``method_sent``, ``url_sent`` without its query, ``session_flow_id``)
+  next to the template ``flow_id``, so a replay can be cited by ``task_id``
+  (``get_task``) instead of confusing it with the template flow.
+- **F10**: ``session_flow_id`` sends the template's request with the session
+  headers of another flow of the same origin, without ever showing the
+  values to the model.
+
 Lives in a sibling module on purpose: ``repeater.py`` is already over the
 file-size budget, and this endpoint needs its own request model and its own
 mutation pipeline.
@@ -19,7 +29,7 @@ from typing import Any
 from urllib.parse import urlparse, urlunparse
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
@@ -48,8 +58,27 @@ MAX_RESPONSE_BODY = 8192
 #: Headers httpx must derive itself from the URL and the body.
 _RECOMPUTED_HEADERS = ("host", "content-length")
 
+#: Request headers whose value is a session credential (F10): the only ones
+#: ``session_flow_id`` borrows from the other flow, compared case-insensitively.
+_SESSION_HEADERS = ("cookie", "authorization")
+
+#: Characters of ``url_sent`` kept in the replay task's params (F9): the URL
+#: is stored without its query string (never a secret) and cut to this length.
+_URL_SENT_MAX_CHARS = 2048
+
 class ReplayFlowRequest(BaseModel):
-    """Surgical mutations applied on top of a captured flow."""
+    """Surgical mutations applied on top of a captured flow.
+
+    ``flow_id`` is the **template**: its destination, method, body and
+    headers are the starting point, and its request secrets
+    (``Cookie``/``Authorization``) are re-sent server-side unless
+    ``session_flow_id`` names another flow to take them from instead. F10:
+    ``session_flow_id`` sends this template's request with the session of
+    another flow of the same origin (scheme, host and port); the template's
+    own ``Cookie`` and ``Authorization`` are dropped and the other flow's
+    are put in their place, never shown to the caller. ``header_overrides``
+    is applied after that swap.
+    """
 
     flow_id: int
     method: str | None = None
@@ -60,6 +89,11 @@ class ReplayFlowRequest(BaseModel):
     body: str | None = None
     save_tab: bool = False
     tab_name: str | None = None
+    #: F10: send ``flow_id``'s request with the session (``Cookie`` and
+    #: ``Authorization``) of this other flow. It must exist (``404``) and
+    #: belong to the same origin as the final URL (``422`` otherwise), and it
+    #: must carry at least one of the two headers (``422`` otherwise).
+    session_flow_id: int | None = Field(default=None, ge=1)
     #: Additive flag (change ``raw-wire-transport``): ``True`` lets the
     #: declared ``Content-Length`` travel as written; the default ``False``
     #: keeps today's behaviour of dropping it so httpx recomputes it.
@@ -75,6 +109,10 @@ class ReplayFlowResponse(BaseModel):
     elapsed_ms: float
     url_sent: str
     method_sent: str
+    #: F9: id of the flow whose request secrets were sent (the template
+    #: ``flow_id``, or ``session_flow_id`` when that was given). A flow id,
+    #: never a secret value.
+    session_flow_id: int
 
 
 def _resolve_url(flow_url: str, url: str | None, path: str | None) -> str:
@@ -162,6 +200,68 @@ def _set_header(headers: dict[str, str], name: str, value: str) -> None:
         headers[name] = value
 
 
+def _url_without_secrets(url: str, max_chars: int = _URL_SENT_MAX_CHARS) -> str:
+    """Stored/citable form of a URL: userinfo, query and fragment removed.
+
+    A URL's userinfo (``user:pass@host``), query string and fragment are where
+    credentials ride (``?password=``, ``?code=``, ``//token@``); what a person
+    or a validator needs to cite is the resource. Cut to *max_chars*.
+    """
+    stripped = url.strip()
+    try:
+        parsed = urlparse(stripped)
+    except ValueError:
+        return stripped[:max_chars]
+    if parsed.scheme and parsed.netloc and "@" in parsed.netloc:
+        host = parsed.netloc.rsplit("@", 1)[1]
+        parsed = parsed._replace(netloc=host)
+    clean = urlunparse(parsed._replace(query="", fragment=""))
+    return clean[:max_chars]
+
+
+def _origin_key(url: str) -> tuple[str, str, int] | None:
+    """``(scheme, host, port)`` of an absolute URL, or ``None`` if it is not one.
+
+    The port is filled from the scheme's default when the URL names none, so
+    ``http://h`` and ``http://h:80`` are the same origin and a URL naming
+    another port is not.
+    """
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        # An invalid port (``http://h:notaport`` or out of range) makes
+        # ``urlparse(...).port`` raise; the URL is not a usable origin, so
+        # the caller answers 422 instead of crashing.
+        return None
+    host = (parsed.hostname or "").lower()
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80 if parsed.scheme == "http" else 0
+    if parsed.scheme not in ("http", "https") or not host or not port:
+        return None
+    return (parsed.scheme, host, port)
+
+
+def _session_headers_of(flow: FlowRecord) -> dict[str, str]:
+    """The ``Cookie``/``Authorization`` values of a flow, keyed as captured."""
+    return {
+        str(name): str(value)
+        for name, value in (flow.request_headers or {}).items()
+        if str(name).lower() in _SESSION_HEADERS and value is not None
+    }
+
+
+def _replace_session_headers(headers: dict[str, str], source: FlowRecord) -> None:
+    """Drop the template's ``Cookie``/``Authorization`` and put *source*'s in.
+
+    Case-insensitive removal (any casing of ``cookie``/``authorization``), then
+    the borrowed values are added under the names *source* captured them.
+    """
+    for name in [key for key in headers if key.lower() in _SESSION_HEADERS]:
+        del headers[name]
+    headers.update(_session_headers_of(source))
+
+
 def _resolve_body(
     payload: ReplayFlowRequest, original_body: bytes | None
 ) -> tuple[str | bytes, bool]:
@@ -245,6 +345,18 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
     (``409``/``422``, see ``TargetBlockedDetail``) runs before the captured
     headers are assembled, before any task row or tab is created, and
     before anything is sent.
+
+    F9: the ``repeater`` task the replay creates stores, next to the template
+    ``flow_id``, what was actually sent (``method_sent``, ``url_sent`` without
+    its query) and which flow supplied the session (``session_flow_id``), so
+    the replay can be cited by ``task_id`` and verified. No cookie,
+    ``Authorization``, header or body value is ever stored there.
+
+    F10: with ``session_flow_id`` the request of ``flow_id`` (the template) is
+    sent with the session of that other flow. It must exist (``404``), be of
+    the same origin as the final URL (``422``) and carry a ``Cookie`` or
+    ``Authorization`` (``422``); the session values never reach the answer,
+    the params, the logs or an error message.
     """
     from pwnproxy.transport.rest.tasks import get_task_store
 
@@ -263,15 +375,61 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
     # credentials are assembled into headers or anything is persisted/sent.
     enforce_single_target_policy(request, url_sent, "replay")
     method_sent = (payload.method or flow.method or "GET").upper()
+
+    # F10: the session flow is read only after the gate above (the scope
+    # verdict runs before any credential is touched) and its values stay in
+    # ``headers``: they are never echoed, logged or put in the task params.
+    session_source = flow
+    if payload.session_flow_id is not None and payload.session_flow_id != payload.flow_id:
+        async with factory() as session:  # type: ignore[union-attr]
+            other = await session.execute(
+                select(FlowRecord).where(FlowRecord.id == payload.session_flow_id)
+            )
+            session_source = other.scalar_one_or_none()
+        if session_source is None:
+            raise HTTPException(status_code=404, detail="Session flow not found")
+        final_origin = _origin_key(url_sent)
+        if final_origin is None or final_origin != _origin_key(session_source.url):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "session_flow_id must belong to the same origin (scheme, host and port) "
+                    "as the URL being sent"
+                ),
+            )
+        if not _session_headers_of(session_source):
+            raise HTTPException(
+                status_code=422,
+                detail="session_flow_id flow carries no Cookie or Authorization to send",
+            )
+
     headers = _build_headers(flow, payload.header_overrides, payload.keep_content_length)
+    if session_source is not flow:
+        # The template's own Cookie/Authorization are dropped first, the
+        # borrowed session goes in, and header_overrides is applied after.
+        _replace_session_headers(headers, session_source)
+        for name, value in (payload.header_overrides or {}).items():
+            if name.lower() in _SESSION_HEADERS:
+                if value is None:
+                    for key in [k for k in headers if k.lower() == name.lower()]:
+                        del headers[key]
+                else:
+                    _set_header(headers, name, value)
     body_text, json_patched = _resolve_body(payload, flow.request_body)
     if json_patched:
         _set_header(headers, "Content-Type", "application/json")
 
     session_mgr = getattr(request.app.state, "session_manager", None)
     session_name = session_mgr.active_name if session_mgr else ""
+    task_params = {
+        "source": "replay_flow",
+        "flow_id": payload.flow_id,
+        "method_sent": method_sent,
+        "url_sent": _url_without_secrets(url_sent),
+        "session_flow_id": payload.session_flow_id if payload.session_flow_id is not None else payload.flow_id,
+    }
     task_id = await store.create(
-        "repeater", {"source": "replay_flow", "flow_id": payload.flow_id}, session_name=session_name
+        "repeater", task_params, session_name=session_name
     )
 
     if payload.save_tab:
@@ -324,6 +482,7 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
             elapsed_ms=round(elapsed, 1),
             url_sent=url_sent,
             method_sent=method_sent,
+            session_flow_id=int(task_params["session_flow_id"]),
         )
     except Exception as e:
         elapsed = (time.monotonic() - start) * 1000

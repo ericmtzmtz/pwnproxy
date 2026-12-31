@@ -549,3 +549,179 @@ class TestReplayFlow:
         head, _, body = tab["raw_request"].partition("\r\n\r\n")
         assert (r.status_code, "X-Pwnproxy-Body-Base64: true" in head,
                 base64.b64decode(body)) == (200, True, BINARY_BODY)
+
+
+#: Another login captured on the same origin as flow 1 (studio.arc.io), with
+#: its own cookie and bearer token: the F10 session_flow_id borrows these
+#: values and never the template's.
+OTHER_COOKIE = "session=OTHER-COOKIE-VALUE"
+OTHER_AUTH = "Bearer OTHER-TOKEN-VALUE"
+SESSION_FLOWS = [
+    # id 8 — same origin (studio.arc.io), another user's session.
+    dict(method="GET", url="http://studio.arc.io/api/me", status_code=200,
+         request_headers={"Host": "studio.arc.io", "Cookie": OTHER_COOKIE, "Authorization": OTHER_AUTH}),
+    # id 9 — same origin, no Cookie/Authorization at all.
+    dict(method="GET", url="http://studio.arc.io/api/public", status_code=200,
+         request_headers={"Host": "studio.arc.io"}),
+    # id 10 — same host but a different port: not the same origin.
+    dict(method="GET", url="http://studio.arc.io:8080/api/me", status_code=200,
+         request_headers={"Cookie": OTHER_COOKIE}),
+    # id 11 — only a lowercase Authorization (casing must not hide it).
+    dict(method="GET", url="http://studio.arc.io/api/me2", status_code=200,
+         request_headers={"authorization": "Bearer LOWER-CASE-VALUE"}),
+]
+
+
+@pytest.fixture
+def session_scene(scene):
+    """The replay scene plus the extra session-carrying flows (ids 8-11)."""
+    traffic_engine = app.state.session_manager.get_traffic_engine.return_value
+    factory = sessionmaker(traffic_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def _seed():
+        async with factory() as session:
+            for row in SESSION_FLOWS:
+                session.add(FlowRecord(
+                    method=row["method"], url=row["url"], status_code=row["status_code"],
+                    request_headers=row["request_headers"], request_body=row.get("request_body"),
+                    response_headers={}, response_body=None, timestamp=datetime.utcnow(),
+                ))
+            await session.commit()
+
+    asyncio.run(_seed())
+    return scene
+
+
+class TestReplaySessionFlow:
+    """F10: replay_flow(session_flow_id) uses another flow's session, same origin only."""
+
+    def _replay(self, scene, captured, payload, resp_text="RESPONSE-OK"):
+        with patch("pwnproxy.transport.rest.flow_replay.RepeaterEngine",
+                   return_value=_mock_engine(captured, resp_text)):
+            return scene.post("/api/v1/repeater/replay-flow", json=payload)
+
+    def _task(self, scene, task_id):
+        r = scene.get(f"/api/v1/tasks/{task_id}")
+        assert r.status_code == 200
+        return r.json()
+
+    def test_session_flow_id_sends_other_flows_cookie_not_the_templates(self, session_scene):
+        captured: list = []
+        r = self._replay(session_scene, captured, {"flow_id": 1, "path": "/api/orders/11",
+                                                    "session_flow_id": 8})
+        assert r.status_code == 200
+        sent = captured[0]
+        assert sent["headers"]["Cookie"] == OTHER_COOKIE
+        assert sent["headers"]["Authorization"] == OTHER_AUTH
+        assert "SECRET-COOKIE-VALUE" not in json.dumps(sent["headers"])
+        assert "SECRET-TOKEN-VALUE" not in json.dumps(sent["headers"])
+        body = r.json()
+        assert body["session_flow_id"] == 8
+        # The values never reach the answer.
+        assert OTHER_COOKIE not in r.text
+        assert OTHER_AUTH not in r.text
+
+    def test_without_session_flow_id_the_template_session_is_used(self, session_scene):
+        captured: list = []
+        r = self._replay(session_scene, captured, {"flow_id": 1})
+        assert r.status_code == 200
+        assert captured[0]["headers"]["Cookie"] == SECRET_COOKIE
+        assert r.json()["session_flow_id"] == 1
+
+    def test_lowercase_authorization_in_the_session_flow_is_used(self, session_scene):
+        captured: list = []
+        r = self._replay(session_scene, captured, {"flow_id": 1, "session_flow_id": 11})
+        assert r.status_code == 200
+        keys = {k.lower(): v for k, v in captured[0]["headers"].items()}
+        assert keys["authorization"] == "Bearer LOWER-CASE-VALUE"
+        assert "cookie" not in keys  # flow 1's cookie was dropped, flow 11 has none
+
+    def test_header_overrides_apply_after_the_session_swap(self, session_scene):
+        captured: list = []
+        r = self._replay(session_scene, captured, {
+            "flow_id": 1, "session_flow_id": 8,
+            "header_overrides": {"Cookie": "session=OVERRIDE-VALUE"},
+        })
+        assert r.status_code == 200
+        assert captured[0]["headers"]["Cookie"] == "session=OVERRIDE-VALUE"
+        assert captured[0]["headers"]["Authorization"] == OTHER_AUTH
+
+    def test_other_flow_on_another_origin_is_422_without_sending(self, session_scene):
+        captured: list = []
+        r = self._replay(session_scene, captured, {"flow_id": 1, "session_flow_id": 3})
+        assert (r.status_code, captured) == (422, [])
+        assert "same origin" in r.json()["detail"]
+
+    def test_other_flow_on_another_port_is_422(self, session_scene):
+        captured: list = []
+        r = self._replay(session_scene, captured, {"flow_id": 1, "session_flow_id": 10})
+        assert (r.status_code, captured) == (422, [])
+
+    def test_nonexistent_session_flow_is_404_without_sending(self, session_scene):
+        captured: list = []
+        r = self._replay(session_scene, captured, {"flow_id": 1, "session_flow_id": 9999})
+        assert (r.status_code, r.json()["detail"], captured) == (404, "Session flow not found", [])
+
+    def test_session_flow_without_credentials_is_422_without_sending(self, session_scene):
+        captured: list = []
+        r = self._replay(session_scene, captured, {"flow_id": 1, "session_flow_id": 9})
+        assert (r.status_code, captured) == (422, [])
+        assert r.json()["detail"] == "session_flow_id flow carries no Cookie or Authorization to send"
+
+    def test_session_flow_id_below_one_is_422(self, session_scene):
+        r = session_scene.post("/api/v1/repeater/replay-flow", json={"flow_id": 1, "session_flow_id": 0})
+        assert r.status_code == 422
+
+    def test_invalid_port_in_url_is_422_not_a_crash(self, session_scene):
+        # ``urlparse(...).port`` raises ValueError on a non-numeric/out-of-range
+        # port: _origin_key must answer None (=> 422) instead of a 500.
+        import importlib
+
+        flow_replay_mod = importlib.import_module("pwnproxy.transport.rest.flow_replay")
+        assert flow_replay_mod._origin_key("http://host:notaport/x") is None
+        assert flow_replay_mod._origin_key("http://host:99999/x") is None
+        captured: list = []
+        r = self._replay(session_scene, captured, {
+            "flow_id": 1, "url": "http://studio.arc.io:notaport/x", "session_flow_id": 8,
+        })
+        assert (r.status_code, captured) == (422, [])
+
+    def test_out_of_scope_final_url_is_refused_before_the_session_flow_is_read(self, session_scene):
+        # Flow 1 + an out-of-scope url override: the scope gate must win over a
+        # nonexistent session_flow_id (no credential read, nothing sent).
+        captured: list = []
+        r = self._replay(session_scene, captured, {
+            "flow_id": 1, "url": "http://evil.invalid/x", "session_flow_id": 9999,
+        })
+        assert (r.status_code, captured) == (422, [])
+        assert r.json()["detail"]["reason"] == "out_of_scope"
+
+    def test_task_params_record_what_was_sent_not_secrets(self, session_scene):
+        captured: list = []
+        r = self._replay(session_scene, captured, {"flow_id": 1, "method": "post",
+                                                    "path": "/api/orders/11",
+                                                    "session_flow_id": 8})
+        assert r.status_code == 200
+        task_id = r.json()["task_id"]
+        task = self._task(session_scene, task_id)
+        assert task["type"] == "repeater"
+        assert task["config"] == {
+            "source": "replay_flow",
+            "flow_id": 1,
+            "method_sent": "POST",
+            "url_sent": "http://studio.arc.io/api/orders/11",
+            "session_flow_id": 8,
+        }
+        raw = json.dumps(task)
+        for secret in (SECRET_COOKIE, SECRET_AUTH, OTHER_COOKIE, OTHER_AUTH, "SECRET-", "OTHER-"):
+            assert secret not in raw
+
+    def test_url_sent_in_task_params_has_no_query_string(self, session_scene):
+        captured: list = []
+        r = self._replay(session_scene, captured, {
+            "flow_id": 3, "path": "/api/sandbox?token=QUERY-SECRET", "session_flow_id": 3,
+        })
+        assert r.status_code == 200
+        task = self._task(session_scene, r.json()["task_id"])
+        assert task["config"]["url_sent"] == "http://api.arc.io/api/sandbox"
+        assert "QUERY-SECRET" not in json.dumps(task)

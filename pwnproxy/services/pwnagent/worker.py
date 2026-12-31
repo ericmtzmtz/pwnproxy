@@ -40,6 +40,7 @@ from pwnproxy.services.pwnagent.config import PwnAgentConfig
 from pwnproxy.services.pwnagent.loop import LoopLimits
 from pwnproxy.services.pwnagent.metering import MeteredLLM, TurnCostCapReached
 from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps
+from pwnproxy.services.pwnagent.resume import latest_approval_question
 from pwnproxy.services.pwnagent.service import PwnAgentRunTerminal, PwnAgentService
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
 from pwnproxy.services.pwnagent.turn import TurnRunResult, run_turn
@@ -111,6 +112,11 @@ class PwnAgentWorker:
             covers the ``claim_turn`` call, so a generous TTL would slow down
             the recovery of a process that died mid-claim.
         poll_interval_s: Idle/cancel-observer polling interval, in seconds.
+        list_findings: Reader of the session's stored findings for the
+            orchestrator digest (F8), called with the row limit to read and
+            returning ``(rows, total)``: ``FindingStorage.digest_rows`` is
+            the production value. ``None`` (the default) means the digest
+            carries no findings.
     """
 
     def __init__(
@@ -130,11 +136,13 @@ class PwnAgentWorker:
         poll_interval_s: float = 1.0,
         get_policies: Callable[[], Awaitable[list[Any]]] | None = None,
         lessons: Any = None,
+        list_findings: Callable[[int], Awaitable[tuple[list[dict[str, Any]], int]]] | None = None,
     ) -> None:
         self._service = service
         self._hunt = hunt
         self._agents = agents
         self._lessons = lessons
+        self._list_findings = list_findings
         self._get_scope = get_scope
         self._llm = llm
         self._config = config
@@ -380,8 +388,8 @@ class PwnAgentWorker:
                 for row in (await self._hunt.list_approvals(run_id)).item["approvals"]
             }
             for task in candidates:
-                question = await self._service.latest_question(task["id"])
-                payload = question.item.get("payload") if question is not None else None
+                question = await latest_approval_question(self._service, task["id"])
+                payload = question.get("payload") if question is not None else None
                 approval_id = payload.get("approval_id") if isinstance(payload, Mapping) else None
                 if approval_id is None:
                     continue
@@ -469,6 +477,7 @@ class PwnAgentWorker:
             get_policies=self._get_policies,
             lessons=self._lessons,
             get_session_name=lambda: self._session_manager.active_name,
+            list_findings=self._list_findings,
         )
         limits = LoopLimits(
             max_steps=self._config.max_steps,

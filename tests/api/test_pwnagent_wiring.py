@@ -39,8 +39,9 @@ class _NoopTaskStore:
 class _FakeManager:
     """Just the surface the wiring touches: active session + its engines."""
 
-    def __init__(self, engines: dict[str, object]) -> None:
+    def __init__(self, engines: dict[str, object], scanner_engines: dict[str, object] | None = None) -> None:
         self._engines = engines
+        self._scanner_engines = scanner_engines
         self.active_name: str | None = "a"
         self.has_active_session = True
         self.scope = ScopeConfig({"enabled": True, "in_scope": ["*"]})
@@ -51,6 +52,15 @@ class _FakeManager:
         return self.scope
 
     def get_hunt_engine(self):
+        return self._engines[self.active_name]
+
+    def get_scanner_engine(self):
+        # F8: the wiring builds a FindingStorage on the session's scanner
+        # engine. This double shares the hunt engine by default; the digest
+        # reads an empty finding list from it (the table is only created
+        # when a scan runs, and the read failure is swallowed by design).
+        if self._scanner_engines is not None:
+            return self._scanner_engines[self.active_name]
         return self._engines[self.active_name]
 
 
@@ -561,6 +571,99 @@ def test_a_broken_notifications_db_does_not_block_wiring_or_kill_the_loop(tmp_pa
                 if hasattr(app.state, attribute):
                     delattr(app.state, attribute)
             for eng in (engine, agents_engine):
+                await eng.dispose()
+
+    asyncio.run(scenario())
+
+
+
+def test_wired_worker_digest_reads_a_stored_finding_from_the_scanner_engine(tmp_path, monkeypatch):
+    """F8: the real wiring hands the worker a reader of the session's scanner
+    engine, and the digest built with that reader contains the stored finding.
+
+    Uses a real FindingStorage table on a temporary SQLite scanner engine and
+    ``collect_digest_inputs`` + ``build_digest``: what production does every
+    orchestrator turn. Fails if the wiring passes the wrong reader (e.g.
+    ``FindingStorage.list``: the limit lands in ``scanner`` and the digest is
+    always empty).
+    """
+    import json
+
+    from pwnproxy.services.pwnagent.orchestrator import (
+        OrchestratorDeps,
+        build_digest,
+        collect_digest_inputs,
+    )
+    from pwnproxy.shared.findings.storage import FindingORM, FindingStorage
+
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path / "cfg"))
+    (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
+
+    async def scenario() -> None:
+        from apps.api.server import install_pwnagent_worker_wiring, shutdown_pwnagent_runtime
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'hunt.db').as_posix()}"
+        )
+        agents_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'agents.db').as_posix()}"
+        )
+        scanner_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'scanner_results.db').as_posix()}"
+        )
+        scanner_storage = FindingStorage(scanner_engine)
+        await scanner_storage.create_table()
+        async with scanner_storage._factory() as session:
+            session.add(FindingORM(
+                scanner="sqli",
+                url="https://example.com/api/orders?token=SECRET-QUERY",
+                method="GET",
+                severity="critical",
+                confidence="confirmed",
+                triage_verdict="true_positive",
+                payload="SECRET-PAYLOAD",
+                evidence="SECRET-EVIDENCE",
+                fingerprint="fp-confirmed-1",
+            ))
+            await session.commit()
+
+        manager = _FakeManager({"a": engine}, scanner_engines={"a": scanner_engine})
+        app.state.agents_storage = AgentsStorage(agents_engine)
+        worker = None
+        try:
+            await HuntStorage(engine).create_table()
+            await PwnAgentStorage(engine).create_table()
+            worker = await install_pwnagent_worker_wiring(
+                manager, hook_bus=_RecordingBus(), llm=object()
+            )
+            assert worker is not None
+            run_id = str((await HuntService(engine).create_run()).item["id"])
+            deps = OrchestratorDeps(
+                pwnagent=PwnAgentService(engine),
+                hunt=HuntService(engine),
+                agents=app.state.agents_storage,
+                get_scope=lambda: manager.scope,
+                list_findings=worker._list_findings,  # noqa: SLF001 - the reader the worker got
+            )
+            inputs = await collect_digest_inputs(
+                deps, run_id=run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+            )
+            parsed = json.loads(build_digest(inputs))
+
+            assert [(r["scanner"], r["url"], r["confidence"], r["triage_verdict"])
+                    for r in parsed["findings"]] == [
+                ("sqli", "https://example.com/api/orders", "confirmed", "true_positive"),
+            ]
+            assert "SECRET-QUERY" not in build_digest(inputs)
+            assert "SECRET-PAYLOAD" not in build_digest(inputs)
+            assert "SECRET-EVIDENCE" not in build_digest(inputs)
+            assert "omitted_findings" not in parsed
+        finally:
+            await shutdown_pwnagent_runtime(app)
+            for attribute in ("pwnagent_worker", "pwnagent_api", "agents_storage", "session_manager"):
+                if hasattr(app.state, attribute):
+                    delattr(app.state, attribute)
+            for eng in (engine, agents_engine, scanner_engine):
                 await eng.dispose()
 
     asyncio.run(scenario())

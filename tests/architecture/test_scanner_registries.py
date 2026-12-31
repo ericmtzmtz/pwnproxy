@@ -10,7 +10,8 @@ The rule, enforced with an AST walk over ``pwnproxy/`` and ``apps/``: no
 ``list``/``set``/``tuple`` literal may contain two or more scanner names — that
 is the shape of a registry. A single name is allowed (a plugin, a docstring, a
 test of one scanner) and so is a ``dict`` (the catalog's ``command_injection ->
-command-injection`` alias map is legitimate); the whitelist is empty on purpose.
+command-injection`` alias map is legitimate); the whitelist holds only a
+reviewed false positive, each entry with its reason.
 """
 
 from __future__ import annotations
@@ -41,8 +42,14 @@ SCANNER_NAMES = frozenset(
     }
 )
 
-#: Deliberate exceptions, ``"relative/path.py" -> reason``. Empty by design.
-WHITELIST: dict[str, str] = {}
+#: Deliberate exceptions, ``"relative/path.py" -> reason``. Every entry is
+#: reviewed: only a literal that looks like a registry without being one.
+WHITELIST: dict[str, str] = {
+    "pwnproxy/services/pwnagent/task_variety.py": (
+        "weakness-class words matched against task text; "
+        "it never selects, lists or runs a scanner"
+    ),
+}
 
 
 def _string_literals(node: ast.AST) -> list[str]:

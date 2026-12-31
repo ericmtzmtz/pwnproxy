@@ -44,6 +44,7 @@ from pwnproxy.services.pwnagent.orchestrator import (
     run_orchestrator_turn,
 )
 from pwnproxy.services.pwnagent.resume import APPROVAL_QUEUE_BUSY_SUMMARY, TaskToRun, scan_tasks_to_run
+from pwnproxy.services.pwnagent.scan_accounting import ledger_for, scan_request_deltas
 from pwnproxy.services.pwnagent.service import PwnAgentService, PwnAgentTaskNotFound
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
 
@@ -192,19 +193,36 @@ def _make_on_progress(
     to_run: TaskToRun,
     last_seen: dict[str, int],
 ):
-    """One ``on_progress`` callback closing over one task's identity."""
+    """One ``on_progress`` callback closing over one task's identity.
+
+    The hunt ``request_count`` is real HTTP requests, not tool calls: a
+    ``trigger_scan`` costs one tool call but sends as many requests as its
+    coverage says (``requests_sent``), deduped per scan id across the whole
+    run. Every other request-class call still counts one.
+    """
+    ledger = ledger_for(run_id)
 
     async def _on_progress(progress: LoopProgress) -> None:
         try:
             delta = progress.request_calls - last_seen.get(progress.task_id, 0)
             last_seen[progress.task_id] = progress.request_calls
-            if delta > 0 and to_run.host:
+            scan_calls, host_deltas = scan_request_deltas(progress.tool_outputs, ledger)
+            other = max(delta - scan_calls, 0)
+            for host, scan_delta in host_deltas:
+                await deps.hunt.add_client_event(
+                    run_id,
+                    role=role_to_hunt_role(progress.role),
+                    event_type="progress",
+                    target_host=host or to_run.host,
+                    request_count=scan_delta,
+                )
+            if other > 0 and to_run.host:
                 await deps.hunt.add_client_event(
                     run_id,
                     role=role_to_hunt_role(progress.role),
                     event_type="progress",
                     target_host=to_run.host,
-                    request_count=delta,
+                    request_count=other,
                 )
             await deps.pwnagent.post_message(
                 run_id,
@@ -395,7 +413,27 @@ async def run_turn(
                 any_task_ended=False,
             )
         # The orchestrator may have changed the board: re-scan, never reuse.
-        scan = await scan_tasks_to_run(service, deps.hunt, run_id=run_id)
+        # A resume the first scan already derived for a task that is still on
+        # the board (the first scan's ``approved``/``rejected``/answer, which
+        # moved an ``awaiting_human`` task to ``in_progress``) must survive
+        # the re-scan: the second scan sees the task ``in_progress`` with the
+        # same saved ``pending`` and derives the same resume, but if the
+        # board changed under it (an orchestrator action rejected or patched
+        # the task) the resume is carried over by task id rather than lost.
+        rescan = await scan_tasks_to_run(service, deps.hunt, run_id=run_id)
+        first_by_id = {to_run.task_id: to_run for to_run in scan}
+        merged: list[TaskToRun] = []
+        seen_ids: set[str] = set()
+        for to_run in rescan:
+            previous = first_by_id.get(to_run.task_id)
+            if previous is not None and previous.resume is not None and to_run.resume is None:
+                to_run = TaskToRun(to_run.task_id, to_run.role, to_run.host, previous.resume)
+            merged.append(to_run)
+            seen_ids.add(to_run.task_id)
+        for to_run in scan:
+            if to_run.task_id not in seen_ids:
+                merged.append(to_run)
+        scan = tuple(merged)
 
     semaphore = asyncio.Semaphore(max(1, max_parallel_tasks))
     last_seen: dict[str, int] = {to_run.task_id: 0 for to_run in scan}

@@ -279,6 +279,10 @@ async def install_pwnagent_worker_wiring(
             return None
         session_name = session_manager.active_name or name or ""
         hunt = HuntService(engine)
+        # F8: the orchestrator digest reads the session's stored findings.
+        from pwnproxy.shared.findings.storage import FindingStorage
+
+        findings_reader = FindingStorage(session_manager.get_scanner_engine())
         worker = PwnAgentWorker(
             service=PwnAgentService(
                 engine, on_change=make_pwnagent_on_change(hook_bus, session_name)
@@ -294,6 +298,7 @@ async def install_pwnagent_worker_wiring(
             turn_lock=turn_lock,
             get_policies=_get_policies,
             lessons=lesson_service,
+            list_findings=findings_reader.digest_rows,
         )  # the presence roster is NOT handed to the worker (see docstring)
         app.state.pwnagent_worker = worker
         await worker.on_session_activated()
