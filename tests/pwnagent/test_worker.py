@@ -122,9 +122,13 @@ class FakeLoop:
         on_progress=None,
         on_scope_refused=None,
         get_dns_domain=None,
+        get_policies=None,
+        on_permission_hardened=None,
     ):
         self._on_progress = on_progress
         self._on_scope_refused = on_scope_refused
+        self._get_policies = get_policies
+        self._on_permission_hardened = on_permission_hardened
 
     async def run(self, task_id: str, *, resume=None) -> LoopResult:
         cls = type(self)
@@ -590,6 +594,538 @@ class TestCutBrakeCheck:
             ("done", "kickoff"),
             ("failed", "human_message"),
         ]
+
+
+class _NotifSetup:
+    """A temp global ``notifications.db`` with the webhook on, for the worker tests."""
+
+    def __init__(self, monkeypatch, tmp_path, *, subdir: str = "config") -> None:
+        config = tmp_path / subdir
+        config.mkdir()
+        monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(config))
+
+    async def configure(self) -> None:
+        import pwnproxy.services.pwnagent.notification_settings as ns
+
+        ns._ENGINE = None  # noqa: SLF001 - test reset
+        ns._ENGINE_PATH = ""  # noqa: SLF001 - test reset
+        await ns.save_patch(
+            {
+                "enabled": True,
+                "events": {name: True for name in ns.EVENT_NAMES},
+                "channels": {"webhook": {"enabled": True, "url": "https://alert.example.test/hook"}},
+            }
+        )
+
+    @staticmethod
+    def reset() -> None:
+        import pwnproxy.services.pwnagent.notification_settings as ns
+
+        ns._ENGINE = None  # noqa: SLF001 - test reset
+        ns._ENGINE_PATH = ""  # noqa: SLF001 - test reset
+
+
+def _install_recording_notifier(monkeypatch, handler) -> None:
+    """Replace the real ``Notifier`` the delivery code builds with a mock transport."""
+    import httpx
+
+    import pwnproxy.services.pwnagent.notifications as nmod
+
+    class RecordingNotifier(nmod.Notifier):
+        def __init__(self, *args, **kwargs):
+            super().__init__(
+                client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                sleep=_notif_noop_sleep,
+            )
+
+    monkeypatch.setattr(nmod, "Notifier", RecordingNotifier)
+
+
+class TestNotificationDelivery:
+    @pytest.mark.asyncio
+    async def test_closing_a_run_delivers_one_message_while_the_worker_runs(
+        self, make_env, monkeypatch, tmp_path
+    ):
+        """End to end: close a run with the worker polling -> 1 message, no restart."""
+        import json
+
+        import httpx
+
+        from pwnproxy.services.pwnagent.notifications import NotificationStorage
+
+        await _NotifSetup(monkeypatch, tmp_path, subdir="config").configure()
+
+        sent: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return httpx.Response(200, json={"ok": True})
+
+        _install_recording_notifier(monkeypatch, handler)
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        await NotificationStorage(env.engine).create_table()
+        worker = _make_worker(env)
+        try:
+            await worker.start()
+            # Close the run through hunt (the production close hook records the row).
+            from sqlalchemy.ext.asyncio import async_sessionmaker
+
+            from pwnproxy.services.pwnagent.hooks import pwnagent_on_close
+
+            factory = async_sessionmaker(env.engine, expire_on_commit=False)
+            async with factory() as session:
+                await pwnagent_on_close(session, env.run_id, "completed")
+                await session.commit()
+
+            async def _sent_one() -> bool:
+                return _sent_count(sent) >= 1
+
+            await _wait_until(_sent_one)
+            assert len(sent) == 1
+            payload = json.loads(sent[0].content or b"{}")
+            assert "run_closed" in payload["text"]
+        finally:
+            await worker.stop()
+            _NotifSetup.reset()
+
+    @pytest.mark.asyncio
+    async def test_a_slow_delivery_with_two_polls_sends_only_once(
+        self, make_env, monkeypatch, tmp_path
+    ):
+        """Two overlapping sweeps deliver one row once (the lock serializes)."""
+        import httpx
+
+        from pwnproxy.services.pwnagent.notifications import NotificationStorage
+
+        await _NotifSetup(monkeypatch, tmp_path, subdir="config-2").configure()
+        env = await make_env()
+        await NotificationStorage(env.engine).create_table()
+        from pwnproxy.services.pwnagent import notifications as nmod
+
+        async with __import__(
+            "sqlalchemy.ext.asyncio", fromlist=["async_sessionmaker"]
+        ).async_sessionmaker(env.engine, expire_on_commit=False)() as session:
+            await nmod.notify_run_closed(session, run_id=env.run_id, status="completed")
+            await session.commit()
+
+        sent: list[httpx.Request] = []
+        gate = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            await gate.wait()
+            return httpx.Response(200, json={"ok": True})
+
+        _install_recording_notifier(monkeypatch, handler)
+
+        first = asyncio.create_task(nmod.deliver_pending_notifications(env.engine))
+        await asyncio.sleep(0.05)  # first sweep is mid-flight
+        second = await nmod.deliver_pending_notifications(env.engine)
+        assert second == []
+        gate.set()
+        delivered = await asyncio.wait_for(first, timeout=10)
+        assert len(delivered) == 1
+        assert len(sent) == 1
+        _NotifSetup.reset()
+
+    @pytest.mark.asyncio
+    async def test_an_alert_is_delivered_while_a_turn_is_still_blocked(
+        self, make_env, monkeypatch, tmp_path
+    ):
+        """Point 2: a question born mid-turn is delivered while the turn blocks."""
+        import httpx
+
+        from pwnproxy.services.pwnagent.hooks import pwnagent_on_close
+        from pwnproxy.services.pwnagent.notifications import NotificationStorage
+
+        await _NotifSetup(monkeypatch, tmp_path, subdir="config-midturn").configure()
+        sent: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return httpx.Response(200, json={"ok": True})
+
+        _install_recording_notifier(monkeypatch, handler)
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        await NotificationStorage(env.engine).create_table()
+
+        release = asyncio.Event()
+        turn_blocked = asyncio.Event()
+
+        async def block_turn() -> None:
+            turn_blocked.set()
+            await release.wait()
+
+        FakeLoop.behaviors[task_id] = {"during": block_turn, "result": _done()}
+        await _enqueue(env, "kickoff")
+        worker = _make_worker(env)
+        try:
+            await worker.start()
+            await asyncio.wait_for(turn_blocked.wait(), timeout=10)
+            # The turn is blocked INSIDE run(); an alert recorded now must still go.
+            from sqlalchemy.ext.asyncio import async_sessionmaker
+
+            factory = async_sessionmaker(env.engine, expire_on_commit=False)
+            async with factory() as session:
+                await pwnagent_on_close(session, env.run_id, "completed")
+                await session.commit()
+
+            async def _sent_one() -> bool:
+                return _sent_count(sent) >= 1
+
+            await _wait_until(_sent_one)
+            turns = await _turns(env)
+            assert turns[0]["state"] == "running"  # the turn was still blocked
+            assert len(sent) == 1
+        finally:
+            release.set()
+            await worker.stop()
+            _NotifSetup.reset()
+
+    @pytest.mark.asyncio
+    async def test_a_channel_waiting_on_retry_after_does_not_delay_another_channel(
+        self, make_env, monkeypatch, tmp_path
+    ):
+        """Lote 3/5 seam: a channel waiting on ``Retry-After: 300`` holds only itself.
+
+        While the webhook sleeps on a 300 s retry, a NEW notice for discord
+        (recorded after the round started) must be delivered right away. The
+        loop starts a new round each interval; the per-channel lock skips the
+        webhook and delivers discord -- one in-flight delivery per channel.
+        """
+        import httpx
+
+        from pwnproxy.services.pwnagent import notification_settings as nsmod
+        from pwnproxy.services.pwnagent import notifications as nmod
+        from pwnproxy.services.pwnagent.notifications import NotificationStorage
+
+        config = tmp_path / "config-notify"
+        config.mkdir()
+        monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(config))
+        nsmod._ENGINE = None  # noqa: SLF001 - test reset
+        nsmod._ENGINE_PATH = ""  # noqa: SLF001 - test reset
+        await nsmod.save_patch(
+            {
+                "enabled": True,
+                "events": {name: True for name in nsmod.EVENT_NAMES},
+                "channels": {
+                    "webhook": {"enabled": True, "url": "https://alert.example.test/hook"},
+                    "discord": {
+                        "enabled": True,
+                        "webhook_url": "https://discord.com/api/webhooks/111/TOKEN",
+                    },
+                },
+            }
+        )
+
+        sent: list[str] = []
+        webhook_hits = 0
+        webhook_waiting = asyncio.Event()
+        release = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal webhook_hits
+            host = request.url.host
+            if host == "alert.example.test":
+                webhook_hits += 1
+                sent.append(f"webhook-{webhook_hits}")
+                if webhook_hits == 1:
+                    return httpx.Response(429, headers={"Retry-After": "300"})
+                await release.wait()
+                return httpx.Response(200, json={"ok": True})
+            sent.append(host)
+            return httpx.Response(200, json={"ok": True})
+
+        async def _sleep(seconds: float) -> None:
+            if seconds == 300.0:
+                webhook_waiting.set()
+                await release.wait()
+
+        class WaitingNotifier(nmod.Notifier):
+            def __init__(self, *args, **kwargs):
+                super().__init__(
+                    client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                    sleep=_sleep,
+                )
+
+        monkeypatch.setattr(nmod, "Notifier", WaitingNotifier)
+
+        env = await make_env()
+        await NotificationStorage(env.engine).create_table()
+        now = nmod._utc_now_iso()
+        from sqlalchemy.ext.asyncio import async_sessionmaker
+
+        factory = async_sessionmaker(env.engine, expire_on_commit=False)
+        async with factory() as session:
+            session.add(
+                nmod.HuntNotificationORM(
+                    event_key="run_closed:r-1:completed",
+                    event_type="run_closed",
+                    channel="webhook",
+                    short_id="r-1",
+                    status="pending",
+                    attempts=0,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await session.commit()
+
+        worker = _make_worker(env)
+        try:
+            await worker.start()
+            # The webhook row is mid-retry (sleeping on Retry-After 300).
+            await asyncio.wait_for(webhook_waiting.wait(), timeout=10)
+            # A brand-new notice for another channel arrives NOW.
+            async with factory() as session:
+                session.add(
+                    nmod.HuntNotificationORM(
+                        event_key="turn_failed:r-2:t-1",
+                        event_type="turn_failed",
+                        channel="discord",
+                        short_id="r-2",
+                        status="pending",
+                        attempts=0,
+                        created_at=nmod._utc_now_iso(),
+                        updated_at=nmod._utc_now_iso(),
+                    )
+                )
+                await session.commit()
+
+            async def _discord_arrived() -> bool:
+                return "discord.com" in sent
+
+            await _wait_until(_discord_arrived)
+            # Discord went out while the webhook is STILL waiting: the slow
+            # channel did not hold it.
+            assert not release.is_set()
+            assert sent == ["webhook-1", "discord.com"]
+            # Let the webhook finish; one delivery per row, no duplicates.
+            release.set()
+
+            async def _webhook_sent() -> bool:
+                return len([s for s in sent if s.startswith("webhook")]) >= 2
+
+            await _wait_until(_webhook_sent)
+            await asyncio.sleep(0.2)
+            assert sent.count("discord.com") == 1
+            assert len([s for s in sent if s.startswith("webhook")]) == 2
+        finally:
+            release.set()
+            await worker.stop()
+            _NotifSetup.reset()
+
+    @pytest.mark.asyncio
+    async def test_a_session_change_cancels_an_in_flight_delivery_loop(
+        self, make_env, monkeypatch, tmp_path
+    ):
+        """Point 3: the ONE delivery task is cancelled on a session switch."""
+        import httpx
+
+        from pwnproxy.services.pwnagent.notifications import NotificationStorage
+
+        await _NotifSetup(monkeypatch, tmp_path, subdir="config-switch").configure()
+        in_flight = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            in_flight.set()
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            return httpx.Response(200, json={"ok": True})
+
+        _install_recording_notifier(monkeypatch, handler)
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        await NotificationStorage(env.engine).create_table()
+
+        worker = _make_worker(env)
+        try:
+            await worker.start()
+            # Record one row so the delivery loop's next round is mid-flight.
+            from sqlalchemy.ext.asyncio import async_sessionmaker
+
+            from pwnproxy.services.pwnagent import notifications as nmod
+
+            factory = async_sessionmaker(env.engine, expire_on_commit=False)
+            async with factory() as session:
+                await nmod.notify_run_closed(session, run_id=env.run_id, status="completed")
+                await session.commit()
+
+            await asyncio.wait_for(in_flight.wait(), timeout=10)
+            tracked = env.task_store._running_tasks["pwnagent-notifications"]  # noqa: SLF001
+            assert not tracked.done()
+            # Several polls later the SAME task must still be the tracked one:
+            # a poll replacing it would lose the reference to the sender.
+            await asyncio.sleep(0.2)
+            assert env.task_store._running_tasks["pwnagent-notifications"] is tracked  # noqa: SLF001
+            # A session switch cancels every tracked task of this store.
+            await env.task_store.cancel_all()
+            await asyncio.wait_for(cancelled.wait(), timeout=10)
+            assert "pwnagent-notifications" not in env.task_store._running_tasks  # noqa: SLF001
+        finally:
+            await worker.stop()
+            _NotifSetup.reset()
+
+    @pytest.mark.asyncio
+    async def test_a_row_left_sending_is_delivered_once_on_activation(
+        self, make_env, monkeypatch, tmp_path
+    ):
+        """Point 4: a ``sending`` row inherited from a crash goes out once on activation.
+
+        The first poll's delivery (``recover_sending=False``) must not grab the
+        lock ahead of the startup sweep: with the sweep starved, the ``sending``
+        row stays stuck until the next boot. ``ensure_notifications_table`` is
+        slowed down here so the poll would win the lock if the sweep were not
+        the loop's first round.
+        """
+        import httpx
+
+        from pwnproxy.services.pwnagent import notifications as nmod
+        from pwnproxy.services.pwnagent.notifications import (
+            HuntNotificationORM,
+            NotificationStorage,
+        )
+
+        await _NotifSetup(monkeypatch, tmp_path, subdir="config-sending").configure()
+        sent: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request)
+            return httpx.Response(200, json={"ok": True})
+
+        _install_recording_notifier(monkeypatch, handler)
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        await NotificationStorage(env.engine).create_table()
+
+        # Slow DDL: in the old ordering this let a poll deliver first.
+        real_create = nmod.NotificationStorage.create_table
+
+        async def slow_create(self) -> None:
+            await asyncio.sleep(0.2)
+            await real_create(self)
+
+        monkeypatch.setattr(nmod.NotificationStorage, "create_table", slow_create)
+
+        # A row a dead process left in ``sending`` (fresh enough not to expire)
+        # plus one row already ``pending``.
+        from pwnproxy.services.pwnagent.notifications import _utc_now_iso
+
+        now = _utc_now_iso()
+        async with __import__(
+            "sqlalchemy.ext.asyncio", fromlist=["async_sessionmaker"]
+        ).async_sessionmaker(env.engine, expire_on_commit=False)() as session:
+            session.add(
+                HuntNotificationORM(
+                    event_key="run_closed:r-1:completed",
+                    event_type="run_closed",
+                    channel="webhook",
+                    short_id="r-1",
+                    status="sending",
+                    attempts=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            session.add(
+                HuntNotificationORM(
+                    event_key="turn_failed:r-2:t-1",
+                    event_type="turn_failed",
+                    channel="webhook",
+                    short_id="r-2",
+                    status="pending",
+                    attempts=0,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await session.commit()
+
+        worker = _make_worker(env)
+        try:
+            await worker.on_session_activated()
+
+            async def _sent_two() -> bool:
+                return _sent_count(sent) >= 2
+
+            await _wait_until(_sent_two)
+            # let a couple more rounds run: nothing is re-sent
+            await asyncio.sleep(0.15)
+            assert len(sent) == 2
+            rows = await _notification_rows(env.engine)
+            assert [(r["status"], r["attempts"]) for r in rows] == [
+                ("sent", 1),
+                ("sent", 1),
+            ]
+        finally:
+            await worker.stop()
+            _NotifSetup.reset()
+
+    @pytest.mark.asyncio
+    async def test_recovery_of_a_crashed_turn_records_turn_failed(
+        self, make_env, monkeypatch, tmp_path
+    ):
+        """Point 5: a turn left running by a crash is failed and emits turn_failed."""
+        await _NotifSetup(monkeypatch, tmp_path, subdir="config-recovery").configure()
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        # No notification table yet: on_session_activated must create it BEFORE
+        # recover_interrupted, so the turn_failed notice can be recorded.
+
+        # Simulate a crash: one turn enqueued and claimed (left ``running``).
+        await _enqueue(env, "kickoff")
+        claimed = await env.service.claim_turn()
+        assert claimed is not None
+
+        worker = _make_worker(env)
+        try:
+            await worker.on_session_activated()
+            rows = await _notification_rows(env.engine)
+            assert [(r["event_type"], r["status"]) for r in rows] == [("turn_failed", "pending")]
+        finally:
+            await worker.stop()
+            _NotifSetup.reset()
+
+
+async def _notif_noop_sleep(_seconds: float) -> None:
+    return None
+
+
+def _sent_count(sent: list) -> int:
+    return len(sent)
+
+
+async def _notification_rows(engine) -> list[dict]:
+    """Every ``hunt_notifications`` row, in id order."""
+    from sqlalchemy import select as sa_select
+
+    from pwnproxy.services.pwnagent.notifications import HuntNotificationORM
+
+    async with (
+        __import__(
+            "sqlalchemy.ext.asyncio", fromlist=["async_sessionmaker"]
+        ).async_sessionmaker(engine, expire_on_commit=False)()
+    ) as session:
+        rows = (
+            await session.execute(sa_select(HuntNotificationORM).order_by(HuntNotificationORM.id))
+        ).scalars().all()
+    return [
+        {"event_type": r.event_type, "status": r.status, "attempts": r.attempts} for r in rows
+    ]
 
 
 class TestColdStart:

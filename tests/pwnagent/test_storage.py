@@ -29,6 +29,8 @@ EXPECTED_TABLES = {
     "hunt_messages",
     "hunt_turns",
     "hunt_participants",
+    # D9 (lot 6): the session's schedules.
+    "hunt_schedules",
 }
 
 #: Hunt's own four tables -- D1's additive pass must coexist with these in

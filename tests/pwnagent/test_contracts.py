@@ -140,7 +140,21 @@ class TestTurnAndMessageVocabularies:
             "approval_decided",
             "task_result",
             "manual",
+            # D9/D11 (lot 6): automatic triggers, never human signals.
+            "scheduled",
+            "external_message",
         }
+
+    def test_automatic_triggers_is_the_brake_list(self):
+        """Point 7: one list, complete, used by ``brake.py``."""
+        from pwnproxy.services.pwnagent.contracts import AUTOMATIC_TRIGGERS
+
+        assert frozenset(
+            {"task_result", "approval_decided", "scheduled", "external_message"}
+        ) == AUTOMATIC_TRIGGERS
+        # No human signal is automatic.
+        assert AUTOMATIC_TRIGGERS.isdisjoint({"kickoff", "manual", "human_message"})
+        assert {m.value for m in TriggerType} >= AUTOMATIC_TRIGGERS
 
     def test_message_kind_members(self):
         assert {member.value for member in MessageKind} == {

@@ -60,6 +60,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from pwnproxy.services.hunt.contracts import HuntRunOrigin
 from pwnproxy.services.hunt.sanitize import FieldTooLarge
 from pwnproxy.services.hunt.service import HuntRunNotFound, HuntService
+from pwnproxy.services.pwnagent import lifecycle
+from pwnproxy.services.pwnagent.api_client import ApiReply
 from pwnproxy.services.pwnagent.brake import brake_status
 from pwnproxy.services.pwnagent.config import load_pwnagent_config
 from pwnproxy.services.pwnagent.contracts import InvalidTaskTransition
@@ -74,6 +76,8 @@ from pwnproxy.services.pwnagent.service import (
     PwnAgentService,
     PwnAgentTaskNotFound,
 )
+from pwnproxy.services.pwnagent.tool_catalog import build_tool_catalog
+from pwnproxy.services.pwnagent.tools import build_tool_registry
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.services.session.target_policy import (
     TARGET_SCOPE_OFF,
@@ -318,7 +322,39 @@ async def _participant_for_write(
         raise HTTPException(status_code=422, detail=_UNKNOWN_PARTICIPANT_DETAIL)
     if match["cap"] == "auditor":
         raise HTTPException(status_code=403, detail=_AUDITOR_FORBIDDEN_DETAIL)
+    await _mark_participant_present(request, context, match["id"])
     return match
+
+
+async def _mark_participant_present(
+    request: Request, context: _PwnAgentContext, participant_id: str
+) -> None:
+    """Refresh D16 presence for the participant a write is attributed to.
+
+    Only the participant named by the header -- presence means "this person
+    did something a moment ago", never a blanket sweep of the catalog. The
+    roster lives on ``app.state.pwnagent_presence`` when the worker wiring
+    installed it; without it (route-level tests, no wiring) there is simply
+    nothing to mark. Best effort: a missing, broken or raising roster must
+    never change the response.
+    """
+    presence = getattr(request.app.state, "pwnagent_presence", None)
+    if presence is None:
+        return
+    try:
+        await presence.mark_present(
+            _presence_session_key(context), str(participant_id)
+        )
+    except Exception:
+        logger.warning("pwnagent presence mark failed for participant %r", participant_id, exc_info=True)
+
+
+def _presence_session_key(context: _PwnAgentContext) -> str:
+    """The presence key of the request's session, qualified by its ``hunt.db``."""
+    from pwnproxy.services.pwnagent.presence import session_key
+
+    database = getattr(getattr(context.engine, "url", None), "database", None)
+    return session_key(context.session_name, str(database) if database else None)
 
 
 def _author_of(participant: dict[str, Any] | None) -> str:
@@ -448,6 +484,36 @@ async def _resolve_run(
     raise HTTPException(status_code=409, detail=_NO_ACTIVE_RUN_DETAIL)
 
 
+# ── Tool catalog ─────────────────────────────────────────────────────────────
+
+
+@router.get("/tools")
+async def catalog_tools():
+    """The published tool catalog (contract ``contracts/tools-catalog-api.md``).
+
+    Any token may read it; there is no session gate and it needs no active
+    session. The tools are the ones of the real registry, with the human texts
+    the Web UI shows instead of copying names and prose into the browser.
+    """
+    registry = build_tool_registry(_CatalogNamesOnlyApi())
+    return build_tool_catalog(registry).as_dict()
+
+
+class _CatalogNamesOnlyApi:
+    """``AgentApi`` double that only exists so the registry can be built for
+    its tool NAMES and classes (the tool catalog); no handler is invoked."""
+
+    async def call(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Any = None,
+        json: Any = None,
+    ) -> ApiReply:
+        raise AssertionError("tool registry built for names only")
+
+
 # ── Kick / state ─────────────────────────────────────────────────────────────
 
 
@@ -473,6 +539,13 @@ async def kick(
     run_change = await context.hunt.create_run(origin=HuntRunOrigin.PWNAGENT)
     run_id = str(run_change.item["id"])
     events: tuple[dict[str, Any], ...] = listing.events
+    # DESIGN D8: ``run_started`` fires ONCE per pwnagent-origin run, right
+    # after the commit that creates it here (not on every claimed turn: a
+    # 20-turn run "starts" once).
+    await lifecycle.emit(
+        lifecycle.RUN_STARTED,
+        {"run_id": run_id, "origin": run_change.item.get("origin"), "trigger": "kick"},
+    )
 
     trigger_ref: str | None = None
     goal_text = "\n\n".join(part for part in (body.title if body else None, body.goal if body else None) if part)

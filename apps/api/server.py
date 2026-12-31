@@ -81,6 +81,17 @@ async def install_pwnagent_worker_wiring(
     what cancels the old worker's tracked poll task -- so all that
     remains here is stopping the old worker object and dropping it.
 
+    The two D16 seams (``TurnLock`` and ``Presence``) are process-scoped
+    too, built here ONCE from ``[pwnagent] redis_url``. The turn lock is
+    handed to every worker instance (it coordinates across processes, not
+    across sessions: rebuilding it per session switch would drop a held
+    lock mid-claim). The presence roster is NOT given to the worker --
+    presence means "this participant did something", so
+    ``_participant_for_write`` in the REST layer marks the participant a
+    write names, reading the shared instance from
+    ``app.state.pwnagent_presence``. Both are closed on app shutdown
+    (``close_pwnagent_worker_wiring``), never on a session switch.
+
     When a session is already active at install time (the normal CLI
     flow: the session activates before the API starts), the first
     worker is built immediately instead of waiting for a change hook
@@ -101,20 +112,144 @@ async def install_pwnagent_worker_wiring(
     from pwnproxy.services.hunt.service import HuntService
     from pwnproxy.services.pwnagent.api_client import InProcessAgentApi
     from pwnproxy.services.pwnagent.config import load_pwnagent_config
+    from pwnproxy.services.pwnagent.presence import build_presence
+    from pwnproxy.services.pwnagent.schedule_actions import (
+        enqueue_scheduled_turn,
+        kick_scheduled_run,
+        start_scheduled_cartographer,
+    )
+    from pwnproxy.services.pwnagent.schedule_service import PwnAgentScheduleService
+    from pwnproxy.services.pwnagent.schedules import (
+        DueSchedule,
+        ExecutionResult,
+        ScheduleClock,
+        executor_from_actions,
+    )
     from pwnproxy.services.pwnagent.service import PwnAgentService
     from pwnproxy.services.pwnagent.tools import build_tool_registry
+    from pwnproxy.services.pwnagent.turn_lock import build_turn_lock
     from pwnproxy.services.pwnagent.worker import PwnAgentWorker
     from pwnproxy.transport.rest.pwnagent import make_pwnagent_on_change
 
     api = InProcessAgentApi(app)
     registry = build_tool_registry(api)
     config = load_pwnagent_config()
+    turn_lock = build_turn_lock(config)
+    presence = build_presence(config)
+    app.state.pwnagent_turn_lock = turn_lock
+    app.state.pwnagent_presence = presence
+    if config.redis_url:
+        # Only the fact that a URL is configured is logged -- never the URL
+        # itself (it may embed credentials).
+        logger.info(
+            "pwnagent D16 seams use the Redis adapters (redis_url configured); "
+            "the database still guarantees turn uniqueness"
+        )
     agents_storage = getattr(app.state, "agents_storage", None)
     if agents_storage is None:
         agents_storage = AgentsStorage(default_agents_engine())
         app.state.agents_storage = agents_storage
+    # The hardening policies live next to the role catalog in the same global
+    # ``agents.db`` (design D8, task 3.2/3.3): one storage over the CATALOG'S
+    # engine (never a second engine -- an injected ``agents_storage`` is the
+    # one that must be read), consulted on every specialist call so a policy
+    # created while a call waits is honoured.
+    from pwnproxy.services.pwnagent.permissions import AgentPoliciesStorage
+
+    policies_storage = getattr(app.state, "agent_policies_storage", None)
+    if policies_storage is None or policies_storage.engine is not agents_storage.engine:
+        policies_storage = AgentPoliciesStorage(agents_storage.engine)
+        app.state.agent_policies_storage = policies_storage
+
+    async def _get_policies() -> Any:
+        return await policies_storage.list_policies(enabled_only=True)
+
+    from pwnproxy.services.pwnagent.memory import (
+        LessonService,
+        LessonStorage,
+        default_memory_engine,
+    )
+
+    lesson_service = getattr(app.state, "lesson_service", None)
+    if lesson_service is None:
+        lesson_storage = getattr(app.state, "lesson_storage", None)
+        if lesson_storage is None:
+            lesson_storage = LessonStorage(default_memory_engine())
+            app.state.lesson_storage = lesson_storage
+        lesson_service = LessonService(lesson_storage)
+        app.state.lesson_service = lesson_service
     app.state.pwnagent_api = api
     app.state.pwnagent_worker = None
+    app.state.pwnagent_schedule_clock = None
+
+    async def _activate_schedule_clock(
+        engine: Any, task_store: Any, session_name: str, hunt: Any
+    ) -> None:
+        """(Re)build the schedule clock for the active session (D9, task 6.2).
+
+        Only for the session that is active right now: the clock lives in
+        the session's own ``TaskStore`` and reads the session's own
+        ``hunt.db``, so a session switch stops touching the old one (the
+        old store is disposed by ``SessionManager._point_engines``, which
+        cancels the tracked poll task, and this stops the old clock object
+        right before rebuilding it).
+        """
+        previous_clock = getattr(app.state, "pwnagent_schedule_clock", None)
+        if previous_clock is not None:
+            app.state.pwnagent_schedule_clock = None
+            try:
+                await previous_clock.stop()
+            except Exception:
+                logger.warning("previous pwnagent schedule clock did not stop cleanly", exc_info=True)
+
+        from pwnproxy.services.pwnagent.schedule_actions import NO_TASK_STORE_REASON
+        from pwnproxy.transport.rest.pwnagent import make_pwnagent_on_change
+
+        on_change = make_pwnagent_on_change(hook_bus, session_name)
+
+        async def _turn(due: DueSchedule) -> ExecutionResult:
+            return await enqueue_scheduled_turn(
+                engine,
+                config,
+                scope=session_manager.get_scope(),
+                on_change=on_change,
+                hook_bus=hook_bus,
+                session_name=session_name,
+            )
+
+        async def _kick(due: DueSchedule) -> ExecutionResult:
+            return await kick_scheduled_run(
+                hunt,
+                engine=engine,
+                scope=session_manager.get_scope(),
+                on_change=on_change,
+                hook_bus=hook_bus,
+                session_name=session_name,
+            )
+
+        async def _cartographer(due: DueSchedule) -> ExecutionResult:
+            store = session_manager.task_store
+            if store is None:
+                return ExecutionResult(acted=False, detail=NO_TASK_STORE_REASON)
+            from pwnproxy.transport.rest.tasks import _launch_task_runner
+
+            return await start_scheduled_cartographer(
+                store=store,
+                app=app,
+                session_name=session_name,
+                scope=session_manager.get_scope(),
+                launch=_launch_task_runner,
+            )
+
+        clock = ScheduleClock(
+            service=PwnAgentScheduleService(engine),
+            executor=executor_from_actions(
+                {"turn": _turn, "kick": _kick, "cartographer": _cartographer}
+            ),
+            task_store=task_store,
+        )
+        app.state.pwnagent_schedule_clock = clock
+        await clock.start()
 
     async def _activate(name: str | None) -> Any:
         """Stop the previous worker; build+start one for the active session."""
@@ -125,6 +260,13 @@ async def install_pwnagent_worker_wiring(
                 await previous.stop()
             except Exception:
                 logger.warning("previous pwnagent worker did not stop cleanly", exc_info=True)
+        previous_clock = getattr(app.state, "pwnagent_schedule_clock", None)
+        if previous_clock is not None:
+            app.state.pwnagent_schedule_clock = None
+            try:
+                await previous_clock.stop()
+            except Exception:
+                logger.warning("previous pwnagent schedule clock did not stop cleanly", exc_info=True)
         if not session_manager.has_active_session:
             return None
         engine = session_manager.get_hunt_engine()
@@ -136,11 +278,12 @@ async def install_pwnagent_worker_wiring(
             )
             return None
         session_name = session_manager.active_name or name or ""
+        hunt = HuntService(engine)
         worker = PwnAgentWorker(
             service=PwnAgentService(
                 engine, on_change=make_pwnagent_on_change(hook_bus, session_name)
             ),
-            hunt=HuntService(engine),
+            hunt=hunt,
             agents=agents_storage,
             get_scope=session_manager.get_scope,
             llm=llm,
@@ -148,9 +291,17 @@ async def install_pwnagent_worker_wiring(
             task_store=task_store,
             session_manager=session_manager,
             registry=registry,
-        )
+            turn_lock=turn_lock,
+            get_policies=_get_policies,
+            lessons=lesson_service,
+        )  # the presence roster is NOT handed to the worker (see docstring)
         app.state.pwnagent_worker = worker
         await worker.on_session_activated()
+        try:
+            await _activate_schedule_clock(engine, task_store, session_name, hunt)
+        except Exception:
+            app.state.pwnagent_schedule_clock = None
+            logger.exception("pwnagent schedule clock failed to start for session %r", session_name)
         return worker
 
     previous_hook = getattr(session_manager, "_on_session_change", None)
@@ -178,6 +329,72 @@ async def install_pwnagent_worker_wiring(
             app.state.pwnagent_worker = None
             logger.exception("initial pwnagent worker activation failed")
     return None
+
+
+async def close_pwnagent_worker_wiring() -> None:
+    """Close the process-scoped pwnagent seams (D16), best effort.
+
+    Called on app shutdown only -- NOT on a session switch: the adapters are
+    shared across the workers rebuilt per session (see
+    :func:`install_pwnagent_worker_wiring`), so closing them mid-session
+    would drop a held lock and the presence roster. Idempotent: the state
+    attributes are cleared, so a second call is a no-op.
+    """
+    for attribute in ("pwnagent_turn_lock", "pwnagent_presence"):
+        seam = getattr(app.state, attribute, None)
+        if hasattr(app.state, attribute):
+            delattr(app.state, attribute)
+        if seam is None:
+            continue
+        aclose = getattr(seam, "aclose", None)
+        if aclose is None:
+            continue
+        try:
+            await aclose()
+        except Exception:
+            logger.warning("pwnagent %s did not close cleanly", attribute, exc_info=True)
+
+
+async def shutdown_pwnagent_runtime(the_app: Any) -> None:
+    """Stop every pwnagent background loop and close the seams (app shutdown).
+
+    Order matters: first ASK the worker and the schedule clock to stop (their
+    stop event), then cancel and WAIT (bounded) for the three tracked loops
+    they registered in the active session's ``TaskStore`` -- a stop event
+    only means "finish this tick and exit"; without the wait the event loop
+    could tear down with those tasks still pending (orphan background tasks)
+    and the engines would close under a loop still using them. Only then the
+    seams and the global notifications engine are closed. Every step is best
+    effort: an optional component being down (Redis absent, notifications db
+    missing) must never turn shutdown -- or startup -- into a failure.
+    """
+    worker = getattr(the_app.state, "pwnagent_worker", None)
+    if worker is not None:
+        with contextlib.suppress(Exception):
+            await worker.stop()
+    # D9 (lot 6): the schedule clock dies with the app.
+    clock = getattr(the_app.state, "pwnagent_schedule_clock", None)
+    if clock is not None:
+        with contextlib.suppress(Exception):
+            await clock.stop()
+    with contextlib.suppress(Exception):
+        manager = getattr(the_app.state, "session_manager", None)
+        store = getattr(manager, "task_store", None) if manager is not None else None
+        if store is not None:
+            await store.cancel_tracked(
+                ("pwnagent-worker", "pwnagent-notifications", "pwnagent-schedule-clock")
+            )
+    api_client = getattr(the_app.state, "pwnagent_api", None)
+    if api_client is not None:
+        with contextlib.suppress(Exception):
+            await api_client.aclose()
+    with contextlib.suppress(Exception):
+        await close_pwnagent_worker_wiring()
+    # Close the global notifications.db engine (D10, task 5.1).
+    from pwnproxy.services.pwnagent.notification_settings import close_notifications_engine
+
+    with contextlib.suppress(Exception):
+        await close_notifications_engine()
 
 
 async def start_api_server(
@@ -297,14 +514,7 @@ async def start_api_server(
 
     @app.on_event("shutdown")
     async def _stop_pwnagent_worker():
-        worker = getattr(app.state, "pwnagent_worker", None)
-        if worker is not None:
-            with contextlib.suppress(Exception):
-                await worker.stop()
-        api_client = getattr(app.state, "pwnagent_api", None)
-        if api_client is not None:
-            with contextlib.suppress(Exception):
-                await api_client.aclose()
+        await shutdown_pwnagent_runtime(app)
 
     config = uvicorn.Config(
         app,

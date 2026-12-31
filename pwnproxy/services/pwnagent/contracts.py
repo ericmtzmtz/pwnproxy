@@ -146,6 +146,28 @@ class TriggerType(str, enum.Enum):
     APPROVAL_DECIDED = "approval_decided"
     TASK_RESULT = "task_result"
     MANUAL = "manual"
+    #: A due schedule fired (D9, lot 6): an AUTOMATIC trigger -- it never
+    #: resets the brake and never answers a question.
+    SCHEDULED = "scheduled"
+    #: A machine client posted through ``POST /pwnagent/external/messages``
+    #: (D11, lot 6): AUTOMATIC too, and its message is untrusted data.
+    EXTERNAL_MESSAGE = "external_message"
+
+
+#: Triggers that count as AUTOMATIC for the brake (D9/D11): they are not a
+#: human signal, so they never reset any brake measure and never answer a
+#: question (the brake's own human-signal list is ``kickoff``/``manual`` plus
+#: human messages). ``brake.py`` builds its "turns without a human" query
+#: from this one list, so a new automatic trigger is added here and nowhere
+#: else.
+AUTOMATIC_TRIGGERS: frozenset[str] = frozenset(
+    {
+        TriggerType.TASK_RESULT.value,
+        TriggerType.APPROVAL_DECIDED.value,
+        TriggerType.SCHEDULED.value,
+        TriggerType.EXTERNAL_MESSAGE.value,
+    }
+)
 
 
 # ── MessageKind (D3/D9) ──────────────────────────────────────────────────────

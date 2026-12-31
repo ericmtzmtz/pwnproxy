@@ -24,6 +24,7 @@ from pwnproxy.services.pwnagent.brake import (
     record_suggest_stop,
 )
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
+from pwnproxy.services.pwnagent.contracts import AUTOMATIC_TRIGGERS
 from pwnproxy.services.pwnagent.service import PwnAgentService
 from pwnproxy.services.pwnagent.storage import PwnAgentStorage
 
@@ -196,6 +197,19 @@ class TestCostBrake:
 
 
 class TestTurnsBrake:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("trigger", sorted(AUTOMATIC_TRIGGERS))
+    async def test_every_automatic_trigger_counts(self, tmp_path, frozen_clock, trigger):
+        """Point 7: ``brake.py`` counts exactly ``AUTOMATIC_TRIGGERS``."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            config = _config()
+            await _run_one_turn(service, run_id, trigger=trigger, cost=0.25)
+            status = await brake_status(engine, run_id, config)
+            assert status.turns_without_human == 1
+        finally:
+            await engine.dispose()
+
     @pytest.mark.asyncio
     async def test_counts_only_automatic_triggers_since_the_last_signal(
         self, tmp_path, frozen_clock

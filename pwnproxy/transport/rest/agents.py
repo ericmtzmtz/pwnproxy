@@ -54,6 +54,7 @@ from pwnproxy.services.agents.storage import (
     default_agents_engine,
 )
 from pwnproxy.services.pwnagent.api_client import ApiReply
+from pwnproxy.services.pwnagent.tool_catalog import build_tool_catalog
 from pwnproxy.services.pwnagent.tools import build_tool_registry
 from pwnproxy.transport.rest.auth import require_scope
 
@@ -66,6 +67,13 @@ _MAX_SKILL_BYTES = 16 * 1024
 _MAX_SKILLS_PER_ROLE = 10
 _SKILL_CAP_DETAIL = "A role carries at most 10 skills"
 _UNKNOWN_TOOL_DETAIL = "Unknown tool"
+_COUNTED_MODES: frozenset[str] = frozenset({"ask", "allow"})
+#: Role keys that are already a path under ``/api/v1/agents``: a role with one
+#: of these names would be unreachable (its routes are shadowed by the more
+#: specific prefix, e.g. ``/api/v1/agents/policies``), so creating it is ``422``.
+#: Other lots adding a sub-prefix here just extend this set.
+RESERVED_ROLE_KEYS: frozenset[str] = frozenset({"policies"})
+_RESERVED_ROLE_KEY_DETAIL = "Role key is reserved"
 
 
 # ── Request bodies (D13) ─────────────────────────────────────────────────────
@@ -118,6 +126,10 @@ class AgentCreateRequest(BaseModel):
     @model_validator(mode="after")
     def _check_sizes_and_model(self) -> AgentCreateRequest:
         """D11 caps: prompt bytes and the model shape (``422``)."""
+        if self.key in RESERVED_ROLE_KEYS:
+            raise ValueError(
+                f"{_RESERVED_ROLE_KEY_DETAIL}: {self.key!r} (already a path under /api/v1/agents)"
+            )
         _check_utf8_size("system_prompt", self.system_prompt, _MAX_SYSTEM_PROMPT_BYTES)
         self.model = _validated_model(self.model)
         return self
@@ -322,6 +334,25 @@ def _known_tool_names() -> frozenset[str]:
     return frozenset(registry)
 
 
+def _configurable_tool_names() -> frozenset[str]:
+    """Names the catalog publishes as configurable (the roles' grantable set)."""
+    catalog = build_tool_catalog(build_tool_registry(_NamesOnlyApi()))
+    return frozenset(tool.name for tool in catalog.tools if tool.configurable)
+
+
+def _counted_tools(tools: dict[str, str], configurable: frozenset[str]) -> int:
+    """Grants of `GET /` that count: configurable tools in ``ask`` or ``allow``.
+
+    A ``deny`` row means "no tool" (D13): it is stored, but it neither offers
+    the tool to the role nor counts as one of its tools. A name the catalog does
+    not publish as configurable cannot be activated from the UI, so it does not
+    count either.
+    """
+    return sum(
+        1 for tool, mode in tools.items() if tool in configurable and mode in _COUNTED_MODES
+    )
+
+
 # ── Serializers ──────────────────────────────────────────────────────────────
 
 
@@ -373,6 +404,7 @@ async def _require_agent(storage: AgentsStorage, key: str) -> AgentRecord:
 async def list_agents(request: Request):
     """Every role with its tool count (D13). Any token may read."""
     storage = _resolve_agents_storage(request)
+    configurable = _configurable_tool_names()
     items = []
     for record in await storage.list_agents():
         items.append(
@@ -382,7 +414,7 @@ async def list_agents(request: Request):
                 "enabled": record.enabled,
                 "model": record.model,
                 "version": record.version,
-                "tools_count": len(await storage.list_tools(record.key)),
+                "tools_count": _counted_tools(await storage.list_tools(record.key), configurable),
             }
         )
     return {"data": items}

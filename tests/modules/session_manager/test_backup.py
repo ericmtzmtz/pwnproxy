@@ -1284,3 +1284,38 @@ class TestClockAndStamps:
         moment = datetime(2026, 1, 2, 3, 0, 0, tzinfo=UTC)
         ids = [backup_session(path, REASON_MANUAL, now=moment).copy.id for _ in range(3)]
         assert ids == ["20260102T030000Z", "20260102T030000Z-1", "20260102T030000Z-2"]
+
+
+class TestNotificationsDatabaseExcluded:
+    """D10: the notifications database (tokens and webhook URLs) is never backed up.
+
+    It lives in the configuration folder, not in any session; a session copy must
+    not carry it and neither the ``config.toml`` copy nor a restore may move it.
+    """
+
+    def test_a_session_copy_never_carries_notifications_db(self, home):
+        sessions, config, backups = home
+        (config / "notifications.db").write_bytes(b"sqlite-with-secrets")
+        path = _make_session(sessions, "alpha")
+
+        result = backup_session(path, REASON_MANUAL, now=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC))
+
+        copied = _snapshot(result.copy.path)
+        assert "notifications.db" not in copied
+        assert sorted(copied) == [
+            MANIFEST_NAME,
+            "notes.txt",
+            "scope.json",
+            "session.json",
+            "traffic.db",
+        ]
+
+    def test_a_config_copy_only_copies_config_toml(self, home):
+        _sessions, config, _backups = home
+        (config / "config.toml").write_text("x = 1\n", encoding="utf-8")
+        (config / "notifications.db").write_bytes(b"sqlite-with-secrets")
+
+        result = copy_config_if_changed(now=datetime(2026, 1, 2, 3, 0, 0, tzinfo=UTC))
+
+        names = sorted(entry.name for entry in result.copy.path.iterdir())
+        assert names == ["config.toml"]

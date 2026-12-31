@@ -227,6 +227,7 @@ from pwnproxy.services.hunt.sanitize import FieldTooLarge, normalize_host, sanit
 # documents it in several "Raises:" sections without importing it.
 from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntRunORM, utc_now_iso
+from pwnproxy.services.pwnagent import lifecycle
 from pwnproxy.services.pwnagent.contracts import (
     PWNAGENT_EVENT_TYPES,
     TERMINAL_TASK_STATES,
@@ -298,7 +299,22 @@ _FIELD_LIMITS: dict[str, int] = {
 #: ``hunt_messages.author_kind`` (D3). Not promoted to ``contracts.py``:
 #: task 2.1's enum list is closed (``TaskStatus``/``TurnState``/
 #: ``TriggerType``/``MessageKind``) and does not name this vocabulary.
-_AUTHOR_KINDS: frozenset[str] = frozenset({"human", "agent", "system"})
+#: ``external`` (D11, lot 6) is a machine client posting through
+#: ``POST /pwnagent/external/messages``: set by the SERVER, never by a body,
+#: and it never counts as a human reply (brake confirmations, task resume).
+_AUTHOR_KINDS: frozenset[str] = frozenset({"human", "agent", "system", "external"})
+
+#: Queued automatic triggers a human message may convert into its own turn
+#: (D9/D11, lot 6). When a person's message groups into an already-queued
+#: ``scheduled`` or ``external_message`` turn, that turn becomes
+#: ``human_message`` with the message's id as ``trigger_ref`` (in the same
+#: transaction) -- else the person's request would run as an automatic,
+#: untrusted turn and be cancelled under a brake. Every other trigger
+#: (``task_result``/``approval_decided``/...) keeps its existing coalescing
+#: behaviour unchanged.
+_CONVERTIBLE_AUTOMATIC_TRIGGERS: frozenset[str] = frozenset(
+    {TriggerType.SCHEDULED.value, TriggerType.EXTERNAL_MESSAGE.value}
+)
 
 
 class PwnAgentTaskNotFound(LookupError):
@@ -841,6 +857,14 @@ class PwnAgentService:
             row.model = sanitized_model
             row.error = sanitized_error
             run_id = row.run_id
+            # Outbound notice (D10) for a failed turn, inside THIS transaction.
+            if new_state is TurnState.FAILED:
+                try:
+                    from pwnproxy.services.pwnagent.notifications import notify_turn_failed
+
+                    await notify_turn_failed(session, run_id=run_id, turn_id=str(turn_id))
+                except Exception:  # noqa: BLE001 - a notice never breaks the fact
+                    logger.warning("could not record the turn_failed notification", exc_info=True)
             await session.commit()
         event_type = "error" if new_state is TurnState.FAILED else "progress"
         payload: dict[str, Any] = {"turn_id": turn_id, "state": new_state.value}
@@ -851,6 +875,17 @@ class PwnAgentService:
         )
         change = PwnAgentChange(item=_turn_item(row), events=events)
         await self._notify("turn", change)
+        await lifecycle.emit(
+            lifecycle.TURN_FINISHED,
+            {
+                "run_id": run_id,
+                "turn_id": turn_id,
+                "state": new_state.value,
+                "cost_usd": cost,
+                "cost_unknown_calls": cost_unknown_calls,
+                "model": sanitized_model,
+            },
+        )
         return change
 
     async def get_turn(self, turn_id: int) -> PwnAgentChange:
@@ -1037,6 +1072,15 @@ class PwnAgentService:
         )
         change = PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
         await self._notify("task", change)
+        await lifecycle.emit(
+            lifecycle.TASK_CREATED,
+            {
+                "run_id": run_id,
+                "task_id": row.id,
+                "role": role,
+                "created_by": created_by,
+            },
+        )
         return change
 
     async def patch_task(
@@ -1136,6 +1180,20 @@ class PwnAgentService:
         change = PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
         if status is not None or summary is not None or priority is not None:
             await self._notify("task", change)
+        if status is not None and (new_status in TERMINAL_TASK_STATES or new_status is TaskStatus.BLOCKED):
+            # A task is finished for subscribers when it stops moving: terminal
+            # (``done``/``discarded``) or ``blocked`` (the loop gave up on it
+            # until a person unblocks it). ``blocked`` may still be reopened,
+            # but no work happens on it without a human.
+            await lifecycle.emit(
+                lifecycle.TASK_FINISHED,
+                {
+                    "run_id": row.run_id,
+                    "task_id": task_id,
+                    "role": row.role,
+                    "status": row.status,
+                },
+            )
         return change
 
     async def get_task(self, task_id: str) -> PwnAgentChange:
@@ -1248,6 +1306,60 @@ class PwnAgentService:
         task_row.updated_at = now
         return task_row
 
+    async def _record_question_notice(
+        self,
+        session: AsyncSession,
+        *,
+        row: HuntMessageORM,
+        run_id: str | None,
+        kind: str,
+        payload: Any,
+        task_id: str | None,
+    ) -> None:
+        """Record the outbound notice for a ``question`` message (D10).
+
+        One ``question`` message posted by an agent/system is one of three
+        D10 events, told apart by its payload:
+
+        - ``payload["brake"]`` -> ``brake`` (a brake question emits ONLY brake,
+          never also ``question``);
+        - ``payload["approval_id"]`` -> ``approval_pending``;
+        - anything else -> ``question``.
+
+        Recorded in the caller's transaction (no network); a failure is logged
+        and never breaks the post.
+        """
+        if run_id is None or kind != MessageKind.QUESTION.value:
+            return
+        try:
+            from pwnproxy.services.pwnagent.notifications import (
+                notify_approval_pending,
+                notify_brake,
+                notify_question,
+            )
+
+            title = await self._task_title(session, task_id)
+            if isinstance(payload, dict) and "brake" in payload:
+                await notify_brake(session, run_id=run_id, question_id=str(row.id))
+            elif isinstance(payload, dict) and payload.get("approval_id") is not None:
+                await notify_approval_pending(
+                    session,
+                    run_id=run_id,
+                    approval_id=str(payload["approval_id"]),
+                    title=title,
+                )
+            else:
+                await notify_question(session, run_id=run_id, message_id=str(row.id), title=title)
+        except Exception:  # noqa: BLE001 - a notice never breaks the fact
+            logger.warning("could not record the question notification", exc_info=True)
+
+    async def _task_title(self, session: AsyncSession, task_id: str | None) -> str | None:
+        """The task's title (for a notification's include_details), or ``None``."""
+        if not task_id:
+            return None
+        task_row = await session.get(HuntTaskORM, task_id)
+        return task_row.title or None if task_row is not None else None
+
     async def post_message(
         self,
         run_id: str | None,
@@ -1318,10 +1430,30 @@ class PwnAgentService:
             session.add(row)
             await session.flush()
             await self._resume_awaiting_task(session, parent, author_kind=author_kind, now=now)
+            # Outbound notice (D10): recorded in THIS transaction, so a rolled-back
+            # post leaves no notice; delivery happens later (worker sweep).
+            await self._record_question_notice(
+                session,
+                row=row,
+                run_id=run_id,
+                kind=kind,
+                payload=sanitized_payload,
+                task_id=task_id,
+            )
             await session.commit()
         if run_id is None:
             change = PwnAgentChange(item=_message_item(row))
             await self._notify("message", change)
+            await lifecycle.emit(
+                lifecycle.MESSAGE_RECEIVED,
+                {
+                    "run_id": None,
+                    "message_id": row.id,
+                    "author_kind": author_kind,
+                    "kind": kind,
+                    "author": author,
+                },
+            )
             return change
         role = role_to_hunt_role(author) if author_kind == "agent" else "orchestrator"
         event_payload: dict[str, Any] = {"message_id": row.id, "kind": kind, "author_kind": author_kind}
@@ -1330,6 +1462,16 @@ class PwnAgentService:
         events = await self._emit_hunt_event(run_id, role=role, event_type="progress", payload=event_payload)
         change = PwnAgentChange(item=_message_item(row), events=(*events, *sweep_events))
         await self._notify("message", change)
+        await lifecycle.emit(
+            lifecycle.MESSAGE_RECEIVED,
+            {
+                "run_id": run_id,
+                "message_id": row.id,
+                "author_kind": author_kind,
+                "kind": kind,
+                "author": author,
+            },
+        )
         return change
 
     async def list_messages(
@@ -1431,6 +1573,15 @@ class PwnAgentService:
                 turn_row = await session.get(HuntTurnORM, existing_id)
                 assert turn_row is not None
                 turn_created = False
+                # D9/D11 (lot 6): a queued AUTOMATIC turn absorbs a human
+                # message only to become the human's turn. Left as
+                # ``scheduled``/``external_message``, the worker would treat
+                # the human's request as untrusted/automatic and cancel it
+                # under a brake; converting it here (in the same transaction)
+                # makes it a ``human_message`` turn pointing at the message.
+                if turn_row.trigger in _CONVERTIBLE_AUTOMATIC_TRIGGERS:
+                    turn_row.trigger = TriggerType.HUMAN_MESSAGE.value
+                    turn_row.trigger_ref = str(message_row.id)
             else:
                 turn_row = HuntTurnORM(
                     run_id=run_id,
@@ -1461,10 +1612,13 @@ class PwnAgentService:
         turn enqueue commit together or not at all: a failure anywhere
         leaves neither the message nor the turn behind. The turn enqueue
         reuses :meth:`enqueue_turn`'s coalescing rule (an already-queued
-        turn is returned as-is; the new message simply groups into it),
-        races included -- on an :class:`IntegrityError` from the one-queued
-        index the whole transaction retries once, which is safe precisely
-        because the first attempt rolled back.
+        turn is returned; the new message simply groups into it), races
+        included -- on an :class:`IntegrityError` from the one-queued index
+        the whole transaction retries once, which is safe precisely because
+        the first attempt rolled back. One exception to "as-is": a queued
+        ``scheduled`` or ``external_message`` turn becomes ``human_message``
+        with this message's id as ``trigger_ref``, in the same transaction,
+        so the person's request is not run as an automatic untrusted turn.
 
         Mirroring: the message mirrors like a human :meth:`post_message`;
         a newly inserted turn mirrors like :meth:`enqueue_turn` (a grouped
@@ -1509,6 +1663,16 @@ class PwnAgentService:
             item=_message_item(message_row), events=(*message_events, *sweep_events)
         )
         await self._notify("message", message_change)
+        await lifecycle.emit(
+            lifecycle.MESSAGE_RECEIVED,
+            {
+                "run_id": run_id,
+                "message_id": message_row.id,
+                "author_kind": "human",
+                "kind": MessageKind.TEXT.value,
+                "author": participant,
+            },
+        )
         if turn_created:
             turn_events = await self._emit_hunt_event(
                 run_id,
@@ -1678,6 +1842,19 @@ class PwnAgentService:
                 turn_row.state = TurnState.FAILED.value
                 turn_row.error = INTERRUPTED_BY_RESTART_ERROR
                 turn_row.ended_at = now
+                # Outbound notice (D10): a turn marked failed by the restart
+                # recovery is a failed turn too, recorded in this transaction.
+                try:
+                    from pwnproxy.services.pwnagent.notifications import notify_turn_failed
+
+                    await notify_turn_failed(
+                        session, run_id=turn_row.run_id, turn_id=str(turn_row.id)
+                    )
+                except Exception:  # noqa: BLE001 - a notice never breaks the recovery
+                    logger.warning(
+                        "could not record the turn_failed notification (recovery)",
+                        exc_info=True,
+                    )
             in_progress_tasks = list(
                 (
                     await session.execute(
@@ -1779,4 +1956,14 @@ class PwnAgentService:
             )
             change = PwnAgentChange(item=_message_item(message_row), events=events)
             await self._notify("message", change)
+            await lifecycle.emit(
+                lifecycle.MESSAGE_RECEIVED,
+                {
+                    "run_id": message_row.run_id,
+                    "message_id": message_row.id,
+                    "author_kind": "system",
+                    "kind": MessageKind.SYSTEM.value,
+                    "author": "system",
+                },
+            )
         return report

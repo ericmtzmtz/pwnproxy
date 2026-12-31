@@ -542,6 +542,109 @@ class TestParticipants:
         ) == (201, "eric", "owner", ["cap", "id", "name"], "tester", 409)
 
 
+
+# ── D16 presence on writes: only the participant who wrote is marked ────────
+
+
+class _RecordingPresence:
+    """A ``Presence`` double that records marks and can be made to raise."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.marks: list[tuple[str, str]] = []
+        self.fail = fail
+
+    async def mark_present(self, session_name: str, participant_id: str) -> None:
+        if self.fail:
+            raise RuntimeError("presence store exploded")
+        self.marks.append((session_name, participant_id))
+
+    async def list_present(self, session_name: str) -> list[str]:
+        return [pid for name, pid in self.marks if name == session_name]
+
+    async def aclose(self) -> None:
+        return None
+
+
+class TestPresenceOnWrites:
+    def test_the_participant_who_writes_is_marked_present(self, pwnagent_app):
+        """A write carrying the participant header marks that participant present."""
+        from pwnproxy.services.pwnagent.presence import session_key
+
+        presence = _RecordingPresence()
+        app.state.pwnagent_presence = presence
+        client = pwnagent_app.client
+        alice = _participant(client, "alice")
+        _kick(client)
+        posted = client.post(
+            f"{BASE}/chat",
+            json={"text": "hi"},
+            headers={"X-PwnAgent-Participant": alice["id"]},
+        )
+        expected_session_key = session_key(
+            "demo", str(pwnagent_app.engine.url.database)
+        )
+        assert (posted.status_code, presence.marks) == (
+            201,
+            [(expected_session_key, alice["id"])],
+        )
+
+    def test_another_participant_is_not_marked(self, pwnagent_app):
+        """Only the writer is marked: a second participant in the catalog is not."""
+        presence = _RecordingPresence()
+        app.state.pwnagent_presence = presence
+        client = pwnagent_app.client
+        alice = _participant(client, "alice")
+        bob = _participant(client, "bob")
+        _kick(client)
+        client.post(
+            f"{BASE}/chat",
+            json={"text": "hi"},
+            headers={"X-PwnAgent-Participant": alice["id"]},
+        )
+        marked = [pid for _key, pid in presence.marks]
+        assert (marked, bob["id"] not in marked) == ([alice["id"]], True)
+
+    def test_a_write_without_the_header_marks_nobody(self, pwnagent_app):
+        """Absent header: attributed to ``human`` and no presence mark at all."""
+        presence = _RecordingPresence()
+        app.state.pwnagent_presence = presence
+        client = pwnagent_app.client
+        _participant(client, "alice")
+        _kick(client)
+        posted = client.post(f"{BASE}/chat", json={"text": "hi"})
+        assert (posted.status_code, presence.marks) == (201, [])
+
+    def test_a_failing_presence_does_not_change_the_response(self, pwnagent_app):
+        """A presence backend that raises must not alter the write's answer."""
+        app.state.pwnagent_presence = _RecordingPresence(fail=True)
+        client = pwnagent_app.client
+        alice = _participant(client, "alice")
+        _kick(client)
+        response = client.post(
+            f"{BASE}/chat",
+            json={"text": "hi"},
+            headers={"X-PwnAgent-Participant": alice["id"]},
+        )
+        assert (response.status_code, response.json()["message"]["author"]) == (
+            201,
+            alice["id"],
+        )
+
+    def test_no_presence_on_state_is_a_normal_write(self, pwnagent_app):
+        """Without the worker wiring there is no roster; the write still succeeds."""
+        if hasattr(app.state, "pwnagent_presence"):
+            delattr(app.state, "pwnagent_presence")
+        client = pwnagent_app.client
+        alice = _participant(client, "alice")
+        _kick(client)
+        response = client.post(
+            f"{BASE}/chat",
+            json={"text": "hi"},
+            headers={"X-PwnAgent-Participant": alice["id"]},
+        )
+        assert response.status_code == 201, response.text
+
+
 # ── Publishing (D14) ─────────────────────────────────────────────────────────
 
 
@@ -633,3 +736,69 @@ class TestBusTopics:
             PWN_AGENT_TURN,
             PWN_AGENT_PRESENCE,
         }
+
+
+# ── Lifecycle events at the task boundaries (tasks 3.1, D8) ──────────────────
+
+
+class TestLifecycleEvents:
+    def test_kick_and_two_turns_emit_run_started_once(self, pwnagent_app):
+        """Point 3: ``run_started`` is ONCE per run (the kick), not per turn."""
+        from pwnproxy.services.pwnagent import lifecycle
+
+        events: list[tuple[str, dict]] = []
+
+        def on_started(event) -> None:
+            events.append((event.name, dict(event.data)))
+
+        lifecycle.subscribe("test-run-started", lifecycle.RUN_STARTED, on_started)
+        try:
+            client = pwnagent_app.client
+            kicked = _kick(client)
+            run_id = kicked["run"]["id"]
+            service = PwnAgentService(pwnagent_app.engine)
+
+            async def _claim_and_finish() -> None:
+                claimed = await service.claim_turn()
+                assert claimed is not None
+                await service.finish_turn(claimed.item["id"], state="done")
+
+            # Claim + finish the kickoff turn, then add and claim + finish a
+            # manual turn: two turns, one run, so ONE ``run_started``.
+            asyncio.run(_claim_and_finish())
+            client.post(f"{BASE}/turns", json={"run_id": run_id})
+            asyncio.run(_claim_and_finish())
+        finally:
+            lifecycle.unsubscribe("test-run-started", lifecycle.RUN_STARTED)
+
+        started = [data for name, data in events if name == "run_started"]
+        assert started == [
+            {"run_id": run_id, "origin": "pwnagent", "trigger": "kick"}
+        ]
+
+    def test_chat_message_emits_message_received(self, pwnagent_app):
+        """Point 4: ``/chat`` (``post_human_message``) emits ``message_received``."""
+        from pwnproxy.services.pwnagent import lifecycle
+
+        messages: list[dict] = []
+
+        def on_message(event) -> None:
+            messages.append(dict(event.data))
+
+        lifecycle.subscribe("test-message-received", lifecycle.MESSAGE_RECEIVED, on_message)
+        try:
+            client = pwnagent_app.client
+            run_id = _kick(client)["run"]["id"]  # creates the run + kickoff turn
+            messages.clear()  # ignore the kickoff goal's own message
+            reply = client.post(
+                f"{BASE}/chat", json={"text": "hello from eric", "run_id": run_id}
+            )
+            assert reply.status_code == 201, reply.text
+        finally:
+            lifecycle.unsubscribe("test-message-received", lifecycle.MESSAGE_RECEIVED)
+
+        assert len(messages) == 1
+        assert messages[0]["run_id"] == run_id
+        assert messages[0]["author_kind"] == "human"
+        assert messages[0]["kind"] == "text"
+        assert "hello from eric" not in str(messages[0])

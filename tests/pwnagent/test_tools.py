@@ -96,10 +96,10 @@ async def _run(registry, tool_name: str, **kwargs):
 
 
 class TestRegistryShape:
-    def test_exactly_the_24_tools_with_their_classes(self):
+    def test_exactly_the_26_tools_with_their_classes(self):
         registry = build_tool_registry(FakeApi(), sleep=_no_sleep)
         assert set(registry) == set(LOCAL_TOOLS) | set(REQUEST_TOOLS)
-        assert len(registry) == 24
+        assert len(registry) == 26
         for name in LOCAL_TOOLS:
             assert registry[name].tool_class == "local", name
         for name in REQUEST_TOOLS:

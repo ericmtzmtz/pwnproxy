@@ -6,11 +6,17 @@ table answers "who may participate, in which role", a durable fact). Nothing
 here is persisted; the truth, such as it is, lives in each process's own
 memory.
 
+A mark means "this participant just did something" (a REST write attributed
+to them by the ``X-PwnAgent-Participant`` header); it is never a blanket
+"everyone in the catalog is here" sweep. See :func:`presence_key` for how a
+session is named on the wire: two sessions that share a name but not their
+``hunt.db`` must not share a channel.
+
 That inverts the usual adapter shape on purpose, exactly as D16 words it
 ("pub/sub of presence", not "a presence store"):
 
-* :meth:`InProcessPresence.mark_present` records ``participant_id`` under
-  ``session_name`` with the current time; re-marking refreshes it instead of
+* :meth:`InProcessPresence.mark_present` records ``participant_id`` under the
+  session key with the current time; re-marking refreshes it instead of
   duplicating it.
 * :meth:`InProcessPresence.list_present` returns the participants marked
   within the last :data:`PRESENCE_WINDOW_S` seconds (90 s: long enough that
@@ -20,12 +26,13 @@ That inverts the usual adapter shape on purpose, exactly as D16 words it
   cleanup task.
 * :class:`RedisPresence` keeps that same in-memory copy as its ONLY copy.
   ``mark_present`` additionally publishes a best-effort JSON message on the
-  ``pwnagent:presence:<session_name>`` channel so other processes running
-  this class can learn about the mark and refresh their own copies.
-  ``list_present`` NEVER reads Redis: the local memory is the answer, even
-  while Redis is down. Publication failures (package absent, bad URL,
-  connection/command error) are logged naming the channel and swallowed --
-  the local mark, made first, is the truth and is never rolled back.
+  ``pwnagent:presence:<key>`` channel so other processes running this class
+  can learn about the mark and refresh their own copies. ``list_present``
+  NEVER reads Redis: the local memory is the answer, even while Redis is
+  down. Publication failures (package absent, bad URL, connection/command
+  error, a command that never answers) are logged naming the channel and
+  swallowed -- the local mark, made first, is the truth and is never rolled
+  back.
 
 Only the publishing side is implemented in this lote. The subscribing side
 (a background task that receives other processes' messages, with a
@@ -37,15 +44,21 @@ about the first one's marks; each still lists its own correctly.
 The ``redis.asyncio`` import follows the same lazy, dynamic pattern as
 :mod:`pwnproxy.services.pwnagent.turn_lock`: the package is optional and not
 installed by this change, so it is imported inside the client builder,
-wrapped so any failure logs and falls back instead of raising.
+wrapped so any failure logs and falls back instead of raising. The client is
+built with :data:`COMMAND_TIMEOUT_S` connect and socket timeouts and every
+command -- including ``aclose`` -- is bounded by an :func:`asyncio.wait_for`
+at the same value: a silent Redis must not freeze the request that merely
+wanted to mark a participant present.
 
-Built and tested in isolation (lote F); deliberately not wired into the
-``pwnagent.presence`` bus publication yet -- that plug-in point belongs to
-whoever integrates this seam.
+Built by ``install_pwnagent_worker_wiring`` (``apps/api/server.py``) once per
+process; ``_participant_for_write`` in
+``pwnproxy/transport/rest/pwnagent.py`` marks the participant a write names.
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import importlib
 import json
 import logging
@@ -60,6 +73,26 @@ logger = logging.getLogger(__name__)
 #: How long a mark stays visible without a refresh, in seconds (see module docstring).
 PRESENCE_WINDOW_S = 90.0
 
+#: Upper bound in seconds for one Redis command, mirroring
+#: :data:`pwnproxy.services.pwnagent.turn_lock.COMMAND_TIMEOUT_S`. Duplicated
+#: rather than imported to keep the two seams independent.
+COMMAND_TIMEOUT_S = 2.0
+
+
+def session_key(session_name: str, db_path: str | None = None) -> str:
+    """The presence key for a session: its name, qualified by its ``hunt.db``.
+
+    A bare session name is not unique across installations -- two processes
+    using the same Redis with a session of the same name in different homes
+    would share a roster. When *db_path* is given, a short digest of its
+    absolute path is appended (``<name>:<digest12>``) so the channel is tied
+    to the database it describes, without ever writing the path in clear.
+    """
+    if not db_path:
+        return session_name
+    digest = hashlib.sha256(str(db_path).encode("utf-8")).hexdigest()[:12]
+    return f"{session_name}:{digest}"
+
 
 class Presence(Protocol):
     """Ephemeral per-session presence roster. See the module docstring for the truth model."""
@@ -72,9 +105,13 @@ class Presence(Protocol):
         """Participant ids seen within the window for ``session_name``, sorted; ``[]`` when none."""
         ...
 
+    async def aclose(self) -> None:
+        """Close any underlying client (app shutdown); no-op for the in-memory roster."""
+        ...
+
 
 class InProcessPresence:
-    """In-memory presence roster: ``session_name -> {participant_id: last_seen}``.
+    """In-memory presence roster: ``session_key -> {participant_id: last_seen}``.
 
     Args:
         window_s: Visibility window in seconds; a mark older than this is
@@ -116,6 +153,10 @@ class InProcessPresence:
                 del self._seen[session_name]
         return sorted(fresh)
 
+    async def aclose(self) -> None:
+        """Nothing to close: the roster is a dict in this process's memory."""
+        self._seen.clear()
+
 
 class _RedisPublishClient(Protocol):
     """The slice of ``redis.asyncio.Redis`` this adapter actually calls."""
@@ -137,6 +178,7 @@ class RedisPresence:
             built on first publish.
         local: The in-memory roster that backs every read. Defaults to a
             fresh :class:`InProcessPresence`.
+        command_timeout_s: Upper bound for one Redis command, in seconds.
     """
 
     def __init__(
@@ -145,17 +187,22 @@ class RedisPresence:
         *,
         client: _RedisPublishClient | None = None,
         local: InProcessPresence | None = None,
+        command_timeout_s: float = COMMAND_TIMEOUT_S,
     ) -> None:
         self._redis_url = redis_url
         self._client: _RedisPublishClient | None = client
         self._local: InProcessPresence = local if local is not None else InProcessPresence()
+        self._command_timeout_s = command_timeout_s
+        #: ``True`` while Redis is failing; keeps a busy write path from
+        #: logging an ERROR per write during one outage.
+        self._redis_down = False
 
     async def mark_present(self, session_name: str, participant_id: str) -> None:
         # Local first, unconditionally: this copy is the truth every read
         # serves, so Redis trouble can never lose or delay a mark.
         await self._local.mark_present(session_name, participant_id)
         channel = f"pwnagent:presence:{session_name}"
-        client = self._get_client(channel)
+        client = self._get_client(channel, participant_id)
         if client is None:
             return
         message = json.dumps(
@@ -163,43 +210,93 @@ class RedisPresence:
             sort_keys=True,
         )
         try:
-            await client.publish(channel, message)
+            await self._command(client.publish(channel, message))
         except Exception as exc:  # fail-open edge (D16): publish is best-effort, never rolls back the mark
-            logger.error(
-                "Presence publish on channel %r for participant %r failed (%s: %s); "
-                "the local mark stands",
-                channel,
-                participant_id,
-                type(exc).__name__,
-                exc,
-            )
+            self._log_failure("publish", channel, participant_id, exc)
+        else:
+            self._note_recovery("publish", channel, participant_id)
 
     async def list_present(self, session_name: str) -> list[str]:
         # Deliberately no Redis here: presence truth is this process's memory.
         return await self._local.list_present(session_name)
 
-    def _get_client(self, channel: str) -> _RedisPublishClient | None:
+    async def aclose(self) -> None:
+        """Close the Redis client, if one was ever built (app shutdown).
+
+        Best effort: a client whose transport is already gone must not raise
+        out of a shutdown path, and a close that never answers is bounded by
+        the command timeout like any other command. The local roster is kept
+        (it is the truth every read serves; closing is about the Redis
+        connection, not the memory).
+        """
+        client = self._client
+        self._client = None
+        if client is None:
+            return
+        close = getattr(client, "aclose", None)
+        if close is None:
+            return
+        try:
+            await self._command(close())
+        except Exception as exc:  # fail-open edge (D16): closing is cleanup, never a failure
+            logger.error(
+                "Presence aclose failed (%s: %s); the client is dropped anyway",
+                type(exc).__name__,
+                exc,
+            )
+
+    async def _command(self, coro: Any) -> Any:
+        """Await one Redis command, bounded by ``command_timeout_s``."""
+        return await asyncio.wait_for(coro, timeout=self._command_timeout_s)
+
+    def _log_failure(
+        self, operation: str, channel: str, participant_id: str, exc: BaseException
+    ) -> None:
+        """Record a Redis failure, once per outage (see ``_redis_down``)."""
+        if self._redis_down:
+            return
+        self._redis_down = True
+        logger.error(
+            "Presence %s on channel %r for participant %r failed (%s: %s); "
+            "the local mark stands (further failures are silent until it recovers)",
+            operation,
+            channel,
+            participant_id,
+            type(exc).__name__,
+            exc,
+        )
+
+    def _note_recovery(self, operation: str, channel: str, participant_id: str) -> None:
+        if not self._redis_down:
+            return
+        self._redis_down = False
+        logger.info(
+            "Presence %s on channel %r recovered: Redis answered again",
+            operation,
+            channel,
+        )
+
+    def _get_client(self, channel: str, participant_id: str) -> _RedisPublishClient | None:
         """The cached/injected client, building the real one lazily on first publish.
 
         Returns ``None`` -- after logging -- when the client cannot be built
         (package absent, unusable URL). A failed build is not cached, so a
-        later publish retries (and logs again) instead of pinning a
-        transient failure.
+        later publish retries; its repeat is silent until the build succeeds.
         """
         if self._client is not None:
             return self._client
         try:
             redis_asyncio = importlib.import_module("redis.asyncio")
-            self._client = redis_asyncio.Redis.from_url(self._redis_url, decode_responses=True)
-        except Exception as exc:  # fail-open edge (D16): import or construction failure
-            logger.error(
-                "Presence publish on channel %r cannot build a Redis client (%s: %s); "
-                "keeping the local mark only",
-                channel,
-                type(exc).__name__,
-                exc,
+            self._client = redis_asyncio.Redis.from_url(
+                self._redis_url,
+                decode_responses=True,
+                socket_connect_timeout=self._command_timeout_s,
+                socket_timeout=self._command_timeout_s,
             )
+        except Exception as exc:  # fail-open edge (D16): import or construction failure
+            self._log_failure("publish", channel, participant_id, exc)
             return None
+        self._note_recovery("publish", channel, participant_id)
         return self._client
 
 

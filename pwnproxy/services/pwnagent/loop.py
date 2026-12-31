@@ -79,7 +79,13 @@ from pwnproxy.ai.llm.models import (
 )
 from pwnproxy.services.agents.resolution import resolve_agent_model
 from pwnproxy.services.hunt.sanitize import sanitize_text, sanitize_value
+from pwnproxy.services.pwnagent import lifecycle
 from pwnproxy.services.pwnagent.content_guard import scan_content_flags, strip_hidden_chars
+from pwnproxy.services.pwnagent.permissions import (
+    AgentPolicyRecord,
+    EffectivePermission,
+    calculate_effective_permission,
+)
 from pwnproxy.services.pwnagent.tool_contract import (
     AskHumanArgs,
     FinishTaskArgs,
@@ -686,6 +692,17 @@ class SpecialistLoop:
             scope gate refuses (Capa 1, design D0), so the caller can record
             it in ``hunt_events``. An exception from it is logged and
             swallowed: a logging failure never turns a refusal into a permit.
+        get_policies: Provider of the hardening policies (``agent_policies``
+            rows, design D8) read on EVERY call, so a policy created while a
+            call waits for approval is honoured when it resumes. ``None``
+            means "no policies" (tests and callers that never configured the
+            table); a provider that raises counts as a failing read: the call
+            is denied (fail closed), never allowed through.
+        on_permission_hardened: Called with the :class:`EffectivePermission`
+            whenever a policy, a hook or the ceiling decided a call's verdict
+            (the role's own mode did not), so the caller can record it in
+            ``hunt_events`` (task 3.4). Ids and the decision only; a callback
+            failure is logged and swallowed.
     """
 
     def __init__(
@@ -700,6 +717,8 @@ class SpecialistLoop:
         on_progress: Callable[[LoopProgress], Awaitable[None]] | None = None,
         get_dns_domain: Callable[[], str] | None = None,
         on_scope_refused: Callable[[ScopeRefusal], Awaitable[None]] | None = None,
+        get_policies: Callable[[], Awaitable[list[AgentPolicyRecord]]] | None = None,
+        on_permission_hardened: Callable[[EffectivePermission], Awaitable[None]] | None = None,
     ) -> None:
         self._service = service
         self._agents = agents
@@ -710,6 +729,8 @@ class SpecialistLoop:
         self._on_progress = on_progress
         self._get_dns_domain = get_dns_domain or resolve_dns_domain
         self._on_scope_refused = on_scope_refused
+        self._get_policies = get_policies
+        self._on_permission_hardened = on_permission_hardened
 
     # -- prompt ----------------------------------------------------------------
 
@@ -1017,6 +1038,101 @@ class SpecialistLoop:
             return verdict.message
         return None
 
+    # -- effective permission (design D8, tasks 3.3/3.4) ---------------------------
+
+    async def _effective_permission(
+        self,
+        definition: ToolDefinition,
+        validated: BaseModel,
+        task_id: str,
+        run_id: str,
+        role: str,
+        *,
+        resumed: bool = False,
+    ) -> EffectivePermission:
+        """The ONE effective-permission call for *definition* (fresh or resumed).
+
+        Reads the role mode, the enabled policies and the ``pre_tool`` hooks
+        through :func:`~pwnproxy.services.pwnagent.permissions.calculate_effective_permission`
+        and reports a hardening verdict (policy, hook or ceiling -- anything
+        but the role's own mode) to ``on_permission_hardened`` so the caller
+        can record it in ``hunt_events``. A policy read that raises is
+        ``deny`` (fail closed), never an allow.
+
+        On a **resumed** (already human-approved) call, only a verdict that
+        is NOW ``deny`` is recorded: an approval the person already gave was
+        in front of them, so a still-``ask`` verdict is not a new hardening
+        and re-recording it would double-count the same gate.
+
+        The scope gate already ran: this check never replaces it and never
+        widens it.
+        """
+        policies: list[AgentPolicyRecord] = []
+        if self._get_policies is not None:
+            try:
+                policies = list(await self._get_policies())
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "reading agent policies for task %s failed; denying %s", task_id, definition.name,
+                    exc_info=True,
+                )
+                permission = EffectivePermission(
+                    decision="deny",
+                    source="storage_error",
+                    reason="could not read the agent policies",
+                )
+                await self._report_permission_hardened(permission)
+                return permission
+        permission = await calculate_effective_permission(
+            definition,
+            validated,
+            role=role,
+            tool=definition.name,
+            get_role_mode=self._agents.get_tool_mode,
+            policies=policies,
+            consult_hooks=lifecycle.consult_pre_tool,
+            hook_event={
+                "task_id": task_id,
+                "run_id": run_id,
+                "role": role,
+                "tool": definition.name,
+            },
+        )
+        if permission.hardened and (not resumed or permission.decision == "deny"):
+            await self._report_permission_hardened(permission)
+        return permission
+
+    async def _report_permission_hardened(self, permission: EffectivePermission) -> None:
+        """Tell the caller one call was hardened; callback errors are logged."""
+        if self._on_permission_hardened is None:
+            return
+        try:
+            await self._on_permission_hardened(permission)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "pwnagent on_permission_hardened callback failed (source=%s)", permission.source,
+                exc_info=True,
+            )
+
+    @staticmethod
+    def _permission_message(permission: EffectivePermission, tool: str) -> str:
+        """The tool message the model gets when a permission denies a call."""
+        reason = permission.reason or "permission denied"
+        return f"error: {tool} was denied: {reason}"
+
+    async def _emit_post_tool(
+        self, *, task_id: str, run_id: str, role: str, tool: str, ok: bool
+    ) -> None:
+        """Fire the post-tool observer (never raises into the loop)."""
+        await lifecycle.emit(
+            lifecycle.POST_TOOL,
+            {"task_id": task_id, "run_id": run_id, "role": role, "tool": tool, "ok": ok},
+        )
+
     # -- tool execution ------------------------------------------------------------
 
     async def _execute_tool(
@@ -1027,6 +1143,18 @@ class SpecialistLoop:
         A handler exception becomes a plain error message for the model
         (logged server-side); ``CancelledError`` always propagates so a
         cancelled loop leaves the last complete step as its checkpoint.
+        """
+        content, _ok = await self._run_tool(definition, validated, task_id, run_id, role)
+        return content
+
+    async def _run_tool(
+        self, definition: ToolDefinition, validated: BaseModel, task_id: str, run_id: str, role: str
+    ) -> tuple[str, bool]:
+        """Run one handler; return ``(content_for_model, ok)``.
+
+        ``ok`` is the handler's own ``ToolResult.ok`` (``False`` when it
+        raised), which the ``post_tool`` observer records. The content is the
+        same wrapped/sanitized/truncated text the model always received.
         """
         handler = definition.handler
         assert handler is not None  # checked by the caller before executing
@@ -1040,12 +1168,15 @@ class SpecialistLoop:
             # The exception text can carry target content (a validation
             # error echoes the received value), so it travels the same
             # wrapped/sanitized/truncated path as a normal result.
-            return _wrap_tool_output(
-                definition.name,
-                f"error: tool {definition.name} failed: {type(exc).__name__}: {exc}",
+            return (
+                _wrap_tool_output(
+                    definition.name,
+                    f"error: tool {definition.name} failed: {type(exc).__name__}: {exc}",
+                ),
+                False,
             )
         content = result.content if result.ok else f"error: {result.content}"
-        return _wrap_tool_output(definition.name, content)
+        return _wrap_tool_output(definition.name, content), bool(result.ok)
 
     def _append_tool_message(self, state: _LoopState, call: LLMToolCall, content: str) -> None:
         state.history.append(
@@ -1139,6 +1270,14 @@ class SpecialistLoop:
             scope_refusal = await self._check_scope(definition, validated, task_id, role)
             if scope_refusal is not None:
                 self._append_tool_message(state, call, scope_refusal)
+                await self._emit_post_tool(task_id=task_id, run_id=run_id, role=role, tool=name, ok=False)
+                continue
+            permission = await self._effective_permission(
+                definition, validated, task_id, run_id, role
+            )
+            if permission.decision == "deny":
+                self._append_tool_message(state, call, self._permission_message(permission, name))
+                await self._emit_post_tool(task_id=task_id, run_id=run_id, role=role, tool=name, ok=False)
                 continue
             if definition.tool_class == "request" and budget is not None and state.request_calls >= budget:
                 if self._budget_blocked(state, step_number, budget):
@@ -1153,7 +1292,7 @@ class SpecialistLoop:
                 state.budget_warned_step = step_number
                 self._append_tool_message(state, call, "error: request budget exhausted")
                 continue
-            if mode == "ask":
+            if permission.decision == "ask":
                 return _ProcessOutcome(
                     kind="pause_approval", executed=tuple(executed), pause_index=index
                 )
@@ -1168,9 +1307,12 @@ class SpecialistLoop:
                 # Counted before executing: a failed request still reached
                 # the target side of the handler.
                 state.request_calls += 1
-            content = await self._execute_tool(definition, validated, task_id, run_id, role)
+            content, ok = await self._run_tool(definition, validated, task_id, run_id, role)
             self._append_tool_message(state, call, content)
             executed.append(name)
+            await self._emit_post_tool(
+                task_id=task_id, run_id=run_id, role=role, tool=name, ok=ok
+            )
         return _ProcessOutcome(kind="completed", executed=tuple(executed))
 
     def _build_pending(
@@ -1328,12 +1470,40 @@ class SpecialistLoop:
                         scope_refusal = await self._check_scope(
                             definition, validated, task_id, role
                         )
+                        permission = None
+                        if scope_refusal is None:
+                            # Approved earlier, but a policy, a hook or the role
+                            # mode may say deny NOW: a human approval does not
+                            # rescue a call that is deny (design D8, task 3.3).
+                            # The SAME function that judged the fresh call is
+                            # consulted again here.
+                            permission = await self._effective_permission(
+                                definition, validated, task_id, run_id, role, resumed=True
+                            )
                         if scope_refusal is not None:
                             # Approved earlier, but the scope may have been edited
                             # (host excluded, scope off) while the call waited: a
                             # human approval does NOT widen the scope. The call is
                             # answered with the refusal and the step continues.
                             self._append_tool_message(state, call, scope_refusal)
+                            await self._emit_post_tool(
+                                task_id=task_id,
+                                run_id=run_id,
+                                role=role,
+                                tool=call.name,
+                                ok=False,
+                            )
+                        elif permission is not None and permission.decision == "deny":
+                            self._append_tool_message(
+                                state, call, self._permission_message(permission, call.name)
+                            )
+                            await self._emit_post_tool(
+                                task_id=task_id,
+                                run_id=run_id,
+                                role=role,
+                                tool=call.name,
+                                ok=False,
+                            )
                         elif (
                             definition.tool_class == "request"
                             and budget is not None
@@ -1383,11 +1553,18 @@ class SpecialistLoop:
                             blocked_save = await self._try_save(state, task_id, ctx)
                             if blocked_save is not None:
                                 return blocked_save
-                            content = await self._execute_tool(
+                            content, ok = await self._run_tool(
                                 definition, validated, task_id, run_id, role
                             )
                             self._append_tool_message(state, call, content)
                             executed.append(call.name)
+                            await self._emit_post_tool(
+                                task_id=task_id,
+                                run_id=run_id,
+                                role=role,
+                                tool=call.name,
+                                ok=ok,
+                            )
 
         return await self._complete_pending_step(
             state=state,

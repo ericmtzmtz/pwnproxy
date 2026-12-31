@@ -109,10 +109,14 @@ class FakeLoop:
         on_progress=None,
         on_scope_refused=None,
         get_dns_domain=None,
+        get_policies=None,
+        on_permission_hardened=None,
     ):
         self._on_progress = on_progress
         self._on_scope_refused = on_scope_refused
         self._get_dns_domain = get_dns_domain
+        self._get_policies = get_policies
+        self._on_permission_hardened = on_permission_hardened
         self.get_scope = get_scope
         self.limits = limits
         self.registry = registry

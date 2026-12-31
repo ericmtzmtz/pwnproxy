@@ -64,6 +64,8 @@ LOCAL_TOOLS: tuple[str, ...] = (
     "triage_candidate",
     "add_finding",
     "set_finding_cvss",
+    "propose_lesson",
+    "recall_lessons",
     "ask_human",
     "finish_task",
 )

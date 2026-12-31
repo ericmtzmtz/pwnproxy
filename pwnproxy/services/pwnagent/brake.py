@@ -9,9 +9,11 @@ Three measures, all computed from the tables -- no new columns:
 human reply to a ``{brake: "cost"}`` question (several replies to the SAME
 question still count once -- each confirmation opens one more tranche).
 
-**Turns without a human.** Count of turns with trigger ``task_result`` or
-``approval_decided``, not ``cancelled``, created STRICTLY AFTER the last
-human signal. Signals, by timestamp: any human message in the run, any
+**Turns without a human.** Count of turns whose trigger is AUTOMATIC
+(:data:`~pwnproxy.services.pwnagent.contracts.AUTOMATIC_TRIGGERS`:
+``task_result``, ``approval_decided``, ``scheduled``, ``external_message``),
+not ``cancelled``, created STRICTLY AFTER the last human signal. Signals, by
+timestamp: any human message in the run, any
 ``kickoff``/``manual`` turn, and any decided hunt approval
 (``decided_at`` set). Looking at the message itself -- not only at turn
 triggers -- matters because a human message that arrives while a
@@ -53,7 +55,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from pwnproxy.services.hunt.storage import HuntApprovalORM
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
-from pwnproxy.services.pwnagent.contracts import MessageKind, TriggerType, TurnState
+from pwnproxy.services.pwnagent.contracts import (
+    AUTOMATIC_TRIGGERS,
+    MessageKind,
+    TriggerType,
+    TurnState,
+)
 from pwnproxy.services.pwnagent.service import PwnAgentChange, PwnAgentService
 from pwnproxy.services.pwnagent.storage import HuntMessageORM, HuntTaskORM, HuntTurnORM
 
@@ -197,14 +204,16 @@ async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig)
                 signal_times.append(latest)
         cutoff = max(signal_times) if signal_times else None
 
+        # One list of automatic triggers (contracts.AUTOMATIC_TRIGGERS):
+        # task_result, approval_decided, scheduled and external_message all
+        # raise the "turns without a human" measure and never reset it (the
+        # signal list above names only kickoff/manual plus human messages).
         turns_query = (
             select(func.count())
             .select_from(HuntTurnORM)
             .where(
                 HuntTurnORM.run_id == run_id,
-                HuntTurnORM.trigger.in_(
-                    [TriggerType.TASK_RESULT.value, TriggerType.APPROVAL_DECIDED.value]
-                ),
+                HuntTurnORM.trigger.in_(sorted(AUTOMATIC_TRIGGERS)),
                 HuntTurnORM.state != TurnState.CANCELLED.value,
             )
         )

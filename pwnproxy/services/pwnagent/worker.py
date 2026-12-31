@@ -26,8 +26,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -42,10 +43,29 @@ from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps
 from pwnproxy.services.pwnagent.service import PwnAgentRunTerminal, PwnAgentService
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
 from pwnproxy.services.pwnagent.turn import TurnRunResult, run_turn
+from pwnproxy.services.pwnagent.turn_lock import TurnLock, build_turn_lock
 from pwnproxy.services.session.manager import ScopeConfig, SessionManager
 from pwnproxy.services.session.store import TaskStore
 
 logger = logging.getLogger(__name__)
+
+#: How long one claim attempt holds the D16 turn lock, in seconds. Short on
+#: purpose (see ``PwnAgentWorker.turn_lock_ttl_s``): the lock is held only
+#: around ``claim_turn()``, never around the turn it claimed, and the DB's
+#: conditional ``UPDATE`` is what guarantees one winner.
+TURN_LOCK_TTL_S = 5.0
+
+
+def _db_digest(db_path: str | None) -> str:
+    """A short digest of the session's ``hunt.db`` path, or ``""`` when unknown.
+
+    Used to qualify a lock key or presence channel by the database it really
+    describes: two installations with a session of the same name in different
+    homes must not share one. The path itself is never written in clear.
+    """
+    if not db_path:
+        return ""
+    return hashlib.sha256(str(db_path).encode("utf-8")).hexdigest()[:12]
 
 
 def _pending_kind(task_item: Mapping[str, Any]) -> str | None:
@@ -83,6 +103,13 @@ class PwnAgentWorker:
             ``build_tool_registry(api)`` (tool_contract) over the session's
             in-process API. Optional -- the production wiring (Lote D) owns
             that client; ``None`` runs loops with only ``finish_task``.
+        turn_lock: The D16 turn lock (an accelerator, never the truth: the
+            DB's conditional ``UPDATE`` in ``claim_turn`` still decides
+            uniqueness). Built from ``config`` when omitted.
+        turn_lock_ttl_s: How long the turn lock is held per claim attempt,
+            in seconds. Bounded to a short value on purpose: the lock only
+            covers the ``claim_turn`` call, so a generous TTL would slow down
+            the recovery of a process that died mid-claim.
         poll_interval_s: Idle/cancel-observer polling interval, in seconds.
     """
 
@@ -98,18 +125,26 @@ class PwnAgentWorker:
         task_store: TaskStore,
         session_manager: SessionManager,
         registry: Mapping[str, ToolDefinition] | None = None,
+        turn_lock: TurnLock | None = None,
+        turn_lock_ttl_s: float = TURN_LOCK_TTL_S,
         poll_interval_s: float = 1.0,
+        get_policies: Callable[[], Awaitable[list[Any]]] | None = None,
+        lessons: Any = None,
     ) -> None:
         self._service = service
         self._hunt = hunt
         self._agents = agents
+        self._lessons = lessons
         self._get_scope = get_scope
         self._llm = llm
         self._config = config
         self._task_store = task_store
         self._session_manager = session_manager
         self._registry = registry
+        self._turn_lock: TurnLock = turn_lock if turn_lock is not None else build_turn_lock(config)
+        self._turn_lock_ttl_s = turn_lock_ttl_s
         self._poll_interval_s = poll_interval_s
+        self._get_policies = get_policies
         self._stop = asyncio.Event()
         self._running = False
         self._enqueued_approvals: set[tuple[str, str]] = set()
@@ -117,15 +152,21 @@ class PwnAgentWorker:
     # -- lifecycle ------------------------------------------------------------
 
     async def start(self) -> None:
-        """Start the poll loop as a tracked background task (idempotent)."""
+        """Start the poll loop and the notification loop as tracked tasks (idempotent)."""
         if self._running:
             return
         self._stop = asyncio.Event()
         self._running = True
         self._task_store.track("pwnagent-worker", self._poll_loop())
+        # ONE delivery loop, registered once: it creates the table, does the
+        # startup sweep with ``recover_sending=True`` and then repeats every
+        # interval with ``False``, independent of the turn loop so a long turn
+        # (or a queue of them) never delays an alert. One task id means a poll
+        # never replaces a delivery that is in flight.
+        self._task_store.track("pwnagent-notifications", self._notification_loop())
 
     async def stop(self) -> None:
-        """Stop polling; turns already running are NOT cancelled here.
+        """Stop polling and the notification loop; in-flight turns are NOT cancelled here.
 
         Cancelling in-flight turns is the session switch/shutdown path
         (``TaskStore.cancel_all``), which also waits for their cleanup.
@@ -135,6 +176,17 @@ class PwnAgentWorker:
 
     async def on_session_activated(self) -> None:
         """Cold start / session switch (task 3.6): recover, then (re)start polling."""
+        # The notifications table must exist BEFORE recover_interrupted, which
+        # now records turn_failed notices in its own transaction. A failure here
+        # is logged and never blocks the activation.
+        engine = self._engine()
+        if engine is not None:
+            from pwnproxy.services.pwnagent.notifications import ensure_notifications_table
+
+            try:
+                await ensure_notifications_table(engine)
+            except Exception:  # noqa: BLE001 - a notice must never block activation
+                logger.warning("could not create the notifications table", exc_info=True)
         await self._service.recover_interrupted()
         if self._running:
             await self.stop()
@@ -170,10 +222,51 @@ class PwnAgentWorker:
                 logger.exception("pwnagent worker poll iteration failed")
                 await self._idle_sleep()
 
+    def _turn_lock_key(self, session_name: str | None) -> str:
+        """The D16 lock key for this session's ``hunt.db``.
+
+        The session name alone is not unique across installations; the key is
+        qualified by a short digest of the database path (never the path in
+        clear), so two homes with a session of the same name do not contend
+        for one key.
+        """
+        digest = _db_digest(self._engine_path())
+        name = session_name or ""
+        return f"pwnagent:turn:{name}:{digest}" if digest else f"pwnagent:turn:{name}"
+
+    def _engine_path(self) -> str | None:
+        """The absolute path of the session's ``hunt.db``, when the engine exposes one."""
+        engine = self._engine()
+        url = getattr(getattr(engine, "url", None), "database", None)
+        if not url:
+            return None
+        return str(url)
+
     async def _poll_once(self) -> None:
-        """One iteration: claim and run at most one turn, or idle-sweep."""
+        """One iteration: claim and run at most one turn, or idle-sweep.
+
+        The D16 turn lock wraps ONLY the ``claim_turn`` call: it is taken,
+        the conditional ``UPDATE`` is tried, and it is released BEFORE the
+        turn runs (see the module docstring of
+        :mod:`pwnproxy.services.pwnagent.turn_lock`). When the lock says
+        another process holds the key, this poll skips the ``UPDATE``
+        entirely. Correctness never depends on that answer -- the DB's
+        ``claim_turn`` CAS is the truth and runs whenever the lock was
+        granted or unavailable -- and holding the lock for the claim only
+        means a long turn in one process cannot delay another run's claims.
+        """
         session_name = self._session_manager.active_name
-        change = await self._service.claim_turn()
+        lock_key = self._turn_lock_key(session_name)
+        acquired = await self._turn_lock.try_acquire(lock_key, ttl_s=self._turn_lock_ttl_s)
+        if not acquired:
+            # Someone else holds it (or the lock is unavailable and the
+            # in-process fallback already lost the race): skip this poll.
+            await self._idle_sleep()
+            return
+        try:
+            change = await self._service.claim_turn()
+        finally:
+            await self._turn_lock.release(lock_key)
         if change is None:
             await self._enqueue_decided_approvals()
             await self._idle_sleep()
@@ -183,6 +276,89 @@ class PwnAgentWorker:
             await self._finish_safely(turn["id"], state="cancelled", error="session changed")
             return
         await self._run_claimed_turn(turn, session_name=session_name)
+
+    async def _notification_loop(self) -> None:
+        """The D10 delivery loop: startup sweep, then a round every interval.
+
+        Runs as its own tracked task (``pwnagent-notifications``) so it never
+        waits for a turn: a question or approval that appears mid-turn is
+        delivered while the turn is still blocked. The first round is the
+        startup sweep (``recover_sending=True``): rows left ``sending`` by a
+        dead process go out once. Later rounds pass ``recover_sending=False``
+        and ``create_table=False`` (the table already exists; no ``create_all``
+        or PRAGMA per round).
+
+        A channel sleeping on a 300 s ``Retry-After`` must not hold the loop:
+        every delivery round is its own child task, awaited at most
+        ``poll_interval_s``, and new rounds keep starting while an older one is
+        still waiting. The per-channel lock inside delivery skips the waiting
+        channel and lets a NEW notice for any other channel go out right away.
+        Only the startup step is special: it does the table creation and the
+        ``recover_sending`` sweep first; no periodic round starts until it
+        finished.
+        One failed round is logged and the loop goes on; it stops with
+        ``stop()`` and is cancelled on a session switch / shutdown by
+        ``TaskStore.cancel_all`` -- the children are cancelled with it.
+        """
+        from pwnproxy.services.pwnagent.notifications import (
+            deliver_pending_notifications,
+            prepare_notification_delivery,
+        )
+
+        engine = self._engine()
+        if engine is None:
+            return
+        rounds: list[asyncio.Task[None]] = []
+
+        def _collect() -> None:
+            for task in tuple(rounds):
+                if not task.done():
+                    continue
+                rounds.remove(task)
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        logger.warning(
+                            "pwnagent notification delivery round failed", exc_info=exc
+                        )
+
+        async def _startup_prepare() -> None:
+            # The fast half of the startup sweep: create the table and return
+            # the ``sending`` rows of a dead process to ``pending``. The actual
+            # sends happen in the periodic rounds below, so a channel sleeping
+            # on a Retry-After never holds the loop (and the startup step
+            # itself takes milliseconds).
+            await prepare_notification_delivery(engine, recover_sending=True)
+
+        async def _periodic_round() -> None:
+            await deliver_pending_notifications(engine, recover_sending=False, create_table=False)
+
+        async def _stop_children() -> None:
+            for task in rounds:
+                if not task.done():
+                    task.cancel()
+            for task in rounds:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+        startup = asyncio.create_task(_startup_prepare())
+        rounds.append(startup)
+        try:
+            while not self._stop.is_set():
+                _collect()
+                # Once the startup preparation finished (the table exists and
+                # the ``sending`` rows were recovered), every interval starts a
+                # fresh delivery round -- even while an older one is still
+                # waiting on a slow channel.
+                if startup.done():
+                    rounds.append(asyncio.create_task(_periodic_round()))
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop.wait(), timeout=self._poll_interval_s)
+        except asyncio.CancelledError:
+            await _stop_children()
+            raise
+        finally:
+            await _stop_children()
 
     async def _enqueue_decided_approvals(self) -> None:
         """Enqueue ``approval_decided`` for decided approvals with no turn yet.
@@ -290,6 +466,9 @@ class PwnAgentWorker:
             hunt=self._hunt,
             agents=self._agents,
             get_scope=self._get_scope,
+            get_policies=self._get_policies,
+            lessons=self._lessons,
+            get_session_name=lambda: self._session_manager.active_name,
         )
         limits = LoopLimits(
             max_steps=self._config.max_steps,
