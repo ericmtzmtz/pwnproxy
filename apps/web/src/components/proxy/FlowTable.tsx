@@ -27,6 +27,8 @@ interface FlowTableProps {
   focusedId: number | null;
   onFocusedIdChange: (id: number | null) => void;
   scrollBoxRef: { current: HTMLDivElement | null };
+  /** The flow detail panel is open: the table compacts via CSS (no row re-render). */
+  detailOpen?: boolean;
 }
 
 export function FlowTable({
@@ -49,6 +51,7 @@ export function FlowTable({
   focusedId,
   onFocusedIdChange,
   scrollBoxRef,
+  detailOpen = false,
 }: FlowTableProps) {
   const localScrollRef = useRef<HTMLDivElement>(null);
   const scrollRef = scrollBoxRef ?? localScrollRef;
@@ -186,7 +189,11 @@ export function FlowTable({
         </button>
       )}
       <div ref={scrollRef} onScroll={handleScroll} class="min-h-0 flex-1 overflow-auto">
-        <table class="w-full min-w-[680px] table-fixed text-sm" onKeyDown={onKeyDown}>
+        <table
+          class="flows-table w-full min-w-[680px] table-fixed text-sm"
+          data-detail-open={detailOpen ? "true" : "false"}
+          onKeyDown={onKeyDown}
+        >
           <colgroup>
             <col class="w-14" />
             <col class="w-16" />

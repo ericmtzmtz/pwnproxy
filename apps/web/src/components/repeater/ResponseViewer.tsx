@@ -2,6 +2,8 @@ import { useMemo, useState } from "preact/hooks";
 import { listTasks } from "@/api/task/calls";
 import { repeaterResult } from "@/api/task/result";
 import { highlightBody } from "@/utils/escape";
+import { SafeHtmlFrame } from "@/components/shared/SafeHtmlFrame";
+import { headerValue, isHtmlContentType } from "@/components/shared/safeHtml";
 
 export interface HttpResponse {
   status_code: number;
@@ -13,6 +15,8 @@ export interface HttpResponse {
 interface ResponseViewerProps {
   response: HttpResponse | null;
   loading?: boolean;
+  /** Request URL the response came from; base for relative resource URLs. */
+  url?: string | null;
 }
 
 type RespTab = "body" | "headers" | "cookies" | "render" | "diff";
@@ -209,17 +213,16 @@ function DiffPanel({ current, currentStatus, onLoadHistory, history, historyLoad
   );
 }
 
-export function ResponseViewer({ response, loading }: ResponseViewerProps) {
+export function ResponseViewer({ response, loading, url }: ResponseViewerProps) {
   const [tab, setTab] = useState<RespTab>("body");
   const [bodyMode, setBodyMode] = useState<BodyMode>("pretty");
-  const [renderHtml, setRenderHtml] = useState(false);
   const [history, setHistory] = useState<{ id: string; status: number; method: string; url: string; body: string }[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [diffWith, setDiffWith] = useState<string | null>(null);
   const [diffMode, setDiffMode] = useState<"line" | "char">("line");
 
-  const ct = response?.headers?.["content-type"] ?? "";
-  const isHtml = ct.includes("text/html");
+  const ct = headerValue(response?.headers, "content-type");
+  const isHtml = isHtmlContentType(ct);
 
   const metrics = useMemo(() => {
     if (!response) return null;
@@ -306,12 +309,6 @@ export function ResponseViewer({ response, loading }: ResponseViewerProps) {
                   {m}
                 </button>
               ))}
-              {isHtml && (
-                <label class="ml-auto flex cursor-pointer items-center gap-1 text-[10px] text-muted-500 select-none">
-                  <input type="checkbox" checked={renderHtml} onChange={() => setRenderHtml((p) => !p)} class="accent-primary-500" />
-                  Render HTML
-                </label>
-              )}
             </div>
             {bodyMode === "hex" ? (
               <pre class="flex-1 overflow-auto p-3 font-mono text-[11px] leading-relaxed text-neutral-300">{toHex(response.body ?? "")}</pre>
@@ -356,19 +353,13 @@ export function ResponseViewer({ response, loading }: ResponseViewerProps) {
         )}
 
         {tab === "render" && isHtml && (
-          /*
-           * `sandbox=""` is deliberate and must stay empty: an empty allow-list
-           * puts the document in an opaque origin, so a `<script>` from the
-           * target cannot read `localStorage` (where the API token lives) or
-           * touch the UI. Never add `allow-scripts` or `allow-same-origin`.
-           * `referrerpolicy` keeps the UI's URL out of the target's logs.
-           */
-          <iframe
-            class="target-frame h-full w-full border-0"
-            sandbox=""
-            referrerpolicy="no-referrer"
-            srcDoc={response.body}
+          <SafeHtmlFrame
+            key={url ?? "response"}
+            body={response.body ?? ""}
+            contentType={ct}
+            baseUrl={url ?? null}
             title="Rendered response"
+            class="h-full min-h-0"
           />
         )}
 

@@ -354,4 +354,4 @@ class TestGuardIsNotVacuous:
         """An iframe or a sink in a file the scan never opens would be invisible."""
         assert _iframe_tags(), "no se encontró ningún <iframe: ¿se movió el visor de respuestas?"
         viewers = {_display(path) for path, _, _ in _iframe_tags()}
-        assert viewers == {_display(WEB_SRC / RESPONSE_VIEWER), _display(WEB_SRC / "components" / "intruder" / "IntruderPage.tsx")}
+        assert viewers == {_display(WEB_SRC / "components" / "shared" / "SafeHtmlFrame.tsx")}

@@ -703,6 +703,7 @@ export function ProxyPage() {
             focusedId={focusedId}
             onFocusedIdChange={setFocusedId}
             scrollBoxRef={scrollBoxRef}
+            detailOpen={selectedId !== null}
           />
         </div>
         {selectedId !== null && (

@@ -6,6 +6,8 @@ import { listTasks, pollTask, cancelTask, deleteTask } from "@/api/task/calls";
 import { intruderResults } from "@/api/task/result";
 import type { TaskStatus, TaskSummary } from "@/api/task/types";
 import { readIntruderSeed } from "@/components/proxy/flowActions";
+import { SafeHtmlFrame } from "@/components/shared/SafeHtmlFrame";
+import { headerValue, isHtmlContentType, urlFromRawRequest } from "@/components/shared/safeHtml";
 
 const POLL_INTERVAL = 1500;
 
@@ -291,7 +293,8 @@ async function handleSendToRepeater(rawReq: string) {
 
   const previewBody = preview?.response_body ?? "";
   const truncatedBody = showFullBody ? previewBody : previewBody.slice(0, 5000);
-  const isHtml = preview && (preview.response_headers?.["content-type"] ?? "").includes("text/html");
+  const previewContentType = headerValue(preview?.response_headers, "content-type");
+  const isHtml = isHtmlContentType(previewContentType);
 
   return (
     <div class="flex h-full flex-col">
@@ -637,18 +640,13 @@ async function handleSendToRepeater(rawReq: string) {
                           </pre>
                         )}
                         {renderMode === "render" && isHtml && (
-                          /*
-                           * `sandbox=""` must stay empty: an empty allow-list gives the
-                           * document an opaque origin, so a payload `<script>` cannot read
-                           * the API token from `localStorage` or reach the UI. Adding
-                           * `allow-scripts`/`allow-same-origin` re-opens the XSS.
-                           */
-                          <iframe
-                            sandbox=""
-                            referrerpolicy="no-referrer"
-                            srcdoc={previewBody}
-                            class="target-frame h-full w-full rounded border-0"
+                          <SafeHtmlFrame
+                            key={preview?.request_id ?? 0}
+                            body={previewBody}
+                            contentType={previewContentType}
+                            baseUrl={urlFromRawRequest(preview?.raw_request)}
                             title="Response preview"
+                            class="h-full min-h-0 rounded border-0"
                           />
                         )}
                       </div>
