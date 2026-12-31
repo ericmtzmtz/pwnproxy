@@ -2118,7 +2118,7 @@ socket at all.
 
 ## PwnAgent (the in-process agent harness)
 
-Twelve routes under `/api/v1/pwnagent` drive pwnagent, the LLM operator that lives **inside**
+Thirteen routes under `/api/v1/pwnagent` drive pwnagent, the LLM operator that lives **inside**
 the process: an orchestrator turn reads a digest of the run and emits validated actions, and
 specialist roles execute them as tasks on a board. Storage is the **same session `hunt.db` and
 engine as [Hunt run tracking](#hunt-run-tracking)** — pwnagent adds its own tables
@@ -2142,7 +2142,8 @@ never the token gate.
 | `GET /state?run_id=` | — | `200 {run, counts, pending_approvals, last_message_id, participants}` |
 | `GET /chat?after_id=&limit=&run_id=` | — | `200 {data: [message]}` |
 | `POST /chat` | `{text, in_reply_to?, run_id?}` | `201 {message, turn}` |
-| `GET /board?run_id=&status=` | — | `200 {data: [task]}` |
+| `GET /board?run_id=&status=&summary=` | — | `200 {data: [task]}` |
+| `GET /board/{task_id}` | — | `200 {data: task}`, complete; `404` unknown |
 | `POST /board` | `{title, role, run_id?, host?, question?, budget?, priority?}` | `201 task` |
 | `PATCH /board/{task_id}` | `{status?, priority?}` (at least one) | `200 task` |
 | `POST /turns` | `{run_id, reason?}` | `202 {turn}` |
@@ -2181,7 +2182,12 @@ Details that are part of the contract:
   patch is `422`; an illegal transition (or a terminal run) is `409`; an unknown task is `404`.
   A task row is `{id, run_id, title, role, role_version, host, question, hypothesis, request,
   expected, budget, status, priority, parent_id, created_by, created_at, updated_at, closed_at,
-  summary, agent_state}`.
+  summary, summary_truncated, agent_state}`, plus `report_id` (the latest saved report of that
+  task, or `null`) from the saved-reports contract. **Every REST route that answers a board
+  task — `GET /board`, `GET /board/{task_id}`, `POST /board` and `PATCH /board/{task_id}` —
+  answers through one serializer and therefore the same shape**, `summary_truncated` included
+  (`false` on the create and patch answers). The `pwnagent.board` WebSocket payload is
+  unchanged.
 - **`POST /turns`** enqueues a `manual` turn and is **idempotent**: if a `queued` turn already
   exists for the run, that same turn is returned (`202 {turn}`) instead of creating a second
   one. `409` only when the run is terminal or **braked** (cost/turns run brake engaged or due):
@@ -2191,6 +2197,37 @@ Details that are part of the contract:
   answer says whether each primitive actually found a turn: `{cancelled_queued, flagged_running}`.
 - **`POST /participants`** (`name` 1..120 chars): the first participant of a session is
   `owner`, the rest `tester`; a duplicate name is `409`. The answer is exactly `{id, name, cap}`.
+
+### Light board and task detail (contract v1)
+
+Contract agreed with the UI session (task 2c.1 / 2c.2). The board list answers every task with
+its whole `summary` (up to 8 KB each) and the Web UI polls it, so the list also has a light mode
+and there is a detail route for one task. Both routes answer through the **same serializer**, so
+the list and the detail can never disagree.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/v1/pwnagent/board?summary=preview` | — (works with `run_id` and `status`) | `200 {data: [task]}` with `summary` cut to the first 300 characters and `summary_truncated` |
+| `GET /api/v1/pwnagent/board/{task_id}` | — | `200 {data: task}` — the same task, complete |
+
+- **`summary=preview`** (`2c.1`): each task's `summary` is its first **300 characters** (`null`
+  when there is none) and `summary_truncated` is `true` only when characters were actually cut.
+  The cut is by characters, not bytes: multi-byte text is cut on a character boundary. Without
+  the parameter the response is what it was before (whole summary), plus `summary_truncated:
+  false` on every task. Any other value of `summary` is a `422`; the preview mode still works
+  with the existing filters (`run_id`, `status`).
+- **`GET /board/{task_id}`** (`2c.2`): the same task object, complete — whole summary,
+  `report_id` and every other board field — in the `{data: task}` envelope of the sibling
+  single-item reads. `404 Task not found` when the task does not exist in the **active session**
+  (a task id that exists only in another session's database never leaks), `409` without an
+  active session, `503` without the engine, `401` without a valid token. Allowed for `full` and
+  `agent` tokens, like the other reads. The route lives under `/board/{task_id}` next to the
+  existing `PATCH /board/{task_id}`; it does not shadow it.
+- **No extra queries per task**: the preview cut is pure string work on the row the service
+  already serialized. The preview mode costs the same number of database statements with 1 and
+  with 50 tasks (the complete mode's `hunt_reports` link is one grouped `IN` lookup either way).
+- The `pwnagent.board` WebSocket notification is unchanged: it still carries the full task row
+  plus `session_id`.
 
 ### Tool catalog (`GET /api/v1/pwnagent/tools`)
 
@@ -2530,7 +2567,7 @@ field (`extra="forbid"`, `422`), and secrets are always redacted server-side bef
   with no verdict); else `unvalidated` (also when no finding is cited, the verdict is
   `uncertain`, or a cited finding is gone). `validation_label` is the human string:
   `Confirmed`, `Rejected`, `Not validated`.
-- The board's task rows (`GET /api/v1/pwnagent/board`, `GET /tasks/{id}`) carry `report_id`:
+- The board's task rows (`GET /api/v1/pwnagent/board`, `GET /board/{task_id}`) carry `report_id`:
   the latest saved report of that task, or `null`.
 
 ### Notifications (outbound alerts)

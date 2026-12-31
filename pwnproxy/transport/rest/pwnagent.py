@@ -117,6 +117,14 @@ _ACTIVE_STATUSES = ("running", "awaiting_approval")
 #: Every task status, for the state counts (D3 vocabulary, contracts.py).
 _TASK_STATUSES = ("proposed", "in_progress", "awaiting_human", "blocked", "done", "discarded")
 
+#: Query values of ``GET /board?summary=`` (contract v1, task 2c.1). Only
+#: ``preview`` is a light mode today; anything else is a ``422``.
+_BOARD_SUMMARY_MODES = ("preview",)
+
+#: Characters a task summary keeps in ``preview`` mode (characters, not UTF-8
+#: bytes: the cut never splits a multi-byte character).
+_BOARD_SUMMARY_PREVIEW_CHARS = 300
+
 
 # ── Request bodies (D13) ─────────────────────────────────────────────────────
 
@@ -676,13 +684,65 @@ async def post_chat(
 # ── Board (D3) ───────────────────────────────────────────────────────────────
 
 
+def board_task_payload(
+    task: dict[str, Any], *, summary_mode: str | None = None
+) -> dict[str, Any]:
+    """The task object EVERY board route answers (list, detail, create, patch).
+
+    One serializer for ``GET /board``, ``GET /board/{task_id}``,
+    ``POST /board`` and ``PATCH /board/{task_id}``, so no two of them can
+    disagree on the shape of a task. ``summary_mode`` ``None`` keeps the
+    whole summary and answers ``summary_truncated: false``; ``"preview"``
+    keeps the first :data:`_BOARD_SUMMARY_PREVIEW_CHARS` characters and
+    answers ``summary_truncated: true`` only when characters were actually
+    cut. Does no I/O and no query: the cut is pure string work on the row the
+    service already serialized. The WebSocket payload (``pwnagent.board``)
+    is unaffected: it carries the service's item as-is.
+    """
+    summary = task.get("summary")
+    truncated = False
+    if (
+        summary_mode == "preview"
+        and isinstance(summary, str)
+        and len(summary) > _BOARD_SUMMARY_PREVIEW_CHARS
+    ):
+        summary = summary[:_BOARD_SUMMARY_PREVIEW_CHARS]
+        truncated = True
+    payload: dict[str, Any] = {}
+    for key, value in task.items():
+        if key == "summary":
+            payload["summary"] = summary
+            payload["summary_truncated"] = truncated
+        elif key != "summary_truncated":
+            payload[key] = value
+    if "summary" not in payload:
+        payload["summary"] = summary
+        payload["summary_truncated"] = truncated
+    return payload
+
+
 @router.get("/board")
 async def list_board(
     request: Request,
     run_id: str | None = Query(default=None),
     status: str | None = Query(default=None),
+    summary: str | None = Query(default=None),
 ):
-    """Tasks of one run (D13): ``{data}``; ``run_id`` omitted = active run."""
+    """Tasks of one run (D13): ``{data}``; ``run_id`` omitted = active run.
+
+    ``summary=preview`` (task 2c.1) answers each task with its summary cut to
+    the first :data:`_BOARD_SUMMARY_PREVIEW_CHARS` characters and
+    ``summary_truncated`` saying so; any other value is a ``422``. The list
+    and the detail route (``GET /board/{task_id}``) share :func:`board_task_payload`.
+    """
+    if summary is not None and summary not in _BOARD_SUMMARY_MODES:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Invalid summary mode: {summary!r}. Expected one of: "
+                f"{', '.join(_BOARD_SUMMARY_MODES)}"
+            ),
+        )
     context = _resolve_pwnagent_context(request)
     try:
         resolved_id, events = await _resolve_run(context, run_id)
@@ -690,7 +750,29 @@ async def list_board(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     change = await context.service.list_tasks(resolved_id, status=status)
     _publish_hunt_events(request, session_id=context.session_name, events=events)
-    return {"data": change.item["tasks"]}
+    return {
+        "data": [
+            board_task_payload(task, summary_mode=summary)
+            for task in change.item["tasks"]
+        ]
+    }
+
+
+@router.get("/board/{task_id}")
+async def read_board_task(request: Request, task_id: str):
+    """One task, complete (task 2c.2): ``{data: task}``, the same object the
+    list answers with the whole summary.
+
+    ``404`` when the task does not exist in the active session's database
+    (a task of another session never leaks), ``409`` without an active
+    session, ``503`` without the engine. Reads accept either token.
+    """
+    context = _resolve_pwnagent_context(request)
+    try:
+        change = await context.service.get_task(task_id)
+    except PwnAgentTaskNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"data": board_task_payload(change.item)}
 
 
 @router.post("/board", status_code=201)
@@ -733,7 +815,7 @@ async def create_board_task(
     _publish_hunt_events(
         request, session_id=context.session_name, events=(*sweep_events, *change.events)
     )
-    return change.item
+    return board_task_payload(change.item)
 
 
 @router.patch("/board/{task_id}")
@@ -760,7 +842,7 @@ async def patch_board_task(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     _publish_hunt_events(request, session_id=context.session_name, events=change.events)
-    return change.item
+    return board_task_payload(change.item)
 
 
 # ── Turns (D4) ───────────────────────────────────────────────────────────────
