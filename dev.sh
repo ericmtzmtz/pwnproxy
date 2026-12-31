@@ -17,7 +17,7 @@
 # The Web UI runs in the background and the box with the URL is printed only
 # after it answers on its own port, so the printed link works on the first
 # click instead of showing a connection error for ~15 s. PWNPROXY_WEBUI_TIMEOUT
-# overrides the 60 s wait.
+# overrides the 60 s wait. PWNPROXY_API_TIMEOUT does the same for the API wait.
 #
 # pwnproxy always runs from the repo virtualenv when poetry + pyproject.toml are
 # present. A global `pwnproxy` executable is only used as a fallback and is
@@ -49,7 +49,7 @@ WEB_PORT="${WEB_PORT:-17172}"
 HEALTH_URL="http://127.0.0.1:${API_PORT}/api/v1/health"
 API_BASE="http://127.0.0.1:${API_PORT}/api/v1"
 WEB_PROBE_URL="http://127.0.0.1:${WEB_PORT}/"
-MAX_ATTEMPTS=15
+MAX_ATTEMPTS="${PWNPROXY_API_TIMEOUT:-60}"
 WEB_WAIT_TIMEOUT="${PWNPROXY_WEBUI_TIMEOUT:-60}"
 TAIL_LINES=25
 
@@ -69,6 +69,14 @@ case "$WEB_WAIT_TIMEOUT" in
     ''|*[!0-9]*|0)
         gray "[dev] WARNING: PWNPROXY_WEBUI_TIMEOUT='${WEB_WAIT_TIMEOUT}' is not a positive number; using 60."
         WEB_WAIT_TIMEOUT=60
+        ;;
+esac
+
+# PWNPROXY_API_TIMEOUT must be a positive number of seconds.
+case "$MAX_ATTEMPTS" in
+    ''|*[!0-9]*|0)
+        gray "[dev] WARNING: PWNPROXY_API_TIMEOUT='${MAX_ATTEMPTS}' is not a positive number; using 60."
+        MAX_ATTEMPTS=60
         ;;
 esac
 
@@ -200,7 +208,7 @@ for i in $(seq 1 "$MAX_ATTEMPTS"); do
         exited=true
         break
     fi
-    if curl -sf "$HEALTH_URL" >/dev/null 2>&1; then
+    if curl -sf --max-time 2 "$HEALTH_URL" >/dev/null 2>&1; then
         ready=true
         break
     fi
@@ -217,6 +225,7 @@ fi
 
 if [ "$ready" != "true" ]; then
     red "[ERROR] API did not start within ${MAX_ATTEMPTS} seconds."
+    gray "[dev]   Raise the limit with: PWNPROXY_API_TIMEOUT=120 ./dev.sh"
     print_log_tail
     kill "$PROXY_PID" 2>/dev/null || true
     exit 1
