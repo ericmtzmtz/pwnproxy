@@ -687,14 +687,17 @@ async def post_chat(
 def board_task_payload(
     task: dict[str, Any], *, summary_mode: str | None = None
 ) -> dict[str, Any]:
-    """The task object a board route answers (shared by list and detail).
+    """The task object EVERY board route answers (list, detail, create, patch).
 
-    ``summary_mode`` ``None`` or ``"full"`` keeps the whole summary and answers
-    ``summary_truncated: false``; ``"preview"`` keeps the first
-    :data:`_BOARD_SUMMARY_PREVIEW_CHARS` characters and answers
-    ``summary_truncated: true`` only when characters were actually cut. Does
-    no I/O and no query: the cut is pure string work on the row the service
-    already serialized.
+    One serializer for ``GET /board``, ``GET /board/{task_id}``,
+    ``POST /board`` and ``PATCH /board/{task_id}``, so no two of them can
+    disagree on the shape of a task. ``summary_mode`` ``None`` keeps the
+    whole summary and answers ``summary_truncated: false``; ``"preview"``
+    keeps the first :data:`_BOARD_SUMMARY_PREVIEW_CHARS` characters and
+    answers ``summary_truncated: true`` only when characters were actually
+    cut. Does no I/O and no query: the cut is pure string work on the row the
+    service already serialized. The WebSocket payload (``pwnagent.board``)
+    is unaffected: it carries the service's item as-is.
     """
     summary = task.get("summary")
     truncated = False
@@ -812,7 +815,7 @@ async def create_board_task(
     _publish_hunt_events(
         request, session_id=context.session_name, events=(*sweep_events, *change.events)
     )
-    return change.item
+    return board_task_payload(change.item)
 
 
 @router.patch("/board/{task_id}")
@@ -839,7 +842,7 @@ async def patch_board_task(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     _publish_hunt_events(request, session_id=context.session_name, events=change.events)
-    return change.item
+    return board_task_payload(change.item)
 
 
 # ── Turns (D4) ───────────────────────────────────────────────────────────────

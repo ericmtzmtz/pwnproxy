@@ -2183,7 +2183,11 @@ Details that are part of the contract:
   A task row is `{id, run_id, title, role, role_version, host, question, hypothesis, request,
   expected, budget, status, priority, parent_id, created_by, created_at, updated_at, closed_at,
   summary, summary_truncated, agent_state}`, plus `report_id` (the latest saved report of that
-  task, or `null`) from the saved-reports contract.
+  task, or `null`) from the saved-reports contract. **Every REST route that answers a board
+  task — `GET /board`, `GET /board/{task_id}`, `POST /board` and `PATCH /board/{task_id}` —
+  answers through one serializer and therefore the same shape**, `summary_truncated` included
+  (`false` on the create and patch answers). The `pwnagent.board` WebSocket payload is
+  unchanged.
 - **`POST /turns`** enqueues a `manual` turn and is **idempotent**: if a `queued` turn already
   exists for the run, that same turn is returned (`202 {turn}`) instead of creating a second
   one. `409` only when the run is terminal or **braked** (cost/turns run brake engaged or due):

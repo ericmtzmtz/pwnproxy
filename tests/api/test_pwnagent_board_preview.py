@@ -523,6 +523,62 @@ class TestBoardTaskDetail:
         assert (patched.status_code, patched.json()["status"]) == (200, "in_progress")
 
 
+class TestEveryBoardRouteSharesTheShape:
+    """POST /board and PATCH /board/{task_id} answer the SAME task object the
+    list and the detail do (one serializer for every board route)."""
+
+    def _created_task(self, board_app, run_id: str, title: str):
+        response = board_app.client.post(
+            f"{BASE}/board",
+            json={"title": title, "role": "pentest-discovery", "run_id": run_id},
+        )
+        assert response.status_code == 201, response.text
+        return response
+
+    def test_post_board_answers_the_same_shape_as_the_detail(self, board_app):
+        run_id = _kick(board_app.client)["run"]["id"]
+        created = self._created_task(board_app, run_id, "created task")
+        body = created.json()
+        detail = _detail(board_app, body["id"]).json()["data"]
+        assert (sorted(body), body["summary"], body["summary_truncated"]) == (
+            TASK_KEYS,
+            None,
+            False,
+        )
+        assert body == detail
+
+    def test_patch_board_answers_the_same_shape_as_the_detail(self, board_app):
+        run_id = _kick(board_app.client)["run"]["id"]
+        created = self._created_task(board_app, run_id, "patched task").json()
+        patched = board_app.client.patch(
+            f"{BASE}/board/{created['id']}", json={"status": "in_progress", "priority": 7}
+        )
+        assert patched.status_code == 200, patched.text
+        body = patched.json()
+        detail = _detail(board_app, created["id"]).json()["data"]
+        assert (sorted(body), body["status"], body["priority"], body["summary_truncated"]) == (
+            TASK_KEYS,
+            "in_progress",
+            7,
+            False,
+        )
+        assert body == detail
+
+    def test_list_create_patch_and_detail_all_carry_the_flag(self, board_app):
+        """The exact line CI checks: the list row equals the POST row (both
+        carry ``summary_truncated: false``)."""
+        run_id = _kick(board_app.client)["run"]["id"]
+        created = self._created_task(board_app, run_id, "one task").json()
+        listed = _board(board_app, run_id=run_id, status="proposed").json()
+        patched = board_app.client.patch(
+            f"{BASE}/board/{created['id']}", json={"priority": 5}
+        ).json()
+        assert (listed, patched["summary_truncated"]) == (
+            {"data": [created]},
+            False,
+        )
+
+
 class TestDetailSessionIsolation:
     def test_task_of_another_session_is_404_in_the_active_session(self, board_app):
         """A task id that exists only in a *different* session's hunt.db."""
