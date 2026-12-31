@@ -38,6 +38,7 @@ import type { AppliedFiltersShape } from "../pageTabs";
 import { formatTimestamp } from "../../../utils/formatTimestamp";
 import { BranchPanel, RoutePanel } from "./MapPanel";
 import type { OpenTrailRequest } from "./MapPanel";
+import { LEGEND_STOP_ATTR, MapLegend, TESTED_LEGEND_NOTE } from "./MapLegend";
 import { DiscardCardTrigger, DiscardControls } from "./discardControls";
 import type { DiscardApi } from "./discardControls";
 import {
@@ -1781,6 +1782,9 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
     const el = viewportRef.current;
     if (!el) return;
     const onWheel = (event: WheelEvent) => {
+      // The legend scrolls itself: its wheel never zooms the map (the
+      // legend's own container stops the event too; this is the belt).
+      if ((event.target as HTMLElement | null)?.closest(`[${LEGEND_STOP_ATTR}]`)) return;
       event.preventDefault();
       // The wheel zooms around the pointer; drag pans.
       if (event.deltaY === 0) return;
@@ -1804,6 +1808,9 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
   function onPointerDown(event: PointerEvent) {
     const target = event.target as HTMLElement;
     if (target.closest("[data-map-card]") || target.closest("button")) return;
+    // The legend is its own surface: a drag that starts inside it (or on its
+    // scrollbar) must never pan the map underneath.
+    if (target.closest(`[${LEGEND_STOP_ATTR}]`)) return;
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
     viewTouchedRef.current = true;
     dragRef.current = { x: event.clientX, y: event.clientY, moved: 0 };
@@ -2290,7 +2297,9 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
             {/* The field may be absent (older server): then no tested UI. */}
             {"tested" in single && single.tested && (
               <>
-                <TestedMark />
+                {/* The check's own title carries the legend's sentence, so
+                    hovering it explains the mark without opening the legend. */}
+                <TestedMark title={TESTED_LEGEND_NOTE} />
                 <span class="sr-only">tested</span>
               </>
             )}
@@ -2329,7 +2338,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                   {/* The field may be absent (older server): then no tested UI. */}
                   {"tested" in entry && entry.tested && (
                     <>
-                      <TestedMark size={10} />
+                      <TestedMark size={10} title={TESTED_LEGEND_NOTE} />
                       <span class="sr-only">tested</span>
                     </>
                   )}
@@ -2944,19 +2953,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
               )}
             </div>
           </div>
-          <details class="absolute bottom-3 left-3 z-20 w-64 max-w-[calc(100%-1.5rem)] rounded-md border border-neutral-800 bg-neutral-900/90">
-            <summary class="cursor-pointer px-2.5 py-1.5 text-xs font-medium text-neutral-200 focus-visible:outline-2 focus-visible:outline-primary-200">Legend</summary>
-            <ul class="space-y-1 px-2.5 pb-2 pt-1 text-[11px] text-neutral-300">
-              <li class="flex items-center gap-2"><span class="h-3 w-1 flex-none rounded-sm bg-red-400" /> Card stripe: high risk</li>
-              <li class="flex items-center gap-2"><span class="h-3 w-1 flex-none rounded-sm bg-yellow-400" /> Card stripe: medium risk</li>
-              <li class="flex items-center gap-2"><span class="h-3 w-1 flex-none rounded-sm bg-neutral-600" /> Card stripe: no high/medium risk</li>
-              <li class="flex items-center gap-2"><span class="h-3 w-1 flex-none rounded-sm bg-primary-400" /> Session card</li>
-              <li class="flex items-center gap-2"><span class="h-px w-4 flex-none bg-neutral-500" /> Hierarchy (parent → child)</li>
-              <li class="flex items-center gap-2"><span class="h-px w-4 flex-none bg-primary-400" /> Path to the selection</li>
-              <li class="flex items-center gap-2"><span class="h-px w-4 flex-none border-t border-dashed border-info-300" /> Shared id link (chip names it)</li>
-              <li><span class="text-neutral-200">Method unknown</span> — {methodUnknownHint()}</li>
-            </ul>
-          </details>
+          <MapLegend />
           <div
             class="absolute bottom-3 z-20 flex items-center gap-1 rounded-md border border-neutral-800 bg-neutral-900/90 p-1"
             style={{ right: showPanel ? "352px" : "12px" }}
