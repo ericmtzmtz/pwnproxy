@@ -159,6 +159,7 @@ class TestDigestCollection:
                     "scope",
                     "tasks",
                     "trigger",
+                    "variety",
                 ],
             )
         finally:
@@ -324,6 +325,7 @@ class TestDigestCollection:
                     "scope",
                     "tasks",
                     "trigger",
+                    "variety",
                 ],
             )
         finally:

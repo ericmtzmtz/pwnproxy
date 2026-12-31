@@ -1328,12 +1328,15 @@ class TestF8FindingsInDigest:
             {"author": "person-1", "kind": "text", "body": "m" * 300} for _ in range(14)
         ]
 
-        # 3200 bytes: all four stages before findings have fired and the
+        # 3400 bytes: all four stages before findings have fired and the
         # findings are the only section that lost rows. The section cap
         # (1024 bytes for 7 rows) is what trims, not the global cap.
-        tight = _digest_with(many_findings, messages, 3200)
+        # (Was 3200 before F11: the never-trimmed `variety` section adds
+        # ~171 bytes, so 3400 restores the same margin; the trim order and
+        # the section cap are unchanged.)
+        tight = _digest_with(many_findings, messages, 3400)
         parsed = json.loads(tight)
-        assert len(tight.encode("utf-8")) <= 3200
+        assert len(tight.encode("utf-8")) <= 3400
         assert parsed["omitted_candidates"] == 1
         assert parsed["candidates"] == []
         assert parsed["omitted_tasks"] == 1
@@ -1345,8 +1348,10 @@ class TestF8FindingsInDigest:
         assert len(parsed["findings"]) == 7
 
         # A little tighter still: findings keep dropping while the five
-        # protected messages are still all there.
-        tighter = json.loads(_digest_with(many_findings, messages, 2700))
+        # protected messages are still all there. (Was 2700 before F11; the
+        # never-trimmed `variety` section adds ~171 bytes, so 2900 keeps the
+        # same margin with 3 findings left.)
+        tighter = json.loads(_digest_with(many_findings, messages, 2900))
         assert tighter["omitted_findings"] == 6
         assert len(tighter["findings"]) == 3
         assert len(tighter["messages"]) == 5
@@ -1592,3 +1597,465 @@ class TestF10SessionFlowTool:
             "captured with that session; without session_flow_id the session of the original "
             "flow is used"
         )
+
+
+# ── F11: variety of failure classes in the digest ────────────────────────────
+
+
+_ALL_CLASSES = [
+    "access_control",
+    "misconfiguration",
+    "injection",
+    "xss",
+    "authentication",
+    "ssrf",
+    "file_handling",
+    "business_logic",
+    "information_disclosure",
+]
+
+
+def _variety_task(
+    index: int,
+    *,
+    title: str,
+    role: str = "api-audit",
+    hypothesis: str | None = None,
+    request: str | None = None,
+    status: str = "done",
+) -> dict:
+    """One task row shaped like the service item ``list_tasks`` returns."""
+    row: dict = {
+        "id": f"{index:08d}-0000-4000-8000-000000000000",
+        "run_id": "run-1",
+        "role": role,
+        "host": "juice.test",
+        "title": title,
+        "status": status,
+        "priority": 50,
+        "summary": None,
+    }
+    if hypothesis is not None:
+        row["hypothesis"] = hypothesis
+    if request is not None:
+        row["request"] = request
+    return row
+
+
+class TestF11VarietyInDigest:
+    @pytest.mark.asyncio
+    async def test_seventy_four_idor_tasks_are_all_counted_even_when_tasks_are_trimmed(
+        self, make_env
+    ):
+        """The digest trims old tasks; the variety count never loses one."""
+        env = await make_env()
+        for i in range(74):
+            created = await env.pwnagent.create_task(
+                env.run_id,
+                title=f"IDOR on /api/BasketItems/{i} of another user",
+                role="api-audit",
+                created_by="agent:orchestrator",
+                host="juice.test",
+            )
+            await env.pwnagent.patch_task(created.item["id"], status="in_progress")
+            await env.pwnagent.patch_task(created.item["id"], status="done")
+        for title, role in (
+            ("SQL injection in /rest/products/search", "api-audit"),
+            ("Reflected XSS in the search box", "web-vulns"),
+            ("JWT signature not verified", "api-audit"),
+        ):
+            created = await env.pwnagent.create_task(
+                env.run_id,
+                title=title,
+                role=role,
+                created_by="agent:orchestrator",
+                host="juice.test",
+            )
+            await env.pwnagent.patch_task(created.item["id"], status="in_progress")
+            await env.pwnagent.patch_task(created.item["id"], status="done")
+
+        inputs = await collect_digest_inputs(
+            env.deps, run_id=env.run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+        )
+        parsed = json.loads(build_digest(inputs))
+
+        assert parsed["variety"] == {
+            "tested": {"access_control": 74, "injection": 1, "xss": 1, "authentication": 1},
+            "untested": [
+                "misconfiguration",
+                "ssrf",
+                "file_handling",
+                "business_logic",
+                "information_disclosure",
+            ],
+        }
+        assert sum(parsed["variety"]["tested"].values()) == 77
+        # The tasks section DID trim: variety still has every task.
+        assert len(parsed["tasks"]) < 74
+        assert parsed["omitted_tasks"] > 0
+
+    @pytest.mark.asyncio
+    async def test_empty_run_has_no_tested_classes_and_every_class_untested(self, make_env):
+        env = await make_env()
+        inputs = await collect_digest_inputs(
+            env.deps, run_id=env.run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+        )
+        parsed = json.loads(build_digest(inputs))
+
+        assert parsed["variety"] == {"tested": {}, "untested": _ALL_CLASSES}
+
+    @pytest.mark.asyncio
+    async def test_triage_and_report_tasks_do_not_inflate_a_class(self, make_env):
+        env = await make_env()
+        for title, role in (
+            ("IDOR on /api/BasketItems/9 of another user", "api-audit"),
+            ("Triage candidate: IDOR in basket", "triage-finder"),
+            ("Report: IDOR in basket", "pentest-report"),
+            ("Recon of the host: IDOR surface", "pentest-discovery"),
+        ):
+            await env.pwnagent.create_task(
+                env.run_id,
+                title=title,
+                role=role,
+                created_by="agent:orchestrator",
+                host="juice.test",
+            )
+
+        inputs = await collect_digest_inputs(
+            env.deps, run_id=env.run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+        )
+        parsed = json.loads(build_digest(inputs))
+
+        assert parsed["variety"]["tested"] == {"access_control": 1}
+        assert sum(parsed["variety"]["tested"].values()) == 1
+
+    def test_spanish_and_english_titles_classify_the_same(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        spanish = classify_task(
+            {
+                "title": "Escalada de privilegios: otro usuario lee la cesta ajena",
+                "hypothesis": "Un usuario normal alcanza datos de otra cuenta",
+            }
+        )
+        english = classify_task(
+            {
+                "title": "Privilege escalation: another user reads the basket",
+                "hypothesis": "A normal user reaches another account's data",
+            }
+        )
+        spanish_split = classify_task({"title": "Inyección de comandos en el parámetro sort"})
+        english_split = classify_task({"title": "Command injection in the sort parameter"})
+        spanish_accent = classify_task({"title": "XSS reflejado en la búsqueda"})
+        english_accent = classify_task({"title": "Reflected XSS in the search"})
+
+        assert [
+            spanish,
+            english,
+            spanish_split,
+            english_split,
+            spanish_accent,
+            english_accent,
+        ] == [
+            "access_control",
+            "access_control",
+            "injection",
+            "injection",
+            "xss",
+            "xss",
+        ]
+
+    def test_partial_words_do_not_match(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        # idor inside "corridor"/"vidor"; xss inside "xsss"; "SQLinjection"
+        # has no whole word; "cookies" IS a whole word (not a negative).
+        assert [
+            classify_task({"title": "Check the corridor lighting"}),
+            classify_task({"title": "The vidor endpoint is slow"}),
+            classify_task({"title": "The xsss legend"}),
+            classify_task({"title": "SQLinjection without a space"}),
+            classify_task({"title": "Una cestaa de prueba"}),
+            classify_task({"title": ""}),
+        ] == ["other", "other", "other", "other", "other", "other"]
+
+    def test_a_task_naming_two_classes_counts_once(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        task = {
+            "title": "IDOR with SQL injection in /api/items/3",
+            "hypothesis": "the token is reused and the session is weak",
+            "request": "GET /api/items/3 with ?id=3' OR 1=1",
+        }
+        counted = classify_task(task)
+
+        assert counted == "access_control"
+
+    def test_task_text_in_hypothesis_or_request_classifies_the_task(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        # Titles and hypotheses classify; other fields (not title, hypothesis
+        # or request) are ignored on purpose.
+        assert [
+            classify_task({"title": "Check the search", "hypothesis": "SQL injection may be present"}),
+            classify_task({"title": "Check the endpoint", "SSRF": "open redirect"}),
+            classify_task({"title": "Check the endpoint", "hypothesis": "stale session cookie"}),
+            classify_task({"title": "Check something odd"}),
+        ] == ["injection", "other", "authentication", "other"]
+
+    def test_the_request_text_is_read_too(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        assert [
+            classify_task(
+                {
+                    "title": "Probe the catalog",
+                    "request": "GET /rest/products?q=1' AND 1=1 -- sql injection probe",
+                }
+            ),
+            classify_task(
+                {
+                    "title": "Probe the download",
+                    "request": "GET /download?file=../../ etc value for path traversal",
+                }
+            ),
+            classify_task(
+                {
+                    "title": "Probe the metadata reach",
+                    "request": "GET /redirect?next=http://169.254.169.254/latest/meta-data/ SSRF probe",
+                }
+            ),
+        ] == ["injection", "file_handling", "ssrf"]
+
+    # ── F11, revised classification (real titles of the first run) ───────────
+
+    def test_real_title_authorization_by_object_with_session_b_is_access_control(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        assert classify_task(
+            {
+                "title": (
+                    "Auditar autorización por objeto en GET /rest/basket/{id} con sesión B "
+                    "sobre el basket de la sesión A"
+                )
+            }
+        ) == "access_control"
+
+    def test_real_title_authorization_of_cart_with_login_in_request_stays_access_control(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        # The title names the class: a stray "login"/"sesión" in the request
+        # never turns it into authentication.
+        assert classify_task(
+            {
+                "title": "Revisar autorización de carrito y pedidos en juice.test:3000",
+                "request": "GET /rest/basket/1 con el login de la sesión A",
+            }
+        ) == "access_control"
+
+    def test_real_title_control_de_propiedad_is_access_control(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        assert classify_task(
+            {"title": "Auditar control de propiedad en direcciones, pedidos y reseñas"}
+        ) == "access_control"
+
+    def test_real_title_extra_fields_is_business_logic(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        assert classify_task(
+            {
+                "title": (
+                    "Auditar campos extra aceptados en POST /api/Users/ "
+                    "(role, deluxeToken, lastLoginIp)"
+                )
+            }
+        ) == "business_logic"
+        assert classify_task(
+            {"title": "Audit extra fields accepted in POST /api/Users/ (role, deluxeToken)"}
+        ) == "business_logic"
+
+    def test_real_title_registration_login_and_session_is_authentication(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        assert classify_task({"title": "Analizar flujos de registro, login y sesión"}) == (
+            "authentication"
+        )
+
+    def test_title_wins_over_a_hypothesis_naming_another_class(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        assert classify_task(
+            {
+                "title": "Probar SQLi en GET /rest/products/search?q=",
+                "hypothesis": "un atacante con el id de otro usuario lee sus pedidos",
+            }
+        ) == "injection"
+
+    def test_title_wins_over_a_request_naming_another_class(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        assert classify_task(
+            {
+                "title": "Probar SQLi en GET /rest/products/search?q=",
+                "request": "GET /rest/products/search?q=1' AND 1=1 -- cross-tenant probe",
+            }
+        ) == "injection"
+
+    def test_title_fitting_no_class_falls_through_to_hypothesis_then_request(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        assert [
+            classify_task(
+                {
+                    "title": "Probe the search",  # names no weakness
+                    "hypothesis": "SQL injection may be present",
+                    "request": "GET /?id=1' OR '1'='1",
+                }
+            ),
+            classify_task(
+                {
+                    "title": "Probe the search",
+                    "hypothesis": "SQL injection may be present",
+                    "request": "GET /?next=http://169.254.169.254/",
+                }
+            ),
+            classify_task(
+                {
+                    "title": "Probe the endpoint",
+                    "hypothesis": "the field is accepted",
+                    "request": "GET /?q=1 -- SSRF probe",
+                }
+            ),
+            classify_task(
+                {
+                    "title": "Probe the endpoint",
+                    "hypothesis": "nada concreto",
+                    "request": "GET /?q=1 -- SSRF probe",
+                }
+            ),
+        ] == ["injection", "injection", "ssrf", "ssrf"]
+
+    def test_the_pwnproxy_role_never_counts(self):
+        from pwnproxy.services.pwnagent.task_variety import task_variety
+
+        assert task_variety(
+            [
+                {"title": "IDOR en /api/BasketItems/1", "role": "pwnproxy"},
+                {"title": "Mapear la aplicación Juice Shop", "role": "pwnproxy"},
+                {"title": "Mapear el JavaScript de la aplicación", "role": "pwnproxy"},
+            ]
+        ) == {"tested": {}, "untested": _ALL_CLASSES}
+
+    def test_a_bare_resource_or_action_is_other_not_a_failure_class(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        # "cestas", "carrito", "basket", "cart" and "enumeración" alone name a
+        # resource or an action, not a weakness class; the same action with
+        # the word that makes it a class ("user enumeration") does count.
+        assert [
+            classify_task({"title": "Listar cestas y carrito"}),
+            classify_task({"title": "Enumerar cestas"}),
+            classify_task({"title": "List the baskets and the cart"}),
+            classify_task({"title": "User enumeration on the signup flow"}),
+        ] == ["other", "other", "other", "authentication"]
+
+    def test_host_header_injection_is_misconfiguration_not_injection(self):
+        from pwnproxy.services.pwnagent.task_variety import VARIETY_CLASSES, classify_task
+
+        assert "misconfiguration" in VARIETY_CLASSES
+        assert [
+            classify_task({"title": "Probar host header injection en /api"}),
+            classify_task({"title": "Host header injection on the login flow"}),
+        ] == ["misconfiguration", "misconfiguration"]
+
+    def test_open_redirect_is_misconfiguration_not_ssrf(self):
+        from pwnproxy.services.pwnagent.task_variety import classify_task
+
+        assert classify_task({"title": "Buscar open redirect en /login"}) == (
+            "misconfiguration"
+        )
+        assert classify_task({"title": "Redirección abierta en el parámetro next"}) == (
+            "misconfiguration"
+        )
+
+    def test_adversarial_long_input_stays_linear(self):
+        import time
+
+        from pwnproxy.services.pwnagent.task_variety import task_variety
+
+        # Repeating words that start every vocabulary entry but never finish
+        # one as a whole word: catastrophic backtracking would blow this up.
+        hostile = " ".join(["xsss", "idorx", "sqliq", "corss"] * 4000)
+        tasks = [
+            {"title": hostile, "hypothesis": hostile, "request": hostile, "role": "api-audit"}
+            for _ in range(5)
+        ]
+        started = time.perf_counter()
+        result = task_variety(tasks)
+        elapsed = time.perf_counter() - started
+
+        assert result["tested"] == {"other": 5}
+        assert elapsed < 2.0
+
+    def test_the_variety_section_survives_the_worst_case_byte_cap(self):
+        tasks = tuple(
+            _variety_task(
+                i,
+                title=f"IDOR on /api/BasketItems/{i} of another user with a long tail " + "t" * 200,
+                hypothesis="h" * 2048,
+                request="r" * 2048,
+                status="proposed",
+                role="api-audit",
+            )
+            for i in range(60)
+        )
+        messages = tuple(
+            {"author": "person-1", "kind": "text", "body": f"m{i:02d}:" + "y" * 290} for i in range(20)
+        )
+        inputs = _pure_inputs(
+            tasks=tasks,
+            messages=messages,
+            goal="G" * 2048,
+            candidates=tuple(
+                {
+                    "id": i,
+                    "status": "proposed",
+                    "shared_key": f"k{i}",
+                    "hypothesis": "h" * 200,
+                }
+                for i in range(10)
+            ),
+            findings=tuple(
+                {
+                    "id": i,
+                    "scanner": "sqli",
+                    "method": "GET",
+                    "url": "https://example.com/" + "p" * 100,
+                    "severity": "high",
+                    "confidence": "confirmed",
+                    "triage_verdict": "true_positive",
+                }
+                for i in range(10)
+            ),
+            findings_total=10,
+        )
+
+        text = build_digest(inputs)
+        parsed = json.loads(text)
+
+        assert len(text.encode("utf-8")) <= DIGEST_MAX_BYTES
+        assert parsed["variety"] == {"tested": {"access_control": 60}, "untested": _ALL_CLASSES[1:]}
+
+    def test_the_rules_guidance_states_the_variety_rule(self):
+        from pwnproxy.services.pwnagent.orchestrator import _RULES_GUIDANCE
+
+        flat = " ".join(_RULES_GUIDANCE.split())
+        assert "`variety`" in flat
+        assert "`untested` lists the classes with zero tasks" in flat
+        assert "Confirming a finding is not a reason to keep going with the same class" in flat
+        assert "Do not create a task for a class that does not apply to the target" in flat
+        assert "A person's instruction" in flat
+        assert "`run.goal` comes before this rule" in flat
+        assert "`untested` is a rough guide" in flat
+        assert "not a claim that the target was or was not tested" in flat

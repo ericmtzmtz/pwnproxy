@@ -53,6 +53,7 @@ from pwnproxy.services.pwnagent.service import (
     PwnAgentService,
     PwnAgentTaskNotFound,
 )
+from pwnproxy.services.pwnagent.task_variety import task_variety
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.findings.storage import is_confirmed_finding as _is_confirmed_finding
@@ -242,6 +243,17 @@ the stored finding's `id`, `scanner`, `method`, `url` (no query string), \
 not proposals: when the digest lists a finding as confirmed, report it as \
 confirmed. Never ask for a finding to be validated again, nor for a report \
 of a confirmed one, unless you have new evidence that contradicts it.
+- `variety` shows how the run's tasks spread over the failure classes: \
+`tested` counts every task per class (including `other`), `untested` lists \
+the classes with zero tasks. Look at it before creating tasks. When one \
+class concentrates the recent tasks and some untested classes apply to this \
+target, make the next task cover another class. Confirming a finding is not \
+a reason to keep going with the same class. Do not create a task for a \
+class that does not apply to the target just to fill the list. A person's \
+instruction (for example, focusing on one class) or a restriction in \
+`run.goal` comes before this rule. `untested` is a rough guide: it is \
+computed from task titles and text, so it is not a claim that the target \
+was or was not tested for that class.
 - If you neither dispatch a task nor ask the human anything this turn, the \
 run simply waits for a person. Waiting is a valid answer.
 """
@@ -389,6 +401,11 @@ class DigestInputs:
     #: ``omitted_findings`` is ``findings_total - rows shown`` after the
     #: caps and any global trim.
     findings_total: int | None = None
+    #: D14/F11: ``{"tested": {class: count}, "untested": [classes]}`` over
+    #: EVERY task of the run, computed before any trimming. ``None`` (the
+    #: default, for inputs built by hand) means it is computed here from
+    #: ``tasks`` with :func:`task_variety.task_variety`.
+    variety: dict[str, Any] | None = None
     #: The run's goal: its first human ``text`` message (``kick`` posts the
     #: title and goal there). Rendered as ``run.goal``, capped to
     #: ``DIGEST_GOAL_MAX_BYTES`` UTF-8 bytes and never trimmed by the byte
@@ -550,6 +567,7 @@ async def collect_digest_inputs(
         trigger_untrusted=trigger_untrusted,
         lessons=lessons,
         goal=goal,
+        variety=task_variety(tasks),
         findings=findings,
         findings_total=findings_total,
     )
@@ -883,7 +901,8 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     Shape: ``run``, ``scope``, ``trigger``, ``tasks``,
     ``pending_approvals``, ``messages``, ``candidates``, ``findings``,
     ``budget``, ``capacity`` (only when ``inputs.capacity`` was collected,
-    D19) -- plus ``omitted_messages``/``omitted_tasks``/``omitted_candidates``
+    D19), ``variety`` (D14/F11, appended last) -- plus
+    ``omitted_messages``/``omitted_tasks``/``omitted_candidates``
     /``omitted_findings`` when trimming dropped rows. Task ids are the
     8-character prefix the model can reference back; titles, summaries,
     message bodies and hypotheses are truncated (100/200/300/200 chars).
@@ -896,7 +915,12 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     ``DIGEST_FINDINGS_MAX_ROWS`` rows and ``DIGEST_FINDINGS_MAX_BYTES`` JSON
     bytes, the rest counted in ``omitted_findings`` -- including findings
     never read because of the reader's limit (``findings_total``).
-    Without findings the key is an empty list.
+    Without findings the key is an empty list. ``variety`` (D14/F11) is
+    ``{"tested": {class: count}, "untested": [classes]}`` computed over every
+    task of the run before any trimming (``inputs.variety`` when collected,
+    else :func:`task_variety.task_variety` over ``inputs.tasks``); it is tiny
+    and never trimmed, so a concentrated run is visible even after the tasks
+    section drops old rows.
 
     Per-section caps apply first, so one fat section cannot blind the
     rest: ``scope.in_scope`` fits 1024 JSON bytes and ``scope.out_of_scope``
@@ -908,6 +932,9 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     1024 JSON bytes.
 
     The serialized UTF-8 length never exceeds ``DIGEST_MAX_BYTES``.
+    ``variety`` is never part of the trimming loop: the loop stops before it
+    reaches that key.
+
     General trimming order: lessons, oldest messages down to the last 5,
     oldest terminal tasks, task summaries (oldest first), candidates
     (``proposed`` before ``testing``, oldest first), findings rows (least
@@ -987,6 +1014,9 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     finding_rows, omitted_findings = _digest_finding_rows(
         inputs.findings, inputs.findings_total
     )
+    variety_row = (
+        inputs.variety if inputs.variety is not None else task_variety(inputs.tasks)
+    )
     omitted_messages = 0
     omitted_tasks = 0
     omitted_candidates = 0
@@ -1042,6 +1072,9 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
         }
         if inputs.capacity is not None:
             digest["capacity"] = inputs.capacity
+        # D14/F11: rendered LAST (append order) and never trimmed: the
+        # trimming loop stops before it reaches any key it does not pop.
+        digest["variety"] = variety_row
         # D11 (lot 6): a machine client's message is untrusted data, said in
         # the digest itself so the model cannot miss it.
         if any(row.get("is_untrusted") for row in message_rows) or inputs.trigger_untrusted:

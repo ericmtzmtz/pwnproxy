@@ -327,6 +327,7 @@ def test_hand_built_inputs_without_lessons_keep_their_exact_keys():
         "scope",
         "tasks",
         "trigger",
+        "variety",
     ]
 
 
