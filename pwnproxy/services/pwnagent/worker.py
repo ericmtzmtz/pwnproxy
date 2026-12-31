@@ -35,7 +35,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from pwnproxy.services.agents.storage import AgentsStorage
 from pwnproxy.services.hunt.service import HuntService
-from pwnproxy.services.pwnagent.brake import brake_status, engage_brake
+from pwnproxy.services.pwnagent.brake import (
+    brake_status,
+    engage_brake,
+    post_cost_brake_notice,
+)
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
 from pwnproxy.services.pwnagent.loop import LoopLimits
 from pwnproxy.services.pwnagent.metering import MeteredLLM, TurnCostCapReached
@@ -469,6 +473,12 @@ class PwnAgentWorker:
         brake_active = status.engaged or status.due is not None
         if status.due is not None:
             await engage_brake(self._service, status, run_id)
+        # A plain human message answers a turns/suggest_stop brake (it lifts
+        # it, so the run continues below), but never a cost brake: answering
+        # that one authorizes more spending. So a person typing "continue"
+        # into a cost-braked run would otherwise get one silent turn and no
+        # explanation -- post ONE system notice per plain message for it.
+        await post_cost_brake_notice(self._service, run_id, self._config)
         if not brake_active and not result.failed and result.any_task_ended:
             for task_id in result.ended_task_ids:
                 await self._service.enqueue_turn(run_id, trigger="task_result", trigger_ref=task_id)

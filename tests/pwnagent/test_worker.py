@@ -139,7 +139,10 @@ class FakeLoop:
             await behavior["during"]()
         if behavior.get("sleep"):
             await asyncio.sleep(behavior["sleep"])
-        return behavior["result"]
+        result = behavior["result"]
+        if callable(result):
+            result = await result(task_id)
+        return result
 
 
 def _install_fake_loop(monkeypatch) -> type[FakeLoop]:
@@ -315,6 +318,181 @@ class TestBrakeAfterTurn:
 
         turns = await _turns(env)
         assert [(t["state"], t["error"]) for t in turns] == [("failed", "model down")]
+
+
+class TestPlainReplyLiftsTurnsBrake:
+    @pytest.mark.asyncio
+    async def test_plain_continua_lifts_the_turns_brake_and_the_task_result_turn_is_created(
+        self, make_env, monkeypatch
+    ):
+        """End to end with the real worker and a scripted LLM: brake by turns,
+        a plain "continúa" (in_reply_to null), one turn ending its task, and
+        the follow-up task_result turn is enqueued again."""
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        # The task is only dispatched once the brake is engaged, so it is
+        # ``in_progress`` during the human's turn (a task still in progress
+        # when the person types "continúa" and ends in that same turn).
+        created = await env.service.create_task(
+            env.run_id, title="t", role=ROLE, created_by="agent:orchestrator", host="example.com",
+            question="q?",
+        )
+        task_id = created.item["id"]
+        endings = _install_once_ending_loop(monkeypatch, task_id)
+        worker = _make_worker(env, max_turns_without_human=3)
+
+        await worker.start()
+        try:
+            # Queued turns coalesce, so each automatic turn is enqueued only
+            # after the previous one finished AND the worker's post-turn brake
+            # check ran (else the queued next turn is counted by the measure).
+            # Three of them bring the run to the turns brake (max = 3): the
+            # third finish engages the question.
+            for expected in (1, 2, 3):
+                await _enqueue(env, "task_result")
+                await _wait_until(
+                    lambda n=expected: _done_automatic_turns(env, n)
+                )
+                await asyncio.sleep(0.1)
+                await _wait_until(lambda: _worker_idle(env))
+            await _wait_until(lambda: _has_brake_question(env))
+            await asyncio.sleep(0.2)  # let the poll loop go idle on the brake
+            await env.service.patch_task(task_id, status="in_progress")
+            # The message the real client sends: a plain chat message, no
+            # in_reply_to (it does not use Reply on the question).
+            message = (
+                await env.service.post_human_message(env.run_id, participant="eric", text="continúa")
+            ).message.item
+            assert message["in_reply_to"] is None
+            await _wait_until(
+                lambda: _has_task_result_turn_for(env, task_id), timeout=15.0
+            )
+        finally:
+            await worker.stop()
+
+        turns = [(t["state"], t["trigger"]) for t in await _turns(env)]
+        assert turns == [
+            ("done", "task_result"),
+            ("done", "task_result"),
+            ("done", "task_result"),
+            ("done", "human_message"),
+            ("done", "task_result"),
+        ]
+        assert endings["ending_runs"] == 1
+        assert (await env.service.get_task(task_id)).item["status"] == "done"
+        assert len(await _brake_questions(env)) == 1
+        assert turns.count(("done", "human_message")) == 1
+
+    @pytest.mark.asyncio
+    async def test_plain_message_on_a_cost_brake_posts_one_notice_and_stays_braked(
+        self, make_env, monkeypatch
+    ):
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch, responses=[_resp(cost=0.02)])
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(outcome=LoopOutcome.NEEDS_HUMAN, question="wait")
+        }
+        worker = _make_worker(env, max_cost_per_run_usd=0.01)
+        await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _has_brake_question(env))
+            await asyncio.sleep(0.2)
+            # The person types a plain chat message: it runs a turn (a
+            # human_message turn always runs) but must not lift the brake.
+            message = (
+                await env.service.post_human_message(
+                    env.run_id, participant="eric", text="continúa"
+                )
+            ).message.item
+            await _wait_until(lambda: _has_notice_for(env, message["id"]), timeout=15.0)
+            await _wait_until(lambda: _has_done_human_turn(env), timeout=15.0)
+        finally:
+            await worker.stop()
+
+        from pwnproxy.services.pwnagent.brake import brake_status
+        from pwnproxy.services.pwnagent.config import PwnAgentConfig
+
+        status = await brake_status(env.engine, env.run_id, PwnAgentConfig(max_cost_per_run_usd=0.01))
+        assert (status.engaged, status.cost_limit_usd) == (True, 0.01)
+        notices = [m for m in await _messages(env) if _is_cost_notice(m)]
+        assert len(notices) == 1
+        assert notices[0]["payload"]["for_message_id"] == message["id"]
+        assert "$0.04" in notices[0]["body"]  # kickoff + human turn, 0.02 each
+        assert "$0.01" in notices[0]["body"]
+        assert "question #" in notices[0]["body"]
+        assert task_id  # the task was never ended: no task_result turn
+        assert [t["trigger"] for t in await _turns(env)] == ["kickoff", "human_message"]
+
+
+async def _has_done_human_turn(env: _Env) -> bool:
+    return any(
+        t["trigger"] == "human_message" and t["state"] == "done" for t in await _turns(env)
+    )
+
+
+async def _done_automatic_turns(env: _Env, count: int) -> bool:
+    return len([t for t in await _turns(env) if t["state"] == "done"]) >= count
+
+
+async def _worker_idle(env: _Env) -> bool:
+    """True when no turn is queued or running (the worker is between turns)."""
+    return all(t["state"] not in ("queued", "running") for t in await _turns(env))
+
+
+async def _has_task_result_turn_for(env: _Env, task_id: str) -> bool:
+    return any(
+        t["trigger"] == "task_result" and t["trigger_ref"] == task_id and t["state"] == "done"
+        for t in await _turns(env)
+    )
+
+
+def _is_cost_notice(message: dict) -> bool:
+    payload = message.get("payload")
+    return (
+        isinstance(payload, dict)
+        and payload.get("mark") == "cost_brake_notice"
+        and message.get("author_kind") == "system"
+    )
+
+
+async def _has_notice_for(env: _Env, message_id: int) -> bool:
+    return any(
+        _is_cost_notice(m) and m["payload"].get("for_message_id") == message_id
+        for m in await _messages(env)
+    )
+
+
+# ── the plain "continúa" reply that lifts a turns brake (bug fix) ────────────
+
+
+async def _brake_questions(env: _Env) -> list[dict]:
+    return [
+        m
+        for m in await _messages(env)
+        if m["kind"] == "question" and m["payload"] and "brake" in str(m["payload"])
+    ]
+
+
+def _install_once_ending_loop(monkeypatch, task_id: str) -> dict:
+    """A ``SpecialistLoop`` double whose task ends on the human's turn only.
+
+    The three automatic ``task_result`` turns bring the run to the turns
+    brake; the turn after them is the person's plain "continúa"
+    (``human_message``) and that is the turn which ends the task.
+    """
+    state: dict = {"ending_runs": 0}
+    _install_fake_loop(monkeypatch)
+
+    async def result_for(_task_id: str) -> LoopResult:
+        state["ending_runs"] += 1
+        return _done()
+
+    FakeLoop.behaviors[task_id] = {"result": result_for}
+    return state
 
 
 async def _has_brake_question(env: _Env) -> bool:

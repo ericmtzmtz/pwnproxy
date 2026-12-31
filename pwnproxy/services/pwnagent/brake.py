@@ -41,6 +41,28 @@ While a brake question (a ``question`` message whose payload carries
 once, cost goes first. A ``suggest_stop`` brake is posted by
 :func:`record_suggest_stop` instead (it needs the two reasons, which
 :func:`engage_brake` never sees).
+
+**What counts as a human reply** is decided in ONE place,
+:func:`resolve_brake_questions` (every consumer -- ``brake_status``,
+:func:`record_suggest_stop`, the worker's cost notice -- reads that), so the
+state shown and the behaviour cannot disagree. There are two kinds of answer:
+
+- An **explicit reply**: a human message whose ``in_reply_to`` points at the
+  question. This is the only thing that answers a ``cost`` brake, because
+  answering it authorizes another block of spending; it is also what opens a
+  new confirmation tranche.
+- A **later plain human message** in the same run (a human message with a
+  higher id than the question, whether or not it replies to it): this
+  answers a ``turns`` or ``suggest_stop`` brake question, whose gate only
+  asks "was the person told and did they speak again" -- the real client
+  sends a plain chat message when the person types in the chat box instead
+  of using Reply on the question. A message older than the question never
+  lifts it, and neither does a non-human message (agent, system, external).
+
+A ``cost`` question answered by a plain message stays open; it is never
+silent because :func:`post_cost_brake_notice` posts ONE system notice per
+plain human message saying the cost limit still stops the run and that the
+question needs Reply.
 """
 
 from __future__ import annotations
@@ -115,6 +137,164 @@ def _payload_brake(payload_text: str | None) -> BrakeKind | None:
     return None
 
 
+#: Brake kinds a later plain human message answers (see the module docstring):
+#: their gate is "the person spoke again", not "the person authorized money".
+_PLAIN_MESSAGE_ANSWERS: frozenset[BrakeKind] = frozenset({"turns", "suggest_stop"})
+
+#: Payload marker of the system notice posted when a plain human message
+#: leaves a cost brake open (see :func:`post_cost_brake_notice`).
+COST_BRAKE_NOTICE_MARK = "cost_brake_notice"
+
+
+@dataclass(frozen=True)
+class BrakeQuestion:
+    """One brake ``question`` message and how a human answered it.
+
+    Attributes:
+        question_id: The question's message id.
+        kind: Its ``payload["brake"]`` value.
+        explicit_reply: A human message points at it with ``in_reply_to``
+            (this is what answers a ``cost`` brake).
+        plain_message_id: The id of a later plain human message in the same
+            run that answers it (``turns``/``suggest_stop`` only), or
+            ``None``.
+        answered: The question no longer engages the brake.
+    """
+
+    question_id: int
+    kind: BrakeKind
+    explicit_reply: bool
+    plain_message_id: int | None
+    answered: bool
+
+
+@dataclass(frozen=True)
+class BrakeResolution:
+    """The one answer to "which brake question is open, and how was each
+    answered?" -- computed by :func:`resolve_brake_questions`.
+
+    Attributes:
+        open_question_id: The first (lowest id) brake question still
+            unanswered, or ``None`` when every brake question is answered.
+        questions: Every brake question of the run, oldest first.
+        confirmations: Distinct ``cost`` brake questions with an explicit
+            reply (one per tranche opened; a plain message never counts).
+        later_human_message_ids: Ids of human messages that are a LATER plain
+            message than ``open_question_id`` (the messages a cost notice is
+            still owed for), oldest first.
+    """
+
+    open_question_id: int | None
+    questions: tuple[BrakeQuestion, ...]
+    confirmations: int
+    later_human_message_ids: tuple[int, ...]
+
+    def question(self, question_id: int) -> BrakeQuestion | None:
+        """The resolved brake question with *question_id*, or ``None``."""
+        for question in self.questions:
+            if question.question_id == question_id:
+                return question
+        return None
+
+
+async def resolve_brake_questions(engine: AsyncEngine, run_id: str) -> BrakeResolution:
+    """Resolve every brake ``question`` of *run_id* against its human messages.
+
+    The SINGLE place that decides whether a brake question is still open; all
+    consumers (``brake_status``, :func:`record_suggest_stop`,
+    :func:`post_cost_brake_notice`) call it so they can never disagree.
+
+    A brake question is a ``question`` message whose payload carries a valid
+    ``brake`` value (``cost``/``turns``/``suggest_stop``), ordered by id. Its
+    answer is:
+
+    - **explicit**: a human message in this run whose ``in_reply_to`` is the
+      question's id;
+    - **plain**: a later human message in this run (higher id), which answers
+      a ``turns``/``suggest_stop`` question only -- a ``cost`` question needs
+      the explicit reply.
+
+    Read-only.
+    """
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        questions = (
+            (
+                await session.execute(
+                    select(HuntMessageORM)
+                    .where(
+                        HuntMessageORM.run_id == run_id,
+                        HuntMessageORM.kind == MessageKind.QUESTION.value,
+                    )
+                    .order_by(HuntMessageORM.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        human_rows = (
+            (
+                await session.execute(
+                    select(HuntMessageORM)
+                    .where(
+                        HuntMessageORM.run_id == run_id,
+                        HuntMessageORM.author_kind == "human",
+                    )
+                    .order_by(HuntMessageORM.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+    human_ids = [int(row.id) for row in human_rows]
+    explicit_reply_ids = {int(row.in_reply_to) for row in human_rows if row.in_reply_to is not None}
+
+    resolved: list[BrakeQuestion] = []
+    for question in questions:
+        kind = _payload_brake(question.payload)
+        if kind is None:
+            continue
+        assert question.id is not None
+        question_id = int(question.id)
+        explicit = question_id in explicit_reply_ids
+        plain_message_id: int | None = None
+        if not explicit and kind in _PLAIN_MESSAGE_ANSWERS:
+            later = [human_id for human_id in human_ids if human_id > question_id]
+            if later:
+                plain_message_id = later[0]
+        resolved.append(
+            BrakeQuestion(
+                question_id=question_id,
+                kind=kind,
+                explicit_reply=explicit,
+                plain_message_id=plain_message_id,
+                answered=explicit or plain_message_id is not None,
+            )
+        )
+
+    open_question_id = next(
+        (question.question_id for question in resolved if not question.answered), None
+    )
+    confirmations = sum(
+        1 for question in resolved if question.kind == "cost" and question.explicit_reply
+    )
+    later_human_message_ids: tuple[int, ...] = ()
+    if open_question_id is not None:
+        open_kind = next(
+            question.kind for question in resolved if question.question_id == open_question_id
+        )
+        if open_kind == "cost":
+            later_human_message_ids = tuple(
+                human_id for human_id in human_ids if human_id > open_question_id
+            )
+    return BrakeResolution(
+        open_question_id=open_question_id,
+        questions=tuple(resolved),
+        confirmations=confirmations,
+        later_human_message_ids=later_human_message_ids,
+    )
+
+
 async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig) -> BrakeStatus:
     """Compute *run_id*'s brake state against *config* (read-only).
 
@@ -123,6 +303,12 @@ async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig)
         run_id: The run to measure.
         config: The ``[pwnagent]`` limits to measure against.
     """
+    # Which brake question is open (and which cost questions were
+    # confirmed) is decided in ONE place shared by every consumer:
+    # resolve_brake_questions.
+    resolution = await resolve_brake_questions(engine, run_id)
+    cost_limit_usd = config.max_cost_per_run_usd * (1 + resolution.confirmations)
+
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory() as session:
         spent_raw = await session.scalar(
@@ -131,49 +317,6 @@ async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig)
             )
         )
         spent_usd = float(spent_raw or 0.0)
-
-        # Human replies in this run -> the messages they answer. One set
-        # serves both measures below: confirmations (distinct cost-brake
-        # questions answered) and engagement (a brake question with no
-        # human reply pointing at it).
-        reply_target_ids = {
-            target
-            for target in (
-                await session.execute(
-                    select(HuntMessageORM.in_reply_to).where(
-                        HuntMessageORM.run_id == run_id,
-                        HuntMessageORM.author_kind == "human",
-                        HuntMessageORM.in_reply_to.is_not(None),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-            if target is not None
-        }
-        confirmations = 0
-        if reply_target_ids:
-            parents = (
-                (
-                    await session.execute(
-                        select(HuntMessageORM).where(
-                            HuntMessageORM.id.in_(reply_target_ids),
-                            HuntMessageORM.run_id == run_id,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            confirmations = len(
-                {
-                    parent.id
-                    for parent in parents
-                    if parent.kind == MessageKind.QUESTION.value
-                    and _payload_brake(parent.payload) == "cost"
-                }
-            )
-        cost_limit_usd = config.max_cost_per_run_usd * (1 + confirmations)
 
         # Last human signal, by timestamp: a human message, a kickoff/
         # manual turn, or a decided approval -- whichever is newest.
@@ -221,27 +364,7 @@ async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig)
             turns_query = turns_query.where(HuntTurnORM.created_at > cutoff)
         turns_without_human = int(await session.scalar(turns_query) or 0)
 
-        questions = (
-            (
-                await session.execute(
-                    select(HuntMessageORM)
-                    .where(
-                        HuntMessageORM.run_id == run_id,
-                        HuntMessageORM.kind == MessageKind.QUESTION.value,
-                    )
-                    .order_by(HuntMessageORM.id.asc())
-                )
-            )
-            .scalars()
-            .all()
-        )
-    open_question_id: int | None = None
-    for question in questions:
-        if _payload_brake(question.payload) is None:
-            continue
-        if question.id not in reply_target_ids:
-            open_question_id = question.id
-            break
+    open_question_id = resolution.open_question_id
 
     if open_question_id is not None:
         return BrakeStatus(
@@ -414,6 +537,13 @@ async def record_suggest_stop(
     Returns:
         What happened (see :class:`SuggestStopResult`).
     """
+    resolution = await resolve_brake_questions(service.engine, run_id)
+    open_question_id = resolution.open_question_id
+    answered_suggest_question_ids = {
+        question.question_id
+        for question in resolution.questions
+        if question.kind == "suggest_stop" and question.answered
+    }
     factory = async_sessionmaker(service.engine, expire_on_commit=False)
     async with factory() as session:
         rows = (
@@ -427,22 +557,6 @@ async def record_suggest_stop(
             .scalars()
             .all()
         )
-        reply_target_ids = {
-            row.in_reply_to
-            for row in rows
-            if row.author_kind == "human" and row.in_reply_to is not None
-        }
-        open_question_id: int | None = None
-        answered_suggest_question_ids: set[int] = set()
-        for row in rows:
-            if row.kind != MessageKind.QUESTION.value or _payload_brake(row.payload) is None:
-                continue
-            assert row.id is not None
-            if row.id in reply_target_ids:
-                if _payload_brake(row.payload) == "suggest_stop":
-                    answered_suggest_question_ids.add(row.id)
-            elif open_question_id is None:
-                open_question_id = row.id
         orchestrator_rows = [
             row for row in rows if row.author_kind == "agent" and row.author == "orchestrator"
         ]
@@ -450,10 +564,13 @@ async def record_suggest_stop(
         previous_reason = (
             _payload_suggest_stop_reason(marker.payload) if marker is not None else None
         )
+        marker_id = int(marker.id) if marker is not None and marker.id is not None else -1
         consecutive = (
             marker is not None
             and previous_reason is not None
-            and not any(question_id > marker.id for question_id in answered_suggest_question_ids)
+            and not any(
+                question_id > marker_id for question_id in answered_suggest_question_ids
+            )
         )
         if consecutive:
             assert marker is not None
@@ -517,3 +634,124 @@ async def record_suggest_stop(
         marker_id=int(change.item["id"]),
         previous_reason=None,
     )
+
+
+async def post_cost_brake_notice(
+    service: PwnAgentService, run_id: str, config: PwnAgentConfig
+) -> list[int]:
+    """Post the one system notice a plain human message owes when a ``cost``
+    brake is still open, and return the message ids it was posted for.
+
+    A ``cost`` brake needs an explicit reply: a plain chat message does not
+    answer it and never opens another tranche, so without this notice the
+    run would stay stopped in silence -- the person typed "continue" (which
+    did run a turn) and saw nothing explaining that the run is still braked.
+    For each later plain human message than the open ``cost`` question that
+    has no notice yet, ONE system message is posted through
+    :meth:`PwnAgentService.post_message` saying the run is still stopped by
+    its cost limit, the spent amount, the limit, and that the person must use
+    Reply on the question (``#<id>``). It never duplicates: the notice
+    carries ``payload = {"mark": COST_BRAKE_NOTICE_MARK, "question_id": ...,
+    "for_message_id": ...}`` and a later call skips any plain message that
+    already has one.
+
+    Does nothing (returns ``[]``) when no brake question is open, or when the
+    open one is not a ``cost`` brake.
+
+    Args:
+        service: The pwnagent service (posts through its single mutation
+            point, so the notice/mirroring of ``post_message`` apply).
+        run_id: The run to check.
+        config: The ``[pwnagent]`` limits (for the limit figure).
+
+    Returns:
+        The ids of the plain human messages a notice was posted for (oldest
+        first); empty when none was needed or everything was already noticed.
+    """
+    resolution = await resolve_brake_questions(service.engine, run_id)
+    open_question_id = resolution.open_question_id
+    if open_question_id is None:
+        return []
+    open_question = resolution.question(open_question_id)
+    if open_question is None or open_question.kind != "cost":
+        return []
+    pending = list(resolution.later_human_message_ids)
+    if not pending:
+        return []
+    factory = async_sessionmaker(service.engine, expire_on_commit=False)
+    async with factory() as session:
+        rows = (
+            (
+                await session.execute(
+                    select(HuntMessageORM).where(
+                        HuntMessageORM.run_id == run_id,
+                        HuntMessageORM.author_kind == "system",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    noticed = {
+        _payload_notice_for_message_id(row.payload)
+        for row in rows
+        if _payload_notice_for_message_id(row.payload) is not None
+    }
+    posted: list[int] = []
+    status = await brake_status(service.engine, run_id, config)
+    for message_id in pending:
+        if message_id in noticed:
+            continue
+        body = (
+            f"The run is still stopped by its cost limit — spent ${status.spent_usd:.2f} "
+            f"of the ${status.cost_limit_usd:.2f} limit. This message does not answer the "
+            f"brake: use Reply on question #{open_question_id} to open another tranche and "
+            "continue."
+        )
+        await service.post_message(
+            run_id,
+            author_kind="system",
+            author="system",
+            kind=MessageKind.SYSTEM.value,
+            body=body,
+            payload={
+                "mark": COST_BRAKE_NOTICE_MARK,
+                "question_id": open_question_id,
+                "for_message_id": message_id,
+            },
+        )
+        posted.append(message_id)
+    return posted
+
+
+def _payload_notice_for_message_id(payload_text: str | None) -> int | None:
+    """The ``for_message_id`` of a cost-brake notice payload, or ``None``."""
+    if not payload_text:
+        return None
+    try:
+        parsed = json.loads(payload_text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if parsed.get("mark") != COST_BRAKE_NOTICE_MARK:
+        return None
+    value = parsed.get("for_message_id")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+__all__ = [
+    "COST_BRAKE_NOTICE_MARK",
+    "BrakeKind",
+    "BrakeQuestion",
+    "BrakeResolution",
+    "BrakeStatus",
+    "SuggestStopResult",
+    "brake_status",
+    "engage_brake",
+    "post_cost_brake_notice",
+    "record_suggest_stop",
+    "resolve_brake_questions",
+]

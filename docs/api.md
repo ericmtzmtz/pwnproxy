@@ -2176,6 +2176,16 @@ Details that are part of the contract:
   `human_message` turn in one step; `201 {message, turn}`. `409` with no active run (kick
   first) or a terminal run; `404` for an unknown `run_id` or `in_reply_to`. Answering a
   `question` with `in_reply_to` is also what resumes a task paused on that question.
+- **What answers a run brake.** A brake `question` (`payload.brake`: `cost`, `turns` or
+  `suggest_stop`) is answered by a human message of the same run, decided in one place
+  (`resolve_brake_questions`). A `turns` or `suggest_stop` brake is answered by an explicit
+  reply (`in_reply_to` = the question) **or** by any later human chat message (higher
+  message id) — typing "continúa" in the chat box lifts it. A `cost` brake needs the explicit
+  reply (a plain message never raises the cost limit and never counts as a confirmation);
+  each plain message that leaves it open gets one `system` notice saying the run is still
+  stopped by its cost limit, the spent amount and the limit, and to use Reply on the
+  question `#<id>`. An agent, system or external message never answers any brake, and a
+  message older than the question never lifts it.
 - **`POST /board`** proposes a task in `proposed` (`title` ≤ 300, `question` ≤ 2048, `budget`
   `0..1000000000` request calls or `null`, `priority` ≥ 0 default `50`). **`PATCH
   /board/{task_id}`** moves `status` and/or `priority`: an out-of-vocabulary status or an empty
