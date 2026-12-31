@@ -1,0 +1,8 @@
+---
+import Base from "@/layouts/Base.astro";
+import { AgentsPage } from "@/components/agents/AgentsPage";
+---
+
+<Base title="Agents" page="/agents" fullBleed>
+  <AgentsPage client:load />
+</Base>

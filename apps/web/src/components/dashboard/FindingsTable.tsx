@@ -11,6 +11,8 @@ import { ErrorBoundary } from "@/components/ErrorBoundary";
 interface FindingsTableProps {
   findings: Finding[];
   onDeleted?: (id: number) => void;
+  /** What the empty box says: "none yet" and "none match" are different truths. */
+  emptyMessage?: string;
 }
 
 const severityColors: Record<string, string> = {
@@ -49,7 +51,7 @@ const confidenceBadge: Record<string, string> = {
 function TriageCell({ f }: { f: Finding }) {
   if (!f.triage_verdict) {
     return (
-      <span class="inline-flex items-center gap-1.5 text-[11px] text-muted-600">
+      <span class="inline-flex items-center gap-1.5 text-xs text-muted-600">
         <span class={`rounded px-1 py-0.5 font-semibold ${confidenceBadge[f.confidence] ?? "bg-neutral-800 text-neutral-400"}`}>
           {f.confidence}
         </span>
@@ -61,14 +63,14 @@ function TriageCell({ f }: { f: Finding }) {
   return (
     <span class="inline-flex items-center gap-1.5">
       <span
-        class={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${triageBadge[f.triage_verdict] ?? "bg-neutral-800 text-neutral-400"}`}
+        class={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold ${triageBadge[f.triage_verdict] ?? "bg-neutral-800 text-neutral-400"}`}
         title={f.triage_reason ?? ""}
       >
         {f.triage_verdict === "true_positive" ? "TP" : f.triage_verdict === "false_positive" ? "FP" : "?"}
         {score && <span class="font-mono opacity-70">{score}</span>}
       </span>
       <span
-        class={`rounded px-1 py-0.5 text-[10px] font-semibold ${confidenceBadge[f.confidence] ?? "bg-neutral-800 text-neutral-400"}`}
+        class={`rounded px-1 py-0.5 text-xs font-semibold ${confidenceBadge[f.confidence] ?? "bg-neutral-800 text-neutral-400"}`}
         title="Scanner confidence"
       >
         {f.confidence}
@@ -113,7 +115,11 @@ function ResponseBlock({ response }: { response: ResponseData }) {
   );
 }
 
-export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
+export function FindingsTable({
+  findings,
+  onDeleted,
+  emptyMessage = "No findings",
+}: FindingsTableProps) {
   const [expanded, setExpanded] = useState<number | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
   const [triageOverride, setTriageOverride] = useState<Record<number, Finding>>({});
@@ -180,10 +186,11 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
   }, [findings]);
 
   if (findings.length === 0) {
+    // No check mark here on purpose: an empty table is not a clean bill of
+    // health, and a green tick in front of "No findings" reads like one.
     return (
       <div class="flex flex-col items-center justify-center rounded-lg border border-dashed border-neutral-800 py-12 text-muted-600">
-        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="mb-3 h-10 w-10"><path d="M20 6 9 17l-5-5"/></svg>
-        <p class="text-sm">No findings</p>
+        <p class="text-sm text-neutral-400">{emptyMessage}</p>
       </div>
     );
   }
@@ -204,7 +211,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
           <button
             onClick={handleDeleteSelected}
             disabled={deletingSelected}
-            class="inline-flex items-center gap-1 rounded bg-red-900/40 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wider text-red-400 transition-colors hover:bg-red-800/60 disabled:opacity-50"
+            class="inline-flex items-center gap-1 rounded bg-red-900/40 px-2.5 py-1 text-xs font-semibold uppercase tracking-wider text-red-400 transition-colors hover:bg-red-800/60 disabled:opacity-50"
           >
             {deletingSelected ? "Deleting..." : `Delete selected (${selected.size})`}
           </button>
@@ -249,7 +256,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                     {f.severity}
                     {(f.occurrences ?? 1) > 1 && (
                       <span
-                        class="ml-1 rounded bg-neutral-800 px-1 py-0.5 text-[10px] font-semibold text-neutral-300"
+                        class="ml-1 rounded bg-neutral-800 px-1 py-0.5 text-xs font-semibold text-neutral-300"
                         title={`Seen ${f.occurrences} times${f.last_seen ? ` — last ${formatTimestamp(f.last_seen)}` : ""}`}
                       >
                         ×{f.occurrences}
@@ -300,7 +307,7 @@ export function FindingsTable({ findings, onDeleted }: FindingsTableProps) {
                         {f.triage_verdict && (
                           <div class="text-xs text-neutral-400">
                             <span class="font-semibold text-neutral-300">Triage:</span>{" "}
-                            <span class={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${triageBadge[f.triage_verdict] ?? ""}`}>{f.triage_verdict}</span>{" "}
+                            <span class={`rounded px-1.5 py-0.5 text-xs font-semibold ${triageBadge[f.triage_verdict] ?? ""}`}>{f.triage_verdict}</span>{" "}
                             <span class="font-mono text-muted-500">{typeof f.triage_score === "number" ? f.triage_score.toFixed(2) : "—"}</span>
                             {f.triage_method && <span class="ml-1 text-muted-600">via {f.triage_method}</span>}
                             {f.triage_reason && <span class="ml-1 text-muted-500">· {f.triage_reason}</span>}

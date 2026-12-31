@@ -21,37 +21,54 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
       <button
         type="button"
         data-scanner="all"
-        class="scanner-filter rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white transition-colors"
+        aria-pressed="true"
+        class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white transition-colors"
       >All</button>
     </div>
   </div>
+  <div id="filters-error" class="mb-4 hidden flex-wrap items-center gap-2" role="status"></div>
 
   <Card>
     <div slot="title">Findings</div>
-    <div id="findings-content">
+    <div id="findings-summary" class="mb-2 text-xs text-muted-500" aria-live="polite"></div>
+    <div id="findings-content" aria-busy="true">
       <div class="flex items-center justify-center py-16 text-sm text-muted-600">
-        Select a scanner to view findings
+        Loading findings…
       </div>
     </div>
+    <div id="findings-pager" class="mt-3 hidden items-center justify-center gap-2 text-xs text-muted-500"></div>
   </Card>
 </Base>
 
 <script>
-  import { listFindings } from "@/api/findings/calls";
-  import { listPlugins } from "@/api/plugins/calls";
+  import { listFindings, listFindingsByScanner } from "@/api/findings/calls";
+  import { getStatsSummary } from "@/api/stats/calls";
+  import { scannerFilters } from "@/components/reports/reportsState";
   import { el, svgIcon } from "@/utils/dom";
   import { formatTimestamp } from "@/utils/formatTimestamp";
+  import { createLatestGuard } from "@/utils/latestOnly";
+  import { failureDetail } from "@/utils/sourceResult";
+  import { pageRange, pageRangeLabel } from "@/utils/pagination";
+  import type { PageRange } from "@/utils/pagination";
+  import type { Finding } from "@/api/findings/types";
 
   const findingsDiv = document.getElementById("findings-content") as HTMLDivElement;
+  const summaryDiv = document.getElementById("findings-summary");
+  const pagerDiv = document.getElementById("findings-pager");
   const filtersDiv = document.getElementById("scanner-filters");
+  const filtersError = document.getElementById("filters-error");
 
-  const FILTER_ACTIVE = "scanner-filter rounded-md px-3 py-1.5 text-xs font-medium transition-colors bg-solid text-white";
-  const FILTER_IDLE = "scanner-filter rounded-md px-3 py-1.5 text-xs font-medium transition-colors bg-neutral-800 text-neutral-400 hover:bg-neutral-700";
+  const PER_PAGE = 50;
+  let scanner = "all";
+  let page = 1;
+
+  const FILTER_ACTIVE = "rounded-md px-3 py-1.5 text-xs font-medium transition-colors bg-solid text-white";
+  const FILTER_IDLE = "rounded-md px-3 py-1.5 text-xs font-medium transition-colors bg-neutral-800 text-neutral-400 hover:bg-neutral-700";
   const SEVERITY_COLOR: Record<string, string> = { critical: "text-red-400", high: "text-orange-400", medium: "text-yellow-400", low: "text-blue-400", info: "text-neutral-400" };
 
-  function note(text: string): HTMLSpanElement {
-    return el("span", "text-[11px] text-muted-500", text);
-  }
+  // Every load takes a ticket: an answer that arrives after the user moved to
+  // another scanner or page is dropped instead of overwriting the newer table.
+  const guard = createLatestGuard();
 
   function spinner(): HTMLElement {
     const row = el("div", "flex items-center justify-center py-8");
@@ -68,21 +85,9 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
     return row;
   }
 
-  function emptyState(message: string): HTMLElement {
+  function emptyState(): HTMLElement {
     const wrap = el("div", "flex flex-col items-center justify-center py-16 text-sm text-muted-600");
-    wrap.append(
-      svgIcon([["path", { d: "M20 6 9 17l-5-5" }]], "mb-3 h-10 w-10"),
-      el("p", undefined, message),
-    );
-    return wrap;
-  }
-
-  function errorState(message: string): HTMLElement {
-    const wrap = el("div", "rounded-md border border-red-800 bg-red-900/20 p-3");
-    wrap.append(
-      el("p", "text-sm font-medium text-danger-500", "Error loading findings"),
-      el("p", "mt-1 text-xs text-neutral-400", message),
-    );
+    wrap.append(el("p", undefined, scanner === "all" ? "No findings stored yet" : `No findings from ${scanner}`));
     return wrap;
   }
 
@@ -91,7 +96,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
   }
 
   /** Scanner, severity, URL, param, technique and payload all come from the target. */
-  function findingRow(finding: { scanner: string; severity: string; url: string; param_name: string; technique: string; payload: string; occurrences?: number; last_seen?: string | null }): HTMLTableRowElement {
+  function findingRow(finding: Finding): HTMLTableRowElement {
     const row = el("tr", "bg-neutral-950 hover:bg-neutral-900/50");
     const url = el("td", "max-w-[250px] truncate px-2 py-1.5 text-neutral-400", finding.url);
     url.title = finding.url;
@@ -99,14 +104,14 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
     payload.title = finding.payload;
     const severityCell = el("td", `px-2 py-1.5 font-semibold ${SEVERITY_COLOR[finding.severity] ?? "text-neutral-400"}`, finding.severity);
     if ((finding.occurrences ?? 1) > 1) {
-      const badge = el("span", "ml-1 rounded bg-neutral-800 px-1 py-0.5 text-[10px] font-semibold text-neutral-300", `×${finding.occurrences}`);
+      const badge = el("span", "ml-1 rounded bg-neutral-800 px-1 py-0.5 text-xs font-semibold text-neutral-300", `×${finding.occurrences}`);
       badge.title = finding.last_seen
         ? `Seen ${finding.occurrences} times — last ${formatTimestamp(finding.last_seen)}`
         : `Seen ${finding.occurrences} times`;
       severityCell.append(badge);
     }
     row.append(
-      el("td", "px-2 py-1.5 font-mono uppercase text-neutral-300", finding.scanner),
+      el("td", "px-2 py-1.5 font-mono text-neutral-300", finding.scanner),
       severityCell,
       url,
       el("td", "px-2 py-1.5 font-mono text-neutral-300", finding.param_name),
@@ -116,10 +121,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
     return row;
   }
 
-  function findingsTable(items: { scanner: string; severity: string; url: string; param_name: string; technique: string; payload: string; occurrences?: number; last_seen?: string | null }[]): HTMLElement {
-    const wrap = el("div", undefined);
-    wrap.append(el("div", "mb-2 text-xs text-muted-500", `${items.length} finding${items.length !== 1 ? "s" : ""}`));
-
+  function findingsTable(items: Finding[]): HTMLElement {
     const table = el("table", "w-full text-xs");
     const headRow = el("tr", "border-b border-neutral-800 bg-neutral-900");
     headRow.append(
@@ -139,80 +141,148 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
     table.append(thead, tbody);
     const scroller = el("div", "overflow-x-auto rounded-md border border-neutral-800");
     scroller.append(table);
-    wrap.append(scroller);
-    return wrap;
+    return scroller;
+  }
+
+  function renderPager(range: PageRange): void {
+    if (!pagerDiv) return;
+    if (range.totalPages <= 1) {
+      pagerDiv.classList.add("hidden");
+      pagerDiv.replaceChildren();
+      return;
+    }
+    pagerDiv.classList.remove("hidden");
+    const prev = el("button", "rounded px-2 py-1 hover:bg-neutral-800 disabled:opacity-40", "◀ Prev");
+    prev.type = "button";
+    prev.setAttribute("aria-label", "Previous page");
+    prev.disabled = range.page <= 1;
+    prev.addEventListener("click", () => {
+      page = Math.max(1, range.page - 1);
+      void loadFindings();
+    });
+    const next = el("button", "rounded px-2 py-1 hover:bg-neutral-800 disabled:opacity-40", "Next ▶");
+    next.type = "button";
+    next.setAttribute("aria-label", "Next page");
+    next.disabled = range.page >= range.totalPages;
+    next.addEventListener("click", () => {
+      page = Math.min(range.totalPages, range.page + 1);
+      void loadFindings();
+    });
+    pagerDiv.replaceChildren(prev, el("span", "px-2", `Page ${range.page} of ${range.totalPages}`), next);
+  }
+
+  function renderError(detail: string): void {
+    if (summaryDiv) summaryDiv.textContent = "Unavailable";
+    const wrap = el("div", "rounded-md border border-neutral-800 bg-neutral-950 p-3");
+    wrap.setAttribute("role", "alert");
+    const retry = el("button", "mt-2 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs font-medium text-neutral-200 transition-colors hover:bg-neutral-700", "Retry");
+    retry.type = "button";
+    retry.addEventListener("click", () => void loadFindings());
+    wrap.append(
+      el("p", "text-sm font-semibold text-neutral-300", "Findings unavailable"),
+      el("p", "mt-1 text-xs text-muted-500", detail),
+      retry,
+    );
+    findingsDiv.replaceChildren(wrap);
+  }
+
+  function markPressed(active: string): void {
+    if (!filtersDiv) return;
+    filtersDiv.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+      const current = b.dataset.scanner === active;
+      b.className = current ? FILTER_ACTIVE : FILTER_IDLE;
+      b.setAttribute("aria-pressed", current ? "true" : "false");
+    });
+  }
+
+  function showFiltersError(message: string): void {
+    if (!filtersError) return;
+    filtersError.classList.remove("hidden");
+    filtersError.classList.add("flex");
+    const retry = el("button", "rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs font-medium text-neutral-200 transition-colors hover:bg-neutral-700", "Retry");
+    retry.type = "button";
+    retry.addEventListener("click", () => {
+      filtersError.classList.add("hidden");
+      filtersDiv?.setAttribute("aria-busy", "true");
+      void loadFilters();
+    });
+    filtersError.replaceChildren(el("span", "text-xs text-muted-500", message), retry);
   }
 
   /**
-   * The filter list comes from the plugin catalog, never from a literal: a
-   * scanner added as an installed package gets a filter here with no code change.
-   * Disabled and broken plugins stay in the list on purpose — findings they
-   * produced before are still in the database.
+   * Filter buttons come from the findings the session actually holds
+   * (`findings_by_scanner`), never from the plugin catalog: a scanner with no
+   * stored findings gets no filter, and each button carries its real count.
    */
   async function loadFilters(): Promise<void> {
     if (!filtersDiv) return;
     try {
-      const data = await listPlugins();
-      if (data.error !== null) {
-        filtersDiv.append(note(`Plugin catalog unavailable: ${data.error}`));
-        return;
-      }
-      for (const plugin of data.plugins) {
-        const button = document.createElement("button");
+      const summary = await getStatsSummary();
+      const buttons = scannerFilters(summary.findings_by_scanner).map((f) => {
+        const button = el("button", f.scanner === scanner ? FILTER_ACTIVE : FILTER_IDLE, `${f.label} (${f.count})`);
         button.type = "button";
-        button.dataset.scanner = plugin.name;
-        button.className = FILTER_IDLE;
-        button.textContent = plugin.name.toUpperCase();
-        if (plugin.error !== null && plugin.error.length > 0) {
-          button.title = `Broken plugin: ${plugin.error}`;
-        } else if (!plugin.enabled) {
-          button.title = "Disabled plugin — findings it produced earlier are still listed";
-        }
-        filtersDiv.append(button);
-      }
-    } catch (err: unknown) {
-      filtersDiv.append(note(`Could not list scanners: ${err instanceof Error ? err.message : String(err)}`));
+        button.dataset.scanner = f.scanner;
+        button.setAttribute("aria-pressed", f.scanner === scanner ? "true" : "false");
+        return button;
+      });
+      filtersDiv.replaceChildren(...buttons);
+    } catch (err) {
+      const detail = failureDetail(err);
+      showFiltersError(`Scanner counts unavailable — ${detail}. Showing all findings.`);
     } finally {
       filtersDiv.setAttribute("aria-busy", "false");
     }
   }
 
-  filtersDiv?.addEventListener("click", async (event) => {
+  filtersDiv?.addEventListener("click", (event) => {
     const target = event.target;
     if (!(target instanceof HTMLButtonElement) || !filtersDiv.contains(target)) return;
-    const scanner = target.dataset.scanner;
-    if (!scanner) return;
-    filtersDiv.querySelectorAll<HTMLButtonElement>("button.scanner-filter").forEach((b) => {
-      b.className = FILTER_IDLE;
-    });
-    target.className = FILTER_ACTIVE;
-    await loadFindings(scanner);
+    const next = target.dataset.scanner;
+    if (!next || next === scanner) return;
+    scanner = next;
+    page = 1;
+    markPressed(scanner);
+    void loadFindings();
   });
 
-  async function loadFindings(scanner: string) {
+  async function loadFindings(): Promise<void> {
+    const ticket = guard.next();
+    findingsDiv.setAttribute("aria-busy", "true");
     findingsDiv.replaceChildren(spinner());
-
+    if (summaryDiv) summaryDiv.textContent = "Loading…";
+    if (pagerDiv) {
+      pagerDiv.classList.add("hidden");
+      pagerDiv.replaceChildren();
+    }
     try {
-      const data = await listFindings(1, 100);
-      let items = data.items ?? [];
+      const data =
+        scanner === "all"
+          ? await listFindings(page, PER_PAGE)
+          : await listFindingsByScanner(scanner, page, PER_PAGE);
+      if (!guard.isCurrent(ticket)) return;
 
-      if (scanner !== "all") {
-        items = items.filter((f) => f.scanner === scanner);
-      }
-
-      if (items.length === 0) {
-        findingsDiv.replaceChildren(emptyState("No findings"));
+      const range = pageRange(page, PER_PAGE, data.total);
+      if (range.page !== page) {
+        // The page asked for is past the end: go to the last real page.
+        page = range.page;
+        void loadFindings();
         return;
       }
-
-      findingsDiv.replaceChildren(findingsTable(items));
-    } catch (err: unknown) {
-      findingsDiv.replaceChildren(
-        errorState(err instanceof Error ? err.message : String(err)),
-      );
+      if (summaryDiv) summaryDiv.textContent = pageRangeLabel(range);
+      if (data.items.length === 0) {
+        findingsDiv.replaceChildren(emptyState());
+        return;
+      }
+      findingsDiv.replaceChildren(findingsTable(data.items));
+      renderPager(range);
+    } catch (err) {
+      if (!guard.isCurrent(ticket)) return;
+      renderError(failureDetail(err));
+    } finally {
+      if (guard.isCurrent(ticket)) findingsDiv.setAttribute("aria-busy", "false");
     }
   }
 
-  loadFindings("all");
+  void loadFindings();
   void loadFilters();
 </script>

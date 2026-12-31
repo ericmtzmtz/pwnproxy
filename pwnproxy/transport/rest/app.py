@@ -28,6 +28,7 @@ from pwnproxy.transport.rest import (
     reports,
     scanners,
     session,
+    stats,
     tasks,
     tokens,
     traffic,
@@ -95,6 +96,7 @@ app.add_middleware(
 app.include_router(traffic)
 app.include_router(findings)
 app.include_router(session)
+app.include_router(stats)
 app.include_router(tokens)
 app.include_router(interceptor)
 app.include_router(repeater)

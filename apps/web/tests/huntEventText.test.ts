@@ -1,10 +1,11 @@
 /**
- * Tests for the pure hunt event text (`huntState.ts`): a server-sent
- * payload is data, never markup. A payload carrying
+ * Tests for the pure hunt event text (`agents/huntState.ts`): the line is
+ * human-readable (event type, role, host, requests in words) and a
+ * server-sent payload is data, never markup. A payload carrying
  * `<script>alert(1)</script>` must come back as the exact same
- * characters inside the rendered line — alive as a string, never
- * parsed as HTML — because the page paints it through JSX text
- * interpolation only (task 4.2 of `hunt-session-tracking`, D8/D11).
+ * characters — alive as a string, never parsed as HTML — because the page
+ * paints it through JSX text interpolation only (task 4.2 of
+ * `hunt-session-tracking`, D8/D11).
  *
  * Run with `npm test` (node --test, type stripping; no extra
  * dependencies). Expected values come from the contract, never from
@@ -16,11 +17,12 @@ import assert from "node:assert/strict";
 
 import {
   formatHuntEventLine,
+  formatHuntEventPayload,
   hasHuntEventGap,
   isTerminalHuntRunStatus,
   mergeHuntEvents,
   summarizeHuntEventsByRoleAndHost,
-} from "../src/components/hunt/huntState.ts";
+} from "../src/components/agents/huntState.ts";
 import type { HuntEvent } from "../src/api/hunt/types.ts";
 
 function event(overrides: Partial<HuntEvent> = {}): HuntEvent {
@@ -38,22 +40,47 @@ function event(overrides: Partial<HuntEvent> = {}): HuntEvent {
   };
 }
 
-test("a payload with <script>/HTML stays verbatim text in the event line", () => {
-  const script = "<script>alert(1)</script>";
-  const line = formatHuntEventLine(
-    event({ payload: { note: script, html: "<b>bold</b>" } }),
-  );
-  // The exact characters survive, unparsed and unescaped away: the
-  // line is plain data the page interpolates as text.
-  assert.ok(line.includes(script));
-  assert.ok(line.includes("<b>bold</b>"));
+test("the event line is words, never raw snake_case or JSON", () => {
   assert.equal(
-    line,
-    `#7 checker/progress run=a1b2c3d4 host=api.target.test requests=3 payload={"note":"<script>alert(1)</script>","html":"<b>bold</b>"}`,
+    formatHuntEventLine(event()),
+    "Progress · Checker · api.target.test · 3 requests",
+  );
+  assert.equal(
+    formatHuntEventLine(event({ role: "chain_builder", event_type: "finding_candidate" })),
+    "Finding candidate · Chain builder · api.target.test · 3 requests",
+  );
+  // Unknown vocabulary falls back to capitalised words, never the token.
+  assert.equal(
+    formatHuntEventLine(event({ role: "weird_role", event_type: "custom_step" })),
+    "Custom step · Weird role · api.target.test · 3 requests",
+  );
+  // Missing vocabulary says so instead of printing emptiness.
+  assert.equal(
+    formatHuntEventLine(event({ role: "", event_type: "" })),
+    "Unknown event · Unknown role · api.target.test · 3 requests",
   );
 });
 
-test("an event without payload, host or model paints the bare line", () => {
+test("a payload with <script>/HTML stays verbatim text in the payload block", () => {
+  const script = "<script>alert(1)</script>";
+  const payload = { note: script, html: "<b>bold</b>" };
+  const block = formatHuntEventPayload(event({ payload }));
+  assert.ok(block !== null);
+  // The exact characters survive, unparsed and unescaped away.
+  assert.ok(block.includes(script));
+  assert.ok(block.includes("<b>bold</b>"));
+  assert.equal(block, JSON.stringify(payload, null, 2));
+  // The line never embeds raw JSON at all.
+  const line = formatHuntEventLine(event({ payload }));
+  assert.equal(line, "Progress · Checker · api.target.test · 3 requests");
+  assert.ok(!line.includes("<script>"));
+});
+
+test("an event without payload has no payload block", () => {
+  assert.equal(formatHuntEventPayload(event({ payload: null })), null);
+});
+
+test("an event without host, requests or model paints the bare line", () => {
   const line = formatHuntEventLine(
     event({
       id: 1,
@@ -63,18 +90,19 @@ test("an event without payload, host or model paints the bare line", () => {
       request_count: 0,
     }),
   );
+  assert.equal(line, "Awaiting approval · System");
+});
+
+test("one request is singular in the line", () => {
   assert.equal(
-    line,
-    "#1 system/awaiting_approval run=a1b2c3d4 host=— requests=0",
+    formatHuntEventLine(event({ request_count: 1, target_host: "api.target.test" })),
+    "Progress · Checker · api.target.test · 1 request",
   );
 });
 
 test("model_used rides in the line when the server sent one", () => {
   const line = formatHuntEventLine(event({ model_used: "opus-5" }));
-  assert.equal(
-    line,
-    "#7 checker/progress run=a1b2c3d4 host=api.target.test requests=3 model=opus-5",
-  );
+  assert.equal(line, "Progress · Checker · api.target.test · 3 requests · opus-5");
 });
 
 test("merging events deduplicates by id and keeps ascending order", () => {

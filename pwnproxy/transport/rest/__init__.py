@@ -20,6 +20,7 @@ from pwnproxy.transport.rest.repeater import router as repeater
 from pwnproxy.transport.rest.reports import router as reports
 from pwnproxy.transport.rest.scanners import router as scanners
 from pwnproxy.transport.rest.session import router as session
+from pwnproxy.transport.rest.stats import router as stats
 from pwnproxy.transport.rest.tasks import router as tasks
 from pwnproxy.transport.rest.tokens import router as tokens
 from pwnproxy.transport.rest.traffic import router as traffic
@@ -47,6 +48,7 @@ __all__ = [
     "reports",
     "scanners",
     "session",
+    "stats",
     "tasks",
     "tokens",
     "traffic",
