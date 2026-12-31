@@ -369,6 +369,286 @@ export function taskKey(task: PwnAgentTask, openDone: ReadonlySet<string>): stri
 }
 
 /* ------------------------------------------------------------------------- */
+/* Gutters: only the ones an origin line needs                                */
+/* ------------------------------------------------------------------------- */
+
+/** A gutter with no origin line in it: the gap between two columns' cards. */
+export const GRAPH_GUTTER_LEAN = 8;
+/** A gutter an origin line runs through: the channel's own width. */
+export const GRAPH_CHANNEL_GAP = 24;
+
+/**
+ * Station index of every task id (the station of the task's role): the map
+ * `gutterWidths` needs to place a `task:<id>` edge end in its column.
+ *
+ * Every task of the station counts, not only the active ones: an opened
+ * folded node draws its finished tasks as nodes of their own (`task:<id>`,
+ * see `taskKey`), and their origin lines need their column's channel too.
+ */
+export function taskColumns(model: GraphModel): ReadonlyMap<string, number> {
+  const out = new Map<string, number>();
+  model.stations.forEach((station, i) => {
+    for (const agent of station.agents) {
+      for (const task of agent.tasks) out.set(task.id, i);
+      for (const task of agent.foldedDone) out.set(task.id, i);
+      for (const task of agent.foldedDiscarded) out.set(task.id, i);
+    }
+  });
+  return out;
+}
+
+/**
+ * Width of every gutter of the graph, one entry per gap the row draws:
+ * `stations.length` entries — `[0]` the gutter between column 0 and 1, ...,
+ * `[n-2]` between column n-2 and n-1, and `[n-1]` the trailing channel right
+ * of the last column. (A single station still gets one entry: its trailing
+ * channel.)
+ *
+ * An origin line runs in the channel right of its column, so a gutter is
+ * `GRAPH_CHANNEL_GAP` wide when a line passes through it: the child's lane in the
+ * channel right of the child's column, the mother's lane in the channel right
+ * of the mother's, and the corridor crossing every gutter between the two
+ * columns. A gutter with none of that keeps `GRAPH_GUTTER_LEAN`: the guide
+ * between stations runs from circle to circle through the columns, never in
+ * the gutter.
+ *
+ * `taskColumn` maps a task id to its station index (the station of the task's
+ * role); a key that is not a task, folded node or station, and not in that
+ * map, widens nothing.
+ */
+export function gutterWidths(
+  stations: ReadonlyArray<{ area: { id: string }; agents: ReadonlyArray<{ role: string }> }>,
+  edges: readonly { child: string; parent: string }[],
+  taskColumn: ReadonlyMap<string, number>,
+): number[] {
+  const width = new Array<number>(Math.max(1, stations.length)).fill(GRAPH_GUTTER_LEAN);
+  if (edges.length === 0) return width;
+  const stationOfArea = new Map<string, number>();
+  const stationOfRole = new Map<string, number>();
+  stations.forEach((s, i) => {
+    stationOfArea.set(s.area.id, i);
+    for (const a of s.agents) stationOfRole.set(a.role, i);
+  });
+  const stationOf = (key: string): number | undefined => {
+    if (key.startsWith("station:")) return stationOfArea.get(key.slice("station:".length));
+    if (key.startsWith("agent:")) return stationOfRole.get(key.slice("agent:".length));
+    if (key.startsWith("done:")) return stationOfArea.get(key.split(":")[1] ?? "");
+    if (key.startsWith("task:")) return taskColumn.get(key.slice("task:".length));
+    return undefined;
+  };
+  const use = (k: number): void => {
+    if (k >= 0 && k < width.length) width[k] = GRAPH_CHANNEL_GAP;
+  };
+  for (const edge of edges) {
+    const c = stationOf(edge.child);
+    const p = stationOf(edge.parent);
+    if (c === undefined || p === undefined) continue;
+    // The child's lane (the channel right of its column) and the mother's.
+    use(c);
+    use(p);
+    // The corridor crosses every gutter strictly between the two columns.
+    const lo = Math.min(c, p);
+    const hi = Math.max(c, p);
+    for (let k = lo + 1; k < hi; k += 1) use(k);
+  }
+  return width;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Column widths: the longest word of every column sets its floor             */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Width of a column with no task: the circle and the area's name under it in
+ * 11 px type. The narrowest the graph draws, because every pixel it does not
+ * take goes to the areas with work.
+ */
+export const GRAPH_EMPTY_COLUMN = 56;
+/** Narrowest a column with work may be when its words would allow less. */
+export const GRAPH_WORK_FLOOR = 112;
+/**
+ * Widest a column goes because of one word. A word that does not fit at 200
+ * px breaks inside itself — the only case the graph allows that.
+ */
+export const GRAPH_WORK_CAP = 200;
+/** Horizontal padding the canvas row puts on each side of the columns. */
+export const GRAPH_ROW_PAD = 8;
+
+/**
+ * How wide a text is at a font size, in px. The graph passes a function that
+ * measures with the real font (canvas `measureText`); a pure test passes its
+ * own table.
+ */
+export type GraphTextWeight = 400 | 500 | 600;
+export type GraphTextMeasure = (text: string, sizePx: number, weight: GraphTextWeight) => number;
+
+/**
+ * What a work column holds, with the indent each kind of text pays before its
+ * first glyph and the font it is drawn in — the same numbers the markup uses:
+ *
+ * - task title: `ml-[32px]` + dot cell (`w-[12px]`) + `pl-[6px]` 44 px to
+ *   the span, plus the span's own `pl-[6px]` 6 = 50 px to the first glyph,
+ *   `pr-1` + `mr-1` = 8 px right, 11 px normal (400);
+ * - specialist pill: `ml-[12px]` + border 0.8 + `px-1.5` 6 + avatar 20 +
+ *   `gap-1` 4 = 42.8 px left, border 0.8 + `px-1.5` 6 + `mr-1` 4 = 10.8 px
+ *   right, 12 px `font-medium` (500) for the name, 10 px normal (400) for
+ *   the state word;
+ * - folded label: `ml-[20px]` + `pl-1.5` 6 + `pl-1.5` on the text block 6 +
+ *   arrow `w-[10px]` 10 = 50 px left (the arrow glyph sits inside the text
+ *   block), `pr-1` + `mr-1` = 8 px right, 11 px normal (400);
+ * - station name: `pl-[20px]` left, 12 px `font-semibold` (600).
+ *
+ * `GRAPH_TEXT_INDENT` is the furniture each kind adds to its widest word.
+ * The numbers were read off the rendered graph (measured to the tenth of a
+ * pixel); the sub-pixel border counts, because the column is sized from them.
+ */
+const GRAPH_TEXT_INDENT = {
+  task: { left: 50, right: 8, size: 11, weight: 400 },
+  agent: { left: 42.8, right: 10.8, size: 12, weight: 500 },
+  state: { left: 42.8, right: 10.8, size: 10, weight: 400 },
+  folded: { left: 50, right: 8, size: 11, weight: 400 },
+  station: { left: 20, right: 0, size: 12, weight: 600 },
+} as const satisfies Record<
+  string,
+  { left: number; right: number; size: number; weight: GraphTextWeight }
+>;
+
+/**
+ * The widest word of a text, in the font it is drawn in: split on whitespace
+ * only (a column never breaks a word wider than that). The widest, not the
+ * longest: "Validate" and "checkout" are both 8 letters and only one of them
+ * is the one that breaks.
+ */
+function widestWord(text: string, indent: ColumnText["indent"], measure: GraphTextMeasure): number {
+  let best = 0;
+  for (const word of text.split(/\s+/)) {
+    if (!word) continue;
+    const width = measure(word, indent.size, indent.weight);
+    if (width > best) best = width;
+  }
+  return best;
+}
+
+/** One piece of text a column draws, and the furniture that sits before it. */
+interface ColumnText {
+  text: string;
+  indent: (typeof GRAPH_TEXT_INDENT)[keyof typeof GRAPH_TEXT_INDENT];
+}
+
+/**
+ * Every piece of text a station with work draws in its column: the station
+ * name and count, each specialist's name and state word, every task title,
+ * and each folded node's label. An opened folded node draws its finished
+ * tasks as nodes of their own, so their titles count too — the widths are the
+ * same as any task title's.
+ */
+function columnTexts(station: GraphStation, openDone: ReadonlySet<string> = new Set()): ColumnText[] {
+  const out: ColumnText[] = [{ text: station.area.label, indent: GRAPH_TEXT_INDENT.station }];
+  for (const agent of station.agents) {
+    out.push({ text: agent.label, indent: GRAPH_TEXT_INDENT.agent });
+    out.push({ text: agent.stateLabel, indent: GRAPH_TEXT_INDENT.state });
+    for (const task of agent.tasks) out.push({ text: task.title, indent: GRAPH_TEXT_INDENT.task });
+    if (agent.foldedLabel) out.push({ text: agent.foldedLabel, indent: GRAPH_TEXT_INDENT.folded });
+    if (agent.foldedKey !== null && openDone.has(agent.foldedKey)) {
+      for (const task of [...agent.foldedDone, ...agent.foldedDiscarded]) {
+        out.push({ text: task.title, indent: GRAPH_TEXT_INDENT.task });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Width a column with work needs so that no word inside it is cut: the widest
+ * single word, measured in the font its own text is drawn in, plus the real
+ * indents of that kind of text, plus 1 px of slack for sub-pixel rounding
+ * (the text width is a float, the column an integer). `GRAPH_WORK_CAP` caps
+ * it (a word wider than that breaks — the one place the graph lets a word
+ * break).
+ *
+ * The floor of the column is `max(GRAPH_WORK_FLOOR, wordNeed)`; the floor is
+ * the least it may get to keep its words whole, not what it asks for: the
+ * canvas gives the rest to the columns with more work.
+ *
+ * `openDone` names the folded nodes that are open on screen: their finished
+ * task titles are drawn as nodes and set a floor of their own.
+ */
+export function columnWordWidth(
+  station: GraphStation,
+  measure: GraphTextMeasure,
+  openDone: ReadonlySet<string> = new Set(),
+): number {
+  let need = 0;
+  for (const { text, indent } of columnTexts(station, openDone)) {
+    const widest = widestWord(text, indent, measure);
+    if (widest <= 0) continue;
+    const width = widest + indent.left + indent.right + 1;
+    if (width > need) need = width;
+  }
+  return Math.min(GRAPH_WORK_CAP, Math.ceil(need));
+}
+
+/**
+ * Minimum width of every column of the graph, in display order.
+ *
+ * - A column with no task takes `GRAPH_EMPTY_COLUMN`.
+ * - A column with work takes its word floor (see `columnWordWidth`), never
+ *   under `GRAPH_WORK_FLOOR`: every word it draws then stays whole.
+ *
+ * `available` is the width the scroller really gives the canvas (0 before the
+ * first measure) and `gutters` is `gutterWidths`' output. When the floors do
+ * not fit, the columns that are above what their words need (their share of
+ * `GRAPH_WORK_FLOOR`) give what they have to give — their floor is the word,
+ * not 112 — until the column that needs it is covered. A column whose word
+ * does not fit even at `GRAPH_WORK_CAP`, or when there is no room left at
+ * all, keeps its floor and the canvas asks for its total, so the scroller
+ * scrolls sideways: a legible column behind a scrollbar beats words broken
+ * mid-word in view.
+ *
+ * `openDone` names the folded nodes open on screen: their finished task
+ * titles are drawn as nodes and count towards the word floor of their column.
+ */
+export function columnMinWidths(
+  stations: GraphStation[],
+  available: number,
+  gutters: readonly number[],
+  measure: GraphTextMeasure,
+  openDone: ReadonlySet<string> = new Set(),
+): number[] {
+  const wordFloors = stations.map((s) =>
+    s.hasWork ? columnWordWidth(s, measure, openDone) : GRAPH_EMPTY_COLUMN,
+  );
+  const floors = stations.map((s, i) =>
+    s.hasWork ? Math.max(GRAPH_WORK_FLOOR, wordFloors[i]!) : GRAPH_EMPTY_COLUMN,
+  );
+  if (available <= 0) return floors;
+  const empty = stations.filter((s) => !s.hasWork).length;
+  const work = stations.length - empty;
+  if (work === 0) return floors;
+  // What the row spends around the columns: its padding and the real gutters
+  // (the trailing channel included). The empty columns are already inside
+  // `floors`, so they are not subtracted here: `total` counts them once.
+  const furniture = GRAPH_ROW_PAD * 2 + gutters.reduce((sum, w) => sum + w, 0);
+  const room = available - furniture;
+  const total = floors.reduce((sum, w) => sum + w, 0);
+  if (total <= room) return floors;
+  // Every work column can give the part of its floor above its own word need
+  // (that gap is its `GRAPH_WORK_FLOOR` share, not a word's). Columns that
+  // only need their word give it last.
+  let deficit = total - room;
+  const out = [...floors];
+  for (let i = 0; i < stations.length && deficit > 0; i += 1) {
+    if (!stations[i]!.hasWork) continue;
+    const give = Math.min(deficit, out[i]! - wordFloors[i]!);
+    out[i] = out[i]! - give;
+    deficit -= give;
+  }
+  // Still short: keep the word floors and let the scroller scroll. Nothing is
+  // squeezed under what its words need.
+  return out;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Branch: the nodes a focus lights up                                        */
 /* ------------------------------------------------------------------------- */
 
@@ -1203,7 +1483,6 @@ function pickCorridor(
   }
   return { y, from, to, key };
 }
-
 
 /** Remove consecutive duplicate points so the rounded corners are well formed. */
 function dedupe(points: Array<{ x: number; y: number }>): Array<{ x: number; y: number }> {

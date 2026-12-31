@@ -863,4 +863,3 @@ test("drawer filters: Needs you is only awaiting_human, Open is every open task,
   assert.equal(filterCount(tasks, "done"), 2);
   assert.equal(filterCount(tasks, "all"), 7);
 });
-

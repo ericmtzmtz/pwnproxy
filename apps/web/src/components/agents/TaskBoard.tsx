@@ -173,14 +173,20 @@ function FinishedCard({
         selected ? "border-primary-400 bg-primary-900/20" : "border-neutral-800 bg-neutral-900 hover:bg-neutral-800"
       }`}
     >
-      <p class="truncate text-xs font-medium text-neutral-100" title={task.title}>
+      <p
+        class="line-clamp-2 text-xs font-medium text-neutral-100 [overflow-wrap:anywhere]"
+        title={task.title}
+      >
         {task.title}
       </p>
-      <p class="mt-0.5 flex items-center gap-1.5 text-[11px] text-neutral-400">
+      <p class="mt-0.5 flex min-w-0 items-start gap-1.5 text-[11px] text-neutral-400">
         <SpecialistAvatar role={task.role} size="xs" />
-        <span class="truncate">{specialist}</span>
-        <span class="ml-auto flex-none">{state.label}</span>
+        {/* The specialist's name is never cut: it wraps inside the card. */}
+        <span class="min-w-0 [overflow-wrap:anywhere]" title={specialist}>
+          {specialist}
+        </span>
       </p>
+      <p class="text-[11px] text-neutral-400">{state.label}</p>
       {task.summary && (
         <p class="mt-1 line-clamp-2 break-words text-[11px] text-neutral-300">{task.summary}</p>
       )}
@@ -303,7 +309,9 @@ function EmptyAreaStrip({ area }: { area: BoardArea }) {
       class="flex min-h-0 min-w-0 flex-col"
     >
       <header class="flex min-h-[2.25rem] flex-none items-baseline gap-2 px-1 pb-1">
-        <h2 class="break-words text-xs font-semibold leading-tight text-neutral-400">
+        {/* The strip is 48 px wide: a heading longer than that ("Validation")
+            breaks inside the word rather than running past the strip. */}
+        <h2 class="min-w-0 text-xs font-semibold leading-tight text-neutral-400 [overflow-wrap:anywhere]">
           {area.label}
         </h2>
       </header>

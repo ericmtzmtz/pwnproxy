@@ -41,6 +41,7 @@ import {
   formatHostBudget,
   formatStopResult,
   humanizeToken,
+  chatComposerState,
   isActiveRunConflict,
   isOverBudget,
   isSystemEventType,
@@ -405,6 +406,33 @@ test("workspaceNotice: null for pwnagent, exact sentence for external and unknow
   assert.equal(workspaceNotice("pwnagent"), null);
   assert.equal(workspaceNotice("external"), "External run: another agent client controls it");
   assert.equal(workspaceNotice(null), "Run origin is unknown: controls are hidden to stay safe");
+});
+
+test("chat composer: live pwnagent composes, finished pwnagent offers New run, another client only explains", () => {
+  // A live run this page controls keeps the normal textarea.
+  assert.deepEqual(chatComposerState("pwnagent", "running"), { kind: "compose" });
+  assert.deepEqual(chatComposerState("pwnagent", "awaiting_approval"), { kind: "compose" });
+  // A finished pwnagent run says so and offers the page's New run dialog.
+  for (const status of ["completed", "failed", "stopped_on_proof", "abandoned"]) {
+    assert.deepEqual(chatComposerState("pwnagent", status), { kind: "ended" }, status);
+  }
+  // Another client controls the run whatever its status: the page's own
+  // notice, and no button (nothing is started from here).
+  for (const status of ["running", "awaiting_approval", "completed", "abandoned"]) {
+    assert.deepEqual(
+      chatComposerState("external", status),
+      { kind: "notice", reason: "External run: another agent client controls it" },
+      status,
+    );
+  }
+  assert.deepEqual(chatComposerState(undefined, "running"), {
+    kind: "notice",
+    reason: "Run origin is unknown: controls are hidden to stay safe",
+  });
+  assert.deepEqual(chatComposerState(null, "completed"), {
+    kind: "notice",
+    reason: "Run origin is unknown: controls are hidden to stay safe",
+  });
 });
 
 /* ---------- endpoints, requests and budget ---------- */

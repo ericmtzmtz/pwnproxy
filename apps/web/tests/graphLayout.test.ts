@@ -19,12 +19,19 @@ import assert from "node:assert/strict";
 
 import {
   GRAPH_AGENT_RAIL_INSET,
+  GRAPH_CHANNEL_GAP,
   GRAPH_CHANNEL_MARGIN,
+  GRAPH_EMPTY_COLUMN,
+  GRAPH_GUTTER_LEAN,
   GRAPH_LANE_GAP,
+  GRAPH_WORK_CAP,
   branchKeys,
   buildEdges,
   buildGraphModel,
+  columnMinWidths,
+  columnWordWidth,
   foldedNodeKey,
+  gutterWidths,
   isFinishedTask,
   layoutGraph,
   originLit,
@@ -32,9 +39,12 @@ import {
   samplePolyline,
   stationCountLabel,
   stationStateLabel,
+  taskColumns,
   taskKey,
   type GraphEdge,
   type GraphMeasure,
+  type GraphStation,
+  type GraphTextMeasure,
   type MeasuredBox,
   type RailTone,
 } from "../src/components/agents/graphLayout.ts";
@@ -1009,4 +1019,259 @@ test("branch: a folded finished task uses the folded node key while closed and i
   const openLit = branchKeys(modelOpen, "task:t4", openDone);
   assert.ok(openLit.has("task:t5"));
   assert.ok(!openLit.has("done:chains:chain-builder"));
+});
+
+/* ------------------------------------------------------------------------- */
+/* Column widths: the longest word of every column sets its floor             */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * A deterministic measure: 0.6 em per character at weight 400, 0.65 at 500 and
+ * 0.7 at 600. Exact numbers a test can state, so the floors are read off by
+ * hand.
+ */
+const measureAt: GraphTextMeasure = (text, size, weight) => {
+  const em = weight === 600 ? 0.7 : weight === 500 ? 0.65 : 0.6;
+  return Math.round(text.length * size * em * 100) / 100;
+};
+
+/** One work station: a title per specialist, and the station name from the area. */
+function station(areaId: string, titles: string[], agentLabel = "Api audit", stateLabel = "Working"): GraphStation {
+  const area = BOARD_AREAS.find((a) => a.id === areaId) ?? BOARD_AREAS[0]!;
+  const tasks = titles.map((title, i) => task({ id: `${areaId}-${i}`, title, role: "api-audit", status: "in_progress" }));
+  return {
+    area,
+    state: "working",
+    needsYou: false,
+    working: true,
+    column: "active",
+    agents: [
+      {
+        role: "api-audit",
+        label: agentLabel,
+        stateLabel,
+        tone: "active",
+        working: true,
+        needsYou: false,
+        onlyFinished: false,
+        foldedKey: null,
+        foldedLabel: "",
+        foldedDone: [],
+        foldedDiscarded: [],
+        tasks,
+      },
+    ],
+    hasWork: true,
+    countLabel: "1 working",
+  };
+}
+
+/** One work station whose specialist has a finished task folded under `foldedKey`. */
+function foldedStation(areaId: string, foldedTitle: string, foldedKey: string): GraphStation {
+  const base = station(areaId, ["check"]);
+  const agent = base.agents[0]!;
+  const finished = task({ id: `${areaId}-f`, title: foldedTitle, role: "api-audit", status: "done" });
+  return {
+    ...base,
+    agents: [
+      {
+        ...agent,
+        tasks: agent.tasks,
+        foldedKey,
+        foldedLabel: "1 done",
+        foldedDone: [finished],
+        foldedDiscarded: [],
+      },
+    ],
+  };
+}
+
+function emptyStation(areaId: string): GraphStation {
+  const area = BOARD_AREAS.find((a) => a.id === areaId) ?? BOARD_AREAS[0]!;
+  return {
+    area,
+    state: "empty",
+    needsYou: false,
+    working: false,
+    column: "empty",
+    agents: [],
+    hasWork: false,
+    countLabel: "",
+  };
+}
+
+test("column widths: a long word sets its column's floor, over GRAPH_WORK_FLOOR", () => {
+  // "enumeration" (11 chars) at 11 px normal: 11 * 11 * 0.6 = 72.6, plus the
+  // task indent (50 left + 8 right) and the 1 px slack = 131.6 -> ceil 132.
+  const a = station("testing", ["enumeration job"]);
+  assert.equal(columnWordWidth(a, measureAt), 132);
+  // The other column's longest word is the station name "Validation":
+  // 10 * 12 * 0.7 = 84, plus the station indent (20 left) and the slack = 105.
+  // Under the floor, so its floor is GRAPH_WORK_FLOOR.
+  const b = station("validation", ["check"]);
+  assert.equal(columnWordWidth(b, measureAt), 105);
+  assert.deepEqual(columnMinWidths([a, b], 0, [24, 8], measureAt), [132, 112]);
+});
+
+test("column widths: the widest word sets the floor, not the longest one", () => {
+  // Two words of the same length, one of them wider: the floor comes from the
+  // wider one ("checkout" 48 px, not "Validate" 41 px).
+  const table: Record<string, number> = { Validate: 41, checkout: 48, chain: 28 };
+  const measure: GraphTextMeasure = (text, size, weight) => {
+    if (text === "Validate" || text === "checkout" || text === "chain") return table[text]!;
+    return measureAt(text, size, weight);
+  };
+  const a = station("validation", ["Validate the checkout chain"]);
+  // 48 + 50 + 8 + 1 = 107.
+  assert.equal(columnWordWidth(a, measure), 107);
+});
+
+test("column widths: a word wider than GRAPH_WORK_CAP stops at the cap", () => {
+  // "supercalifragilistic" (20 chars): 20 * 11 * 0.6 = 132 + 58 + 1 = 191.
+  // "antiestablishmentarianism" (26 chars): 26 * 11 * 0.6 = 171.6 + 59 = 230.6
+  // -> 231, capped at GRAPH_WORK_CAP (200).
+  const under = station("testing", ["supercalifragilistic"]);
+  assert.equal(columnWordWidth(under, measureAt), 191);
+  const over = station("testing", ["antiestablishmentarianism"]);
+  assert.equal(columnWordWidth(over, measureAt), GRAPH_WORK_CAP);
+  assert.equal(GRAPH_WORK_CAP, 200);
+});
+
+test("column widths: with just enough room every column keeps its floor", () => {
+  const a = station("testing", ["enumeration job"]); // floor 132
+  const b = station("validation", ["check"]); // floor 112
+  // furniture = PAD*2 (16) + gutters ([24, 8] = 32) = 48; floors sum 244.
+  assert.deepEqual(columnMinWidths([a, b], 48 + 244, [24, 8], measureAt), [132, 112]);
+  // One pixel less: the column above its word need gives what it has (112 -> 111).
+  assert.deepEqual(columnMinWidths([a, b], 48 + 243, [24, 8], measureAt), [132, 111]);
+});
+
+test("column widths: no room at all keeps the word floors and does not squeeze further", () => {
+  const a = station("testing", ["enumeration job"]); // floor 132, word need 132
+  const b = station("validation", ["check"]); // floor 112, word need 105
+  // Room 52: b gives its 7 px of floor above its word, a keeps 132; the
+  // canvas then asks for 237 and the scroller scrolls.
+  assert.deepEqual(columnMinWidths([a, b], 100, [24, 8], measureAt), [132, 105]);
+  // Room 0: nothing shrinks under its word.
+  assert.deepEqual(columnMinWidths([a, b], 48, [24, 8], measureAt), [132, 105]);
+});
+
+test("column widths: an opened folded node's task titles set a floor of their own", () => {
+  // The folded task's title "cartografiar" (12 chars at 11 px, 0.6 em) is
+  // 12 * 11 * 0.6 = 79.2 + 50 + 8 + 1 = 138.2 -> ceil 139 once the node is
+  // opened; closed, the column only carries "1 done" and "check".
+  const s = foldedStation("testing", "cartografiar", "done:testing:api-audit");
+  assert.equal(columnWordWidth(s, measureAt), columnWordWidth(station("testing", ["check"]), measureAt));
+  assert.equal(columnWordWidth(s, measureAt, new Set(["done:testing:api-audit"])), 139);
+});
+
+test("column widths: an empty column is counted once against the room", () => {
+  // Work column whose word asks less than GRAPH_WORK_FLOOR (wordFloor 105 ->
+  // floor 112) plus one empty column (56). The row spends 16 px of padding and
+  // its gutters ([8, 8] = 16) before the columns: 32. The floors sum 112 + 56
+  // = 168. Just enough space: 32 + 168 = 200 -> [112, 56], nothing shrinks.
+  const a = station("validation", ["check"]);
+  const e = emptyStation("surface");
+  assert.deepEqual(columnMinWidths([a, e], 32 + 168, [8, 8], measureAt), [112, 56]);
+  // One pixel less: the work column gives 1 px of its floor above its word
+  // need (112 -> 111); the empty column stays 56.
+  assert.deepEqual(columnMinWidths([a, e], 32 + 167, [8, 8], measureAt), [111, 56]);
+});
+
+test("column widths: an empty column is GRAPH_EMPTY_COLUMN and gives nothing", () => {
+  const a = station("testing", ["enumeration job"]);
+  const e = emptyStation("surface");
+  // furniture = 16 + 0 + gutters ([8, 8] = 16) + one empty (56) = 88.
+  assert.deepEqual(columnMinWidths([a, e], 0, [8, 8], measureAt), [132, GRAPH_EMPTY_COLUMN]);
+  assert.equal(GRAPH_EMPTY_COLUMN, 56);
+  // Empty stays 56 even with almost no room: it is not a work column.
+  assert.deepEqual(columnMinWidths([a, e], 60, [8, 8], measureAt), [132, 56]);
+});
+
+/* ------------------------------------------------------------------------- */
+/* Gutters: only the ones an origin line needs                                */
+/* ------------------------------------------------------------------------- */
+
+test("gutterWidths: no edges every gutter stays lean (the trailing channel too)", () => {
+  const model = branchModel();
+  const cols = new Map<string, number>();
+  model.stations.forEach((s, i) => {
+    for (const a of s.agents) for (const t of a.tasks) cols.set(t.id, i);
+  });
+  const widths = gutterWidths(model.stations, [], cols);
+  // One entry per gap the row draws: stations.length entries, the last one
+  // the trailing channel right of the last column.
+  assert.deepEqual(widths, model.stations.map(() => GRAPH_GUTTER_LEAN));
+  assert.equal(widths.length, model.stations.length);
+});
+
+test("gutterWidths: a child and mother widen their own channels and every gutter between them", () => {
+  const model = branchModel();
+  const cols = new Map<string, number>();
+  model.stations.forEach((s, i) => {
+    for (const a of s.agents) for (const t of a.tasks) cols.set(t.id, i);
+  });
+  // t1 (testing) -> t2 (testing): same column, only that column's channel.
+  const sameCol = gutterWidths(model.stations, [{ child: "task:t2", parent: "task:t1" }], cols);
+  const testingIdx = model.stations.findIndex((s) => s.area.id === "testing");
+  sameCol.forEach((w, i) => {
+    assert.equal(w, i === testingIdx ? GRAPH_CHANNEL_GAP : GRAPH_GUTTER_LEAN, String(i));
+  });
+
+  // t4 (testing) <- t5 folded (chains): testing and chains widen, and the
+  // corridor crosses the gutters strictly between them.
+  const across = gutterWidths(
+    model.stations,
+    [{ child: "done:chains:chain-builder", parent: "task:t4" }],
+    cols,
+  );
+  const chainsIdx = model.stations.findIndex((s) => s.area.id === "chains");
+  const lo = Math.min(testingIdx, chainsIdx);
+  const hi = Math.max(testingIdx, chainsIdx);
+  for (let i = 0; i < across.length; i += 1) {
+    const used = i >= lo && i <= hi;
+    assert.equal(across[i], used ? GRAPH_CHANNEL_GAP : GRAPH_GUTTER_LEAN, String(i));
+  }
+});
+
+test("taskColumns: a finished task of an opened folded node keeps its station", () => {
+  // t2 is done (chains, chain-builder) and its mother t1 is active (testing,
+  // api-audit). Opened, the line leaves the child's own task: `task:t2`, which
+  // `taskColumns` must place in chains, or the gutter stays lean.
+  const tasks = [
+    task({ id: "t1", role: "api-audit", status: "in_progress" }),
+    task({ id: "t2", role: "chain-builder", status: "done", parent_id: "t1" }),
+  ];
+  const openDone = new Set(["done:chains:chain-builder"]);
+  const model = buildGraphModel(tasks, undefined, openDone);
+  assert.deepEqual(
+    model.edges.map((e) => [e.child, e.parent]),
+    [["task:t2", "task:t1"]],
+  );
+  const cols = taskColumns(model);
+  const chainsIdx = model.stations.findIndex((s) => s.area.id === "chains");
+  const testingIdx = model.stations.findIndex((s) => s.area.id === "testing");
+  assert.equal(cols.get("t2"), chainsIdx);
+  assert.equal(cols.get("t1"), testingIdx);
+  // The gutter between testing and chains is the corridor; the lineage runs
+  // from the testing column to the chains one: both their channels widen and
+  // every gutter strictly between them, the rest stays lean.
+  const widths = gutterWidths(model.stations, model.edges, cols);
+  const lo = Math.min(testingIdx, chainsIdx);
+  const hi = Math.max(testingIdx, chainsIdx);
+  for (let i = 0; i < widths.length; i += 1) {
+    const used = i >= lo && i <= hi;
+    assert.equal(widths[i], used ? GRAPH_CHANNEL_GAP : GRAPH_GUTTER_LEAN, String(i));
+  }
+});
+
+test("gutterWidths: an edge end with no station widens nothing", () => {
+  const model = branchModel();
+  const cols = new Map<string, number>();
+  const widths = gutterWidths(
+    model.stations,
+    [{ child: "task:missing", parent: "task:also-missing" }],
+    cols,
+  );
+  assert.deepEqual(widths, model.stations.map(() => GRAPH_GUTTER_LEAN));
 });

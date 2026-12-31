@@ -103,15 +103,22 @@ export function specialistLabel(role: string | null | undefined): string {
  * Name of a specialist: the catalog's display name when the catalog knows the
  * role, else {@link specialistLabel}. Blank catalog names are ignored, and
  * the lookup normalises the key's case and trimming like {@link areaOf} does.
+ *
+ * A catalog name that is merely the role key again (`pwnproxy-scope` stored as
+ * its own `name`, which is how the imported hunt catalog reads) carries no
+ * information the key does not: the key-derived label wins ("Pwnproxy scope").
+ * Any other name — "API audit", "Cartógrafo" — is respected as given.
  */
 export function specialistName(role: string | null | undefined, names?: RoleNameMap): string {
   const raw = (role ?? "").trim();
   if (raw && names) {
     const direct = (names[raw] ?? "").trim();
-    if (direct) return direct;
+    if (direct && direct.toLowerCase() !== raw.toLowerCase()) return direct;
     const lower = raw.toLowerCase();
     for (const [key, value] of Object.entries(names)) {
-      if (key.trim().toLowerCase() === lower && value.trim()) return value.trim();
+      if (key.trim().toLowerCase() === lower && value.trim() && value.trim().toLowerCase() !== lower) {
+        return value.trim();
+      }
     }
   }
   return specialistLabel(raw);
