@@ -835,7 +835,8 @@ class TestTreeToolDocumentation:
         assert "poetry run pwnproxy-mcp" in doc
         assert "~26 tools" not in doc
         assert '{"method":"list_tools","id":1}' not in doc
-        assert "47 tools" in doc
+        assert "63 tools" in doc
+        assert "47 tools" not in doc
 
 
 class TestKindVocabularyDocumentation:

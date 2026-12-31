@@ -491,6 +491,11 @@ EXPECTED_TOOLS = frozenset(
         "list_hunt_approvals",
         "get_hunt_budget",
         "close_hunt_run",
+        "pwnagent_state",
+        "pwnagent_chat",
+        "pwnagent_board",
+        "pwnagent_coverage",
+        "pwnagent_post_message",
         "health_check",
         "raw_send",
     }
@@ -664,6 +669,10 @@ UNIVERSAL_ARGS = {
     "host": "api.example.test",
     "route_template": "/orders/{id}",
     "summary": "done",
+    "text": "hello from a machine client",
+    "author": "mcp",
+    "after_id": 0,
+    "limit": 100,
 }
 
 

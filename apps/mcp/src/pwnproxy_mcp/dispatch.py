@@ -29,6 +29,13 @@ from .hunt_builders import (
     build_hunt_run_list_params,
 )
 from .intruder_tools import call_intruder_run
+from .pwnagent_tools import (
+    call_pwnagent_board,
+    call_pwnagent_chat,
+    call_pwnagent_coverage,
+    call_pwnagent_post_message,
+    call_pwnagent_state,
+)
 from .raw_tools import call_raw_send
 from .scan_tools import build_scan_params
 
@@ -224,6 +231,15 @@ async def dispatch_call(tool_name: str, arguments: dict, *, get_client, configur
                 status=arguments["status"], summary=arguments.get("summary") or ""
             ),
         ),
+        # PwnAgent (D11): four READ routes (state/chat/board/coverage) and the
+        # ONE machine write ``POST /pwnagent/external/messages``. There is NO
+        # entry for kick, /chat POST, answers, approvals, stop or board edits:
+        # those belong to a person (verified by ``TestPwnAgentTools``).
+        "pwnagent_state": lambda: call_pwnagent_state(c, arguments),
+        "pwnagent_chat": lambda: call_pwnagent_chat(c, arguments),
+        "pwnagent_board": lambda: call_pwnagent_board(c, arguments),
+        "pwnagent_coverage": lambda: call_pwnagent_coverage(c, arguments),
+        "pwnagent_post_message": lambda: call_pwnagent_post_message(c, arguments),
         "health_check": lambda: c.get("/health"),
     }
     handler = mapping.get(tool_name)

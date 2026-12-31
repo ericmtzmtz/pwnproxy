@@ -533,7 +533,11 @@ escape backslashes, e.g. `C:\\tools\\pwnproxy`):
 The MCP server is a thin integration layer over the pwnproxy platform, covering the proxy
 lifecycle, flows (`search_flows`, `replay_flow`, `raw_send`), findings, sessions, repeater,
 intruder, tasks, plugins, scans, the cartographer (`run_cartographer`, `get_app_map`,
-`get_app_tree`, `propose_discard`, `list_discards`, `withdraw_discard`) and `health_check`. It authenticates with `~/.pwnproxy/mcp-token` (scope `agent`), created by the
+`get_app_tree`, `propose_discard`, `list_discards`, `withdraw_discard`), the PwnAgent run
+(`pwnagent_state`, `pwnagent_chat`, `pwnagent_board`, `pwnagent_coverage`, and the one write
+`pwnagent_post_message` — saved as `external`, untrusted, it cannot answer a question or lift a
+brake: posting to a braked run stores the message with `turn: null`, the run staying braked; no
+tool kicks, answers, decides, stops or edits the board) and `health_check`. It authenticates with `~/.pwnproxy/mcp-token` (scope `agent`), created by the
 first `pwnproxy start`; `PWNPROXY_MCP_TOKEN` in the `env` block replaces it (`PWNPROXY_API_TOKEN`,
 scope `full`, is ignored). With the `agent` scope the server refuses (`403`) to write a plugin's
 secret fields, run an action declared `requires_scope="full"`, send a raw request for real
