@@ -25,7 +25,7 @@ validated before anything executes.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -63,6 +63,8 @@ __all__ = [
     "build_digest",
     "build_messages",
     "collect_digest_inputs",
+    "host_rejection_reason",
+    "host_scope_refusal",
     "run_orchestrator_turn",
 ]
 
@@ -209,12 +211,19 @@ run simply waits for a person. Waiting is a valid answer.
 
 @dataclass(frozen=True)
 class OrchestratorDeps:
-    """Everything one orchestrator turn reads and writes through."""
+    """Everything one orchestrator turn reads and writes through.
+
+    ``get_scope`` is the live scope **provider**, never an instance: the
+    session scope is replaced whenever a person edits it or switches
+    session (``SessionManager.get_scope``), and every decision of the
+    turn (the digest the model reads, its host verdicts) must read the
+    scope in force at that moment.
+    """
 
     pwnagent: PwnAgentService
     hunt: HuntService
     agents: AgentsStorage
-    scope: ScopeConfig
+    get_scope: Callable[[], ScopeConfig]
 
 
 @dataclass(frozen=True)
@@ -377,7 +386,8 @@ async def collect_digest_inputs(
     database.
 
     Args:
-        deps: Services and session scope the digest reads through.
+        deps: Services and the live scope provider the digest reads
+            through.
         run_id: The hunt run the digest describes.
         trigger: Why the turn exists (``trigger`` vocabulary, D4).
         trigger_ref: Id of the message/task/approval that triggered it.
@@ -407,12 +417,13 @@ async def collect_digest_inputs(
     trigger_text = await _resolve_trigger_text(
         deps, run_id=run_id, trigger=trigger, trigger_ref=trigger_ref, tasks=tasks, approvals=approvals
     )
+    scope = deps.get_scope()
     return DigestInputs(
         run_id=run_id,
         run_status=str(run["status"]),
         started_at=run.get("started_at"),
-        scope_in=tuple(deps.scope.in_scope),
-        scope_out=tuple(deps.scope.out_of_scope),
+        scope_in=tuple(scope.in_scope),
+        scope_out=tuple(scope.out_of_scope),
         trigger_type=trigger,
         trigger_ref=trigger_ref,
         trigger_text=trigger_text,
@@ -996,6 +1007,37 @@ def _normalized_host(host: Any) -> str | None:
     return normalize_host(str(host)) or None
 
 
+def host_scope_refusal(scope: ScopeConfig, host: str | None) -> str | None:
+    """Why *host* may not be a task target right now, or ``None``.
+
+    The ONE verdict for both creating and dispatching a task (design D0,
+    task 0.9). ``host`` is a bare host (``api.example.com`` or
+    ``api.example.com:8443``): it is accepted when either
+    ``https://<host>`` or ``http://<host>`` passes
+    :meth:`ScopeConfig.target_blocked_reason` — the same strict verdict the
+    rest of Capa 1 uses, which refuses a scope that is off or has no
+    include rules (``is_in_scope`` would accept everything then).
+
+    A task without a ``host`` (read-only work) is allowed: ``None``.
+    """
+    if host is None:
+        return None
+    https_reason = scope.target_blocked_reason(f"https://{host}")
+    if https_reason is None:
+        return None
+    http_reason = scope.target_blocked_reason(f"http://{host}")
+    if http_reason is None:
+        return None
+    # The gate code (scope_off / scope_no_rules) is the same for both
+    # schemes; a plain out-of-scope verdict is the https one.
+    return https_reason
+
+
+def host_rejection_reason(status: str, refusal: str) -> str:
+    """The literal ``_RejectAction`` reason carrying the real scope code."""
+    return f"host {status} ({refusal})"
+
+
 def _transition_or_reject(current: Any, new_status: TaskStatus) -> None:
     try:
         transition_task(TaskStatus(str(current)), new_status)
@@ -1019,11 +1061,9 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
     normalized_host = _normalized_host(host)
     if host is not None and normalized_host is None:
         raise _RejectAction("invalid action: host must not be empty")
-    if normalized_host is not None and not (
-        ctx.deps.scope.is_in_scope(f"https://{normalized_host}")
-        or ctx.deps.scope.is_in_scope(f"http://{normalized_host}")
-    ):
-        raise _RejectAction("host out of scope")
+    refusal = host_scope_refusal(ctx.deps.get_scope(), normalized_host)
+    if refusal is not None:
+        raise _RejectAction(host_rejection_reason("out of scope", refusal))
     budget = _budget_value(item)
     for field_name, value in (
         ("title", title),
@@ -1086,6 +1126,12 @@ async def _dispatch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) ->
     # orchestrator must never restart a task that is waiting on a person.
     if str(task.get("status")) != TaskStatus.PROPOSED.value:
         raise _RejectAction("illegal task transition")
+    # Same host verdict as create_task, read again now: the scope may have
+    # changed since the task was proposed (a person excluded the host, or
+    # turned the scope off). A rejected dispatch leaves the task proposed.
+    refusal = host_scope_refusal(ctx.deps.get_scope(), _normalized_host(task.get("host")))
+    if refusal is not None:
+        raise _RejectAction(host_rejection_reason("out of scope", refusal))
     full_id = str(task["id"])
     try:
         await ctx.deps.pwnagent.patch_task(full_id, status="in_progress")

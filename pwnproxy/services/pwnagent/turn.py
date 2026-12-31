@@ -36,7 +36,12 @@ from pwnproxy.services.pwnagent.loop import (
     LoopResult,
     SpecialistLoop,
 )
-from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps, run_orchestrator_turn
+from pwnproxy.services.pwnagent.orchestrator import (
+    OrchestratorDeps,
+    host_rejection_reason,
+    host_scope_refusal,
+    run_orchestrator_turn,
+)
 from pwnproxy.services.pwnagent.resume import APPROVAL_QUEUE_BUSY_SUMMARY, TaskToRun, scan_tasks_to_run
 from pwnproxy.services.pwnagent.service import PwnAgentService, PwnAgentTaskNotFound
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
@@ -263,7 +268,8 @@ async def run_turn(
     """Run the orchestrator (unless skippable) and every task to resume.
 
     Args:
-        deps: Board service, hunt service, role catalog and scope.
+        deps: Board service, hunt service, role catalog and the live scope
+            provider (read on every decision, never copied at startup).
         llm: The (already metered, when the worker wraps it) model client.
         run_id: The run this claimed turn belongs to.
         trigger: The turn row's trigger (drives the orchestrator-skip rule).
@@ -328,10 +334,24 @@ async def run_turn(
                     current["status"],
                 )
                 return None
+            # Last gate before a specialist starts (task 0.9): the host verdict
+            # is read from the scope in force NOW, so a host excluded while
+            # the task waited, a scope turned off, or any dispatch path that
+            # skipped the orchestrator still never starts a loop.
+            host = current.get("host")
+            refusal = host_scope_refusal(deps.get_scope(), str(host) if host else None)
+            if refusal is not None:
+                reason = host_rejection_reason("out of scope", refusal)
+                logger.warning("task %s blocked: %s", to_run.task_id, reason)
+                return (
+                    to_run,
+                    LoopResult(outcome=LoopOutcome.BLOCKED, reason=reason),
+                    current,
+                )
             loop = SpecialistLoop(
                 service=service,
                 agents=deps.agents,
-                scope=deps.scope,
+                get_scope=deps.get_scope,
                 llm=llm,
                 registry=registry or {},
                 limits=limits,

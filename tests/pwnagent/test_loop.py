@@ -207,11 +207,12 @@ def _registry(recorder, *, contents: dict[str, str] | None = None, handlers: dic
     }
 
 
-def _loop(env: _Env, fake: FakeLLMClient, *, limits=None, on_progress=None, registry=None):
+def _loop(env: _Env, fake: FakeLLMClient, *, limits=None, on_progress=None, registry=None, get_scope=None):
     return SpecialistLoop(
         service=env.service,
         agents=env.agents,
-        scope=ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": ["admin.example.com"]}),
+        get_scope=get_scope
+        or (lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": ["admin.example.com"]})),
         llm=fake,
         registry=registry if registry is not None else _registry(env.recorder),
         limits=limits if limits is not None else LoopLimits(),

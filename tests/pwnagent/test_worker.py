@@ -110,7 +110,7 @@ class FakeLoop:
     runs: list[str] = field(default_factory=list)
     started: asyncio.Event = field(default_factory=asyncio.Event)
 
-    def __init__(self, *, service, agents, scope, llm, registry, limits, on_progress=None):
+    def __init__(self, *, service, agents, get_scope, llm, registry, limits, on_progress=None):
         self._on_progress = on_progress
 
     async def run(self, task_id: str, *, resume=None) -> LoopResult:
@@ -158,11 +158,12 @@ def _install_fake_orchestrator(monkeypatch, *, failed=False, error=None, respons
 def _make_worker(env: _Env, *, llm=None, **config_kwargs) -> PwnAgentWorker:
     config_kwargs.setdefault("max_cost_per_run_usd", 1000.0)
     config_kwargs.setdefault("max_turns_without_human", 1000)
+    scope = ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []})
     return PwnAgentWorker(
         service=env.service,
         hunt=env.hunt,
         agents=env.agents,
-        scope=ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        get_scope=lambda: scope,
         llm=llm if llm is not None else FakeLLMClient([]),
         config=PwnAgentConfig(**config_kwargs),
         task_store=env.task_store,

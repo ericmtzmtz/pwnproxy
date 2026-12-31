@@ -53,7 +53,9 @@ class _Env:
         self.agents_store = agents_store
         self.hunt_engine = hunt_engine
         self.agents_engine = agents_engine
-        self.deps = OrchestratorDeps(pwnagent=pwnagent, hunt=hunt, agents=agents_store, scope=SCOPE)
+        self.deps = OrchestratorDeps(
+            pwnagent=pwnagent, hunt=hunt, agents=agents_store, get_scope=lambda: SCOPE
+        )
 
     async def close(self) -> None:
         await self.hunt_engine.dispose()
@@ -619,7 +621,7 @@ class TestCreateTask:
             result = await _turn(env, llm, run_id)
             assert result == _expected_result(
                 reply,
-                rejected=(RejectedAction(0, "create_task", "host out of scope"),),
+                rejected=(RejectedAction(0, "create_task", "host out of scope (out_of_scope)"),),
                 failed=True,
                 error="all actions rejected",
             )
