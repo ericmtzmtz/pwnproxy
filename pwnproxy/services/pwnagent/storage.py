@@ -18,6 +18,9 @@ row; pwnagent never gets its own database file):
 - ``hunt_schedules``  -- the session's schedules (D9, task 6.1): ``interval``
   (>= 15 min), ``daily`` or ``weekly``, with their ``next_run_at`` and
   ``last_result``. Additive on pre-existing databases, like every table here.
+- ``hunt_line_reopens`` -- one reopen of an exhausted investigation line
+  (D11, ``task_lines.py``): the only repeat-cutoff state stored; the line
+  itself is derived on read.
 
 Patterns follow :mod:`pwnproxy.services.hunt.storage` exactly: dedicated
 metadata (:class:`PwnAgentBase`, never shares the app's own ``Base.metadata``
@@ -285,6 +288,34 @@ class HuntParticipantORM(PwnAgentBase):
     last_seen_at: Mapped[str] = mapped_column(String(40), default="")
 
 
+class HuntLineReopenORM(PwnAgentBase):
+    """One reopen of an exhausted investigation line (design D11).
+
+    D11: "Solo el orquestador la reabre, una vez, citando evidencia posterior
+    al cierre." The reopen is the ONE thing the repeat cutoff stores, because
+    the state of a line is otherwise derived on read from the run's rows
+    (:mod:`pwnproxy.services.pwnagent.task_lines`). One row per line per
+    run: the unique index makes a second reopen a conflict, not a race.
+
+    ``line_key`` is the normalized line (``method|host|route|class`` as the
+    cutoff's :func:`task_lines.line_key_text` joins them, lower-cased host
+    and route); ``evidence_task_ids`` is the JSON list of task ids of this
+    run the server validated as later than the exhaustion.
+    """
+
+    __tablename__ = "hunt_line_reopens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(String(36), default="")
+    line_key: Mapped[str] = mapped_column(Text, default="")
+    evidence_task_ids: Mapped[str] = mapped_column(Text, default="[]")
+    reopened_at: Mapped[str] = mapped_column(String(40), default="")
+
+    __table_args__ = (
+        Index("uq_hunt_line_reopens_run_line", "run_id", "line_key", unique=True),
+    )
+
+
 #: Every pwnagent table, in creation order. ``__table__`` types as the
 #: generic ``FromClause`` on a declarative base (not every ``FromClause`` is
 #: named), but each of these classes is a plain, single, non-polymorphic
@@ -300,6 +331,7 @@ _ALL_TABLES: tuple[Table, ...] = (
     cast(Table, HuntTurnORM.__table__),
     cast(Table, HuntParticipantORM.__table__),
     cast(Table, HuntScheduleORM.__table__),
+    cast(Table, HuntLineReopenORM.__table__),
 )
 
 

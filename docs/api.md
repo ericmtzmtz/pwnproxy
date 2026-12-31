@@ -2611,6 +2611,109 @@ query parameter is ignored.
   before the recent human messages. A use is recorded only for the lessons that stay in the
   digest after trimming, once per lesson per run.
 
+### Repeat cutoff (investigation lines) — design D11
+
+A **line** is what an investigation repeats on:
+`method + normalized route + failure class + host`, inside one run. The route
+uses the project's one route normalizer (`endpoint_pattern`: numeric ids, UUIDs
+and hex collapse to `{id}`, query dropped); the host comes from `normalize_host`;
+the class is the shared vocabulary of `task_variety` (`classify_task`). A task
+whose text names no method, no path-like token or no class has **no line**: it
+is never blocked and never shown. A human-created task is never blocked (the
+guard only lives in the orchestrator's `create_task` action).
+
+- **method and route from task text** (`_extract_request`): a task row has no
+  method/route column, so both are parsed from `title`/`request`. An absolute
+  URL is parsed (path only; its host wins over the task's `host`). A bare path
+  is accepted only at a token boundary (start, whitespace, quote, backtick,
+  bracket, `,`, `:`, `;`, `=`) — `IDOR/BOLA` is not `/BOLA`, and a URL's
+  `//host` is never a route. When a field names several different normalized
+  routes the task is ambiguous and gets no line, unless an upper-case method
+  keyword is directly followed by one route (`POST /api/x` wins); the `title`
+  decides first, and a request pair is ignored when the title names a different
+  route (the request often carries a template flow). A lower-case prose word
+  (`get the basket`) is never a method.
+- **exhausted**: after 3 finished (`done`) tasks of the line in a row without
+  new evidence, the next `create_task` on it is refused by the server
+  (`RejectAction` reason naming the line, the attempts and what to do instead).
+  Only `done` counts; `discarded`, `proposed`, `in_progress`, `awaiting_human`
+  and `blocked` do not (D11 says "finished"). An exhausted line that never used
+  its validation still accepts **one** `exploit-validator` task (the first
+  validation is free, see below).
+- **new evidence is server data, dated**: a task produced new evidence when a
+  confirmed finding of the session or a `confirmed` chain candidate of the run
+  naming the line was created between the task's creation and its close
+  (`created_at <= stamp <= closed_at`). A finding/candidate dated before the
+  task does not reset the counter. Rows without a usable timestamp never count
+  as new evidence. The task's own summary wording never counts.
+- **candidate close is evidence by link (lot 2)**: a task closed with
+  `result == "candidate"` and a `candidate_id` that exists in this run and is
+  not `rejected`/`discarded` produced new evidence for its line — an explicit
+  link, no timestamp needed (the task row itself carries the id). A plain claim
+  (`result == "candidate"` with no `candidate_id`, or an id of another run or a
+  rejected candidate) is not evidence.
+- **review rows never count (lot 2, design D5)**: a task with
+  `kind == "review"` is created and dispatched by the verification layer; it is
+  never an attempt of a line, never consumes the validation/report quota and is
+  never blocked (it is skipped before the line is grouped). A `confirmed`
+  candidate (after an upheld review) closes the line the same way a confirmed
+  finding does; the orchestrator's `update_candidate` to `confirmed` is the
+  normal path and needs no extra rule.
+- **a `propose_task` lead bypasses `create_task` (lot 2)**: a lead is a
+  `proposed` task created by a specialist (`created_by = "agent:proposal"`),
+  never through the `create_task` guard. The guard runs the **same** decision
+  when the lead is dispatched (`dispatch_task`), with the task itself excluded
+  from the counting rows: a task the guard accepted at creation (or with an
+  accepted reopen) is never refused by its own existence. A person's task is
+  never blocked. A refused lead dispatch leaves the lead `proposed` and tells
+  the orchestrator to discard it with `close_task status=discarded` and a
+  reason. A `create_task` with `dispatch: true` evaluates the check once (the
+  dispatch half is part of the same action).
+- **evidence belongs to this run**: findings are session-wide, so a finding or
+  candidate dated before the run's first task (the earliest task `created_at`)
+  came from an earlier run and never confirms this run's line nor resets a
+  counter. A pre-run confirmed finding may still be listed in the digest's
+  `findings` section, but it does not block this run's work.
+- **confirmed depends on the finding, not the role**: a line is `confirmed`
+  when a confirmed finding of the session (dated in this run) matches it or a
+  chain candidate of the run is `confirmed` and names it. A candidate that is
+  only `proposed`/`testing` (a lead, even with `evidence_flow_ids`) or
+  `rejected`/`discarded` never confirms a line. A `confirmed` line accepts
+  exactly one validation task (`exploit-validator`) and one report task
+  (`pentest-report`), then anything further is refused. The validator that
+  produces the finding may be the one that confirms the line.
+- **validation and report counting** (unconfirmed line): the first validation
+  task and the first report task are free (they do not count toward the 3);
+  every later validation or report task on a line with no confirmed finding is
+  an ordinary attempt, so repeated validators/reports exhaust the line.
+- **reopen**: only the orchestrator may reopen an exhausted line, **once**.
+  The `create_task` action carries `reopen_evidence_task_ids` (task ids of this
+  run). The server checks the run and the time (a cited task must have
+  finished after the exhaustion and its line must carry evidence), never the
+  model's text. The accepted reopen is written as a `hunt_line_reopens` row (one
+  per line per run, keyed by the uncut SHA-256 of the normalized line, so long
+  routes that collide after the 120-char display cut keep distinct keys) in the
+  same transaction as the task; the line then counts only tasks created after
+  that stamp.
+- **digest**: when any line is closed, the digest carries a bounded `lines`
+  section (`{"closed": [{line, state, tasks, evidence?, validation?, report?,
+  reopened?}], "omitted"?}`) rendered only when non-empty; the line text is
+  sanitized (`strip_hidden_chars`) and cut to 120 chars, and at most 6 rows are
+  kept. The 6144-byte cap holds with every additive section rendered together
+  (`coverage`, `session_identities`, `lines`); the trimming loop shrinks them
+  last: lessons, oldest messages down to the last 5, coverage gap examples,
+  oldest terminal tasks, task summaries, candidates, session identity items
+  (last dropped, counted in `omitted`), closed lines (last dropped, counted in
+  `omitted`), findings rows, the remaining messages, lowest-priority open tasks,
+  then half the trigger text. The `session_identities` fence note never goes.
+- **regex safety (change 5)**: the line regexes stay linear on 2048-char worst
+  cases; the URL scheme is bounded to 16 chars after a non-word boundary, and
+  `_method_route_pairs` matches at a position instead of slicing the rest of
+  the text per method token.
+
+Reopens are read internally by the digest and the guard
+(`PwnAgentService.list_line_reopens`); no REST route exposes them.
+
 ### Saved reports (contract v1)
 
 Reports the agent saves (design D13). The store is **per-session** (`<session>/hunt.db`, table
