@@ -1,5 +1,6 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
+import { ApiRequestError } from "@/api/requestError";
 
 export interface ScopeConfig {
   in_scope: string[];
@@ -17,7 +18,7 @@ export interface ScopeConfig {
 
 export async function getScope(): Promise<ScopeConfig> {
   const res = await apiFetch(`${API_BASE}/sessions/scope`);
-  if (!res.ok) throw new Error(`Failed to get scope: ${res.statusText}`);
+  if (!res.ok) throw new ApiRequestError(res.status, `Failed to get scope: HTTP ${res.status}`);
   return res.json();
 }
 

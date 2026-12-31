@@ -16,56 +16,92 @@ import { PluginsSection } from "@/components/plugins/PluginsSection";
     <PluginsSection client:load />
   </Card>
 
-  <div class="mt-6 grid grid-cols-2 gap-4">
+  <div class="mt-6 max-w-xl">
     <Card>
       <div slot="title">Proxy</div>
-      <div class="space-y-3">
-        <div>
-          <label class="mb-1 block text-xs text-neutral-400">Listen address</label>
-          <input value="127.0.0.1" class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100" readonly />
-        </div>
-        <div>
-          <label class="mb-1 block text-xs text-neutral-400">Port</label>
-          <input id="proxy-port" value="Sin dato" class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100" readonly />
-        </div>
-        <div>
-          <label class="mb-1 block text-xs text-neutral-400">Mode</label>
-          <input value="Transparent" class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100" readonly />
-        </div>
-      </div>
-    </Card>
-    <Card>
-      <div slot="title">Upstream Proxy</div>
-      <div class="space-y-3">
-        <div>
-          <label for="upstream" class="mb-1 block text-xs text-neutral-400">Upstream proxy URL</label>
-          <input id="upstream" placeholder="http://proxy:8080" class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100 placeholder-muted-500" />
-        </div>
-        <div>
-          <label for="timeout" class="mb-1 block text-xs text-neutral-400">Timeout (s)</label>
-          <input id="timeout" value="30" type="number" class="w-full rounded-md border border-neutral-700 bg-neutral-800 px-3 py-2 text-sm text-neutral-100" />
-        </div>
+      <!-- Every row is what `GET /proxy/status` reported: the page used to show
+           a fixed address, an invented "Transparent" mode and empty upstream
+           fields that were wired to nothing. -->
+      <div id="proxy-details" aria-busy="true">
+        <p class="text-xs text-muted-500">Loading…</p>
       </div>
     </Card>
   </div>
 </Base>
 
 <script>
-  import { getHealth } from "@/api/health/calls";
+  import { getProxyStatus } from "@/api/proxy/calls";
+  import { initialProxyUiState, proxyView } from "@/components/proxy/proxyState";
+  import { el } from "@/utils/dom";
+  import { createLatestGuard } from "@/utils/latestOnly";
+  import { failureDetail } from "@/utils/sourceResult";
+  import type { ProxyStatus } from "@/api/proxy/types";
 
-  const proxyPortInput = document.getElementById("proxy-port");
+  const box = document.getElementById("proxy-details");
+  const guard = createLatestGuard();
 
-  /** Show the port the proxy really listens on — never a hardcoded one. */
-  async function loadProxyPort() {
-    if (!(proxyPortInput instanceof HTMLInputElement)) return;
+  function render(status: ProxyStatus): void {
+    if (!box) return;
+    const view = proxyView({ ...initialProxyUiState, status });
+    const rows: [string, string, boolean][] = [
+      ["Listen address", view.address ?? "Not bound yet", true],
+      ["Status", view.label, false],
+      ["Traffic capture", status.capture_enabled ? "On" : "Off", false],
+      ["TLS verification", status.ssl_insecure ? "Off (insecure)" : "On", false],
+      ["Upstream proxy", status.upstream ?? "None", status.upstream !== null],
+    ];
+    // The server's stored reason for a failed start, when there is one.
+    if (view.message) rows.push(["Last error", view.message, false]);
+
+    const list = el("dl", "grid grid-cols-[10rem_1fr] gap-x-4 gap-y-3");
+    for (const [term, value, mono] of rows) {
+      list.append(
+        el("dt", "text-xs text-neutral-400", term),
+        el(
+          "dd",
+          mono ? "break-all font-mono text-xs text-neutral-100" : "text-xs text-neutral-100",
+          value,
+        ),
+      );
+    }
+    box.replaceChildren(list);
+    box.setAttribute("aria-busy", "false");
+  }
+
+  function renderUnavailable(detail: string): void {
+    if (!box) return;
+    box.setAttribute("aria-busy", "false");
+    const wrap = el("div", "space-y-1");
+    wrap.setAttribute("role", "alert");
+    const retry = el(
+      "button",
+      "mt-2 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs font-medium text-neutral-200 transition-colors hover:bg-neutral-700",
+      "Retry",
+    );
+    retry.type = "button";
+    retry.addEventListener("click", () => void loadProxy());
+    wrap.append(
+      el("p", "text-sm font-semibold text-neutral-300", "Unavailable"),
+      el("p", "text-xs text-muted-500", detail),
+      retry,
+    );
+    box.replaceChildren(wrap);
+  }
+
+  async function loadProxy(): Promise<void> {
+    if (!box) return;
+    const ticket = guard.next();
+    box.setAttribute("aria-busy", "true");
+    box.replaceChildren(el("p", "text-xs text-muted-500", "Loading…"));
     try {
-      const health = await getHealth();
-      const port = health.checks.proxy?.port;
-      proxyPortInput.value = typeof port === "number" ? String(port) : "Sin dato";
-    } catch {
-      proxyPortInput.value = "Sin dato";
+      const status = await getProxyStatus();
+      if (!guard.isCurrent(ticket)) return;
+      render(status);
+    } catch (err) {
+      if (!guard.isCurrent(ticket)) return;
+      renderUnavailable(failureDetail(err));
     }
   }
 
-  void loadProxyPort();
+  void loadProxy();
 </script>

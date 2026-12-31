@@ -9,6 +9,7 @@ import Card from "@/ui/Card.astro";
     <p class="mt-0.5 text-sm text-neutral-400">Define which targets are in scope for scanning</p>
   </div>
 
+  <div id="scope-error" class="mb-4 hidden" role="alert"></div>
   <div id="scope-status-bar" class="w-full"></div>
   <div id="scope-scan-warning" class="w-full"></div>
 
@@ -16,22 +17,40 @@ import Card from "@/ui/Card.astro";
     <Card>
       <div slot="title">In Scope</div>
       <div class="mb-3 flex gap-2">
-        <input id="in-scope-input" placeholder="*.example.com" class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-500" />
-        <button id="add-in-scope-btn" class="rounded-md bg-solid px-2 py-1.5 text-xs font-medium text-white hover:bg-solid-hover">Add</button>
+        <input
+          id="in-scope-input"
+          aria-label="In-scope rule pattern"
+          placeholder="*.example.com"
+          class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-500"
+        />
+        <button
+          id="add-in-scope-btn"
+          aria-label="Add in-scope rule"
+          class="rounded-md bg-solid px-2 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
+        >Add</button>
       </div>
       <div id="include-list" class="max-h-100 overflow-y-auto">
-        <div class="py-8 text-center text-sm text-muted-600">No targets configured</div>
+        <div class="py-8 text-center text-sm text-muted-600">Loading…</div>
       </div>
     </Card>
 
     <Card>
       <div slot="title">Excluded</div>
       <div class="mb-3 flex gap-2">
-        <input id="exclude-input" placeholder="*.bad.com" class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-500" />
-        <button id="add-exclude-btn" class="rounded-md bg-solid px-2 py-1.5 text-xs font-medium text-white hover:bg-solid-hover">Add</button>
+        <input
+          id="exclude-input"
+          aria-label="Excluded rule pattern"
+          placeholder="*.bad.com"
+          class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-500"
+        />
+        <button
+          id="add-exclude-btn"
+          aria-label="Add excluded rule"
+          class="rounded-md bg-solid px-2 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
+        >Add</button>
       </div>
       <div id="exclude-list" class="max-h-100 overflow-y-auto">
-        <div class="py-8 text-center text-sm text-muted-600">No exclusions</div>
+        <div class="py-8 text-center text-sm text-muted-600">Loading…</div>
       </div>
     </Card>
 
@@ -41,6 +60,7 @@ import Card from "@/ui/Card.astro";
         <p class="mb-3 text-xs text-muted-500">Upload a Burp Suite project config JSON to import scope rules.</p>
         <input
           id="burp-file"
+          aria-label="Burp Suite config JSON file"
           type="file"
           accept=".json"
           class="mb-3 block w-full text-xs text-neutral-400 file:mr-2 file:rounded file:border-0 file:bg-primary-800 file:px-2 file:py-1 file:text-xs file:font-medium file:text-primary-200 hover:file:bg-solid"
@@ -62,20 +82,40 @@ import Card from "@/ui/Card.astro";
         <div class="flex flex-wrap items-center gap-6">
           <div>
             <span class="text-xs text-muted-500">Include rules</span>
-            <p id="summary-include" class="text-lg font-bold text-neutral-50">0</p>
+            <p id="summary-include" class="text-lg font-bold text-neutral-50">—</p>
           </div>
           <div>
             <span class="text-xs text-muted-500">Exclude rules</span>
-            <p id="summary-exclude" class="text-lg font-bold text-neutral-50">0</p>
+            <p id="summary-exclude" class="text-lg font-bold text-neutral-50">—</p>
           </div>
-           <div>
-             <span class="text-xs text-muted-500">Scope file</span>
-             <p id="summary-file" class="text-sm font-mono text-neutral-400 break-all">~/.pwnproxy/sessions/default/scope.json</p>
-           </div>
         </div>
       </Card>
     </div>
   </div>
+
+  <dialog
+    id="disable-scope-dialog"
+    aria-labelledby="disable-scope-title"
+    class="m-auto w-full max-w-md rounded-lg border border-neutral-800 bg-neutral-900 p-5 text-neutral-100 backdrop:bg-neutral-950/80"
+  >
+    <h2 id="disable-scope-title" class="text-sm font-semibold text-neutral-50">Turn the scope off?</h2>
+    <p class="mt-2 text-xs text-neutral-300">
+      Out-of-scope traffic will no longer be filtered out, and active scanners will pause until
+      the scope is turned on again.
+    </p>
+    <div class="mt-4 flex justify-end gap-2">
+      <button
+        id="scope-cancel-btn"
+        type="button"
+        class="rounded-md border border-neutral-700 bg-neutral-800 px-3 py-1.5 text-xs font-medium text-neutral-200 transition-colors hover:bg-neutral-700"
+      >Keep scope on</button>
+      <button
+        id="scope-confirm-btn"
+        type="button"
+        class="rounded-md border border-danger-800 bg-danger-900/20 px-3 py-1.5 text-xs font-medium text-danger-400 transition-colors hover:bg-danger-900/40"
+      >Turn it off</button>
+    </div>
+  </dialog>
 </Base>
 
 <script>
@@ -83,6 +123,7 @@ import Card from "@/ui/Card.astro";
   import { getScope, updateScope } from "@/api/scope/calls";
   import type { ScopeConfig } from "@/api/scope/calls";
   import { el } from "@/utils/dom";
+  import { failureDetail } from "@/utils/sourceResult";
 
   let scope: ScopeConfig = {
     in_scope: [],
@@ -91,28 +132,104 @@ import Card from "@/ui/Card.astro";
     active_scan_allowed: false,
     active_scan_blocked_reason: null,
   };
+  /** True only after a successful load: nothing is saved over a scope we never read. */
+  let loaded = false;
+  /** A save is in flight; the toggle does not take a second click. */
+  let saving = false;
 
+  const errorBox = document.getElementById("scope-error");
   const includeList = document.getElementById("include-list") as HTMLDivElement;
   const excludeList = document.getElementById("exclude-list") as HTMLDivElement;
   const summaryInclude = document.getElementById("summary-include") as HTMLParagraphElement;
   const summaryExclude = document.getElementById("summary-exclude") as HTMLParagraphElement;
   const inScopeInput = document.getElementById("in-scope-input") as HTMLInputElement;
   const excludeInput = document.getElementById("exclude-input") as HTMLInputElement;
+  const addIncludeBtn = document.getElementById("add-in-scope-btn") as HTMLButtonElement | null;
+  const addExcludeBtn = document.getElementById("add-exclude-btn") as HTMLButtonElement | null;
   const fileInput = document.getElementById("burp-file") as HTMLInputElement;
   const importBtn = document.getElementById("import-btn") as HTMLButtonElement;
   const importResult = document.getElementById("import-result") as HTMLDivElement;
+  const dialog = document.getElementById("disable-scope-dialog") as HTMLDialogElement | null;
 
-  async function loadScope() {
-    try {
-      scope = await getScope();
-      renderAll();
-    } catch { /* silent */ }
+  function setControlsEnabled(enabled: boolean): void {
+    if (addIncludeBtn) addIncludeBtn.disabled = !enabled;
+    if (addExcludeBtn) addExcludeBtn.disabled = !enabled;
   }
 
-  async function saveScope() {
+  function clearError(): void {
+    if (!errorBox) return;
+    errorBox.classList.add("hidden");
+    errorBox.replaceChildren();
+  }
+
+  function showScopeError(title: string, detail: string, retry: (() => void) | null): void {
+    if (!errorBox) return;
+    errorBox.className = "mb-4 rounded-lg border border-danger-800 bg-danger-900/20 px-4 py-3";
+    const wrap = el("div", "space-y-1");
+    wrap.append(
+      el("p", "text-sm font-medium text-danger-400", title),
+      el("p", "text-xs text-neutral-300", detail),
+    );
+    if (retry) {
+      const button = el(
+        "button",
+        "mt-2 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1 text-xs font-medium text-neutral-200 transition-colors hover:bg-neutral-700",
+        "Retry",
+      );
+      button.type = "button";
+      button.addEventListener("click", () => {
+        clearError();
+        retry();
+      });
+      wrap.append(button);
+    }
+    errorBox.replaceChildren(wrap);
+  }
+
+  /** The scope could not be read: show that, never an empty scope that looks real. */
+  function renderLoadFailure(detail: string): void {
+    setControlsEnabled(false);
+    showScopeError("Scope unavailable", detail, () => void loadScope());
+    document.getElementById("scope-status-bar")?.replaceChildren();
+    document.getElementById("scope-scan-warning")?.replaceChildren();
+    includeList.replaceChildren(el("div", "py-8 text-center text-sm text-muted-600", "Unavailable"));
+    excludeList.replaceChildren(el("div", "py-8 text-center text-sm text-muted-600", "Unavailable"));
+    summaryInclude.textContent = "—";
+    summaryExclude.textContent = "—";
+  }
+
+  async function loadScope(options: { keepError?: boolean } = {}): Promise<boolean> {
+    setControlsEnabled(false);
+    try {
+      scope = await getScope();
+      loaded = true;
+      setControlsEnabled(true);
+      if (!options.keepError) clearError();
+      renderAll();
+      return true;
+    } catch (err) {
+      loaded = false;
+      renderLoadFailure(failureDetail(err));
+      return false;
+    }
+  }
+
+  async function saveScope(action: string): Promise<boolean> {
     try {
       await updateScope(scope);
-    } catch { /* silent */ }
+      clearError();
+      return true;
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to update scope";
+      window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
+        detail: { title: "Scope not saved", message, severity: "error" },
+      }));
+      // Show the server's truth again: the failed change must not stay on
+      // screen as if it had been saved.
+      await loadScope({ keepError: true });
+      showScopeError(`${action} failed`, message, null);
+      return false;
+    }
   }
 
   // Render scope status bar
@@ -129,22 +246,53 @@ import Card from "@/ui/Card.astro";
 
     const button = el(
       "button",
-      `cursor-pointer rounded-md border ${on ? "border-danger-800 bg-danger-900/20 text-danger-400 hover:bg-danger-900/40" : "border-success-800 bg-success-900/20 text-success-400 hover:bg-success-900/40"} px-3 py-1 text-xs font-medium transition-colors`,
-      on ? "Disable" : "Enable",
+      `cursor-pointer rounded-md border ${on ? "border-danger-800 bg-danger-900/20 text-danger-400 hover:bg-danger-900/40" : "border-success-800 bg-success-900/20 text-success-400 hover:bg-success-900/40"} px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50`,
+      on ? "Turn scope off" : "Turn scope on",
     );
+    button.type = "button";
     button.id = "scope-status-toggle";
+    button.disabled = saving || !loaded;
     button.addEventListener("click", async () => {
-      scope.enabled = !scope.enabled;
-      await saveScope();
-      renderAll();
-      window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
-        detail: { title: "Scope toggled", message: `Scope filtering is now ${scope.enabled ? "ON" : "OFF"}`, severity: "info" },
-      }));
+      if (!loaded || saving) return;
+      if (scope.enabled) {
+        // Turning the scope off is the destructive direction: ask first.
+        if (dialog && typeof dialog.showModal === "function") {
+          dialog.showModal();
+        } else if (window.confirm("Turn the scope off? Out-of-scope traffic will no longer be filtered out, and active scanners will pause.")) {
+          await setScopeEnabled(false);
+        }
+        return;
+      }
+      await setScopeEnabled(true);
     });
 
     row.append(left, button);
     bar.replaceChildren(row);
   }
+
+  async function setScopeEnabled(next: boolean): Promise<void> {
+    if (!loaded || saving) return;
+    saving = true;
+    scope.enabled = next;
+    renderScopeStatus();
+    const ok = await saveScope(next ? "Turning the scope on" : "Turning the scope off");
+    saving = false;
+    if (!loaded) return;
+    renderScopeStatus();
+    if (ok) {
+      // Re-read so the active-scanning verdict on this page is the server's.
+      await loadScope();
+      window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
+        detail: { title: "Scope saved", message: `Scope filtering is now ${next ? "ON" : "OFF"}`, severity: "info" },
+      }));
+    }
+  }
+
+  document.getElementById("scope-cancel-btn")?.addEventListener("click", () => dialog?.close());
+  document.getElementById("scope-confirm-btn")?.addEventListener("click", () => {
+    dialog?.close();
+    void setScopeEnabled(false);
+  });
 
   // Render the include/exclude lists and summary
   function renderAll() {
@@ -196,14 +344,23 @@ import Card from "@/ui/Card.astro";
         "delete-rule rounded px-1.5 py-0.5 text-xs text-muted-500 hover:text-danger-500 hover:bg-neutral-800",
         "✕",
       );
+      remove.type = "button";
+      remove.setAttribute(
+        "aria-label",
+        kind === "in" ? `Remove ${item} from scope` : `Remove ${item} from exclusions`,
+      );
+      remove.title = kind === "in" ? "Remove from scope" : "Remove from exclusions";
       remove.addEventListener("click", async () => {
+        if (!loaded) return;
         if (kind === "in") scope.in_scope.splice(i, 1);
         else scope.out_of_scope.splice(i, 1);
-        await saveScope();
-        await loadScope();
-        window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
-          detail: { title: "Rule deleted", message: "Scope rule removed", severity: "info" },
-        }));
+        const ok = await saveScope(kind === "in" ? "Removing the in-scope rule" : "Removing the excluded rule");
+        if (ok) {
+          await loadScope();
+          window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
+            detail: { title: "Rule deleted", message: "Scope rule removed", severity: "info" },
+          }));
+        }
       });
       row.append(label, remove);
       return row;
@@ -213,32 +370,38 @@ import Card from "@/ui/Card.astro";
 
 
   // Add rules
-  document.getElementById("add-in-scope-btn")?.addEventListener("click", async () => {
+  addIncludeBtn?.addEventListener("click", async () => {
+    if (!loaded) return;
     const val = inScopeInput.value.trim();
     if (!val) return;
     scope.in_scope.push(val);
-    inScopeInput.value = "";
-    await saveScope();
-    await loadScope();
+    const ok = await saveScope("Adding the in-scope rule");
+    if (ok) {
+      inScopeInput.value = "";
+      await loadScope();
+    }
   });
 
   // Allow adding rules by pressing Enter
-  inScopeInput.addEventListener("keydown", async (e) => {
-    if (e.key === "Enter") (document.getElementById("add-in-scope-btn") as HTMLButtonElement)?.click();
+  inScopeInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") addIncludeBtn?.click();
   });
-  
+
   // Exclude rules
-  document.getElementById("add-exclude-btn")?.addEventListener("click", async () => {
+  addExcludeBtn?.addEventListener("click", async () => {
+    if (!loaded) return;
     const val = excludeInput.value.trim();
     if (!val) return;
     scope.out_of_scope.push(val);
-    excludeInput.value = "";
-    await saveScope();
-    await loadScope();
+    const ok = await saveScope("Adding the excluded rule");
+    if (ok) {
+      excludeInput.value = "";
+      await loadScope();
+    }
   });
 
-  excludeInput.addEventListener("keydown", async (e) => {
-    if (e.key === "Enter") (document.getElementById("add-exclude-btn") as HTMLButtonElement)?.click();
+  excludeInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") addExcludeBtn?.click();
   });
 
   // Burp import
@@ -281,5 +444,5 @@ import Card from "@/ui/Card.astro";
     }
   });
 
-  loadScope();
+  void loadScope();
 </script>

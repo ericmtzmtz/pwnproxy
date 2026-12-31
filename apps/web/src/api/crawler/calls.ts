@@ -1,5 +1,6 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
+import { ApiRequestError } from "@/api/requestError";
 import type { PaginatedDiscoveredUrls, CrawlStartRequest, CrawlStatus } from "./types";
 
 /**
@@ -24,7 +25,7 @@ export async function listDiscoveredUrls(
   const params = new URLSearchParams({ page: String(page), per_page: String(perPage) });
   if (source) params.set("source", source);
   const res = await apiFetch(`${API_BASE}/crawler/urls?${params}`);
-  if (!res.ok) throw new Error(`Failed to list crawler URLs: ${res.statusText}`);
+  if (!res.ok) throw new ApiRequestError(res.status, `Failed to list crawler URLs: HTTP ${res.status}`);
   return res.json();
 }
 

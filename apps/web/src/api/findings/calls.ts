@@ -1,5 +1,6 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
+import { ApiRequestError } from "@/api/requestError";
 import type { PaginatedFindings, TriageVerdict } from "./types";
 
 export async function listFindings(
@@ -12,7 +13,24 @@ export async function listFindings(
   if (severity) params.set("severity", severity);
   if (verdict) params.set("verdict", verdict);
   const res = await apiFetch(`${API_BASE}/findings?${params}`);
-  if (!res.ok) throw new Error(`Failed to list findings: ${res.statusText}`);
+  if (!res.ok) throw new ApiRequestError(res.status, `Failed to list findings: HTTP ${res.status}`);
+  return res.json();
+}
+
+/**
+ * Findings of one scanner, paged on the server. `total` is the scanner's whole
+ * count, not the length of the page in hand.
+ */
+export async function listFindingsByScanner(
+  scanner: string,
+  page = 1,
+  perPage = 20,
+): Promise<PaginatedFindings> {
+  const params = new URLSearchParams({ page: String(page), per_page: String(perPage) });
+  const res = await apiFetch(`${API_BASE}/findings/${encodeURIComponent(scanner)}?${params}`);
+  if (!res.ok) {
+    throw new ApiRequestError(res.status, `Failed to list findings: HTTP ${res.status}`);
+  }
   return res.json();
 }
 

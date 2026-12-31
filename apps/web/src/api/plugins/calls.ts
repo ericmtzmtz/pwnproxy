@@ -1,5 +1,6 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
+import { ApiRequestError } from "@/api/requestError";
 import type { PluginListResponse, ToggleResponse } from "./types";
 
 /**
@@ -27,7 +28,7 @@ function serverDetail(body: unknown): string | null {
 export async function listPlugins(): Promise<PluginListResponse> {
   const res = await apiFetch(`${API_BASE}/plugins`);
   if (!res.ok) {
-    throw new Error(`Failed to list plugins: ${res.statusText}`);
+    throw new ApiRequestError(res.status, `Failed to list plugins: HTTP ${res.status}`);
   }
   return res.json();
 }
