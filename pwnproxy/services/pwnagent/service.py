@@ -294,6 +294,11 @@ _FIELD_LIMITS: dict[str, int] = {
     #: Not given its own D3 number for ``hunt_messages.payload``; borrowed
     #: from hunt's own ``payload`` cap (same conceptual field).
     "payload": 8 * 1024,
+    #: Lot 2 (D4): the JSON criteria list (1..6 criteria x 300 chars + the
+    #: answered evidence), capped so a giant old-format criteria list can't
+    #: exceed a column write; generous enough for the normal 6 x 300 chars.
+    "acceptance": 4 * 1024,
+    "criteria_result": 16 * 1024,
 }
 
 #: ``hunt_messages.author_kind`` (D3). Not promoted to ``contracts.py``:
@@ -389,8 +394,35 @@ def _check_field_size(field: str, value: Any) -> None:
         raise FieldTooLarge(field, limit)
 
 
+def _row_depth(row: HuntTaskORM) -> int:
+    depth = row.depth
+    if isinstance(depth, bool) or not isinstance(depth, int):
+        return 0
+    return max(0, depth)
+
+
+def _row_proposal(row: HuntTaskORM) -> dict[str, Any] | None:
+    """Written ``proposal`` JSON of a proposed task (legacy NULL -> ``None``)."""
+    from pwnproxy.services.pwnagent.proposals import load_proposal
+
+    if not row.proposal:
+        return None
+    return load_proposal(row.proposal)
+
+
 def _task_item(row: HuntTaskORM, *, report_id: int | None = None) -> dict[str, Any]:
-    """Published shape of one task (``report_id`` is the board's D13 link)."""
+    """Published shape of one task (board contract section 1).
+
+    ``report_id`` is the board's D13 link (master). ``review``,
+    ``verdict``/``verdict_reasons`` and ``waiting`` are filled by the caller
+    (``_with_review_inverse``/``_with_waiting``) -- this pure function cannot
+    query. A task with no review reads ``review: null``; a review row carries
+    its own verdict, and a work task's ``kind`` is ``"work"``. Lot 2b adds
+    ``depth``, ``proposal``, ``discard_reason`` and ``waiting`` (always null
+    here until the caller computes it).
+    """
+    kind = row.kind or "work"
+    verdict = row.verdict if row.verdict else None
     return {
         "id": row.id,
         "run_id": row.run_id,
@@ -414,6 +446,21 @@ def _task_item(row: HuntTaskORM, *, report_id: int | None = None) -> dict[str, A
         "agent_state": _loads(row.agent_state, None),
         "report_id": report_id,
         "evidence_task_ids": _loads(row.evidence_task_ids, None),
+        "kind": kind,
+        "acceptance": _loads(row.acceptance, None),
+        "criteria_result": _loads(row.criteria_result, None),
+        "result": row.result if row.result else None,
+        "candidate_id": row.candidate_id,
+        "review_requested": bool(row.review_requested),
+        "review": None,
+        "verdict": verdict if kind == "review" else None,
+        "verdict_reasons": (row.verdict_reasons or None) if kind == "review" and verdict else None,
+        # Board contract sections 1 and 2: ``waiting`` is computed by
+        # the caller from the task's open question (``waiting_map``).
+        "depth": _row_depth(row),
+        "proposal": _row_proposal(row),
+        "discard_reason": (row.discard_reason or None) if row.status == "discarded" else None,
+        "waiting": None,
     }
 
 
@@ -568,9 +615,18 @@ class PwnAgentService:
             change). Pure reads never notify.
     """
 
-    def __init__(self, engine: AsyncEngine, *, on_change: ChangeListener | None = None) -> None:
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        *,
+        on_change: ChangeListener | None = None,
+        flow_id_checker: Callable[[list[int]], Awaitable[set[int]]] | None = None,
+        role_checker: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> None:
         self._engine = engine
         self._on_change = on_change
+        self._flow_id_checker = flow_id_checker
+        self._role_checker = role_checker
         self._factory = async_sessionmaker(engine, expire_on_commit=False)
         #: Cheap to construct (holds only the engine and a session factory,
         #: per its own docstring) -- built once here instead of per call.
@@ -688,6 +744,50 @@ class PwnAgentService:
         if change.item["status"] in TERMINAL_STATES:
             raise PwnAgentRunTerminal(RUN_TERMINAL_DETAIL)
         return change.events
+
+    async def _validated_evidence_task_ids(
+        self, run_id: str, evidence_task_ids: Sequence[str] | None
+    ) -> list[str] | None:
+        """Normalize ``evidence_task_ids`` for a new task of *run_id*.
+
+        The same rules the orchestrator's ``create_task`` action enforces
+        (design D5 / evidence hand-over): at most
+        :data:`~pwnproxy.services.pwnagent.evidence_handover.MAX_EVIDENCE_TASKS`
+        ids, each one an existing task of THIS run, duplicates collapsed,
+        order kept. ``None`` (or an empty list) stays ``None``.
+
+        Raises:
+            ValueError: too many ids, an id that is not a non-empty string, or
+                an id that is not a task of *run_id*.
+        """
+        if not evidence_task_ids:
+            return None
+        from pwnproxy.services.pwnagent.evidence_handover import MAX_EVIDENCE_TASKS
+
+        ids = list(evidence_task_ids)
+        if len(ids) > MAX_EVIDENCE_TASKS:
+            raise ValueError(
+                f"evidence_task_ids allows at most {MAX_EVIDENCE_TASKS} task ids"
+            )
+        normalized: list[str] = []
+        for task_id in ids:
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError("evidence_task_ids must be a list of task ids")
+            candidate = task_id.strip()
+            try:
+                row = await self.get_task(candidate)
+            except PwnAgentTaskNotFound:
+                raise ValueError(
+                    f"evidence_task_ids cites an unknown task ({candidate[:36]})"
+                ) from None
+            if str(row.item.get("run_id") or "") != run_id:
+                raise ValueError(
+                    f"evidence_task_ids cites a task of another run ({candidate[:36]})"
+                )
+            full = str(row.item["id"])
+            if full not in normalized:
+                normalized.append(full)
+        return normalized or None
 
     async def log_rejected_action(self, run_id: str, *, detail: str) -> PwnAgentChange:
         """Record one rejected orchestrator action in the hunt event log (D5).
@@ -1042,6 +1142,74 @@ class PwnAgentService:
 
     # -- tasks --------------------------------------------------------------
 
+    async def _with_review_inverse(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Attach the computed ``review`` object to one board task item.
+
+        The link is stored once (the review row's ``parent_id``); the
+        contract publishes the inverse on the reviewed task. One query per
+        item here; list reads use :meth:`_with_review_inverses` (a single
+        query for the whole page) so a board never costs N queries.
+        """
+        from pwnproxy.services.pwnagent.verification import review_inverse_map
+
+        target = dict(item)
+        if target.get("kind") == "review":
+            target["review"] = None
+        else:
+            reviews = await review_inverse_map(self._engine, [str(target["id"])])
+            target["review"] = reviews.get(str(target["id"]))
+        return (await self._with_waiting_all([target]))[0]
+
+    async def _with_review_inverses(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Attach ``review`` to a whole list of board tasks with ONE query."""
+        from pwnproxy.services.pwnagent.verification import review_inverse_map
+
+        work_ids = [str(item["id"]) for item in items if item.get("kind") != "review"]
+        reviews = await review_inverse_map(self._engine, work_ids) if work_ids else {}
+        result: list[dict[str, Any]] = []
+        for item in items:
+            target = dict(item)
+            if target.get("kind") == "review":
+                target["review"] = None
+            else:
+                target["review"] = reviews.get(str(target["id"]))
+            result.append(target)
+        return await self._with_waiting_all(result)
+
+    async def _with_waiting_all(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Attach ``waiting`` to a list of tasks with ONE message query."""
+        from pwnproxy.services.pwnagent.proposals import WAITING_KINDS, waiting_map
+
+        awaiting_ids = [
+            str(item["id"]) for item in items if item.get("status") == "awaiting_human"
+        ]
+        explicit: dict[str, str | None] = {}
+        if awaiting_ids:
+            async with self._factory() as session:
+                rows = (
+                    await session.execute(
+                        select(HuntTaskORM.id, HuntTaskORM.waiting_kind).where(
+                            HuntTaskORM.id.in_(awaiting_ids)
+                        )
+                    )
+                ).all()
+                explicit = {str(task_id): kind for task_id, kind in rows}
+        probes: list[dict[str, Any]] = []
+        for item in items:
+            probe = dict(item)
+            if item.get("status") == "awaiting_human":
+                kind = explicit.get(str(item["id"]))
+                if isinstance(kind, str) and kind in WAITING_KINDS:
+                    probe["_waiting_kind"] = kind
+            probes.append(probe)
+        computed = await waiting_map(self._engine, probes)
+        for item in items:
+            if item.get("status") != "awaiting_human":
+                item["waiting"] = None
+            else:
+                item["waiting"] = computed.get(str(item["id"]))
+        return items
+
     async def create_task(
         self,
         run_id: str,
@@ -1059,15 +1227,39 @@ class PwnAgentService:
         priority: int = 50,
         parent_id: str | None = None,
         evidence_task_ids: Sequence[str] | None = None,
+        acceptance: list[dict[str, str]] | None = None,
+        review_requested: bool = False,
+        kind: str = "work",
+        candidate_id: str | None = None,
+        blocked_summary: str | None = None,
     ) -> PwnAgentChange:
         """Propose a new work-board task, ``status: proposed`` (D3, D5 ``create_task``).
 
+        ``acceptance`` is the JSON-ready list of ``{"id", "text"}`` criteria
+        (validated here by shape only: 1..6, unique ids, text <= 300 chars --
+        see :func:`pwnproxy.services.pwnagent.verification.normalize_acceptance`);
+        ``None`` for a task created without them (a person's task). A
+        ``kind = "review"`` row is created by the verification layer only.
+
+        ``blocked_summary`` (review layer only) inserts the row ALREADY
+        ``blocked`` with that ``summary`` and ``closed_at`` set -- the review
+        created while the role catalog has no enabled ``reviewer`` role
+        (design D5). It goes through this same method (and its notification
+        and hunt event) instead of a raw insert.
+
         ``evidence_task_ids`` is the optional list of earlier board tasks of
         the same run whose stored results this task depends on; stored as a
-        JSON list on the task row (``None`` when not given).
+        JSON list on the task row (``None`` when not given). Validated here
+        too (at most 10 ids, each an existing task of this run): the
+        orchestrator checks the same thing before calling, and the review
+        layer copies the parent's ids, so no caller can bypass the rule.
 
         Raises:
             FieldTooLarge: Any text field exceeds its D3 byte cap.
+            ValueError: ``acceptance`` is not a valid criteria list, or
+                ``kind`` is not ``"work"``/``"review"``, or
+                ``evidence_task_ids`` breaks its limits (more than 10 ids, or
+                an id that is not a task of this run).
             HuntRunNotFound: Unknown run id (404).
             PwnAgentRunTerminal: The run is already terminal (D17, 409).
         """
@@ -1082,6 +1274,18 @@ class PwnAgentService:
         _check_field_size("request", sanitized_request)
         sanitized_expected = sanitize_text(expected) if expected else None
         _check_field_size("expected", sanitized_expected)
+        dumped_acceptance: str | None = None
+        if acceptance is not None:
+            from pwnproxy.services.pwnagent.verification import normalize_acceptance
+
+            normalized = normalize_acceptance(acceptance)
+            dumped_acceptance = _dumps(normalized)
+            _check_field_size("acceptance", dumped_acceptance)
+        if kind not in ("work", "review"):
+            raise ValueError(f"unknown task kind {kind!r}")
+        sanitized_blocked = sanitize_text(blocked_summary) if blocked_summary else None
+        _check_field_size("summary", sanitized_blocked)
+        normalized_evidence = await self._validated_evidence_task_ids(run_id, evidence_task_ids)
         sweep_events = await self._require_run_open(run_id)
         now = utc_now_iso()
         row = HuntTaskORM(
@@ -1096,18 +1300,30 @@ class PwnAgentService:
             request=sanitized_request,
             expected=sanitized_expected,
             budget=budget,
-            status=TaskStatus.PROPOSED.value,
+            status=(
+                TaskStatus.PROPOSED.value
+                if sanitized_blocked is None
+                else TaskStatus.BLOCKED.value
+            ),
             priority=priority,
             parent_id=parent_id,
             created_by=created_by,
             created_at=now,
             updated_at=now,
-            closed_at=None,
-            summary=None,
+            closed_at=now if sanitized_blocked is not None else None,
+            summary=sanitized_blocked,
             agent_state=None,
             evidence_task_ids=(
-                json.dumps(list(evidence_task_ids)) if evidence_task_ids else None
+                json.dumps(normalized_evidence) if normalized_evidence else None
             ),
+            acceptance=dumped_acceptance,
+            criteria_result=None,
+            kind=kind,
+            candidate_id=None if candidate_id is None else str(candidate_id),
+            review_requested=bool(review_requested),
+            result=None,
+            verdict=None,
+            verdict_reasons=None,
         )
         async with self._factory() as session:
             session.add(row)
@@ -1122,7 +1338,8 @@ class PwnAgentService:
             payload={"task_id": row.id, "title": sanitized_title, "created_by": created_by},
         )
         change = PwnAgentChange(
-            item=_task_item(row, report_id=None), events=(*events, *sweep_events)
+            item=await self._with_review_inverse(_task_item(row, report_id=None)),
+            events=(*events, *sweep_events),
         )
         await self._notify("task", change)
         await lifecycle.emit(
@@ -1144,14 +1361,41 @@ class PwnAgentService:
         summary: str | None = None,
         agent_state: dict[str, Any] | None = None,
         priority: int | None = None,
+        result: str | None = None,
+        criteria_result: list[dict[str, Any]] | None = None,
+        verdict: str | None = None,
+        verdict_reasons: str | None = None,
+        candidate_id: int | str | None = None,
+        discard_reason: str | None = None,
+        waiting_kind: str | None = None,
+        clear_waiting_kind: bool = False,
+        acceptance: list[dict[str, str]] | None = None,
     ) -> PwnAgentChange:
         """Transition a task and/or update its summary/paused state (D3, D5 ``close_task``).
 
         Closing a task (``done``/``discarded``) clears ``agent_state`` in
         the same UPDATE: a terminal task has no loop left to resume.
+        ``result``/``criteria_result`` record how a specialist closed the
+        task (D4: ``candidate``/``clean``/``partial``, or ``blocked``) and
+        the answered criteria; ``verdict``/``verdict_reasons`` record a
+        review's close (D5); ``candidate_id`` links a ``candidate`` close to
+        the hunt chain candidate the specialist named in ``finish_task``
+        (stored as text, the column is ``String(36)``).
+
+        ``waiting_kind`` is the explicit wait kind of an ``awaiting_human``
+        task: giving one sets it, ``clear_waiting_kind=True`` (or any
+        transition that leaves ``awaiting_human``) clears it in the same
+        UPDATE -- the kind of one wait never sticks to the next. Leaving
+        ``waiting_kind`` out keeps the stored value while the task stays
+        ``awaiting_human``.
+
+        When a ``kind = "review"`` row changes status, its reviewed task is
+        notified again too: the computed ``review`` inverse of that task
+        changed (board contract section 1).
 
         Raises:
-            ValueError: None of *status*/*summary*/*agent_state*/*priority* was given.
+            ValueError: None of *status*/*summary*/*agent_state*/*priority*/
+                the close fields was given.
             PwnAgentTaskNotFound: Unknown task id (404).
             InvalidTaskTransition: The task is ALREADY terminal -- raised for
                 ANY write, not only a ``status`` change -- or *status* is not
@@ -1177,12 +1421,53 @@ class PwnAgentService:
         call keeps the mirrored event described in the module docstring's
         mapping table.
         """
-        if status is None and summary is None and agent_state is None and priority is None:
-            raise ValueError("patch_task requires at least one of status/summary/agent_state/priority")
+        if (
+            status is None
+            and summary is None
+            and agent_state is None
+            and priority is None
+            and result is None
+            and criteria_result is None
+            and verdict is None
+            and verdict_reasons is None
+            and candidate_id is None
+            and discard_reason is None
+            and waiting_kind is None
+            and not clear_waiting_kind
+            and acceptance is None
+        ):
+            raise ValueError(
+                "patch_task requires at least one of status/summary/agent_state/"
+                "priority/result/criteria_result/verdict/verdict_reasons/candidate_id/"
+                "discard_reason/waiting_kind/clear_waiting_kind/acceptance"
+            )
         sanitized_summary = sanitize_text(summary) if summary else None
         _check_field_size("summary", sanitized_summary)
         dumped_agent_state = _dumps(sanitize_value(agent_state)) if agent_state is not None else None
         _check_field_size("agent_state", dumped_agent_state)
+        if result is not None and result not in ("candidate", "clean", "partial", "blocked"):
+            raise ValueError(f"unknown task result {result!r}")
+        sanitized_discard_reason = sanitize_text(discard_reason) if discard_reason else None
+        if sanitized_discard_reason is not None and len(sanitized_discard_reason) > 500:
+            sanitized_discard_reason = sanitized_discard_reason[:500]
+        if waiting_kind is not None and waiting_kind not in ("account", "question", "approval"):
+            raise ValueError(f"unknown waiting kind {waiting_kind!r}")
+        dumped_criteria_result: str | None = None
+        if criteria_result is not None:
+            from pwnproxy.services.pwnagent.verification import criteria_result_json
+
+            dumped_criteria_result = criteria_result_json(criteria_result)
+            _check_field_size("criteria_result", dumped_criteria_result)
+        if verdict is not None and verdict not in ("upheld", "refuted", "inconclusive"):
+            raise ValueError(f"unknown review verdict {verdict!r}")
+        sanitized_reasons = sanitize_text(verdict_reasons) if verdict_reasons else None
+        _check_field_size("summary", sanitized_reasons)
+        dumped_acceptance: str | None = None
+        if acceptance is not None:
+            from pwnproxy.services.pwnagent.verification import normalize_acceptance
+
+            dumped_acceptance = _dumps(normalize_acceptance(acceptance))
+            _check_field_size("acceptance", dumped_acceptance)
         async with self._factory() as session:
             row = await session.get(HuntTaskORM, task_id)
             if row is None:
@@ -1208,6 +1493,34 @@ class PwnAgentService:
                 row.priority = priority
             if dumped_agent_state is not None:
                 row.agent_state = dumped_agent_state
+            if result is not None:
+                row.result = result
+            if dumped_criteria_result is not None:
+                row.criteria_result = dumped_criteria_result
+            if verdict is not None:
+                row.verdict = verdict
+            if sanitized_reasons is not None:
+                row.verdict_reasons = sanitized_reasons
+            if candidate_id is not None:
+                row.candidate_id = str(candidate_id)
+            if sanitized_discard_reason is not None and new_status is TaskStatus.DISCARDED:
+                row.discard_reason = sanitized_discard_reason
+            # Board contract section 2: ``waiting`` is null whenever the task
+            # is not ``awaiting_human``. The explicit kind lives only while the
+            # task waits, so giving one sets it (and implies the awaiting
+            # state the caller sets alongside) and any write that leaves
+            # ``awaiting_human`` clears it in the same UPDATE.
+            if waiting_kind is not None:
+                row.waiting_kind = waiting_kind
+            elif new_status is not TaskStatus.AWAITING_HUMAN or clear_waiting_kind:
+                row.waiting_kind = None
+            if dumped_acceptance is not None:
+                row.acceptance = dumped_acceptance
+            # Lot 2b (task 2b.7): the server records what happened to a
+            # proposal when its row is dispatched, discarded or closed. Never
+            # from model text.
+            if row.created_by == "agent:proposal":
+                self._record_proposal_decision(row, new_status, status, result)
             if new_status in TERMINAL_TASK_STATES:
                 # A closed task has no loop left to resume: its checkpoint
                 # dies with it, in this same UPDATE (never a separate write
@@ -1215,6 +1528,9 @@ class PwnAgentService:
                 # agent_state, which the line above may just have set.
                 row.agent_state = None
             row.updated_at = utc_now_iso()
+            await self._record_upheld_notice(
+                session, row=row, new_status=new_status, verdict=verdict
+            )
             await session.commit()
             # D13 "Informes guardados": a ``pentest-report`` task that ends
             # ``done`` without a saved report keeps its summary as one, so no
@@ -1249,11 +1565,18 @@ class PwnAgentService:
                 payload={"task_id": task_id, "status": row.status, "agent_role": row.role},
             )
         change = PwnAgentChange(
-            item=_task_item(row, report_id=await self._report_id_of(task_id)),
+            item=await self._with_review_inverse(
+                _task_item(row, report_id=await self._report_id_of(task_id))
+            ),
             events=(*events, *sweep_events),
         )
         if status is not None or summary is not None or priority is not None:
             await self._notify("task", change)
+            if status is not None and row.kind == "review" and row.parent_id:
+                # The reviewed task's computed ``review`` inverse changed too:
+                # notify it again so a board watching the parent sees the new
+                # review status/verdict (contract section 1).
+                await self.notify_task(row.parent_id)
         if status is not None and (new_status in TERMINAL_TASK_STATES or new_status is TaskStatus.BLOCKED):
             # A task is finished for subscribers when it stops moving: terminal
             # (``done``/``discarded``) or ``blocked`` (the loop gave up on it
@@ -1270,6 +1593,353 @@ class PwnAgentService:
             )
         return change
 
+    @staticmethod
+    def _record_proposal_decision(
+        row: HuntTaskORM,
+        new_status: TaskStatus,
+        status: str | None,
+        result: str | None,
+    ) -> None:
+        """Update the server-recorded outcome of a proposal (task 2b.7).
+
+        ``dispatched`` is set once (the first time the row leaves
+        ``proposed``); ``discarded`` and its reason when it ends discarded;
+        ``useful`` when it was dispatched and closed ``done`` with
+        ``candidate`` and a review that is not ``refuted`` (the review result
+        arrives later; :func:`pwnproxy.services.pwnagent.proposal_metrics`
+        combines the row's ``proposal_decision`` with the review rows, so
+        this flag records the dispatched+candidate half and the metric reader
+        applies the review half -- never a model's opinion).
+        """
+        from pwnproxy.services.pwnagent.proposals import (
+            dump_decision,
+            load_decision,
+        )
+
+        decision = load_decision(row)
+        # ``dispatched`` (contract section 5: "approved = ever dispatched") is
+        # set the first time the task enters a running state. A lead discarded
+        # straight from ``proposed`` was never approved. ``row.status`` is the
+        # pre-update value here, so once set the flag is never cleared.
+        if new_status in (
+            TaskStatus.IN_PROGRESS,
+            TaskStatus.AWAITING_HUMAN,
+            TaskStatus.BLOCKED,
+            TaskStatus.DONE,
+        ) and not decision.get("dispatched"):
+            decision["dispatched"] = True
+        if new_status is TaskStatus.DISCARDED:
+            decision["discarded"] = True
+            decision["discard_reason"] = row.discard_reason
+        if new_status is TaskStatus.DONE:
+            closed = result or row.result
+            if closed is not None:
+                decision["closed_result"] = closed
+        if not decision:
+            return
+        row.proposal_decision = dump_decision(decision)
+
+    async def propose_task(
+        self,
+        run_id: str,
+        *,
+        origin_task_id: str,
+        suggested_role: str,
+        title: str,
+        reason: str,
+        question: str | None = None,
+        evidence_flow_ids: list[int] | None = None,
+        host: str | None = None,
+        role_version: int | None = None,
+    ) -> PwnAgentChange:
+        """A specialist leaves a lead: a ``proposed`` task for another role (2b.1).
+
+        Never dispatches. Origin task, run and depth come from the origin row
+        (the loop's context), never from a model argument. Limits are checked
+        inside the single ``BEGIN IMMEDIATE`` transaction of
+        :func:`pwnproxy.services.pwnagent.proposals.propose_task`.
+
+        Raises:
+            ProposalRefused: A limit, a duplicate, an unknown/non-assignable
+                role or bad evidence; nothing is written.
+            PwnAgentTaskNotFound: The origin task is unknown.
+            HuntRunNotFound / PwnAgentRunTerminal: Unknown or closed run.
+        """
+        from pwnproxy.services.pwnagent import proposals
+
+        origin = (await self.get_task(origin_task_id)).item
+        if str(origin.get("kind") or "") == "review":
+            raise proposals.ProposalRefused(
+                "review_cannot_propose", "a review task cannot propose leads"
+            )
+        if not suggested_role:
+            raise proposals.ProposalRefused("role_not_assignable", "suggested_role is required")
+        if suggested_role in proposals.NON_ASSIGNABLE_ROLES:
+            raise proposals.ProposalRefused(
+                "role_not_assignable",
+                f"role {suggested_role} cannot be the suggested role of a proposal",
+            )
+        if self._role_checker is not None and not await self._role_checker(suggested_role):
+            raise proposals.ProposalRefused(
+                "role_not_assignable",
+                f"unknown or disabled role {suggested_role}",
+            )
+        flow_ids = proposals.normalize_evidence_flow_ids(evidence_flow_ids or [])
+        if flow_ids:
+            available = await self.session_flow_ids(flow_ids)
+            missing = [flow_id for flow_id in flow_ids if flow_id not in available]
+            if missing:
+                raise proposals.ProposalRefused(
+                    "evidence_not_found",
+                    f"evidence flow ids not in the active session: "
+                    f"{', '.join(str(m) for m in missing[:5])}",
+                )
+        normalized_host = sanitize_text(normalize_host(host)) if host else None
+        sanitized_title = sanitize_text(title).strip()
+        if not sanitized_title:
+            raise proposals.ProposalRefused("invalid_title", "title must not be empty")
+        if len(sanitized_title) > 300:
+            sanitized_title = sanitized_title[:300]
+        sanitized_question = sanitize_text(question) if question else None
+        if sanitized_question and len(sanitized_question.encode("utf-8")) > 2 * 1024:
+            raise proposals.ProposalRefused("invalid_question", "question exceeds 2048 bytes")
+        sanitized_reason = proposals.proposal_reason_text(reason)
+        if not sanitized_reason:
+            raise proposals.ProposalRefused("invalid_reason", "reason must not be empty")
+        sweep_events = await self._require_run_open(run_id)
+        try:
+            stored = await proposals.propose_task(
+                self._engine,
+                str(origin["run_id"]),
+                origin_task=origin,
+                suggested_role=suggested_role,
+                title=sanitized_title,
+                question=sanitized_question,
+                reason=sanitized_reason,
+                evidence_flow_ids=flow_ids,
+                host=normalized_host,
+                role_version=role_version,
+            )
+        except proposals.ProposalRefused as exc:
+            await self.log_rejected_action(
+                str(origin["run_id"]), detail=f"proposal_refused: {exc.code}: {exc}"
+            )
+            raise
+        # The origin row was re-read inside the transaction: the run and the
+        # proposing role recorded on the new lead come from that row (the
+        # dict returned by the transaction carries the row it actually read).
+        lead_run_id = str(stored["run_id"])
+        events = await self._emit_hunt_event(
+            lead_run_id,
+            role="orchestrator",
+            event_type="progress",
+            payload={
+                "task_id": stored["id"],
+                "title": sanitized_title,
+                "created_by": proposals.PROPOSAL_CREATED_BY,
+                "proposed_by": str(stored["by_role"]),
+                "parent_id": str(origin["id"]),
+            },
+        )
+        change = PwnAgentChange(
+            item=(await self.get_task(str(stored["id"]))).item,
+            events=(*events, *sweep_events),
+        )
+        await self._notify("task", change)
+        return change
+
+    async def session_flow_ids(self, flow_ids: list[int]) -> set[int]:
+        """The subset of *flow_ids* that exist among this session's flows.
+
+        Delegates on ``_flow_id_checker`` when the wiring supplied one (the
+        worker hands over a reader of the session's traffic.db, the database
+        the proxy actually wrote). Without it (hand-built service in tests)
+        this service's own engine is tried: the ``flows`` table of that db,
+        if any. Only the PROPOSED ids are queried (a session can hold
+        hundreds of thousands of flows: never load them all); a failure
+        yields the empty set -- no id is confirmed and the evidence check
+        fails closed.
+        """
+        wanted = sorted({int(flow_id) for flow_id in flow_ids})
+        if not wanted:
+            return set()
+        if self._flow_id_checker is not None:
+            try:
+                return set(await self._flow_id_checker(wanted))
+            except Exception:
+                logger.warning("could not read session flow ids for evidence check", exc_info=True)
+                return set()
+        try:
+            from pwnproxy.shared.db import FlowRecord
+
+            async with self._factory() as session:
+                rows = await session.execute(
+                    select(FlowRecord.id).where(FlowRecord.id.in_(wanted))
+                )
+                return {int(row[0]) for row in rows.fetchall()}
+        except Exception:
+            logger.debug("no flows table in this engine db (evidence check sees none)")
+            return set()
+
+    async def read_proposal_metrics(self, run_id: str) -> dict[str, dict[str, int]]:
+        """Per-role lead outcomes of one run (task 2b.7; contract section 5).
+
+        Public read function for the Lot 8 metrics route: this lot does NOT
+        expose a metrics endpoint. Returns
+        ``{by_role: {"proposed", "approved", "discarded", "pending", "useful"}}``
+        for every role that left at least one lead (roles with none are
+        absent). Computed by the pure
+        :func:`pwnproxy.services.pwnagent.proposals.proposal_metrics` over the
+        run's rows; nothing here comes from a model's opinion.
+        """
+        from pwnproxy.services.pwnagent.proposals import load_proposal, proposal_metrics
+
+        async with self._factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(HuntTaskORM).where(HuntTaskORM.run_id == run_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        plain: list[dict[str, Any]] = []
+        for row in rows:
+            proposal = load_proposal(row.proposal) if row.proposal else None
+            plain.append(
+                {
+                    "id": row.id,
+                    "status": row.status,
+                    "result": row.result,
+                    "kind": row.kind,
+                    "parent_id": row.parent_id,
+                    "by_role": proposal.get("by_role") if proposal else None,
+                    "proposal_decision": row.proposal_decision,
+                    # A review row's verdict, so ``useful`` can exclude a
+                    # ``refuted`` review (board contract section 5).
+                    "verdict": row.verdict,
+                }
+            )
+        return proposal_metrics(plain)
+
+    async def notify_task(self, task_id: str) -> None:
+        """Re-publish one task's current item to the change listener.
+
+        Used when a task changed indirectly -- its computed ``review``
+        inverse moved because the review row was created or changed status
+        (design D5, board contract section 1). A missing task is ignored.
+        """
+        try:
+            change = await self.get_task(task_id)
+        except PwnAgentTaskNotFound:
+            return
+        await self._notify("task", change)
+
+    async def list_candidates_brief(self, run_id: str) -> PwnAgentChange:
+        """The run's hunt chain candidates, brief (review prompt data).
+
+        ``{"candidates": [{"id", "hypothesis", "evidence_flow_ids"}]}`` --
+        exactly the three fields the review prompt may show (design D5: the
+        reviewer judges the candidate, not the author's conclusion).
+        """
+        from pwnproxy.services.hunt.storage import HuntChainCandidateORM
+
+        async with self._factory() as session:
+            rows = (
+                (
+                    await session.execute(
+                        select(HuntChainCandidateORM)
+                        .where(HuntChainCandidateORM.run_id == run_id)
+                        .order_by(HuntChainCandidateORM.id.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        candidates = [
+            {
+                "id": row.id,
+                "hypothesis": row.hypothesis,
+                "evidence_flow_ids": _loads(row.evidence_flow_ids, []),
+            }
+            for row in rows
+        ]
+        return PwnAgentChange(item={"candidates": candidates})
+
+    async def candidate_exists(self, run_id: str, candidate_id: int) -> bool:
+        """Whether hunt chain candidate *candidate_id* exists in *run_id*.
+
+        Used by the specialist loop (``finish_task`` with ``candidate_id``)
+        and by ``turn._apply_result`` before storing a ``candidate_id`` on a
+        reviewed task: a candidate of another run is never linked.
+        """
+        from pwnproxy.services.hunt.storage import HuntChainCandidateORM
+
+        async with self._factory() as session:
+            row = await session.scalar(
+                select(HuntChainCandidateORM.id).where(
+                    HuntChainCandidateORM.id == candidate_id,
+                    HuntChainCandidateORM.run_id == run_id,
+                )
+            )
+        return row is not None
+
+    async def requeue_review(self, task_id: str, *, role_version: int) -> PwnAgentChange:
+        """Return a ``blocked`` review to ``proposed`` so it runs again (D5).
+
+        The transition a ``blocked`` review needs when the role catalog
+        finally has an enabled ``reviewer`` role: status ``proposed``,
+        ``summary`` and ``closed_at`` cleared, ``role_version`` updated to
+        the role's current version. Same notification (review and its parent)
+        and hunt event as any other status change.
+
+        Raises:
+            PwnAgentTaskNotFound: Unknown task id (404).
+            InvalidTaskTransition: The task is not a ``blocked`` review (409).
+        """
+        async with self._factory() as session:
+            row = await session.get(HuntTaskORM, task_id)
+            if row is None:
+                raise PwnAgentTaskNotFound(TASK_NOT_FOUND_DETAIL)
+            if row.kind != "review" or row.status != TaskStatus.BLOCKED.value:
+                raise InvalidTaskTransition(
+                    f"Task {task_id} is not a blocked review (status {row.status!r})"
+                )
+            run_id = row.run_id
+        sweep_events = await self._require_run_open(run_id)
+        async with self._factory() as session:
+            row = await session.get(HuntTaskORM, task_id)
+            assert row is not None
+            if row.kind != "review" or row.status != TaskStatus.BLOCKED.value:
+                raise InvalidTaskTransition(
+                    f"Task {task_id} is not a blocked review (status {row.status!r})"
+                )
+            row.status = TaskStatus.PROPOSED.value
+            row.summary = None
+            row.closed_at = None
+            row.role_version = role_version
+            row.updated_at = utc_now_iso()
+            await session.commit()
+        events = await self._emit_hunt_event(
+            run_id,
+            role=role_to_hunt_role(row.role),
+            event_type="progress",
+            payload={
+                "task_id": task_id,
+                "status": TaskStatus.PROPOSED.value,
+                "agent_role": row.role,
+                "requeued": True,
+            },
+        )
+        change = PwnAgentChange(
+            item=await self._with_review_inverse(_task_item(row)), events=(*events, *sweep_events)
+        )
+        await self._notify("task", change)
+        if row.parent_id:
+            await self.notify_task(row.parent_id)
+        return change
+
     async def get_task(self, task_id: str) -> PwnAgentChange:
         """One task by id; 404 if unknown."""
         async with self._factory() as session:
@@ -1277,7 +1947,9 @@ class PwnAgentService:
             if row is None:
                 raise PwnAgentTaskNotFound(TASK_NOT_FOUND_DETAIL)
             return PwnAgentChange(
-                item=_task_item(row, report_id=await self._report_id_of(task_id))
+                item=await self._with_review_inverse(
+                    _task_item(row, report_id=await self._report_id_of(task_id))
+                )
             )
 
     async def list_tasks(self, run_id: str, *, status: str | None = None) -> PwnAgentChange:
@@ -1290,9 +1962,10 @@ class PwnAgentService:
             result = await session.execute(query)
             rows = list(result.scalars().all())
         reports = await _report_id_by_task(self._engine, [row.id for row in rows])
-        return PwnAgentChange(
-            item={"tasks": [_task_item(row, report_id=reports.get(row.id)) for row in rows]}
+        items = await self._with_review_inverses(
+            [_task_item(row, report_id=reports.get(row.id)) for row in rows]
         )
+        return PwnAgentChange(item={"tasks": items})
 
     async def release_tasks(self, run_id: str) -> tuple[PwnAgentChange, ...]:
         """Return *run_id*'s ``in_progress`` tasks to ``proposed`` (D4 cut-turn cleanup).
@@ -1384,6 +2057,10 @@ class PwnAgentService:
         if task_row is None or task_row.status != TaskStatus.AWAITING_HUMAN.value:
             return None
         task_row.status = TaskStatus.IN_PROGRESS.value
+        # Board contract section 2: the explicit wait kind lives only while
+        # the task is ``awaiting_human``; resuming clears it in this same
+        # transaction so it never sticks to the task's next wait.
+        task_row.waiting_kind = None
         task_row.updated_at = now
         return task_row
 
@@ -1440,6 +2117,52 @@ class PwnAgentService:
             return None
         task_row = await session.get(HuntTaskORM, task_id)
         return task_row.title or None if task_row is not None else None
+
+    async def _record_upheld_notice(
+        self,
+        session: AsyncSession,
+        *,
+        row: HuntTaskORM,
+        new_status: TaskStatus,
+        verdict: str | None,
+    ) -> None:
+        """Record the outbound notice for a review verdict ``upheld`` (D10).
+
+        The ONE place where a review verdict is written (``patch_task``)
+        decides the event: a ``kind = "review"`` row tied to a candidate
+        (``candidate_id``) that carries an ``upheld`` verdict records one
+        ``candidate_upheld`` notice, in the caller's transaction (no
+        network) and BEFORE the commit, so a rolled-back verdict leaves no
+        notice. The outbox key is ``candidate_upheld:<run_id>:<candidate_id>``
+        with a unique index on ``(event_key, channel)``: re-applying the same
+        verdict (a retried turn re-patching the review) hits the duplicate and
+        inserts nothing, so the event fires exactly once per candidate.
+
+        A ``refuted`` or ``inconclusive`` verdict, a review with no candidate,
+        or any non-review row records nothing.
+
+        A notification failure is logged and never breaks the write: the
+        verdict is already decided.
+        """
+        if row.kind != "review" or verdict != "upheld":
+            return
+        candidate_id = row.candidate_id
+        if candidate_id is None or str(candidate_id) == "":
+            return
+        run_id = str(row.run_id or "")
+        if not run_id:
+            return
+        try:
+            from pwnproxy.services.pwnagent.notifications import notify_candidate_upheld
+
+            await notify_candidate_upheld(
+                session,
+                run_id=run_id,
+                candidate_id=str(candidate_id),
+                title=row.title or None,
+            )
+        except Exception:  # noqa: BLE001 - a notice never breaks the fact
+            logger.warning("could not record the upheld notification", exc_info=True)
 
     async def post_message(
         self,

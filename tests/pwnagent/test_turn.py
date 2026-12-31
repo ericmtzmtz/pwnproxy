@@ -345,6 +345,55 @@ class TestOrchestratorSkip:
         assert orch_calls == [("kickoff", None, 2)]
 
     @pytest.mark.asyncio
+    async def test_review_is_dispatched_even_when_the_orchestrator_is_skipped(
+        self, make_env, monkeypatch
+    ):
+        """Point 4 (Lot 2): the review step runs before the final scan even
+        when the skip rule skips the orchestrator."""
+        from pwnproxy.services.pwnagent.verification import create_review_task
+
+        loop = _install_fake_loop(monkeypatch)
+        orch_calls = _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        await _in_progress(env, task_id, pending_kind="human")
+        answer_id = await _answer(env, await _question(env, task_id))
+        loop.behaviors[task_id] = {"result": _done()}
+
+        # An enabled reviewer role exists, so the review is created ``proposed``.
+        await env.deps.agents.create_agent(
+            "reviewer", name="Reviewer", system_prompt="review", enabled=True, version=1
+        )
+        # A work task already closed ``candidate`` with a ``proposed`` review.
+        parent = (
+            await env.service.create_task(
+                env.run_id,
+                title="closed work",
+                role=ROLE,
+                created_by="agent:orchestrator",
+                host="example.com",
+            )
+        ).item
+        await env.service.patch_task(parent["id"], status="in_progress")
+        closed = (
+            await env.service.patch_task(
+                parent["id"], status="done", summary="found", result="candidate"
+            )
+        ).item
+        review, created = await create_review_task(
+            env.service, parent_task=closed, agents=env.deps.agents
+        )
+        assert (created, review["status"]) == (True, "proposed")
+        loop.behaviors[review["id"]] = {"result": _done(summary="reviewed", verdict="upheld")}
+
+        result = await _run(env, trigger="human_message", trigger_ref=str(answer_id))
+
+        assert orch_calls == []
+        after = (await env.service.get_task(review["id"])).item
+        assert (after["status"], after["verdict"]) == ("done", "upheld")
+        assert set(result.ended_task_ids) == {task_id, review["id"]}
+
+    @pytest.mark.asyncio
     async def test_nothing_to_resume_does_not_skip(self, make_env, monkeypatch):
         _install_fake_loop(monkeypatch)
         orch_calls = _install_fake_orchestrator(monkeypatch)
@@ -657,3 +706,195 @@ class TestApplyResult:
 
         assert len(FakeLoop.external_providers) == 1
         assert FakeLoop.external_providers[0] is provider
+
+
+class TestWaitingKind:
+    @pytest.mark.asyncio
+    async def test_approval_pause_publishes_waiting_kind_approval(self, make_env, monkeypatch):
+        """Board contract section 2: a task waiting for an approval is
+        ``waiting.kind = "approval"`` (not ``question``), and an approval has
+        no message to answer: ``message_id`` may be null -- but the message
+        that asks for it still carries the approval id in its payload."""
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(
+                    id="c9", name="repeater_send", arguments={"url": "https://x/"}
+                ),
+            )
+        }
+
+        await _run(env)
+
+        item = (await env.service.get_task(task_id)).item
+        questions = [m for m in await _messages(env) if m["kind"] == "question"]
+        assert len(questions) == 1
+        assert (item["status"], item["waiting"]) == (
+            "awaiting_human",
+            {
+                "kind": "approval",
+                "text": "Needs approval: repeater_send on example.com",
+                "message_id": questions[0]["id"],
+                "since": questions[0]["ts"],
+            },
+        )
+        assert questions[0]["payload"]["approval_id"] == (
+            (await env.hunt.list_approvals(env.run_id)).item["approvals"][0]["id"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_legacy_question_with_approval_id_in_payload_reads_approval(
+        self, make_env, monkeypatch
+    ):
+        """A row written before the column existed: the latest question's
+        payload carries ``approval_id`` and no ``waiting_kind`` column -> the
+        board still reads ``approval``."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        approval_id = await _awaiting_approval(env, task_id)
+
+        item = (await env.service.get_task(task_id)).item
+        assert item["waiting"]["kind"] == "approval"
+        assert item["waiting"]["message_id"] is not None
+        assert (await _messages(env))[-1]["payload"]["approval_id"] == approval_id
+
+    @pytest.mark.asyncio
+    async def test_explicit_approval_kind_without_any_message_is_published_with_null_message_id(
+        self, make_env, monkeypatch
+    ):
+        """Contract section 2: with ``approval``, ``message_id`` may be null.
+        The task has an explicit kind and no question message at all: the
+        board still publishes the wait."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        await env.service.patch_task(task_id, status="awaiting_human", waiting_kind="approval")
+
+        item = (await env.service.get_task(task_id)).item
+        assert item["waiting"] == {
+            "kind": "approval",
+            "text": None,
+            "message_id": None,
+            "since": item["updated_at"],
+        }
+
+    @pytest.mark.asyncio
+    async def test_legacy_awaiting_row_with_no_message_and_no_kind_stays_null(
+        self, make_env, monkeypatch
+    ):
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        await env.service.patch_task(task_id, status="awaiting_human")
+
+        item = (await env.service.get_task(task_id)).item
+        assert (item["status"], item["waiting"]) == ("awaiting_human", None)
+
+    @pytest.mark.asyncio
+    async def test_waiting_kind_follows_each_wait_and_is_cleared_between_them(
+        self, make_env, monkeypatch
+    ):
+        """account -> answered (in_progress, waiting null) -> plain question
+        (``question``) -> answered -> approval (``approval``) -> answered;
+        the kind of one wait never sticks to the next."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+
+        def _waiting(item: dict) -> tuple:
+            wait = item["waiting"]
+            if wait is None:
+                return (item["status"], None)
+            return (item["status"], (wait["kind"], wait["text"], wait["message_id"] is not None))
+
+        # 1. account wait from the loop result.
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_HUMAN,
+                question="Log in with a second account",
+                waiting_kind="account",
+            )
+        }
+        await _run(env)
+        first = (await env.service.get_task(task_id)).item
+        assert _waiting(first) == ("awaiting_human", ("account", "Log in with a second account", True))
+
+        # 2. the person answers: the task resumes, the wait is gone.
+        answer_id = await _answer(env, first["waiting"]["message_id"])
+        resumed = (await env.service.get_task(task_id)).item
+        assert (resumed["status"], resumed["waiting"]) == ("in_progress", None)
+
+        # 3. a plain question: kind is ``question``, never the stale ``account``.
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(outcome=LoopOutcome.NEEDS_HUMAN, question="staging or prod?")
+        }
+        await _run(env, trigger="human_message", trigger_ref=str(answer_id))
+        second = (await env.service.get_task(task_id)).item
+        assert _waiting(second) == ("awaiting_human", ("question", "staging or prod?", True))
+
+        # 4. answered again -> in_progress, waiting null.
+        answer_id = await _answer(env, second["waiting"]["message_id"])
+        resumed = (await env.service.get_task(task_id)).item
+        assert (resumed["status"], resumed["waiting"]) == ("in_progress", None)
+
+        # 5. an approval pause: ``approval``.
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={"url": "https://x/"}),
+            )
+        }
+        await _run(env, trigger="human_message", trigger_ref=str(answer_id))
+        third = (await env.service.get_task(task_id)).item
+        assert _waiting(third) == (
+            "awaiting_human",
+            ("approval", "Needs approval: repeater_send on example.com", True),
+        )
+
+        # 6. the approval is decided and the approval_decided turn runs: the
+        # task resumes, waiting null again and the approval kind gone.
+        # The real loop saves the approval pending checkpoint in agent_state
+        # when it pauses; the fake loop does not, so store it here (the turn
+        # only resumes an awaiting_human task whose pending kind is approval).
+        approval_message_id = third["waiting"]["message_id"]
+        questions = [m for m in await _messages(env) if m["id"] == approval_message_id]
+        await env.service.patch_task(
+            task_id,
+            agent_state={
+                "pending": {
+                    "kind": "approval",
+                    "call": {"id": "c9", "name": "repeater_send", "arguments": {}},
+                }
+            },
+        )
+        await env.hunt.decide_approval(
+            questions[0]["payload"]["approval_id"],
+            decision="approved",
+            decided_by="tester",
+            decision_reason="go",
+        )
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+        await _run(
+            env,
+            trigger="approval_decided",
+            trigger_ref=str(questions[0]["payload"]["approval_id"]),
+        )
+        after = (await env.service.get_task(task_id)).item
+        assert (after["status"], after["waiting"]) == ("done", None)

@@ -10,8 +10,9 @@ must leave no outbox row.
   ONLY ``brake``, never also ``question``
 * ``turn_failed``    -- ``PwnAgentService.finish_turn(state="failed")``
 * ``run_closed``     -- hunt's close hook (``pwnagent_on_close``)
-* ``candidate_upheld`` -- left unconnected until the lote 2 verification columns
-  exist; the function is exported (see the note).
+* ``candidate_upheld`` -- ``PwnAgentService.patch_task(verdict="upheld")`` on a
+  review task bound to a candidate (row kind ``review`` + ``candidate_id``);
+  exactly one outbox row per (run, candidate), idempotent on re-apply.
 """
 
 from __future__ import annotations
@@ -246,6 +247,87 @@ class TestRunClosedEvent:
         assert [(r.event_type, r.event_key) for r in rows] == [
             ("run_closed", f"run_closed:{run_id}:completed")
         ]
+
+
+class TestCandidateUpheldEvent:
+    async def _review_task(
+        self, service: PwnAgentService, run_id: str, *, candidate_id: str | None
+    ) -> str:
+        change = await service.create_task(
+            run_id,
+            title="Review: confirm the export endpoint",
+            role="reviewer",
+            created_by="agent:verification",
+            kind="review",
+            candidate_id=candidate_id,
+        )
+        return str(change.item["id"])
+
+    @pytest.mark.asyncio
+    async def test_an_upheld_review_records_exactly_one_candidate_upheld_row(
+        self, make_env, configured
+    ):
+        service, _hunt, engine, run_id = await make_env("upheld")
+        review_id = await self._review_task(service, run_id, candidate_id="7")
+        await service.patch_task(review_id, status="in_progress")
+        await service.patch_task(
+            review_id, status="done", verdict="upheld", verdict_reasons="flow 41 confirms it"
+        )
+        rows = await _rows(engine)
+        assert [(r.event_type, r.event_key, r.channel) for r in rows] == [
+            ("candidate_upheld", f"candidate_upheld:{run_id}:7", "webhook")
+        ]
+        assert await _deliver(engine)
+
+    @pytest.mark.asyncio
+    async def test_re_applying_the_same_upheld_verdict_still_has_one_row(
+        self, make_env, configured
+    ):
+        service, _hunt, engine, run_id = await make_env("upheld-retry")
+        review_id = await self._review_task(service, run_id, candidate_id="7")
+        await service.patch_task(review_id, status="in_progress")
+        await service.patch_task(
+            review_id, status="done", verdict="upheld", verdict_reasons="flow 41 confirms it"
+        )
+        # A retried turn re-emitting the same upheld verdict for the same
+        # candidate must not add a second row: the outbox's unique
+        # ``(event_key, channel)`` accepts the duplicate insert and keeps one.
+        from pwnproxy.services.pwnagent.notifications import notify_candidate_upheld
+
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            added = await notify_candidate_upheld(session, run_id=run_id, candidate_id="7")
+            await session.commit()
+        assert added == 0
+        rows = await _rows(engine)
+        assert [(r.event_type, r.event_key) for r in rows] == [
+            ("candidate_upheld", f"candidate_upheld:{run_id}:7")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_refuted_or_inconclusive_verdict_records_nothing(
+        self, make_env, configured
+    ):
+        service, _hunt, engine, run_id = await make_env("refuted")
+        for verdict in ("refuted", "inconclusive"):
+            review_id = await self._review_task(service, run_id, candidate_id="9")
+            await service.patch_task(review_id, status="in_progress")
+            await service.patch_task(
+                review_id, status="done", verdict=verdict, verdict_reasons="not settled"
+            )
+        assert await _rows(engine) == []
+
+    @pytest.mark.asyncio
+    async def test_an_upheld_review_with_no_candidate_records_nothing(
+        self, make_env, configured
+    ):
+        service, _hunt, engine, run_id = await make_env("no-candidate")
+        review_id = await self._review_task(service, run_id, candidate_id=None)
+        await service.patch_task(review_id, status="in_progress")
+        await service.patch_task(
+            review_id, status="done", verdict="upheld", verdict_reasons="flow 41 confirms it"
+        )
+        assert await _rows(engine) == []
 
 
 # ── Rolled-back transaction leaves no notice ─────────────────────────────────

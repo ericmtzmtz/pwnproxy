@@ -69,6 +69,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -512,7 +513,11 @@ def _payload_suggest_stop_reason(payload_text: str | None) -> str | None:
 
 
 async def record_suggest_stop(
-    service: PwnAgentService, run_id: str, reason: str
+    service: PwnAgentService,
+    run_id: str,
+    reason: str,
+    *,
+    gaps: Sequence[dict[str, str]] | None = None,
 ) -> SuggestStopResult:
     """Record one orchestrator ``suggest_stop`` and engage the brake on the
     second consecutive one (D19; see the module docstring for what counts
@@ -533,6 +538,9 @@ async def record_suggest_stop(
             point, so the notice/mirroring of ``post_message`` apply).
         run_id: The run the suggestion belongs to.
         reason: Why the orchestrator believes there is no more progress.
+        gaps: Coverage gaps of the run (design D6, tasks.md 2.8): when given
+            and the suggestion is the second consecutive one, the brake
+            question lists them for the person deciding whether to stop.
 
     Returns:
         What happened (see :class:`SuggestStopResult`).
@@ -600,6 +608,10 @@ async def record_suggest_stop(
             f'Second suggestion: "{reason}". '
             "Reply to this question to continue the run."
         )
+        if gaps:
+            hosts = ", ".join(str(gap.get("host") or "") for gap in gaps if gap.get("host"))
+            if hosts:
+                body += f" Hosts without finished work: {hosts}."
         change = await service.post_message(
             run_id,
             author_kind="system",

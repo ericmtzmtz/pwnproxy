@@ -18,7 +18,7 @@
 The poll loop and the cancel observer run as background tasks tracked by
 the session's :class:`TaskStore`, so ``cancel_all()`` (session switch,
 shutdown) cancels them and waits, bounded, for their cleanup. Nothing here
-serves HTTP: the worker is started and driven in-process (Lote D wires it
+serves HTTP: the worker is started and driven in-process (Lot D wires it
 to the session lifecycle).
 """
 
@@ -107,7 +107,7 @@ class PwnAgentWorker:
             cuts the turn) and its hunt engine (the brake's input).
         registry: The closed tool registry for specialist loops, as built by
             ``build_tool_registry(api)`` (tool_contract) over the session's
-            in-process API. Optional -- the production wiring (Lote D) owns
+            in-process API. Optional -- the production wiring (Lot D) owns
             that client; ``None`` runs loops with only ``finish_task``.
         turn_lock: The D16 turn lock (an accelerator, never the truth: the
             DB's conditional ``UPDATE`` in ``claim_turn`` still decides
@@ -188,6 +188,21 @@ class PwnAgentWorker:
         """
         self._running = False
         self._stop.set()
+
+    def _get_cartographer(self) -> Any:
+        """Cartographer storage of the active session (design D6), or ``None``.
+
+        Reads the engine on every call: the session switch replaces it.
+        Building a :class:`CartographerStorage` over the engine is cheap (it
+        holds only the session factory); the reader opens its own session.
+        """
+        getter = getattr(self._session_manager, "get_cartographer_engine", None)
+        raw = getter() if callable(getter) else None
+        if not isinstance(raw, AsyncEngine):
+            return None
+        from pwnproxy.services.cartographer.storage import CartographerStorage
+
+        return CartographerStorage(raw)
 
     async def on_session_activated(self) -> None:
         """Cold start / session switch (task 3.6): recover, then (re)start polling."""
@@ -522,6 +537,7 @@ class PwnAgentWorker:
                 else None
             ),
             list_identities=_list_identities,
+            get_cartographer=self._get_cartographer,
         )
         limits = LoopLimits(
             max_steps=self._config.max_steps,
@@ -541,6 +557,7 @@ class PwnAgentWorker:
                 external_provider=self._external_provider,
                 turn_id=turn_id,
                 max_steps_by_role=dict(self._config.max_steps_by_role),
+                brake_config=self._config,
             )
         )
         cut: dict[str, tuple[str, str]] = {}

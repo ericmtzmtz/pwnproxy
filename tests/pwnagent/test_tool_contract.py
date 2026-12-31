@@ -67,6 +67,8 @@ class TestSignalArguments:
             "summary": "nothing found",
             "evidence": [],
             "requests": [],
+            "criteria": [],
+            "candidate_id": None,
         }
 
     @pytest.mark.parametrize(
@@ -75,12 +77,21 @@ class TestSignalArguments:
             (AskHumanArgs, {}, "question"),
             (AskHumanArgs, {"question": ""}, "question"),
             (AskHumanArgs, {"question": "x" * 2001}, "question"),
+            (AskHumanArgs, {"question": "q", "needs": "password"}, "needs"),
+            (AskHumanArgs, {"question": "q", "needs": None}, "needs"),
             (FinishTaskArgs, {"status": "vulnerable", "summary": "s"}, "status"),
             (FinishTaskArgs, {"summary": "s"}, "status"),
             (FinishTaskArgs, {"status": "clean", "summary": ""}, "summary"),
             (FinishTaskArgs, {"status": "clean", "summary": "x" * 8001}, "summary"),
             (FinishTaskArgs, {"status": "clean", "summary": "s", "evidence": ["f"] * 51}, "evidence"),
             (FinishTaskArgs, {"status": "clean", "summary": "s", "requests": ["r"] * 51}, "requests"),
+            (
+                FinishTaskArgs,
+                {"status": "clean", "summary": "s", "criteria": [{"id": "c1", "met": "yes", "evidence": "e"}] * 7},
+                "criteria",
+            ),
+            (FinishTaskArgs, {"status": "candidate", "summary": "s", "candidate_id": 0}, "candidate_id"),
+            (FinishTaskArgs, {"status": "candidate", "summary": "s", "candidate_id": "abc"}, "candidate_id"),
         ],
     )
     def test_rejects_arguments_out_of_contract(self, model, arguments, field):
@@ -89,13 +100,33 @@ class TestSignalArguments:
 
         assert [error["loc"] for error in caught.value.errors()] == [(field,)]
 
+    def test_finish_task_criteria_rejects_nested_field_and_unknown_key(self):
+        with pytest.raises(ValidationError) as caught:
+            FinishTaskArgs.model_validate(
+                {"status": "clean", "summary": "s", "criteria": [{"id": "c1", "met": "maybe"}]}
+            )
+        assert [error["loc"] for error in caught.value.errors()] == [("criteria", 0, "met")]
+
+        with pytest.raises(ValidationError) as caught:
+            FinishTaskArgs.model_validate(
+                {"status": "clean", "summary": "s", "criteria": [{"id": "c1", "met": "yes", "extra": 1}]}
+            )
+        assert [error["loc"] for error in caught.value.errors()] == [("criteria", 0, "extra")]
+
     @pytest.mark.parametrize(
         ("model", "arguments"),
         [
-            (AskHumanArgs, {"question": "x" * 2000}),
+            (AskHumanArgs, {"question": "x" * 2000, "needs": "answer"}),
             (
                 FinishTaskArgs,
-                {"status": "partial", "summary": "x" * 8000, "evidence": ["f"] * 50, "requests": ["r"] * 50},
+                {
+                    "status": "partial",
+                    "summary": "x" * 8000,
+                    "evidence": ["f"] * 50,
+                    "requests": ["r"] * 50,
+                    "criteria": [{"id": "c1", "met": "yes", "evidence": "e"}] * 6,
+                    "candidate_id": 7,
+                },
             ),
         ],
     )
