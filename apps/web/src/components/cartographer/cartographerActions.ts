@@ -9,6 +9,7 @@
 import { createTab } from "@/api/repeater/calls";
 import { getFlow } from "@/api/traffic/calls";
 import { buildScanTargetQuery } from "@/utils/scanTarget";
+import { goTo } from "@/navigation/goTo";
 import type { EndpointEntry, GhostFieldEntry } from "@/api/cartographer/types";
 
 const NO_BODY_METHODS = new Set(["GET", "HEAD"]);
@@ -175,12 +176,12 @@ export function sendEndpointToScanner(entry: EndpointEntry): void {
     toast("error", actionErrorMessage(err, targetUnavailableMessage(entry) ?? NO_HOST_MESSAGE));
     return;
   }
-  window.location.href = buildScanTargetQuery({
+  goTo(buildScanTargetQuery({
     method: req.method,
     url: req.url,
     headers: req.headers,
     body: req.body,
-  });
+  }));
 }
 
 function normalizedUrl(host: string, pathTemplate: string): string {
@@ -266,12 +267,12 @@ export async function sendGhostWriteToRepeater(entry: GhostFieldEntry): Promise<
 
 export async function sendGhostWriteToScanner(entry: GhostFieldEntry): Promise<void> {
   const req = await buildGhostWriteRequest(entry);
-  window.location.href = buildScanTargetQuery({
+  goTo(buildScanTargetQuery({
     method: req.method,
     url: req.url,
     headers: req.headers,
     body: req.body,
-  });
+  }));
 }
 
 /** Secondary "Read in Repeater": verify the Write -> Read pair in a 2nd tab. */

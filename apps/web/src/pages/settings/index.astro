@@ -34,11 +34,19 @@ import { PluginsSection } from "@/components/plugins/PluginsSection";
   import { initialProxyUiState, proxyView } from "@/components/proxy/proxyState";
   import { el } from "@/utils/dom";
   import { createLatestGuard } from "@/utils/latestOnly";
+  import { mountPage } from "@/navigation/routerPage";
   import { failureDetail } from "@/utils/sourceResult";
   import type { ProxyStatus } from "@/api/proxy/types";
 
+  // Module scripts run once per document under the ClientRouter: the box
+  // belongs to this initializer, which runs on each astro:page-load where the
+  // page exists and stops on astro:before-swap.
+  mountPage(() => {
+  if (!document.getElementById("proxy-details")) return;
+
   const box = document.getElementById("proxy-details");
   const guard = createLatestGuard();
+  let disposed = false;
 
   function render(status: ProxyStatus): void {
     if (!box) return;
@@ -95,13 +103,17 @@ import { PluginsSection } from "@/components/plugins/PluginsSection";
     box.replaceChildren(el("p", "text-xs text-muted-500", "Loading…"));
     try {
       const status = await getProxyStatus();
-      if (!guard.isCurrent(ticket)) return;
+      if (disposed || !guard.isCurrent(ticket)) return;
       render(status);
     } catch (err) {
-      if (!guard.isCurrent(ticket)) return;
+      if (disposed || !guard.isCurrent(ticket)) return;
       renderUnavailable(failureDetail(err));
     }
   }
 
   void loadProxy();
+  return () => {
+    disposed = true;
+  };
+  });
 </script>

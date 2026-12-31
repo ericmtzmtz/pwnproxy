@@ -199,6 +199,10 @@ const onWsMessage = useCallback(
     }
   }, [connected, startPolling, stopPolling]);
 
+  // Leaving the page unmounts the island: stop the fallback poller with it,
+  // otherwise a disconnected socket would keep polling on the next section.
+  useEffect(() => () => stopPolling(), [stopPolling]);
+
   if (!loadedRef.current) {
     loadedRef.current = true;
     loadInitialData();

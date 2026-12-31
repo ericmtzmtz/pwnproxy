@@ -45,25 +45,38 @@ import Card from "@/ui/Card.astro";
   import { getStatus, toggleIntercept, getPending, forwardFlow, dropFlow, forwardAll, dropAll } from "@/api/interceptor/calls";
   import type { PendingFlow, InterceptStatus } from "@/api/interceptor/types";
   import { applyBadge, interceptorPendingLabel, scannersBadgeText } from "@/navigation/nav";
+  import { mountPage } from "@/navigation/routerPage";
   import { el, svgIcon } from "@/utils/dom";
 
-  const statusDot = document.getElementById("status-dot")!;
-  const statusText = document.getElementById("status-text")!;
-  const pendingBadge = document.getElementById("pending-badge")!;
-  const toggleBtn = document.getElementById("toggle-btn") as HTMLButtonElement;
-  const forwardAllBtn = document.getElementById("forward-all-btn")!;
-  const dropAllBtn = document.getElementById("drop-all-btn")!;
-  const pendingList = document.getElementById("pending-list")!;
+  // Module scripts run once per document under the ClientRouter, so every DOM
+  // lookup, listener and timer belongs to this initializer: it runs on each
+  // `astro:page-load` where the page is in the document, and the cleanup it
+  // returns stops the 1 s poll before the page is swapped out.
+  mountPage(() => {
+    // The page's root marker: absent on every other route, so this initializer
+    // is a no-op there.
+    if (!document.getElementById("pending-list")) return;
 
-  /**
-   * The server-rendered empty state is cloned instead of being written as an
-   * HTML string here: every node in this page that carries data from the target
-   * is created with `document.createElement` and `textContent`.
-   */
-  const emptyStateTemplate = pendingList.firstElementChild;
+    const statusDot = document.getElementById("status-dot")!;
+    const statusText = document.getElementById("status-text")!;
+    const pendingBadge = document.getElementById("pending-badge")!;
+    const toggleBtn = document.getElementById("toggle-btn") as HTMLButtonElement;
+    const forwardAllBtn = document.getElementById("forward-all-btn")!;
+    const dropAllBtn = document.getElementById("drop-all-btn")!;
+    const pendingList = document.getElementById("pending-list")!;
 
-  let expandedId: string | null = null;
-  let currentStatus: InterceptStatus = { enabled: false, pending_count: 0 };
+    /**
+     * The server-rendered empty state is cloned instead of being written as an
+     * HTML string here: every node in this page that carries data from the target
+     * is created with `document.createElement` and `textContent`.
+     */
+    const emptyStateTemplate = pendingList.firstElementChild;
+
+    let expandedId: string | null = null;
+    let currentStatus: InterceptStatus = { enabled: false, pending_count: 0 };
+    // Set by the cleanup: a response that lands after the page was left must
+    // not render into the new page or the persisted sidebar badge.
+    let disposed = false;
 
   function toast(title: string, severity: string, message = "") {
     window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
@@ -166,9 +179,11 @@ import Card from "@/ui/Card.astro";
   async function handleForward(id: string) {
     try {
       await forwardFlow(id);
+      if (disposed) return;
       toast("Forwarded", "success");
       await refresh();
     } catch {
+      if (disposed) return;
       toast("Failed to forward", "error");
       await refresh();
     }
@@ -177,9 +192,11 @@ import Card from "@/ui/Card.astro";
   async function handleDrop(id: string) {
     try {
       await dropFlow(id);
+      if (disposed) return;
       toast("Dropped", "info");
       await refresh();
     } catch {
+      if (disposed) return;
       toast("Failed to drop", "error");
       await refresh();
     }
@@ -188,6 +205,7 @@ import Card from "@/ui/Card.astro";
   async function refresh() {
     try {
       const [status, pending] = await Promise.all([getStatus(), getPending()]);
+      if (disposed) return;
       renderStatus(status);
       renderPending(pending);
     } catch { }
@@ -196,22 +214,28 @@ import Card from "@/ui/Card.astro";
   toggleBtn.addEventListener("click", async () => {
     try {
       const status = await toggleIntercept();
+      if (disposed) return;
       renderStatus(status);
       toast(status.enabled ? "Interceptor enabled" : "Interceptor disabled", "info");
       await refresh();
-    } catch { toast("Failed to toggle interceptor", "error"); }
+    } catch { if (!disposed) toast("Failed to toggle interceptor", "error"); }
   });
 
   forwardAllBtn.addEventListener("click", async () => {
-    try { const { count } = await forwardAll(); toast(`Forwarded all ${count} requests`, "success"); await refresh(); }
-    catch { toast("Failed to forward all", "error"); }
+    try { const { count } = await forwardAll(); if (disposed) return; toast(`Forwarded all ${count} requests`, "success"); await refresh(); }
+    catch { if (!disposed) toast("Failed to forward all", "error"); }
   });
 
   dropAllBtn.addEventListener("click", async () => {
-    try { const { count } = await dropAll(); toast(`Dropped all ${count} requests`, "info"); await refresh(); }
-    catch { toast("Failed to drop all", "error"); }
+    try { const { count } = await dropAll(); if (disposed) return; toast(`Dropped all ${count} requests`, "info"); await refresh(); }
+    catch { if (!disposed) toast("Failed to drop all", "error"); }
   });
 
-  refresh();
-  setInterval(refresh, 1000);
+  void refresh();
+  const pollTimer = setInterval(refresh, 1000);
+  return () => {
+    disposed = true;
+    clearInterval(pollTimer);
+  };
+  });
 </script>

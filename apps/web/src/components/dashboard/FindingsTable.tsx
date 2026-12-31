@@ -3,6 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { deleteFinding, deleteFindings, triageFeedback } from "@/api/findings/calls";
 import { createTab } from "@/api/repeater/calls";
 import { buildScanTargetQuery } from "@/utils/scanTarget";
+import { goTo } from "@/navigation/goTo";
 import type { Finding, ResponseData } from "@/api/findings/types";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import { formatBytes } from "@/utils/formatBytes";
@@ -364,13 +365,13 @@ export function FindingsTable({
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
-                              window.location.href = buildScanTargetQuery({
+                              goTo(buildScanTargetQuery({
                                 method: f.method,
                                 url: f.url,
                                 headers: {},
                                 body: null,
                                 request_data: f.request_data ?? null,
-                              });
+                              }));
                             }}
                             class="cursor-pointer rounded bg-neutral-800 px-2.5 py-1 text-xs font-medium text-neutral-300 transition-colors hover:bg-neutral-700"
                             title="Send to Scanner"
