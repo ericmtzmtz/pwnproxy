@@ -1,5 +1,5 @@
 import { useState } from "preact/hooks";
-import type { EndpointEntry } from "@/api/cartographer/types";
+import type { CartographerCaptureResponse, EndpointEntry } from "@/api/cartographer/types";
 import {
   NO_HOST_MESSAGE,
   NOT_TARGETABLE_MESSAGE,
@@ -8,6 +8,7 @@ import {
   sendEndpointToScanner,
   targetUnavailableMessage,
 } from "./cartographerActions";
+import { CaptureFlowDialog } from "./CaptureFlowDialog";
 import {
   accessVariesLabel,
   accessVariesTitle,
@@ -63,6 +64,9 @@ export interface EndpointsSectionProps {
   /** The applied host filter (`undefined` = off): the server matches it
    *  exactly, so an empty view under a partial host names that rule. */
   hostFilter?: string;
+  /** A capture landed: the page refreshes the view keeping the applied
+   *  filters and the reader's place. */
+  onCaptured?: (result: CartographerCaptureResponse) => void;
 }
 
 /**
@@ -82,8 +86,12 @@ export function EndpointsSection({
   testedCount,
   testedOnlyFilter = false,
   hostFilter,
+  onCaptured,
 }: EndpointsSectionProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  // The row whose Capture flow dialog is open, keyed by the same row identity
+  // the table uses (the dialog names the row by its published values).
+  const [captureEntry, setCaptureEntry] = useState<EndpointEntry | null>(null);
 
   if (entries.length === 0) {
     return (
@@ -308,6 +316,15 @@ export function EndpointsSection({
                   >
                     Scan
                   </button>
+                  <button
+                    type="button"
+                    class={buttonCls}
+                    title={unavailable ?? "Send one request and capture the answer"}
+                    disabled={unavailable !== null}
+                    onClick={() => setCaptureEntry(entry)}
+                  >
+                    Capture flow
+                  </button>
                 </span>
               </td>
             </tr>
@@ -315,6 +332,13 @@ export function EndpointsSection({
         })}
       </DataTable>
       {paginationBar(true)}
+      {captureEntry && (
+        <CaptureFlowDialog
+          entry={captureEntry}
+          onCaptured={onCaptured}
+          onClose={() => setCaptureEntry(null)}
+        />
+      )}
     </>
   );
 }

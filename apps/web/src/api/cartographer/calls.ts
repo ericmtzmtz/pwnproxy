@@ -1,6 +1,9 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
 import type {
+  CartographerCaptureRequest,
+  CartographerCaptureResponse,
+  CartographerCaptureSessionResponse,
   CartographerDiscardCreateRequest,
   CartographerDiscardItem,
   CartographerDiscardListResponse,
@@ -259,5 +262,53 @@ export function decideCartographerDiscard(id: number, decision: "confirm" | "rej
 export function revokeCartographerDiscard(id: number): Promise<CartographerDiscardItem> {
   return discardMutation<CartographerDiscardItem>(`${API_BASE}/cartographer/discards/${id}/revoke`, {
     method: "POST",
+  });
+}
+
+/** Capture-request error: keeps the HTTP status and the server's message so
+ *  the dialog can say "a `full` token is needed" on 401/403, or the exact
+ *  reason (scope, invalid header, ...) otherwise. */
+export class CartographerCaptureError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "CartographerCaptureError";
+    this.status = status;
+  }
+}
+
+async function captureMutation<T>(url: string, init: RequestInit): Promise<T> {
+  const res = await apiFetch(url, init);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    const message = runErrorMessage(err.detail, `Request failed: ${res.statusText}`);
+    throw new CartographerCaptureError(message, res.status);
+  }
+  return res.json() as Promise<T>;
+}
+
+const CAPTURE_JSON: HeadersInit = { "Content-Type": "application/json" };
+
+/** Ask whether the active session has a captured flow of the SAME origin
+ *  (scheme, host, port) with `Cookie`/`Authorization`. Names and date only;
+ *  the values stay on the server. */
+export function getCartographerCaptureSession(url: string): Promise<CartographerCaptureSessionResponse> {
+  const params = new URLSearchParams({ url });
+  return captureMutation<CartographerCaptureSessionResponse>(
+    `${API_BASE}/cartographer/capture-session?${params.toString()}`,
+    { method: "GET" },
+  );
+}
+
+/** Send one request for one persisted route row, store it as a flow and
+ *  recompute the row's evidence/kind/risk. `full` token only (403 otherwise). */
+export function sendCartographerCapture(
+  body: CartographerCaptureRequest,
+): Promise<CartographerCaptureResponse> {
+  return captureMutation<CartographerCaptureResponse>(`${API_BASE}/cartographer/capture`, {
+    method: "POST",
+    headers: CAPTURE_JSON,
+    body: JSON.stringify(body),
   });
 }

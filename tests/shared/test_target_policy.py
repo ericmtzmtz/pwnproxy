@@ -183,6 +183,7 @@ class TestBlockedMessages:
             "intruder": "Intruder",
             "replay": "Replay",
             "scan": "Scan",
+            "cartographer_capture": "Capture",
         }
 
     def test_unknown_reason_fails_loudly(self):

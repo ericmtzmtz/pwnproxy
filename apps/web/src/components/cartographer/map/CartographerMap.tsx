@@ -127,6 +127,8 @@ export interface CartographerMapProps {
   /** The Map tab's no-run notice: opens the page's Run panel (it never starts
    *  a run from here). Absent while a run is already in flight. */
   onRun?: () => void;
+  /** A capture landed: reload the map keeping selection, zoom and filters. */
+  onCaptured?: () => void;
 }
 
 const SESSION_ID = "__session";
@@ -228,7 +230,7 @@ function treeParams(filters: CartographerMapFilters, extra: Partial<Cartographer
   };
 }
 
-export function CartographerMap({ filters, refreshSignal, active, onToggleHidden, onDiscardedCount, onDiscardMutated, onDiscardBusy, foreignSessionSeq = 0, jumpRequest, onRun }: CartographerMapProps) {
+export function CartographerMap({ filters, refreshSignal, active, onToggleHidden, onDiscardedCount, onDiscardMutated, onDiscardBusy, foreignSessionSeq = 0, jumpRequest, onRun, onCaptured }: CartographerMapProps) {
   const [tree, setTree] = useState<CartographerTreeState>(() => emptyTreeState());
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [heights, setHeights] = useState<ReadonlyMap<string, number>>(new Map());
@@ -3004,6 +3006,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                 discardApi={routePanelApi}
                 wholeBranch={routeWholeBranchOffer}
                 coverageNote={routeCoverageNote}
+                onCaptured={onCaptured}
               />
             ) : tree.selectedRoute ? (
               <p class="text-xs text-muted-500">{goneText("route", filters.tested)}</p>

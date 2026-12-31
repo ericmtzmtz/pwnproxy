@@ -2,6 +2,7 @@
 from pwnproxy.transport.rest.agents import router as agents
 from pwnproxy.transport.rest.auth import router as auth
 from pwnproxy.transport.rest.cartographer import router as cartographer
+from pwnproxy.transport.rest.cartographer_capture import router as cartographer_capture
 from pwnproxy.transport.rest.cartographer_discards import router as cartographer_discards
 from pwnproxy.transport.rest.crawler import router as crawler
 from pwnproxy.transport.rest.docs import router as docs
@@ -30,6 +31,7 @@ __all__ = [
     "agents",
     "auth",
     "cartographer",
+    "cartographer_capture",
     "cartographer_discards",
     "crawler",
     "docs",

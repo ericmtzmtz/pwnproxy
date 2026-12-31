@@ -38,6 +38,7 @@ TARGET_JOB_LABELS = {
     "intruder": "Intruder",
     "replay": "Replay",
     "scan": "Scan",
+    "cartographer_capture": "Capture",
 }
 
 #: One lowercase sentence per reason code. The job form prefixes it with

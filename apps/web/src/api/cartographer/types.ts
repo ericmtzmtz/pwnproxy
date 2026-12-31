@@ -460,3 +460,42 @@ export interface CartographerTreeParams {
   offset?: number;
   runId?: string;
 }
+
+/** Answer of `GET /cartographer/capture-session`: the most recent captured
+ *  flow of the EXACT same origin (scheme, host, port) that carries `Cookie`
+ *  or `Authorization`. Header NAMES only — the values never reach the
+ *  browser; the server copies them when the capture asks for them. */
+export interface CartographerCaptureSessionResponse {
+  available: boolean;
+  flow_id: number | null;
+  captured_at: string | null;
+  header_names: string[];
+}
+
+/** Body of `POST /cartographer/capture`. The route row is named by the row
+ *  identity the map publishes (its method, host, path template and operation
+ *  key) — the published map rows carry no database id. */
+export interface CartographerCaptureRequest {
+  row_method: string;
+  row_host: string;
+  row_path_template: string;
+  row_operation_key: string;
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body: string | null;
+  use_captured_session: boolean;
+}
+
+/** Answer of `POST /cartographer/capture`: the stored flow and the route's
+ *  recomputed evidence/kind. */
+export interface CartographerCaptureResponse {
+  flow_id: number;
+  status_code: number;
+  elapsed_ms: number;
+  kind: string;
+  evidence: string;
+  observed_statuses: number[];
+  used_session: boolean;
+  route_updated: boolean;
+}
