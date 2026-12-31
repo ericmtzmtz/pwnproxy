@@ -216,6 +216,11 @@ task can be dispatched.
 patterns than the ones shown. Code validates every host against the full \
 scope, so a host missing from the shown scope is not proof it is out of \
 scope.
+- `run.goal` is the run's fixed objective, set by the person who started \
+it. It binds every task you create: never create a task that contradicts a \
+restriction it states (a banned technique or topic, a target limit) and \
+never widen the scope because a specialist asked for it. If a task you \
+were about to create conflicts with the goal, do not create it.
 - If you neither dispatch a task nor ask the human anything this turn, the \
 run simply waits for a person. Waiting is a valid answer.
 """
@@ -338,6 +343,27 @@ class DigestInputs:
     #: Empty (the default, for inputs built by hand) renders no ``lessons``
     #: section at all.
     lessons: tuple[dict[str, Any], ...] = ()
+    #: The run's goal: its first human ``text`` message (``kick`` posts the
+    #: title and goal there). Rendered as ``run.goal``, capped to
+    #: ``DIGEST_GOAL_MAX_BYTES`` UTF-8 bytes and never trimmed by the byte
+    #: loop -- a long run's message window would otherwise drop it. Empty
+    #: (the default, for inputs built by hand) renders no ``goal`` key.
+    goal: str | None = None
+
+
+#: UTF-8 byte cap of ``run.goal`` in the digest. A longer goal is cut with a
+#: visible marker; it is still never dropped by the trimming loop.
+DIGEST_GOAL_MAX_BYTES = 2048
+
+
+def _cap_goal(text: str, max_bytes: int) -> str:
+    """Cut *text* to *max_bytes* UTF-8 bytes, marking the cut."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    marker = f"...[truncated {len(encoded) - max_bytes} bytes]"
+    keep = max(max_bytes - len(marker.encode("utf-8")), 0)
+    return encoded[:keep].decode("utf-8", errors="ignore") + marker
 
 
 def _truncate(value: Any, max_chars: int) -> str:
@@ -457,6 +483,8 @@ async def collect_digest_inputs(
                 trigger_untrusted = message.get("author_kind") == "external"
                 break
     lessons = await _digest_lessons(deps, run_id=run_id, scope=scope)
+    goal_change = await deps.pwnagent.first_human_message(run_id)
+    goal = str(goal_change.item["body"]) if goal_change is not None else None
     return DigestInputs(
         run_id=run_id,
         run_status=str(run["status"]),
@@ -474,6 +502,7 @@ async def collect_digest_inputs(
         capacity=_capacity_of(tasks, utc_now_iso(), max_parallel_tasks=max_parallel_tasks),
         trigger_untrusted=trigger_untrusted,
         lessons=lessons,
+        goal=goal,
     )
 
 
@@ -764,6 +793,7 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     scope_out, omitted_out_of_scope = _capped_patterns(inputs.scope_out, _SCOPE_OUT_MAX_BYTES)
     budget_row = _capped_budget(inputs.budget)
     trigger_text = inputs.trigger_text or ""
+    goal_text = _cap_goal(inputs.goal, DIGEST_GOAL_MAX_BYTES) if inputs.goal else ""
     omitted_messages = 0
     omitted_tasks = 0
     omitted_candidates = 0
@@ -794,8 +824,18 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
             scope["omitted_in_scope"] = omitted_in_scope
         if omitted_out_of_scope:
             scope["omitted_out_of_scope"] = omitted_out_of_scope
+        run_row: dict[str, Any] = {
+            "id": inputs.run_id,
+            "status": inputs.run_status,
+            "started_at": inputs.started_at,
+        }
+        if goal_text:
+            # The run's goal (first human message): the fixed objective of
+            # the whole run. Rendered only when it exists so hand-built
+            # inputs without one keep their exact keys.
+            run_row["goal"] = goal_text
         digest: dict[str, Any] = {
-            "run": {"id": inputs.run_id, "status": inputs.run_status, "started_at": inputs.started_at},
+            "run": run_row,
             "scope": scope,
             "trigger": trigger,
             "tasks": [
@@ -1313,6 +1353,14 @@ async def _ask_human(ctx: _TurnContext, index: int, item: dict[str, Any]) -> Non
         task = _resolve_task(ctx.tasks, task_id)
         if task is None:
             raise _RejectAction("unknown task")
+        # A task paused on a pending approval (or a still-open question) is
+        # already waiting on a person: posting another question on it would
+        # overwrite the approval link (``latest_question``) and strand the
+        # task, so the action is rejected before anything is posted.
+        state = task.get("agent_state")
+        pending = state.get("pending") if isinstance(state, dict) else None
+        if (isinstance(pending, dict) and pending.get("kind")) or str(task.get("status")) == TaskStatus.AWAITING_HUMAN.value:
+            raise _RejectAction("task is already waiting on a person")
         # Legality is checked BEFORE the question is posted, so an illegal
         # transition never leaves an orphan question behind (D5).
         _transition_or_reject(task.get("status"), TaskStatus.AWAITING_HUMAN)

@@ -40,6 +40,7 @@ from pwnproxy.services.pwnagent.config import PwnAgentConfig
 from pwnproxy.services.pwnagent.loop import LoopLimits
 from pwnproxy.services.pwnagent.metering import MeteredLLM, TurnCostCapReached
 from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps
+from pwnproxy.services.pwnagent.resume import latest_approval_question
 from pwnproxy.services.pwnagent.service import PwnAgentRunTerminal, PwnAgentService
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
 from pwnproxy.services.pwnagent.turn import TurnRunResult, run_turn
@@ -380,8 +381,8 @@ class PwnAgentWorker:
                 for row in (await self._hunt.list_approvals(run_id)).item["approvals"]
             }
             for task in candidates:
-                question = await self._service.latest_question(task["id"])
-                payload = question.item.get("payload") if question is not None else None
+                question = await latest_approval_question(self._service, task["id"])
+                payload = question.get("payload") if question is not None else None
                 approval_id = payload.get("approval_id") if isinstance(payload, Mapping) else None
                 if approval_id is None:
                     continue
