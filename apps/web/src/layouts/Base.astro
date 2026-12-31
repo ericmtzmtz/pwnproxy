@@ -35,6 +35,17 @@ const { title, page, fullBleed = false } = Astro.props;
         if (meta) meta.content = v === "light" || v === "dark" ? v : "light dark";
       })();
     </script>
+    <script is:inline>
+      // No-flash sidebar collapse: mark <html> from localStorage before first
+      // paint so a reload never shows the menu open and then closing. Mirrors
+      // src/navigation/sidebarCollapse.ts (guarded by
+      // tests/sidebarCollapse.test.ts); keep the key and the rules in sync.
+      (function () {
+        var collapsed = false;
+        try { collapsed = localStorage.getItem("pwnproxy-sidebar-collapsed") === "true"; } catch (err) { collapsed = false; }
+        document.documentElement.dataset.collapsed = collapsed ? "true" : "false";
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -463,6 +474,81 @@ const { title, page, fullBleed = false } = Astro.props;
     // on a hidden element.
     else if (action === "close-sidebar") closeSidebarAndRestoreFocus();
   });
+
+  /* ── Rail tooltip ──
+     One shared <div role="tooltip"> on <body> (outside the aside, so the nav's
+     overflow can never clip it). Shown while the desktop rail is collapsed
+     (html[data-collapsed="true"] + `lg`), on hover and on keyboard focus
+     (focus-visible) of any [data-tip] control. Below `lg` nothing is shown:
+     the drawer has its labels. The position is clamped to the viewport. */
+  const TOOLTIP_ID = "sidebar-tooltip";
+  const tooltip = (): HTMLElement | null => document.getElementById(TOOLTIP_ID);
+  function ensureTooltip(): HTMLElement {
+    let el = tooltip();
+    if (!el) {
+      el = document.createElement("div");
+      el.id = TOOLTIP_ID;
+      el.setAttribute("role", "tooltip");
+      el.hidden = true;
+      document.body.appendChild(el);
+    }
+    return el;
+  }
+  function railShown(): boolean {
+    return document.documentElement.dataset.collapsed === "true" && !isDrawer();
+  }
+  function showTooltip(target: HTMLElement): void {
+    if (!railShown()) return;
+    const text = target.dataset.tip;
+    if (!text) return;
+    const el = ensureTooltip();
+    el.textContent = text;
+    el.hidden = false;
+    const rect = target.getBoundingClientRect();
+    const tip = el.getBoundingClientRect();
+    const EDGE = 8;
+    const left = Math.min(Math.max(EDGE, rect.right + EDGE), window.innerWidth - EDGE - tip.width);
+    const top = Math.min(Math.max(EDGE, rect.top + rect.height / 2 - tip.height / 2), window.innerHeight - EDGE - tip.height);
+    el.style.left = `${Math.max(EDGE, left)}px`;
+    el.style.top = `${top}px`;
+  }
+  function hideTooltip(): void {
+    const el = tooltip();
+    if (el) el.hidden = true;
+  }
+  const tipTarget = (node: EventTarget | null): HTMLElement | null =>
+    node instanceof Element ? node.closest<HTMLElement>("[data-tip]") : null;
+  document.addEventListener("pointerover", (event) => {
+    const target = tipTarget(event.target);
+    if (target) showTooltip(target);
+  });
+  document.addEventListener("pointerout", (event) => {
+    if (tipTarget(event.target)) hideTooltip();
+  });
+  document.addEventListener("focusin", (event) => {
+    const target = tipTarget(event.target);
+    if (!target) return;
+    // Keyboard focus (focus-visible) shows it; a mouse click already has the
+    // hover tooltip or a focused radio in the theme stack (no data-tip on
+    // the input itself: the label wraps it, and clicking a label focuses the
+    // input while the pointer is still inside the label).
+    let keyboard = false;
+    try { keyboard = target.matches(":focus-visible"); } catch { keyboard = false; }
+    if (keyboard) showTooltip(target);
+  });
+  document.addEventListener("focusout", (event) => {
+    if (tipTarget(event.target)) hideTooltip();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hideTooltip();
+  });
+  // The tooltip belongs to the current rail; any layout change (collapse
+  // toggle, breakpoint crossing, navigation) drops it.
+  new MutationObserver(hideTooltip).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-collapsed"],
+  });
+  document.addEventListener("astro:before-swap", hideTooltip);
 
   let hasNavigated = false;
   document.addEventListener("astro:before-preparation", () => {
