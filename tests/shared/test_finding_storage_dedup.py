@@ -429,3 +429,35 @@ class TestMigration:
             param_location="query", technique="reflected-xss", severity="low",
             confidence="inferred", payload="p", evidence="ev", timestamp=T0,
         ))
+
+
+class TestEvidenceRows:
+    """``evidence_rows`` (D11 repeat cutoff): the NEWEST rows, ascending.
+
+    With 5 findings and ``limit = 2`` it must return ids 4 and 5 (the newest
+    two), in ascending id order, with the exact key set (seven digest columns
+    plus ``timestamp`` and ``last_seen``). An ``ORDER BY id ASC LIMIT 2``
+    query would return ids 1 and 2 instead and fail this test.
+    """
+
+    def test_limit_returns_the_newest_rows_in_ascending_order(self, engine, saved):
+        from pwnproxy.shared.findings.storage import DIGEST_COLUMNS
+
+        async def run():
+            storage = FindingStorage(engine)
+            await storage.create_table()
+            for i in range(1, 6):
+                await storage.save_or_merge(
+                    _finding(url=f"http://target.local/item/{i}", payload=f"p{i}")
+                )
+            await _wait_for(saved, 5)
+            return await storage.evidence_rows(limit=2)
+
+        rows = asyncio.run(run())
+
+        assert [row["id"] for row in rows] == [4, 5]
+        assert all(set(row) == set((*DIGEST_COLUMNS, "timestamp", "last_seen")) for row in rows)
+        assert [row["url"] for row in rows] == [
+            "http://target.local/item/4",
+            "http://target.local/item/5",
+        ]
