@@ -96,6 +96,8 @@ class FakeLoop:
     runs: list[tuple[str, ResumeInput | None]] = field(default_factory=list)
     concurrent: int = 0
     max_concurrent: int = 0
+    #: The ``external_provider`` each loop was constructed with (by identity).
+    external_providers: list[object] = field(default_factory=list)
 
     def __init__(
         self,
@@ -111,12 +113,17 @@ class FakeLoop:
         get_dns_domain=None,
         get_policies=None,
         on_permission_hardened=None,
+        get_cartographer_map=None,
+        external_provider=None,
     ):
         self._on_progress = on_progress
         self._on_scope_refused = on_scope_refused
         self._get_dns_domain = get_dns_domain
         self._get_policies = get_policies
         self._on_permission_hardened = on_permission_hardened
+        self._get_cartographer_map = get_cartographer_map
+        self.external_provider = external_provider
+        type(self).external_providers.append(external_provider)
         self.get_scope = get_scope
         self.limits = limits
         self.registry = registry
@@ -145,6 +152,7 @@ def _install_fake_loop(monkeypatch) -> type[FakeLoop]:
     FakeLoop.runs = []
     FakeLoop.concurrent = 0
     FakeLoop.max_concurrent = 0
+    FakeLoop.external_providers = []
     monkeypatch.setattr(turn, "SpecialistLoop", FakeLoop)
     return FakeLoop
 
@@ -231,7 +239,15 @@ def _done(summary: str = "all clean", **kwargs) -> LoopResult:
     return LoopResult(outcome=LoopOutcome.DONE, status="clean", summary=summary, **kwargs)
 
 
-async def _run(env: _Env, *, trigger="manual", trigger_ref=None, max_parallel_tasks=3, turn_id=None):
+async def _run(
+    env: _Env,
+    *,
+    trigger="manual",
+    trigger_ref=None,
+    max_parallel_tasks=3,
+    turn_id=None,
+    external_provider=None,
+):
     return await turn.run_turn(
         env.deps,
         FakeLLMClient([]),
@@ -241,6 +257,7 @@ async def _run(env: _Env, *, trigger="manual", trigger_ref=None, max_parallel_ta
         limits=LoopLimits(),
         max_parallel_tasks=max_parallel_tasks,
         turn_id=turn_id,
+        external_provider=external_provider,
     )
 
 
@@ -622,3 +639,21 @@ class TestApplyResult:
             m["body"] for m in await _messages(env) if m["kind"] == "progress"
         )
         assert progress_bodies == ["step 1: search_flows", "step 1: search_flows", "step 2: search_flows"]
+
+    @pytest.mark.asyncio
+    async def test_external_provider_reaches_the_loop_by_identity(self, make_env, monkeypatch):
+        """D12/D13: ``run_turn`` hands the provider straight to ``SpecialistLoop``."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+
+        async def provider():
+            return {}
+
+        await _run(env, external_provider=provider)
+
+        assert len(FakeLoop.external_providers) == 1
+        assert FakeLoop.external_providers[0] is provider

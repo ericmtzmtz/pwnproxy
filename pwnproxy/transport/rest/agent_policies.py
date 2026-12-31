@@ -141,7 +141,7 @@ async def _validate_references(request: Request, body: PolicyRequest) -> None:
     """``422`` when ``tool`` is not a registry tool or ``role`` is not a role."""
     if body.tool is not None and body.tool.strip():
         tool = body.tool.strip()
-        if tool not in _known_tool_names():
+        if tool not in _known_tool_names(request):
             raise HTTPException(status_code=422, detail=f"{_UNKNOWN_TOOL_DETAIL}: {tool!r}")
     if body.role is not None and body.role.strip():
         role = body.role.strip()

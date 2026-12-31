@@ -20,4 +20,8 @@ runs:
         poetry --version
     - name: Install project dependencies
       shell: bash
-      run: poetry install --no-interaction
+      # The ``mcp`` SDK is an optional extra (``external-mcp``). Without it
+      # every real-stdio MCP test skips silently; the tests fail under CI when
+      # the SDK is missing (``_require_mcp_sdk``), so the extra is installed
+      # here. ``poetry.lock`` already pins ``mcp`` as an optional package.
+      run: poetry install --no-interaction --extras external-mcp

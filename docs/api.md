@@ -2432,7 +2432,10 @@ body beats the scope error) → scope `403` → `404` unknown role/skill → `40
 - **`PUT /{key}/tools`** writes one grant per entry (`422` with `Unknown tool: '<name>'` when a
   tool is not in the real tool registry — the admin surface (scope, proxy, tokens, deletes) is
   not in that registry, so it can never be granted), unknown key `404`. The answer's `tools` is
-  the stored `{tool: mode}` map with the entries applied.
+  the stored `{tool: mode}` map with the entries applied. An `allow` grant for an `external`
+  tool is `422` unless its server is trusted: `web_search` always caps at `ask`, and an
+  `mcp.<server>.<tool>` only accepts `allow` when `[pwnagent.mcp_servers.<server>] trusted =
+  true` is in `config.toml` (design D12/D13; the loop also caps at `ask` when it calls).
 - **`tools_count`** in `GET /api/v1/agents` counts only **configurable** tools (see
   `GET /api/v1/pwnagent/tools`) the role has in `ask` or `allow`; a stored `deny` row does not
   count (it means "no tool").
@@ -2675,6 +2678,104 @@ The settings payload is exactly:
   stored sanitized in the row and sent only if `include_details` is on at delivery time. An
   outbox row never stores a secret. A failure on one channel never stops the other channels, the
   turn or the hunt close; the outbound log never shows a token or webhook URL.
+
+#### External tools (`external` class: `web_search` and `mcp.*`)
+
+External tools have **no REST route that creates or edits a server** — the whole surface is
+`config.toml` (design D12/D13), read on boot and on config change:
+
+```toml
+[pwnagent]
+max_external_calls_per_task = 10     # shared by web_search and MCP; checkpointed per task
+
+[pwnagent.web_search]
+provider = "searxng"                 # "searxng" | "brave" | "" (not offered)
+base_url = "https://searx.example.test"
+api_key_env = "BRAVE_API_KEY"        # the variable NAME; the key is never logged/echoed
+
+[pwnagent.mcp_servers.files]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+env = ["HOME"]                       # the ONLY variables the child inherits beyond PATH/SystemRoot
+trusted = false                      # allow needs true; otherwise the ceiling is ask
+timeout_s = 20.0
+```
+
+- **Born deny.** Both kinds are announced on the role's tool grants but default to `deny`; an
+  `allow` above the ceiling is refused `422` at `PUT /agents/{key}/tools` and capped to `ask`
+  by the loop when called. `web_search` is not offered at all when no provider is configured.
+- **Fingerprint.** `mcp.<server>.<tool>` is offered only after a person with `full` accepted its
+  SHA-256 of `(name, description, schema)` in `external_tool_acceptances` (`agents.db`). Any
+  change to the name, description or schema invalidates it until re-accepted. The fingerprint is
+  re-checked before EACH call: a tool that changed after acceptance is never invoked.
+- **Refusal.** `web_search` refuses ANY host the scope knows — an in-scope host, the bare apex of
+  a `*.x` include (`*.example.test` → `example.test`), or an `out_of_scope` host — and any
+  secret, whatever the mode (`allow`, `ask`, explicit approval do not rescue it). MCP arguments
+  use the operator's scope gate (`ScopeConfig.target_blocked_reason`): a host INSIDE the scope
+  passes, a host OUTSIDE it — including an excluded host, or anything while the scope is off or
+  has no include rules — is refused, and a secret is refused always. A file name is not a host;
+  an argument tree too deep/big to check is refused (nothing sent unexamined). A tool's
+  description is third-party data (sanitized, capped) and is NOT filtered by host name.
+- **Ceiling.** `web_search` and every MCP call share `max_external_calls_per_task` (default 10),
+  stored in the task's `agent_state` so it survives a resume; `config.toml`'s
+  `[pwnagent] max_external_calls_per_task` sets it for the worker's `LoopLimits`.
+- **Live surface.** The loop resolves the external surface on every step (not a boot-time
+  snapshot): an acceptance, a server that finished starting, or a config change applies without
+  a restart. `GET /api/v1/pwnagent/external-tools` reads what is in memory (never starts or
+  queries a server); `POST /api/v1/pwnagent/external-tools/accept` accepts one fingerprint
+  (`200`/`404`/`409`). No route creates or edits a server.
+- **Provider alias.** An MCP tool is posted to OpenAI/Anthropic under a deterministic
+  `[a-zA-Z0-9_-]{1,64}` alias (the dotted internal name is kept in permissions/API/logs) and the
+  loop translates the call back. A remote tool name that is empty, has a control character, is
+  longer than 128 chars, or not `[A-Za-z0-9_-]{1,64}` is not registered.
+- **Warning.** pwnproxy does not control an MCP server's traffic: a server is a third-party
+  program the operator declares in `config.toml`, and its own behaviour (network calls, file
+  access) is outside pwnproxy's scope gate.
+- **Lazy SDK.** The optional `mcp` package (`pwnproxy[external-mcp]`) is imported on first use;
+  without it the app still boots and the declared servers report `mcp package is not installed`.
+  A server's child never inherits the process's env except the declared names. Servers start in
+  the background in parallel (`reason: "starting"` until they answer); a dead server is marked
+  unavailable and retried with a growing backoff, accepted tools re-checked before each call.
+- **Local closed tools added with this class:** `transform_data` (base64/url/hex/hash/`jwt_decode`
+  with `signature_verified: false`/`json_extract`, 64 KB input cap, no model regex) and
+  `compare_flows` (two flows of the active session, credentials redacted, structural JSON diff).
+
+#### `GET /api/v1/pwnagent/external-tools`
+
+Any token. Reads in-memory state only (never starts or queries a server). Shape:
+
+```json
+{
+  "web_search": {"configured": true, "provider": "searxng", "reason": null},
+  "servers": [
+    {
+      "name": "files",
+      "available": true,
+      "reason": null,
+      "trusted": false,
+      "tools": [
+        {"tool": "mcp.files.read", "description": "...", "fingerprint": "<sha256>",
+         "status": "new", "max_mode": "ask"}
+      ]
+    }
+  ],
+  "max_calls_per_task": 10
+}
+```
+
+`status` is `accepted | new | changed`; a server that is booting reads
+`available: false, reason: "starting"`; `reason` never includes command/args/env values;
+`description` is shown as plain text.
+
+#### `POST /api/v1/pwnagent/external-tools/accept`
+
+Full token. Body `{"tool": "mcp.files.read", "fingerprint": "<sha256>"}`. `200` with the `tools`
+element (`status: "accepted"`), idempotent. `404` when the tool or its server is not available;
+`409` when the fingerprint is no longer the current one.
+
+> **pwnproxy does not control an MCP server's traffic.** A server is a third-party program the
+> operator declares in `config.toml`; what it does (network calls, file access) is outside
+> pwnproxy's scope gate.
 
 ## Session identity (additive, 31-dic-2026)
 

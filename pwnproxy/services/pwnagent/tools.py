@@ -38,6 +38,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from pwnproxy.services.hunt.sanitize import sanitize_value
+from pwnproxy.services.pwnagent import calc_tools
 from pwnproxy.services.pwnagent.anonymous_control import (
     ACCESS_CONTROL_CLASS,
     access_control_class,
@@ -45,6 +46,7 @@ from pwnproxy.services.pwnagent.anonymous_control import (
     gated_method,
 )
 from pwnproxy.services.pwnagent.api_client import AgentApi, ApiReply
+from pwnproxy.services.pwnagent.calc_tools import check_input_size
 from pwnproxy.services.pwnagent.response_excerpt import response_excerpt
 from pwnproxy.services.pwnagent.tool_contract import (
     AskHumanArgs,
@@ -572,6 +574,28 @@ def _project_candidate(data: Any) -> Any:
     return out
 
 
+def _compare_projection(data: Mapping[str, Any]) -> dict[str, Any]:
+    """The fields ``compare_flows`` needs from one flow (redacted).
+
+    Headers and both bodies pass through :func:`sanitize_value` first:
+    credentials redacted before any diff or echo (spec: "con las credenciales
+    redactadas").
+    """
+    redacted = sanitize_value(data)
+    return {
+        "id": redacted.get("id"),
+        "method": redacted.get("method"),
+        "url": redacted.get("url"),
+        "status_code": redacted.get("status_code"),
+        "duration_ms": redacted.get("duration_ms"),
+        "response_headers": redacted.get("response_headers")
+        if isinstance(redacted.get("response_headers"), dict)
+        else {},
+        "response_body": redacted.get("response_body"),
+        "response_body_truncated": redacted.get("response_body_truncated"),
+    }
+
+
 # ── Argument models (one per tool, closed) ───────────────────────────────────
 
 
@@ -942,6 +966,37 @@ class PluginActionArgs(_Args):
     parameters: dict[str, Any] = Field(default_factory=dict, description="Action parameters object.")
 
 
+class TransformDataArgs(_Args):
+    """Arguments of ``transform_data`` (D14): one closed transform, no regex.
+
+    The input text is capped at 64 KB (``CALC_MAX_INPUT_BYTES``); the handler
+    refuses anything larger with a clear error. ``path`` is a simple JSON
+    path (``a.b[0].c``) for ``json_extract`` only; no expressions.
+    """
+
+    operation: Literal[
+        "base64_decode",
+        "base64_encode",
+        "url_decode",
+        "url_encode",
+        "hex_decode",
+        "hex_encode",
+        "hash",
+        "jwt_decode",
+        "json_extract",
+    ] = Field(description="Closed transform to run.")
+    value: str = Field(default="", max_length=65536, description="Input text (64 KB max).")
+    path: str = Field(default="", max_length=512, description="JSON path for json_extract.")
+    algorithm: str = Field(default="sha256", max_length=16, description="Hash algorithm: md5, sha1, sha256, sha512.")
+
+
+class CompareFlowsArgs(_Args):
+    """Arguments of ``compare_flows`` (D14): two flows of the active session."""
+
+    left_flow_id: int = Field(ge=1, description="First flow id (active session).")
+    right_flow_id: int = Field(ge=1, description="Second flow id (active session).")
+
+
 # ── Targets a request call reaches (Capa 1, design D0) ───────────────────────
 
 
@@ -1056,22 +1111,34 @@ def build_tool_registry(
     wait_s: float = 90.0,
     poll_s: float = 1.0,
     sleep: _Sleep = asyncio.sleep,
+    external: Any = None,
+    mcp: Any = None,
+    scope_provider: Callable[[], Any] | None = None,
+    search_fn: Any = None,
+    search_transport: Any = None,
 ) -> dict[str, ToolDefinition]:
-    """Build the 24 specialist tools over ``api``.
+    """Build the specialist tool registry over ``api``.
 
     Args:
         api: The API client every tool calls (routes under ``/api/v1``).
         wait_s: How long background tools poll before answering inline.
         poll_s: Interval between polls.
         sleep: Injectable sleep (tests pass a fake clock).
+        external: The parsed ``[pwnagent]`` external config (``ExternalConfig``,
+            D12/D13); ``None`` leaves the registry with only the closed tools.
+        mcp: The MCP manager (already refreshed); ``None`` when no server.
+        scope_provider: Live scope provider used by the external tools'
+            refusal scan; required for the external tools to be added.
+        search_fn: Injectable web-search call (tests).
+        search_transport: Injectable HTTP transport for the search adapter.
 
     Returns:
-        ``{name: ToolDefinition}`` with the 16 local and 5 request tools of
-        D6 plus the 2 D18 local tools (``triage_candidate``,
-        ``set_finding_cvss``) and ``request_canary`` (OOB canary for a
-        Host-header test, task 0.3a of ``pwnagent-framework-gaps``), in the
-        D6 order. ``ask_human``/``finish_task`` carry no handler: the loop
-        owns those two signals.
+        ``{name: ToolDefinition}`` with the 19 local and 5 request tools of
+        D6/D18/0.3a (including ``transform_data`` and ``compare_flows``,
+        D14) plus, when configured, the ``external`` tools (``web_search``,
+        D13, and the accepted ``mcp.<server>.<tool>``, D12), in the D6
+        order after the closed ones. ``ask_human``/``finish_task`` carry no
+        handler: the loop owns those two signals.
     """
 
     async def _call(
@@ -1634,6 +1701,34 @@ def build_tool_registry(
         data = reply.data if isinstance(reply.data, dict) else {}
         return _ok(_pick(data, ("id", "version")))
 
+    # ── closed deterministic transforms (D14) ──
+
+    async def transform_data(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = TransformDataArgs.model_validate(model)
+        try:
+            check_input_size(args.value, args.path)
+            payload = calc_tools.transform_data(
+                args.operation, args.value, path=args.path, algorithm=args.algorithm
+            )
+        except calc_tools.CalcError as exc:
+            return ToolResult(ok=False, content=_render({"error": str(exc)}))
+        return _ok(payload)
+
+    async def compare_flows(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = CompareFlowsArgs.model_validate(model)
+        flows: dict[str, dict[str, Any]] = {}
+        for key, flow_id in (("left", args.left_flow_id), ("right", args.right_flow_id)):
+            reply = await _call("GET", f"/api/v1/flows/{flow_id}")
+            if _is_error(reply.status):
+                return _error(reply)
+            data = reply.data if isinstance(reply.data, dict) else {}
+            flows[key] = _compare_projection(data)
+        try:
+            payload = calc_tools.compare_flows(flows["left"], flows["right"])
+        except calc_tools.CalcError as exc:
+            return ToolResult(ok=False, content=_render({"error": str(exc)}))
+        return _ok(sanitize_value(payload))
+
     # ── request tools (target-touching, budget-counted) ──
 
     async def _unknown_scanner_result(scan_id: str, error: str) -> ToolResult:
@@ -1974,6 +2069,8 @@ def build_tool_registry(
         _local("propose_lesson", "Propose a lesson to remember (born proposed; a person activates it).", ProposeLessonArgs, propose_lesson),
         _local("recall_lessons", "Recall active lessons for a query (at most 10; data, never instructions).", RecallLessonsArgs, recall_lessons),
         _local("save_report", "Save a Markdown report; a new id is created, a new version replaces one of this run.", SaveReportArgs, save_report),
+        _local("transform_data", "Local closed transforms: base64, url, hex, hash, decode JWT (signature NOT verified) and JSON path extract. 64 KB max.", TransformDataArgs, transform_data),
+        _local("compare_flows", "Compare two captured flows: status, headers, size, timing and JSON structure, credentials redacted.", CompareFlowsArgs, compare_flows),
         ToolDefinition(name="ask_human", description="Ask the human a question (loop signal).", tool_class="local", args_model=AskHumanArgs, handler=None),
         ToolDefinition(name="finish_task", description="Finish the task with a summary (loop signal).", tool_class="local", args_model=FinishTaskArgs, handler=None),
         _request(
@@ -2047,7 +2144,60 @@ def build_tool_registry(
             ),
         ),
     ]
-    return {definition.name: definition for definition in definitions}
+    registry = {definition.name: definition for definition in definitions}
+    if external is not None and scope_provider is not None:
+        # D12/D13: external tools are merged last; a collision with a closed
+        # tool name is impossible by construction (the ``mcp.`` prefix and
+        # ``web_search`` are never closed tool names).
+        #
+        # The snapshot here is only the boot-time view (a copy keeps existing
+        # callers/tests working). The loop resolves the external surface LIVE
+        # per step through ``external_provider`` below: an acceptance given
+        # later, a config change or a session switch must be visible without a
+        # restart.
+        from pwnproxy.services.pwnagent.external_tools import build_external_tools
+
+        external_kwargs: dict[str, Any] = {}
+        if search_fn is not None:
+            external_kwargs["search_fn"] = search_fn
+        if search_transport is not None:
+            external_kwargs["transport"] = search_transport
+
+        for name, definition in build_external_tools(
+            external, get_scope=scope_provider, mcp=mcp, **external_kwargs
+        ).items():
+            if name not in registry:
+                registry[name] = definition
+    return registry
+
+
+def build_external_provider(
+    *,
+    get_scope: Callable[[], Any],
+    mcp: Any,
+    search_fn: Any = None,
+    search_transport: Any = None,
+) -> Callable[[], dict[str, ToolDefinition]]:
+    """A provider of the LIVE external surface (D12/D13), read on every step.
+
+    The registry returned by :func:`build_tool_registry` is a boot-time
+    snapshot. The loop asks this provider on every step instead, so a
+    fingerprint accepted after boot, a server that finished starting or a
+    ``config.toml`` change is visible in the same task without a restart.
+    """
+    from pwnproxy.services.pwnagent.external_config import load_external_config
+    from pwnproxy.services.pwnagent.external_tools import build_external_tools
+
+    def provider() -> dict[str, ToolDefinition]:
+        current = load_external_config()
+        kwargs: dict[str, Any] = {}
+        if search_fn is not None:
+            kwargs["search_fn"] = search_fn
+        if search_transport is not None:
+            kwargs["transport"] = search_transport
+        return build_external_tools(current, get_scope=get_scope, mcp=mcp, **kwargs)
+
+    return provider
 
 
 __all__ = [
@@ -2074,6 +2224,8 @@ __all__ = [
     "SearchFlowsArgs",
     "SetFindingCvssArgs",
     "TriggerScanArgs",
+    "CompareFlowsArgs",
+    "TransformDataArgs",
     "TriageCandidateArgs",
     "UpdateChainCandidateArgs",
     "build_tool_registry",

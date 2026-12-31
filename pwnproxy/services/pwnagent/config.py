@@ -132,6 +132,8 @@ class PwnAgentConfig:
         redis_url: Optional Redis URL for the D16 seams (``TurnLock`` /
             ``Presence``). ``""`` (the default) means no Redis: the seams
             use their in-process implementations.
+        max_external_calls_per_task: Ceiling for external tool calls
+            (``web_search`` + MCP, D12/D13), shared per task. Default 10.
     """
 
     max_steps: int = DEFAULT_MAX_STEPS_IN_LIMIT
@@ -145,6 +147,7 @@ class PwnAgentConfig:
     turn_timeout_s: float = 900.0
     max_parallel_tasks: int = 3
     redis_url: str = ""
+    max_external_calls_per_task: int = 10
 
 
 def _section(config_dir: Path) -> dict[str, Any]:
@@ -313,4 +316,10 @@ def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
             maximum=3,
         ),
         redis_url=_str_value("redis_url", section.get("redis_url"), defaults.redis_url),
+        max_external_calls_per_task=_int_value(
+            "max_external_calls_per_task",
+            section.get("max_external_calls_per_task"),
+            defaults.max_external_calls_per_task,
+            minimum=1,
+        ),
     )

@@ -2,16 +2,40 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
 from pwnproxy.ai.llm.models import LLMRequest, LLMResponse, LLMToolSpec
 
-#: ``local`` never reaches the target; ``request`` does and counts against the task budget.
-ToolClass = Literal["local", "request"]
+__all__ = [
+    "AskHumanArgs",
+    "AgentLLM",
+    "ExternalToolMode",
+    "FinishTaskArgs",
+    "RequestTarget",
+    "TargetExtractor",
+    "ToolClass",
+    "ToolContext",
+    "ToolDefinition",
+    "ToolHandler",
+    "ToolResult",
+    "wire_alias",
+]
+
+#: ``local`` never reaches the target; ``request`` does and counts against the
+#: task budget; ``external`` leaves the process to a third party (an MCP server
+#: or a web search) and counts against the per-task external ceiling (D12/D13).
+ToolClass = Literal["local", "request", "external"]
+
+#: The most a permission for a tool of class ``external`` may ever be: an
+#: untrusted external server caps at ``ask`` (``allow`` needs ``trusted = true``
+#: on its server) and ``web_search`` never leaves ``deny``/``ask`` by itself.
+ExternalToolMode = Literal["ask", "deny"]
 
 
 @dataclass(frozen=True)
@@ -70,6 +94,15 @@ class ToolDefinition:
     returns an empty tuple when the arguments do not name the destination,
     and ``server_judged`` covers exactly that case. A ``local`` tool carries
     neither: it never reaches the target.
+
+    An ``external`` tool (D12/D13) leaves the process to a third party: it
+    carries no ``targets`` (there is no target to judge, the destination is
+    fixed by the operator's config: an MCP server or a search provider) and
+    declares ``max_mode`` — the ceiling its permission can ever reach. The
+    loop passes it to the single effective-permission fold
+    (``permissions.calculate_effective_permission(..., max_mode=definition.max_mode)``),
+    which caps an ``allow`` verdict to ``ask`` and reports the source as
+    ``"ceiling"``.
     """
 
     name: str
@@ -82,6 +115,20 @@ class ToolDefinition:
     targets: TargetExtractor | None = None
     #: Why only the server judges the destination (``request`` tools only).
     server_judged: str | None = None
+    #: Highest mode a permission for an ``external`` tool may reach.
+    #: ``"ask"`` for an untrusted MCP server (D12), ``"ask"`` for ``web_search``
+    #: (D13: ``deny`` of factory, a person may grant ``ask`` — never ``allow``).
+    #: ``"allow"`` is only ever a TRUSTED MCP server (``trusted = true`` in
+    #: ``config.toml``, D12; the registry default 422s ``allow`` without it).
+    max_mode: Literal["allow", "ask"] = "allow"
+    #: JSON Schema served by an external server (bypasses pydantic: the schema
+    #: is third-party data validated at call time, D12). ``None`` for the
+    #: closed registry, whose ``args_model`` gives the schema.
+    json_schema: dict[str, Any] | None = None
+    #: Whether this external tool's operator explicitly trusted its server
+    #: (``[pwnagent.mcp_servers.<name>] trusted = true``). ``allow`` needs it;
+    #: without it the ceiling is ``ask`` even if the role says ``allow`` (D12).
+    trusted: bool = False
 
     def __post_init__(self) -> None:
         if self.tool_class == "request":
@@ -90,18 +137,76 @@ class ToolDefinition:
                     f"request tool {self.name!r} must declare targets or a non-empty server_judged reason"
                 )
             return
+        if self.tool_class == "external":
+            if self.targets is not None or self.server_judged is not None:
+                raise ValueError(
+                    f"external tool {self.name!r} must not declare targets or server_judged"
+                )
+            if self.max_mode == "allow" and not self.trusted:
+                # D12: only a trusted server's tool may ever reach allow.
+                raise ValueError(
+                    f"external tool {self.name!r} must declare max_mode 'ask' unless trusted"
+                )
+            return
+        if self.max_mode != "allow" or self.json_schema is not None:
+            raise ValueError(
+                f"local tool {self.name!r} must not declare max_mode or json_schema"
+            )
         if self.targets is not None or self.server_judged is not None:
             raise ValueError(
                 f"local tool {self.name!r} must not declare targets or server_judged"
             )
 
+    def wire_name(self) -> str:
+        """The name the providers receive for this tool (OpenAI/Anthropic).
+
+        Those APIs accept only ``[a-zA-Z0-9_-]{1,64}``. An internal name that
+        already fits (every closed tool, ``web_search``) is used as-is. An MCP
+        tool's internal name is ``mcp.<server>.<tool>`` — kept for permissions,
+        the API and the logs — and posted under a deterministic alias: the
+        internal name with every illegal character replaced by ``_``, cut to
+        64 chars, plus a short hash of the FULL internal name when it had to
+        be changed or cut (so two names can never collapse into one).
+        """
+        return wire_alias(self.name)
+
     def spec(self) -> LLMToolSpec:
-        """Describe the tool to the model."""
+        """Describe the tool to the model (under its :meth:`wire_name`)."""
+        name = self.wire_name()
+        if self.tool_class == "external" and self.json_schema is not None:
+            return LLMToolSpec(
+                name=name,
+                description=self.description,
+                parameters=self.json_schema,
+            )
         return LLMToolSpec(
-            name=self.name,
+            name=name,
             description=self.description,
             parameters=self.args_model.model_json_schema(),
         )
+
+
+#: What OpenAI and Anthropic accept as a tool name.
+_WIRE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_WIRE_MAX = 64
+
+
+def wire_alias(name: str) -> str:
+    """Provider-legal alias of a tool name (deterministic, collision-free).
+
+    A name that already matches ``[A-Za-z0-9_-]{1,64}`` is returned unchanged.
+    Anything else gets an underscore-for-illegal-character form, cut to fit
+    with a short sha256 suffix of the ORIGINAL name: two different names never
+    produce the same alias, and the same name always produces the same one.
+    """
+    if _WIRE_NAME_RE.fullmatch(name):
+        return name
+    digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:10]
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", name)
+    if not safe:
+        safe = "tool"
+    room = _WIRE_MAX - len(digest) - 1
+    return f"{safe[:room]}_{digest}"
 
 
 class AskHumanArgs(BaseModel):
