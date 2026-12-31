@@ -18,7 +18,7 @@
 # The Web UI runs in the background and the box with the URL is printed only
 # after it answers on its own port, so the printed link works on the first
 # click instead of showing a connection error for ~15 s. PWNPROXY_WEBUI_TIMEOUT
-# overrides the 60 s wait.
+# overrides the 60 s wait. PWNPROXY_API_TIMEOUT does the same for the API wait.
 #
 # pwnproxy always runs from the repo virtualenv when poetry + pyproject.toml are
 # present. A global `pwnproxy` executable is only used as a fallback and is
@@ -123,6 +123,17 @@ if ($env:PWNPROXY_WEBUI_TIMEOUT) {
         $WebWaitSeconds = $parsed
     } else {
         Write-Host "[dev] WARNING: PWNPROXY_WEBUI_TIMEOUT='$($env:PWNPROXY_WEBUI_TIMEOUT)' is not a positive number; using 60." -ForegroundColor Yellow
+    }
+}
+
+# How long to wait for the API health endpoint to answer before giving up (seconds).
+$ApiWaitSeconds = 60
+if ($env:PWNPROXY_API_TIMEOUT) {
+    $parsed = 0
+    if ([int]::TryParse($env:PWNPROXY_API_TIMEOUT, [ref]$parsed) -and $parsed -gt 0) {
+        $ApiWaitSeconds = $parsed
+    } else {
+        Write-Host "[dev] WARNING: PWNPROXY_API_TIMEOUT='$($env:PWNPROXY_API_TIMEOUT)' is not a positive number; using 60." -ForegroundColor Yellow
     }
 }
 
@@ -456,20 +467,20 @@ $proxyJob = Start-Process @pwnArgs -FilePath $procFile -ArgumentList (ConvertTo-
 Write-Host "[dev] Waiting for API to be ready..." -ForegroundColor Yellow
 $ready = $false
 $exitedEarly = $false
-for ($i = 1; $i -le 15; $i++) {
+for ($i = 1; $i -le $ApiWaitSeconds; $i++) {
     Start-Sleep -Seconds 1
     if ($proxyJob.HasExited) {
         $exitedEarly = $true
         break
     }
     try {
-        $code = curl.exe -s -o nul -w "%{http_code}" $HealthUrl 2>$null
+        $code = curl.exe -s --max-time 2 -o nul -w "%{http_code}" $HealthUrl 2>$null
         if ($code -eq "200") {
             $ready = $true
             break
         }
     } catch { }
-    Write-Host "[dev]   Attempt $i/15 - not ready yet..." -ForegroundColor Gray
+    Write-Host "[dev]   Attempt $i/$ApiWaitSeconds - not ready yet..." -ForegroundColor Gray
 }
 
 if ($exitedEarly) {
@@ -484,7 +495,8 @@ if ($exitedEarly) {
 }
 
 if (-not $ready) {
-    Write-Host "[ERROR] API did not start within 15 seconds." -ForegroundColor Red
+    Write-Host "[ERROR] API did not start within $ApiWaitSeconds seconds." -ForegroundColor Red
+    Write-Host "[dev]   Raise the limit with: `$env:PWNPROXY_API_TIMEOUT=120" -ForegroundColor Gray
     if (-not $Verbose) {
         $tail = @(Get-LogTail -Path $ErrLogFile -Lines 25)
         if ($tail.Count -eq 0) { $tail = @(Get-LogTail -Path $LogFile -Lines 25) }
