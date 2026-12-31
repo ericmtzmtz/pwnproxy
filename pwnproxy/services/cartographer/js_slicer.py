@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from pwnproxy.services.cartographer.classification import normalize_host
+from pwnproxy.services.cartographer.js_call_context import CallFacts, RouteContext
 from pwnproxy.services.cartographer.js_lexer import (
     BundleBindingIndex,
     balanced_window,
@@ -79,7 +80,6 @@ _INTERPOLATION_RE = re.compile(r"\$\{[^{}]*\}")
 #: Segment forms that denote a dynamic value.
 _PARAM_SEGMENT_RE = re.compile(r"(?::[A-Za-z_][\w]*|\[[^\]]+\]|\d{2,})")
 
-_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 _MIME_PREFIX_RE = re.compile(r"^/(?:application|text|image|font|audio|video|multipart|model)/")
 
 #: ``IDENT[:=] "https://host..."`` — host/environment config map entries.
@@ -87,7 +87,6 @@ _HOST_ASSIGN_RE = re.compile(
     r"""\b([A-Za-z_$][\w$]*)\s*[:=]\s*["'](https?)://([^/"'\s]+)["']"""
 )
 
-_METHOD_OPTION_RE = re.compile(r"""method\s*[:=]\s*["']?([A-Za-z]+)["']?""", re.IGNORECASE)
 _VERB_CALL_RE = re.compile(
     r"""\.(get|post|put|patch|delete)\s*\(\s*(?:["'`/]|[A-Za-z_$][\w$]*\s*\+)"""
 )
@@ -96,21 +95,8 @@ _VERB_CALL_RE = re.compile(
 #: directive ``@`` (optional whitespace in between); a bare space is prose
 #: (``query string has ...``), never an operation name.
 _GRAPHQL_OP_RE = re.compile(r"\b(?:query|mutation|subscription)\s+([A-Za-z_][\w]{0,120})\s*[({@]")
-_OPERATION_NAME_RE = re.compile(r"""operationName\s*[:=]\s*["'`]([A-Za-z_][\w]{0,120})["'`]""")
 
 _RPC_SEGMENT_RE = re.compile(r"[A-Za-z_$][\w$]*\.[A-Za-z_$][\w$]*")
-
-_OBJECT_REGION_RE = re.compile(r"\{((?:[^{}]|\{[^{}]*\})*)\}")
-_OBJECT_KEY_RE = re.compile(
-    r"""(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([A-Za-z_$][\w$]*))\s*:"""
-)
-#: Keys that belong to the HTTP transport options, never to the JSON body.
-_TRANSPORT_ONLY_KEYS = frozenset(
-    {
-        "method", "credentials", "mode", "cache", "signal", "keepalive",
-        "redirect", "referrer", "referrerPolicy", "integrity", "priority",
-    }
-)
 
 _SCOPE_RE = re.compile(r"""["'`]([a-z][\w-]*:[a-z][\w-]*:[a-z][\w-]*)["'`]""")
 _FEATURE_FLAG_RE = re.compile(r"""featureFlag\s*\(\s*["']([\w.\-]{1,64})["']""")
@@ -169,8 +155,8 @@ _HEXKEY_RE = re.compile(r"[0-9a-fA-F]{16,}")
 _XMLNS_ATTR_RE = re.compile(r"""xmlns(?::[A-Za-z_][\w.\-]*)?\s*=\s*$""")
 #: XML schema/namespace URI host (``schemas.*``) inside markup.
 _SCHEMA_URI_HOST_RE = re.compile(r"^schemas(?:\.|$)", re.IGNORECASE)
-#: Bundler source-map comments: ``//# sourceMappingURL=`` / ``//# sourceURL=``.
-_SOURCE_COMMENT_RE = re.compile(r"//\s*[#@]\s*source(?:Mapping)?URL\s*=")
+#: Bundler source-map comments: ``//# sourceMappingURL=`` / ``/*# sourceURL=``.
+_SOURCE_COMMENT_RE = re.compile(r"(?://|/\*)\s*[#@]\s*source(?:Mapping)?URL\s*=")
 #: Start of a markup element right after the opening ``<``.
 _MARKUP_START_RE = re.compile(r"</?[A-Za-z]")
 
@@ -376,27 +362,10 @@ def _rpc_operation_key(path_template: str) -> str:
     return last
 
 
-def _detect_method(window: str) -> str:
-    """HTTP method from the window: explicit ``method:`` option first, then verbs."""
-    match = _METHOD_OPTION_RE.search(window)
-    if match:
-        candidate = match.group(1).upper()
-        if candidate in _HTTP_METHODS:
-            return candidate
-    verb = _VERB_CALL_RE.search(window)
-    if verb:
-        return verb.group(1).upper()
-    return "UNKNOWN"
-
-
-def _operation_key(window: str, path_template: str) -> str:
-    """GraphQL ``operationName``/inline op first, then the RPC suffix."""
-    match = _OPERATION_NAME_RE.search(window)
-    if match:
-        return match.group(1)
-    op = _GRAPHQL_OP_RE.search(window)
-    if op:
-        return op.group(1)
+def _operation_key(facts: CallFacts, path_template: str) -> str:
+    """GraphQL ``operationName``/inline op of the call first, then the RPC suffix."""
+    if facts.operation_key:
+        return facts.operation_key
     return _rpc_operation_key(path_template)
 
 
@@ -476,11 +445,14 @@ def _is_schema_uri(value: str) -> bool:
 def _is_rejected_route_literal(source: str, literal_start: int, literal: str, value: str) -> bool:
     """True when a quoted literal is clearly NOT a route (extraction guard).
 
-    Rejects source-map/sourceURL comment fragments and XML namespace values
-    (``xmlns``/``xmlns:*`` attributes and schema URIs in markup context).
-    Anything doubtful stays: it is classified ``noise`` when reading.
+    Rejects source-map/sourceURL comment fragments, control characters inside
+    the value and XML namespace values (``xmlns``/``xmlns:*`` attributes and
+    schema URIs in markup context). Anything doubtful stays: it is classified
+    ``noise`` when reading.
     """
     if _SOURCE_COMMENT_RE.search(literal):
+        return True
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         return True
     prefix = source[max(0, literal_start - 64) : literal_start]
     if _XMLNS_ATTR_RE.search(prefix):
@@ -488,12 +460,19 @@ def _is_rejected_route_literal(source: str, literal_start: int, literal: str, va
     return "://" in value and _in_markup_tag(source, literal_start) and _is_schema_uri(value)
 
 
-def _collect_anchors(source: str) -> list[_Anchor]:
-    """All lexical anchors: routes, GraphQL ops, fetch/verb calls, WebSockets, guards."""
+def _collect_anchors(source: str, index: BundleBindingIndex) -> list[_Anchor]:
+    """All lexical anchors: routes, GraphQL ops, fetch/verb calls, WebSockets, guards.
+
+    A route literal is kept only when its own span is real code (a ``string``
+    span for quoted values, a ``template`` span for backticks): a path written
+    inside a comment or inside another literal is not a route the app calls.
+    """
     anchors: list[_Anchor] = []
 
     for match in _QUOTED_PATH_RE.finditer(source):
         raw = "/" + match.group(2)
+        if index.non_code_kind(match.start()) != "string":
+            continue
         if _is_rejected_route_literal(source, match.start(), match.group(0), raw):
             continue
         anchors.append(
@@ -501,6 +480,8 @@ def _collect_anchors(source: str) -> list[_Anchor]:
         )
     for match in _QUOTED_URL_RE.finditer(source):
         url = match.group(2)
+        if index.non_code_kind(match.start()) != "string":
+            continue
         if _is_rejected_route_literal(source, match.start(), match.group(0), url):
             continue
         anchors.append(
@@ -514,6 +495,8 @@ def _collect_anchors(source: str) -> list[_Anchor]:
             or raw.startswith("https://")
             or raw.startswith("http://")
         ):
+            if index.non_code_kind(match.start()) != "template":
+                continue
             if _is_rejected_route_literal(source, match.start(), match.group(0), raw):
                 continue
             anchors.append(
@@ -589,46 +572,54 @@ def _merge_groups(anchors: list[_Anchor], merge_gap: int) -> list[_Group]:
 # ── Endpoint extraction ──────────────────────────────────────────────────────
 
 
-def _body_keys(window: str) -> list[str]:
-    """JSON body key names from object-literal regions of the window."""
-    keys: list[str] = []
-    for region in _OBJECT_REGION_RE.finditer(window):
-        for key_match in _OBJECT_KEY_RE.finditer(region.group(1)):
-            key = key_match.group(1) or key_match.group(2) or key_match.group(3) or ""
-            if not key or key in _TRANSPORT_ONLY_KEYS or not _field_key_ok(key):
-                continue
-            if key not in keys:
-                keys.append(key)
-    return keys
+#: Namespace prefixes of ``a:b:c`` tokens that are XML URNs, not scope gates.
+_NAMESPACE_PREFIXES = ("urn:", "xmlns:", "xsi:", "xsd:")
 
 
-def _required_gates(window: str) -> list[str]:
+def _scope_gate_ok(scope: str) -> bool:
+    """True for a scope triple ``organization:audit:write``, not an XML URN."""
+    if scope.startswith(_NAMESPACE_PREFIXES):
+        return False
+    return all(part for part in scope.split(":"))
+
+
+def _required_gates(call_text: str) -> list[str]:
     gates: list[str] = []
-    for scope in _SCOPE_RE.findall(window):
-        if scope not in gates:
+    for scope in _SCOPE_RE.findall(call_text):
+        if _scope_gate_ok(scope) and scope not in gates:
             gates.append(scope)
-    for flag in _FEATURE_FLAG_RE.findall(window):
+    for flag in _FEATURE_FLAG_RE.findall(call_text):
         if flag not in gates:
             gates.append(flag)
+    present = set(_GATE_IDENT_RE.findall(call_text))
     for ident in _GATE_IDENTS:
-        if re.search(rf"\b{ident}\b", window) and ident not in gates:
+        if ident in present and ident not in gates:
             gates.append(ident)
     return gates
 
 
-def _sink_tags(window: str, path_template: str, gates: list[str]) -> list[str]:
+def _sink_tags(call_text: str, path_template: str, gates: list[str]) -> list[str]:
     tags: list[str] = []
-    if any(key in window for key in _SSRF_URL_KEYS) and _SSRF_EXTRA_RE.search(window):
+    if any(key in call_text for key in _SSRF_URL_KEYS) and _SSRF_EXTRA_RE.search(call_text):
         tags.append("ssrf_webhook_candidate")
-    if _TOKEN_MINT_RE.search(window) or _TOKEN_MINT_RE.search(path_template):
+    if _TOKEN_MINT_RE.search(call_text) or _TOKEN_MINT_RE.search(path_template):
         tags.append("token_mint")
     if "/admin/" in path_template or any(
         gate.endswith(":write") or gate.endswith(":revoke") for gate in gates
     ):
         tags.append("admin_mutation")
-    if "/export" in path_template or re.search(r"ediscovery", window + path_template, re.IGNORECASE):
+    if "/export" in path_template or re.search(r"ediscovery", call_text + path_template, re.IGNORECASE):
         tags.append("file_export")
     return tags
+
+
+def _apply_prefix(path_template: str, prefix: str) -> str:
+    """Prepend a literal call prefix (``prefix:"/api"``) to a relative path."""
+    if not prefix or not path_template.startswith("/"):
+        return path_template
+    if path_template == prefix or path_template.startswith(prefix + "/"):
+        return path_template
+    return prefix + path_template
 
 
 def _build_endpoint(
@@ -637,6 +628,8 @@ def _build_endpoint(
     host_map: dict[str, str],
     default_host: str,
     source_asset: str,
+    source: str,
+    context: RouteContext,
 ) -> EndpointEntry | None:
     path_norm = _normalize_path(anchor.raw, anchor.is_template)
     if not path_norm:
@@ -644,27 +637,37 @@ def _build_endpoint(
     path_template, query = _split_query(path_norm)
     if not _looks_like_route(path_template):
         return None
-    if re.match(r"https?://", path_template):
+    facts = context.facts_for(anchor.start)
+    is_absolute = re.match(r"https?://", path_template) is not None
+    if is_absolute:
         scheme, _, rest = path_template.partition("://")
         host_literal, slash, path_rest = rest.partition("/")
         path_template = "/" + path_rest if slash else ""
         host = normalize_host(f"{scheme}://{host_literal}")
         host_source = "literal"
     else:
+        if facts.prefix:
+            path_template = _apply_prefix(path_template, _normalize_path(facts.prefix, False))
         host, host_source = _resolve_host(anchor.raw, anchor.is_template, host_map, default_host)
-    gates = _required_gates(window)
+    call_span = context.call_span_for(anchor.start)
+    call_text = source[call_span[0] : call_span[1]] if call_span is not None else ""
+    gates = _required_gates(call_text)
+    query_keys = _query_keys(query)
+    for key in facts.query_keys:
+        if key not in query_keys:
+            query_keys.append(key)
     return EndpointEntry(
         kind="shadow",
-        method=_detect_method(window),
+        method=facts.method,
         host=host,
         path_template=path_template,
-        operation_key=_operation_key(window, path_template),
+        operation_key=_operation_key(facts, path_template),
         source_asset=source_asset,
         risk="medium",
-        body_keys=_body_keys(window),
-        query_keys=_query_keys(query),
+        body_keys=list(facts.body_keys),
+        query_keys=query_keys,
         required_gates=gates,
-        sink_tags=_sink_tags(window, path_template, gates),
+        sink_tags=_sink_tags(call_text, path_template, gates),
         slice_snippet=window,
         host_source=host_source,
         bundle_offset=anchor.start,
@@ -796,7 +799,8 @@ def slice_js_bundle(
         return BundleSliceResult([], [], [], index)
 
     host_map = _build_host_map(source)
-    groups = _merge_groups(_collect_anchors(source), merge_gap)
+    context = RouteContext(source, index)
+    groups = _merge_groups(_collect_anchors(source, index), merge_gap)
 
     # Group windows: balanced around the group start, wide enough to cover the
     # whole merged span, then noise-filtered.
@@ -834,16 +838,19 @@ def slice_js_bundle(
         for group, start, end, text, sha1 in top_slices
     ]
 
-    # Structured facts are extracted from EVERY ranked group, not only from
-    # the LLM slice budget: a bundle with 300 deterministic routes keeps all
-    # 300 endpoints/websockets even when the slice cap is smaller.
+    # Structured facts are extracted from EVERY noise-free group, not from the
+    # slice budget nor from the SHA-1 deduplicated windows: two groups can snap
+    # to the same window text (short bundle), and the lost group would drop
+    # the routes it carries. Endpoint/WebSocket keys deduplicate the facts.
     endpoints: list[EndpointEntry] = []
     seen_endpoints: set[tuple[str, str, str, str]] = set()
-    for group, _start, _end, _text, _sha1 in all_ranked:
+    for group, _start, _end, _text in candidate_groups:
         for anchor in group.anchors:
             if anchor.kind != "route":
                 continue
-            endpoint = _build_endpoint(anchor, _text, host_map, default_host, source_asset)
+            endpoint = _build_endpoint(
+                anchor, _text, host_map, default_host, source_asset, source, context
+            )
             if endpoint is None:
                 continue
             key = (endpoint.method, endpoint.host, endpoint.path_template, endpoint.operation_key)
@@ -854,7 +861,7 @@ def slice_js_bundle(
 
     websockets: list[WebSocketRouteEntry] = []
     seen_ws: set[tuple[str, str]] = set()
-    for group, _start, _end, _text, _sha1 in all_ranked:
+    for group, _start, _end, _text in candidate_groups:
         for anchor in group.anchors:
             if anchor.kind != "ws":
                 continue

@@ -193,14 +193,29 @@ class TestSinkTagsAndGates:
         assert "token_mint" in entry.sink_tags
 
     def test_admin_mutation_tag_from_scope(self):
+        # Per-call context: the scope gate is read from the route's own call.
         source = (
-            'fetch("/org/members", {method: "POST"});\n'
-            'if (!hasScope("organization:audit:write")) { deny(); }'
+            'fetch("/org/members", {method: "POST", '
+            'headers: {"x-scope": hasScope("organization:audit:write") ? 1 : 0}});'
         )
         result = slice_js_bundle(source, "app.js")
         entry = next(e for e in result.endpoints if e.path_template == "/org/members")
-        assert "admin_mutation" in entry.sink_tags
-        assert "organization:audit:write" in entry.required_gates
+        assert (entry.required_gates, entry.sink_tags) == (
+            ["organization:audit:write"],
+            ["admin_mutation"],
+        )
+
+    def test_gate_in_a_neighbouring_statement_is_not_attributed(self):
+        # A guard next to the route (the old group window attributed it to
+        # every route of the window) is not this route's gate.
+        source = (
+            'fetch("/org/members", {method: "POST"});\n'
+            'if (!hasScope("organization:audit:write")) { deny(); }\n'
+            "var ok = isAdmin && hasPermission;"
+        )
+        result = slice_js_bundle(source, "app.js")
+        entry = next(e for e in result.endpoints if e.path_template == "/org/members")
+        assert (entry.required_gates, entry.sink_tags) == ([], [])
 
     def test_admin_path_and_file_export_tags(self):
         source = (
@@ -213,11 +228,11 @@ class TestSinkTagsAndGates:
         assert "file_export" in by_path["/api/v1/reports/export"].sink_tags
 
     def test_is_admin_guard_is_extracted(self):
-        source = 'fetch("/admin/panel", {method: "GET"});\nvar ok = isAdmin && hasPermission;'
+        # Per-call context: guard identifiers inside the call's own arguments.
+        source = 'fetch("/panel", {method: "GET", guard: isAdmin && hasPermission});'
         result = slice_js_bundle(source, "app.js")
-        entry = next(e for e in result.endpoints if e.path_template == "/admin/panel")
-        assert "isAdmin" in entry.required_gates
-        assert "hasPermission" in entry.required_gates
+        entry = next(e for e in result.endpoints if e.path_template == "/panel")
+        assert entry.required_gates == ["isAdmin", "hasPermission"]
 
 
 class TestWebSockets:
@@ -393,7 +408,7 @@ class TestExtractionRejectionsAndHostSignal:
     """
 
     def test_slicer_version_matches_the_extraction_contract(self):
-        assert SLICER_VERSION == "2.0"
+        assert SLICER_VERSION == "2.1"
 
     def test_namespace_and_source_comment_do_not_produce_endpoints(self):
         route_line = 'fetch(`/users/${userId}/export`, {method: "POST"});'

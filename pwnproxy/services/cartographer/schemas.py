@@ -23,11 +23,14 @@ from typing import Any, Literal
 #: Parser/cache version — bump when slice output changes shape.
 #: "2.0" landed together with the extraction change (task B1): the extraction
 #: rejects XML namespace values and source-map comment fragments, normalizes
-#: the literal host and records ``bundle_offset``/``host_source``. The bundle
-#: cache keys on ``(sha256, SLICER_VERSION)``, so the bump invalidates every
-#: cached bundle payload (the LLM slice cache keys on ``slice_sha1`` and
-#: survives). Never bump it before the extraction change that justifies it.
-SLICER_VERSION = "2.0"
+#: the literal host and records ``bundle_offset``/``host_source``.
+#: "2.1" is the per-call attribution change: every route literal takes its
+#: method/body/query/op/gates/sink tags from the call that carries it, so the
+#: cached payload of "2.0" must not be served. The bundle cache keys on
+#: ``(sha256, SLICER_VERSION)``, so the bump invalidates every cached bundle
+#: payload (the LLM slice cache keys on ``slice_sha1`` and survives). Never
+#: bump it before the extraction change that justifies it.
+SLICER_VERSION = "2.1"
 
 #: Prompt/cache version — bump when the annotation prompt changes.
 LLM_PROMPT_VERSION = "1.0"
@@ -42,8 +45,9 @@ NODE_LABEL_PROMPT_VERSION = "1.0"
 #: ``cartographer_runs.rules_version`` (and the summary gains the field) in
 #: task F2, together with the additive column; the merged view uses it to
 #: decide whether legacy rows keep their LLM notes/risk upgrades
-#: (see ``merge_sections`` / ``storage``).
-CART_RULES_VERSION = "2.0"
+#: (see ``merge_sections`` / ``storage``). "2.1" adds the read-side retirement
+#: of old shadow rows whose ``source_asset`` a current-rules run re-analysed.
+CART_RULES_VERSION = "2.1"
 
 #: Maximum endpoint entries that receive one slice annotation (deterministic
 #: selection: hit_count desc, bundle_offset asc, endpoint key).

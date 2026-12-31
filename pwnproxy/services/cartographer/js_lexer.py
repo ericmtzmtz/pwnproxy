@@ -117,6 +117,20 @@ class BundleBindingIndex:
         span = self.non_code_spans[idx]
         return span.start <= offset < span.end
 
+    def non_code_kind(self, offset: int) -> str:
+        """Kind of the non-code span covering *offset*, ``""`` for code.
+
+        ``"string"``, ``"comment"``, ``"template"`` and ``"regex"`` are told
+        apart so a route literal is recognised as a real string (it always
+        sits inside a string span) while a literal inside a COMMENT is not
+        code at all.
+        """
+        idx = bisect.bisect_right(self._starts, offset) - 1
+        if idx < 0:
+            return ""
+        span = self.non_code_spans[idx]
+        return span.kind if span.start <= offset < span.end else ""
+
 
 class _Lexer:
     """Forward scanner shared by the top level and every body walk."""

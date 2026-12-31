@@ -31,10 +31,16 @@ Endpoint specifics:
 - ``host_source`` merges by PRECEDENCE (``literal`` > ``config`` > ``page`` >
   ``asset`` > ``""``), never newest-wins: a later guess never degrades a fact;
 - ``bundle_offset`` keeps a known (>= 0) position over ``-1`` (unknown);
-- when ANY run of the read is current (``run_rules_version ==
-  CART_RULES_VERSION``), rows of legacy runs stay in the view but contribute
-  no LLM annotations: empty ``semantic_notes`` and the base risk from the
-  shared table (:func:`route_evidence.base_risk`). Nothing is ever dropped;
+- when ANY run of the read is non-legacy (rules version >= 2.0 — the LLM
+  rules floor, not the current version, so a rules bump never turns a 2.x run
+  into a legacy one), rows of legacy runs stay in the view but contribute no
+  LLM annotations: empty ``semantic_notes`` and the base risk from the shared
+  table (:func:`route_evidence.base_risk`). Nothing is ever dropped;
+- a JS-only shadow row WITHOUT traffic evidence from a run below rules 2.1
+  does not reach the merged view when its ``source_asset`` was analysed by a
+  run at 2.1 or above (:func:`is_older_rules`, applied read-side by
+  ``storage._build_endpoint_view``); nothing is deleted from the database and
+  a traffic-backed row of any rules version is never retired;
 - the merged view is ordered by the sort tuple (:func:`endpoint_sort_key`),
   replacing the retired risk -> blocked -> hits order;
 - :func:`group_inferred_hosts` collapses inferred-host duplicates of one
@@ -82,7 +88,6 @@ from pwnproxy.services.cartographer.merge_sections import (
     websocket_policies,
 )
 from pwnproxy.services.cartographer.route_evidence import base_risk
-from pwnproxy.services.cartographer.schemas import CART_RULES_VERSION
 
 #: Host sources that mark an INFERRED host (grouping eligibility). A
 #: ``literal``/``config`` host is a fact of the bundle and never grouped.
@@ -194,14 +199,61 @@ def _without_legacy_llm(record: MergeRecord) -> MergeRecord:
     )
 
 
+#: Oldest view-rules version that carried the LLM-annotation rules (D9): a run
+#: BELOW it (legacy, ``""`` included) contributes no notes and base risk while
+#: a run at or above it (every ``2.x``) keeps its own.
+_LEGACY_LLM_MIN_RULES = (2, 0)
+
+
+def _rules_tuple(version: str) -> tuple[int, ...]:
+    """Comparable tuple of a rules version string; ``()`` when unparsable."""
+    if not version:
+        return ()
+    try:
+        return tuple(int(piece) for piece in version.split("."))
+    except ValueError:
+        return ()
+
+
+def is_legacy_rules(version: str) -> bool:
+    """Whether *version* is a pre-rules run (``""`` or below 2.0).
+
+    A bump of ``CART_RULES_VERSION`` (2.0 -> 2.1) must NOT turn a 2.0 run into
+    a legacy one: the suppression compares against the rules floor, never
+    against the current version.
+    """
+    parsed = _rules_tuple(version)
+    return not parsed or parsed < _LEGACY_LLM_MIN_RULES
+
+
 def _drop_legacy_llm_when_any_current(records: list[MergeRecord]) -> list[MergeRecord]:
-    """Apply the legacy suppression only when a current run is part of the read."""
-    if not any(r.run_rules_version == CART_RULES_VERSION for r in records):
+    """Apply the legacy suppression only when a non-legacy run is in the read."""
+    if not any(not is_legacy_rules(r.run_rules_version) for r in records):
         return records
     return [
-        r if r.run_rules_version == CART_RULES_VERSION else _without_legacy_llm(r)
+        r if not is_legacy_rules(r.run_rules_version) else _without_legacy_llm(r)
         for r in records
     ]
+
+
+#: Rules version from which a run's JS analysis supersedes older-rules shadow
+#: rows of the same ``source_asset`` in the merged view (read-side rule, no
+#: migration and no delete): "2.0" runs took the method from a merged anchor
+#: window, so a JS-only row of a bundle that a 2.1+ run analysed again is not
+#: shown next to the 2.1 rows. Fixed at (2, 1) on purpose: a later rules bump
+#: does not make a 2.1 analysis stale.
+STALE_SHADOW_MIN_RULES = (2, 1)
+
+
+def is_current_analysis_rules(version: str) -> bool:
+    """Whether a run's JS analysis supersedes older shadow rows (rules >= 2.1)."""
+    parsed = _rules_tuple(version)
+    return bool(parsed) and parsed >= STALE_SHADOW_MIN_RULES
+
+
+def is_older_rules(version: str) -> bool:
+    """Whether *version* predates the per-call attribution (rules < 2.1)."""
+    return not is_current_analysis_rules(version)
 
 
 def sort_endpoints(
@@ -395,11 +447,11 @@ def merge_endpoints(
 ) -> list[MergeRecord]:
     """Fold endpoint rows across runs and order them with the sort tuple.
 
-    When ANY run of the read is current (``run_rules_version ==
-    CART_RULES_VERSION``), rows from legacy runs keep their place in the view
-    but lose their LLM annotations (empty ``semantic_notes`` and deterministic
-    base risk); nothing is ever dropped. An explicit ``run_id`` read passes a
-    single run, so its rows describe themselves as stored.
+    When ANY run of the read is non-legacy (rules >= 2.0), rows from legacy
+    runs keep their place in the view but lose their LLM annotations (empty
+    ``semantic_notes`` and deterministic base risk); nothing is ever dropped.
+    An explicit ``run_id`` read passes a single run, so its rows describe
+    themselves as stored.
     """
     items = _drop_legacy_llm_when_any_current(list(records))
     merged = merge_section(items, key=endpoint_key, policies=endpoint_policies, sort_key=row_id_sort)

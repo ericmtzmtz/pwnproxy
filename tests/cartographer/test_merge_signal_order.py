@@ -38,6 +38,9 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from pwnproxy.services.cartographer.merge import (
     MergeRecord,
     group_inferred_hosts,
+    is_current_analysis_rules,
+    is_legacy_rules,
+    is_older_rules,
     merge_endpoints,
     sort_endpoints,
 )
@@ -503,6 +506,37 @@ class TestLegacyRunsInMergedView:
         merged = merge_endpoints(records)
         assert [(r.data["risk"], r.data["semantic_notes"]) for r in merged] == [
             ("high", "old llm note"),
+        ]
+
+    def test_rules_2_0_run_keeps_its_notes_and_risk_next_to_a_2_1_run(self):
+        """C.3: a rules bump (2.0 -> 2.1) must not turn a 2.0 run legacy."""
+        records = [
+            _record(
+                1,
+                run_ordinal=0,
+                rules_version="2.0",
+                path_template="/api/kept-notes",
+                risk="high",
+                semantic_notes="note from 2.0",
+                category="in_scope",
+            ),
+            _record(
+                2,
+                run_ordinal=1,
+                rules_version=CART_RULES_VERSION,
+                path_template="/api/front-run",
+                risk="medium",
+                semantic_notes="front note",
+                category="in_scope",
+            ),
+        ]
+        merged = merge_endpoints(records)
+        assert [
+            (r.data["path_template"], r.data["risk"], r.data["semantic_notes"])
+            for r in merged
+        ] == [
+            ("/api/kept-notes", "high", "note from 2.0"),
+            ("/api/front-run", "medium", "front note"),
         ]
 
 
@@ -1096,3 +1130,48 @@ class TestStorageViewKeepsDistinctPaths:
             "/api/items",
         ]
         await engine.dispose()
+
+
+class TestRulesVersionPredicates:
+    """The two thresholds are FLOORS, independent of the current version.
+
+    - legacy (LLM suppression) is below 2.0; a rules bump does not turn a 2.x
+      run into a legacy one;
+    - older (JS-only shadow retirement) is below 2.1; a later bump does not
+      make a 2.1 analysis stale.
+    """
+
+    def test_legacy_floor(self):
+        versions = ("", "1.9", "2.0", "2.0.1", "2.1", "3.0", "x")
+        assert [is_legacy_rules(v) for v in versions] == [
+            True,
+            True,
+            False,
+            False,
+            False,
+            False,
+            True,
+        ]
+
+    def test_older_and_current_analysis_floor(self):
+        versions = ("", "2.0", "2.0.9", "2.1", "2.1.1", "2.2", "3.0", "x")
+        assert [is_older_rules(v) for v in versions] == [
+            True,
+            True,
+            True,
+            False,
+            False,
+            False,
+            False,
+            True,
+        ]
+        assert [is_current_analysis_rules(v) for v in versions] == [
+            False,
+            False,
+            False,
+            True,
+            True,
+            True,
+            True,
+            False,
+        ]

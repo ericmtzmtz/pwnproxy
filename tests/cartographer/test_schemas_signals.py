@@ -2,7 +2,8 @@
 
 Covers the frozen vocabulary (endpoint categories, hidden/visible split, host
 sources, interest words, static extensions), the versions (``SLICER_VERSION``
-is ``"2.0"`` since the extraction change of task B1), the new defaults on
+and ``CART_RULES_VERSION`` are ``"2.1"`` with the per-call attribution
+change), the new defaults on
 ``EndpointEntry`` — including the negative case of reading an old persisted
 payload with no new fields — and the invariant that every summary field has a
 column in the run ORM (``save_run`` does ``RunORM(**summary.to_dict())``).
@@ -110,19 +111,18 @@ def _summary() -> CartographerRunSummary:
 
 
 class TestVersions:
-    def test_slicer_version_is_2_0_with_the_extraction_change(self):
-        # The bump lands WITH the slicer extraction change (task B1): the
-        # bundle cache is keyed by (sha256, SLICER_VERSION), so bumping before
-        # the extraction change would cache old output under "2.0" and the new
-        # logic would never apply.
-        assert SLICER_VERSION == "2.0"
+    def test_slicer_version_is_2_1_with_the_call_context_change(self):
+        # The bump lands WITH the per-call attribution change: the bundle cache
+        # is keyed by (sha256, SLICER_VERSION), so a cached "2.0" payload would
+        # keep serving the merged-anchor window methods otherwise.
+        assert SLICER_VERSION == "2.1"
 
     def test_llm_prompt_version_unchanged(self):
         # The slice text did not change; the LLM cache must survive the slicer bump.
         assert LLM_PROMPT_VERSION == "1.0"
 
     def test_rules_version_and_caps_frozen(self):
-        assert CART_RULES_VERSION == "2.0"
+        assert CART_RULES_VERSION == "2.1"
         assert MAX_ENTRIES_PER_SLICE == 3
         assert MAX_SLICES_PER_ASSET == 4
 
