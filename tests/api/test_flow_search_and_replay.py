@@ -162,6 +162,74 @@ class TestFlowSearch:
         assert [f["id"] for f in data] == [4, 5, 6, 7]
 
 
+class TestFlowSearchNewFilters:
+    """``q``, ``status_class`` and ``before_id``: the Proxy page contract."""
+
+    def test_q_matches_url_substring_case_insensitive(self, scene):
+        # q covers the whole URL: host, path or query.
+        assert [f["id"] for f in scene.get("/api/v1/flows", params={"q": "ARC.IO"}).json()] == [
+            4, 3, 2, 1,
+        ]
+        assert [f["id"] for f in scene.get("/api/v1/flows", params={"q": "/api/sandbox"}).json()] == [3]
+        assert [f["id"] for f in scene.get("/api/v1/flows", params={"q": "x=1"}).json()] == [3]
+
+    def test_q_escapes_like_wildcards_literally(self, scene):
+        # Flow 6 carries 50X25: an unescaped "%" would match it too.
+        data = scene.get("/api/v1/flows", params={"q": "50%25-off"}).json()
+        assert [f["id"] for f in data] == [5]
+        # A literal underscore must not become the single-character wildcard.
+        assert scene.get("/api/v1/flows", params={"q": "_"}).json() == []
+        # A literal backslash round-trips as itself.
+        assert scene.get("/api/v1/flows", params={"q": "\\"}).json() == []
+
+    def test_status_class_bands(self, scene):
+        assert [f["id"] for f in scene.get("/api/v1/flows?status_class=4").json()] == [3, 2]
+        assert [f["id"] for f in scene.get("/api/v1/flows?status_class=2").json()] == [7, 6, 5, 4, 1]
+        assert scene.get("/api/v1/flows?status_class=3").json() == []
+
+    @pytest.mark.parametrize("value", ["1", "6", "0", "20", "-", "abc", ""])
+    def test_status_class_rejects_any_other_value(self, scene, value):
+        r = scene.get("/api/v1/flows", params={"status_class": value})
+        assert r.status_code == 422
+
+    def test_before_id_pages_older_without_gaps_or_repeats(self, scene):
+        first = scene.get("/api/v1/flows?limit=3").json()
+        assert [f["id"] for f in first] == [7, 6, 5]
+        second = scene.get("/api/v1/flows?limit=3&before_id=5").json()
+        assert [f["id"] for f in second] == [4, 3, 2]
+        third = scene.get("/api/v1/flows?limit=3&before_id=2").json()
+        assert [f["id"] for f in third] == [1]
+        assert scene.get("/api/v1/flows?limit=3&before_id=1").json() == []
+        walked = [f["id"] for page in (first, second, third) for f in page]
+        assert walked == [7, 6, 5, 4, 3, 2, 1]
+        assert len(set(walked)) == len(walked)
+
+    def test_before_id_combines_with_every_other_filter(self, scene):
+        data = scene.get("/api/v1/flows?before_id=7&status_class=2&q=example.com&limit=20").json()
+        assert [f["id"] for f in data] == [6, 5, 4]
+
+    def test_before_id_combines_with_the_host_python_confirmation(self, scene):
+        kwargs = {"host": "arc.io", "before_id": 3, "limit": 1}
+        assert [f["id"] for f in scene.get("/api/v1/flows", params=kwargs).json()] == [2]
+        kwargs["before_id"] = 2
+        assert [f["id"] for f in scene.get("/api/v1/flows", params=kwargs).json()] == [1]
+        kwargs["before_id"] = 1
+        assert scene.get("/api/v1/flows", params=kwargs).json() == []
+
+    def test_new_filters_combine_with_limit_offset(self, scene):
+        # example.com flows are 7, 6, 5, 4 (ids 1-3 live elsewhere).
+        data = scene.get("/api/v1/flows?q=example.com&limit=2&offset=1").json()
+        assert [f["id"] for f in data] == [6, 5]
+
+    def test_since_id_combines_with_new_filters(self, scene):
+        data = scene.get("/api/v1/flows?since_id=2&status_class=2&q=example.com").json()
+        assert [f["id"] for f in data] == [4, 5, 6, 7]
+
+    def test_since_id_with_before_id_is_422(self, scene):
+        r = scene.get("/api/v1/flows?since_id=3&before_id=7")
+        assert r.status_code == 422
+
+
 class TestReplayFlow:
     def _replay(self, scene, captured, payload, resp_text="RESPONSE-OK"):
         with patch("pwnproxy.transport.rest.flow_replay.RepeaterEngine",
