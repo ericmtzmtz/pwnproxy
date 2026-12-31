@@ -215,7 +215,7 @@ from typing import Any, Literal, cast
 
 from sqlalchemy import func, select, update
 from sqlalchemy.engine import CursorResult
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from pwnproxy.services.hunt.contracts import CLIENT_ROLES, TERMINAL_STATES
@@ -389,8 +389,8 @@ def _check_field_size(field: str, value: Any) -> None:
         raise FieldTooLarge(field, limit)
 
 
-def _task_item(row: HuntTaskORM) -> dict[str, Any]:
-    """Published shape of one task."""
+def _task_item(row: HuntTaskORM, *, report_id: int | None = None) -> dict[str, Any]:
+    """Published shape of one task (``report_id`` is the board's D13 link)."""
     return {
         "id": row.id,
         "run_id": row.run_id,
@@ -412,7 +412,33 @@ def _task_item(row: HuntTaskORM) -> dict[str, Any]:
         "closed_at": row.closed_at,
         "summary": row.summary,
         "agent_state": _loads(row.agent_state, None),
+        "report_id": report_id,
     }
+
+
+async def _report_id_by_task(engine: AsyncEngine, task_ids: list[str]) -> dict[str, int]:
+    """Highest report id of each of *task_ids* that owns one.
+
+    Returns an empty map when ``hunt_reports`` does not exist yet on this
+    database (a legacy session opened before D13): the work board must stay
+    readable then, so ONLY SQLAlchemy's ``OperationalError`` (missing table)
+    is tolerated -- any other failure surfaces.
+    """
+    if not task_ids:
+        return {}
+    from sqlalchemy import bindparam
+    from sqlalchemy import text as sql_text
+
+    statement = sql_text(
+        "SELECT task_id, MAX(id) FROM hunt_reports WHERE task_id IN :ids GROUP BY task_id"
+    ).bindparams(bindparam("ids", expanding=True))
+    try:
+        async with AsyncSession(bind=engine) as session:
+            result = await session.execute(statement, {"ids": list(task_ids)})
+            return {str(row[0]): int(row[1]) for row in result.fetchall()}
+    except OperationalError:
+        logger.debug("hunt_reports not readable yet", exc_info=True)
+        return {}
 
 
 def _turn_item(row: HuntTurnORM) -> dict[str, Any]:
@@ -548,6 +574,22 @@ class PwnAgentService:
         #: Cheap to construct (holds only the engine and a session factory,
         #: per its own docstring) -- built once here instead of per call.
         self._hunt_service = HuntService(engine)
+
+    async def _report_id_of(self, task_id: str) -> int | None:
+        """Highest saved report id of one task (``None`` when it has none).
+
+        Same tolerant path as :func:`_report_id_by_task`: a session database
+        whose ``hunt_reports`` table does not exist yet (a legacy session) must
+        not break a task read or update, so a missing table answers ``None``
+        instead of raising.
+        """
+        from pwnproxy.services.pwnagent.reports import ReportService
+
+        try:
+            return await ReportService(self._engine).report_id_for_task(task_id)
+        except OperationalError:
+            logger.debug("hunt_reports not readable yet", exc_info=True)
+            return None
 
     @property
     def engine(self) -> AsyncEngine:
@@ -1070,7 +1112,9 @@ class PwnAgentService:
             event_type="progress",
             payload={"task_id": row.id, "title": sanitized_title, "created_by": created_by},
         )
-        change = PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
+        change = PwnAgentChange(
+            item=_task_item(row, report_id=None), events=(*events, *sweep_events)
+        )
         await self._notify("task", change)
         await lifecycle.emit(
             lifecycle.TASK_CREATED,
@@ -1163,6 +1207,24 @@ class PwnAgentService:
                 row.agent_state = None
             row.updated_at = utc_now_iso()
             await session.commit()
+            # D13 "Informes guardados": a ``pentest-report`` task that ends
+            # ``done`` without a saved report keeps its summary as one, so no
+            # report is lost even when the role has no grant for the tool.
+            # Runs after the close committed (idempotent, skips a task that
+            # already owns a report).
+            if (
+                status is not None
+                and new_status is TaskStatus.DONE
+                and row.role == "pentest-report"
+            ):
+                try:
+                    from pwnproxy.services.pwnagent.reports import ReportService
+
+                    await ReportService(self._engine).on_task_done(task_id, row.role)
+                except Exception:
+                    logger.warning(
+                        "automatic report for task %s could not be saved", task_id, exc_info=True
+                    )
         if status is None and summary is None and priority is None:
             # Agent-state-only save (the specialist loop's per-step checkpoint,
             # B3/D7): not a board change a human or another agent needs to see
@@ -1177,7 +1239,10 @@ class PwnAgentService:
                 event_type=event_type,
                 payload={"task_id": task_id, "status": row.status, "agent_role": row.role},
             )
-        change = PwnAgentChange(item=_task_item(row), events=(*events, *sweep_events))
+        change = PwnAgentChange(
+            item=_task_item(row, report_id=await self._report_id_of(task_id)),
+            events=(*events, *sweep_events),
+        )
         if status is not None or summary is not None or priority is not None:
             await self._notify("task", change)
         if status is not None and (new_status in TERMINAL_TASK_STATES or new_status is TaskStatus.BLOCKED):
@@ -1202,7 +1267,9 @@ class PwnAgentService:
             row = await session.get(HuntTaskORM, task_id)
             if row is None:
                 raise PwnAgentTaskNotFound(TASK_NOT_FOUND_DETAIL)
-            return PwnAgentChange(item=_task_item(row))
+            return PwnAgentChange(
+                item=_task_item(row, report_id=await self._report_id_of(task_id))
+            )
 
     async def list_tasks(self, run_id: str, *, status: str | None = None) -> PwnAgentChange:
         """Tasks of one run, oldest first."""
@@ -1213,7 +1280,10 @@ class PwnAgentService:
             query = query.order_by(HuntTaskORM.created_at.asc())
             result = await session.execute(query)
             rows = list(result.scalars().all())
-        return PwnAgentChange(item={"tasks": [_task_item(row) for row in rows]})
+        reports = await _report_id_by_task(self._engine, [row.id for row in rows])
+        return PwnAgentChange(
+            item={"tasks": [_task_item(row, report_id=reports.get(row.id)) for row in rows]}
+        )
 
     async def release_tasks(self, run_id: str) -> tuple[PwnAgentChange, ...]:
         """Return *run_id*'s ``in_progress`` tasks to ``proposed`` (D4 cut-turn cleanup).
@@ -1266,7 +1336,9 @@ class PwnAgentService:
                     "released": True,
                 },
             )
-            change = PwnAgentChange(item=_task_item(row), events=events)
+            change = PwnAgentChange(
+                item=_task_item(row, report_id=await self._report_id_of(row.id)), events=events
+            )
             await self._notify("task", change)
             changes.append(change)
         return tuple(changes)
@@ -1993,7 +2065,10 @@ class PwnAgentService:
                     "released": True,
                 },
             )
-            change = PwnAgentChange(item=_task_item(task_row), events=events)
+            change = PwnAgentChange(
+                item=_task_item(task_row, report_id=await self._report_id_of(task_row.id)),
+                events=events,
+            )
             await self._notify("task", change)
         for message_row in system_messages:
             events = await self._emit_hunt_event(

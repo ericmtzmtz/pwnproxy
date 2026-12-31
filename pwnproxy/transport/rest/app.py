@@ -29,6 +29,7 @@ from pwnproxy.transport.rest import (
     proxy,
     pwnagent,
     pwnagent_lessons,
+    pwnagent_reports,
     pwnagent_schedules,
     repeater,
     reports,
@@ -128,6 +129,7 @@ app.include_router(pwnagent)
 app.include_router(agent_policies)
 app.include_router(pwnagent_schedules)
 app.include_router(pwnagent_lessons)
+app.include_router(pwnagent_reports)
 app.include_router(notifications)
 app.add_exception_handler(
     RequestValidationError,

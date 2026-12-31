@@ -1,9 +1,9 @@
 """Persistence contract tests for :mod:`pwnproxy.services.pwnagent.storage` (D1, D3, D4, task 2.2).
 
-Covers: fresh-database creation (four tables + WAL) alongside hunt's own four
-tables in the SAME file, the additive migration over a pre-existing
-``hunt_tasks`` table missing columns, and the two partial unique indexes on
-``hunt_turns`` -- tested here directly through the ORM (bypassing
+Covers: fresh-database creation (the full EXPECTED_TABLES set + WAL) alongside
+hunt's own four tables in the SAME file, the additive migration over a
+pre-existing ``hunt_tasks`` table missing columns, and the two partial unique
+indexes on ``hunt_turns`` -- tested here directly through the ORM (bypassing
 :mod:`pwnproxy.services.pwnagent.service`'s own friendlier pre-checks) so
 that removing an index itself turns this test red, independent of the
 service's own guard.
@@ -31,6 +31,8 @@ EXPECTED_TABLES = {
     "hunt_participants",
     # D9 (lot 6): the session's schedules.
     "hunt_schedules",
+    # Saved reports (hunt_reports): stored Run reports served as Markdown.
+    "hunt_reports",
 }
 
 #: Hunt's own four tables -- D1's additive pass must coexist with these in
@@ -49,7 +51,7 @@ def _make_engine(tmp_path):
 
 class TestCreateTable:
     @pytest.mark.asyncio
-    async def test_fresh_database_creates_four_tables_with_wal(self, tmp_path):
+    async def test_fresh_database_creates_expected_tables_with_wal(self, tmp_path):
         engine = _make_engine(tmp_path)
         storage = PwnAgentStorage(engine)
         await storage.create_table()

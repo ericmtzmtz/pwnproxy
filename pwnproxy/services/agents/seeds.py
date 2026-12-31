@@ -66,6 +66,7 @@ LOCAL_TOOLS: tuple[str, ...] = (
     "set_finding_cvss",
     "propose_lesson",
     "recall_lessons",
+    "save_report",
     "ask_human",
     "finish_task",
 )
@@ -87,7 +88,7 @@ REQUEST_TOOLS: tuple[str, ...] = (
 #: (whose seed otherwise grants the full catalog). The triage/confirm split
 #: is the point: who judges a candidate may matter is never who confirms it
 #: or scores it. Regression-tested in ``tests/agents/test_seeds.py``.
-SINGLE_ROLE_TOOLS: tuple[str, ...] = ("triage_candidate", "set_finding_cvss")
+SINGLE_ROLE_TOOLS: tuple[str, ...] = ("triage_candidate", "set_finding_cvss", "save_report")
 
 #: The 12 native role keys: D11's eleven, in D11's own listed order, plus
 #: ``surface-cleaner`` (added after D11, Lote B2).
@@ -384,6 +385,7 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "search_flows": "allow",
             "get_flow": "allow",
             "get_app_map": "allow",
+            "save_report": "allow",
             "ask_human": "allow",
             "finish_task": "allow",
         },
