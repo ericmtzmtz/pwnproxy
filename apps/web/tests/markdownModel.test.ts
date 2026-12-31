@@ -52,9 +52,19 @@ test("nested emphasis inside strong stays nested", () => {
 });
 
 test("an unmatched delimiter stays literal text and loses nothing", () => {
-  for (const input of ["**open", "*one", "`unclosed", "~~gone", "[label", "[x](nope"]) {
+  // Each unmatched opener (and an unclosed link, `[x](nope`) reads back as its
+  // own source text, character for character.
+  const cases: Array<[input: string, text: string]> = [
+    ["**open", "**open"],
+    ["*one", "*one"],
+    ["`unclosed", "`unclosed"],
+    ["~~gone", "~~gone"],
+    ["[label", "[label"],
+    ["[x](nope", "[x](nope"],
+  ];
+  for (const [input, expected] of cases) {
     const tree = parseInline(input);
-    assert.equal(inlineToText(tree), input.replace(/^\[x\]\(nope$/, "[x](nope"), `text lost in ${input}`);
+    assert.equal(inlineToText(tree), expected, `text lost in ${input}`);
     assert.ok(
       tree.every((node) => node.kind === "text"),
       `only text expected for ${input}: ${JSON.stringify(tree)}`,
@@ -381,17 +391,24 @@ test("deeply nested quotes never exceed MAX_DEPTH and keep their text", () => {
     const children = (node as { children: unknown[] }).children;
     node = children[0];
   }
-  assert.ok(depthSeen <= MAX_DEPTH, `depth seen ${depthSeen} > ${MAX_DEPTH}`);
-  assert.ok(markdownToPlainText(blocks).includes("deep text"));
+  assert.equal(depthSeen, MAX_DEPTH, `depth seen ${depthSeen} > ${MAX_DEPTH}`);
+  // The 8 nested quotes are the ones that closed; the leftover `>` markers
+  // stay literal text ahead of the words, none of them dropped.
+  assert.equal(
+    markdownToPlainText(blocks),
+    `${">".repeat(depth - MAX_DEPTH - 1)} deep text`,
+  );
 });
 
 test("deeply nested lists never exceed MAX_DEPTH and keep their text", () => {
   const lines: string[] = [];
   for (let i = 0; i < MAX_DEPTH * 2; i += 1) lines.push(`${"  ".repeat(i)}- item ${i}`);
   const blocks = parseMarkdown(lines.join("\n"));
-  const text = markdownToPlainText(blocks);
-  assert.ok(text.includes("item 0"));
-  assert.ok(text.includes(`item ${MAX_DEPTH * 2 - 1}`));
+  // Every one of the 16 items survives as one line of plain text, in order.
+  assert.equal(
+    markdownToPlainText(blocks),
+    Array.from({ length: MAX_DEPTH * 2 }, (_, i) => `item ${i}`).join("\n"),
+  );
 });
 
 test("hostile runs parse in linear time and never drop characters", () => {
@@ -419,7 +436,8 @@ test("a 500 KB report parses without hanging and keeps the text", () => {
   const blocks = parseMarkdown(body);
   const elapsed = Date.now() - started;
   assert.ok(elapsed < 5_000, `500 KB took ${elapsed} ms`);
-  assert.ok(markdownToPlainText(blocks).includes("word word word"));
+  // The whole report survives: the heading line and every word, nothing lost.
+  assert.equal(markdownToPlainText(blocks), `Big\n${"word ".repeat(100_000).trimEnd()}`);
 });
 
 test("a huge table parses without hanging and keeps its content as text", () => {
@@ -430,9 +448,8 @@ test("a huge table parses without hanging and keeps its content as text", () => 
   const blocks = parseMarkdown(table);
   assert.ok(Date.now() - started < 3_000);
   assert.equal(blocks[0]?.kind, "text");
-  const text = markdownToPlainText(blocks);
-  assert.ok(text.includes("| a | b |"));
-  assert.equal(text.split("\n").filter((line) => line.includes("| 1 | 2 |")).length, 10_000);
+  assert.equal(markdownToPlainText(blocks), table.trimEnd());
+  assert.equal(markdownToPlainText(blocks).split("\n").length, 10_002);
 });
 
 test("unclosed backticks leave the rest of the line as text", () => {
@@ -465,19 +482,20 @@ test("markdownToPlainText never loses a character on mixed documents", () => {
     "tail text",
   ].join("\n");
   const text = markdownToPlainText(parseMarkdown(doc));
-  for (const fragment of [
-    "Title",
-    "bold",
-    "link",
-    "code",
-    "one",
-    "two",
-    "quote",
-    "1",
-    "2",
-    "let x = 1;",
-    "tail text",
-  ]) {
-    assert.ok(text.includes(fragment), `lost ${fragment}`);
-  }
+  // Every block's text, in source order, with the markup characters stripped:
+  // the comparison is the whole document, not a list of fragments.
+  assert.equal(
+    text,
+    [
+      "Title",
+      "Some bold and link and code.",
+      "one",
+      "two",
+      "quote",
+      "AB",
+      "1\t2\t",
+      "let x = 1;",
+      "tail text",
+    ].join("\n"),
+  );
 });

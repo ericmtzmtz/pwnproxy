@@ -34,25 +34,50 @@ import {
 /* 1. Inline nesting and linear cost                                         */
 /* ------------------------------------------------------------------------- */
 
+/**
+ * The deep bracket run of the two tests below: 5000 `[`s, an `a`, then the
+ * `](https://x.test)` tail repeated 5000 times. 90001 characters.
+ */
+const DEEP_BRACKETS_INPUT = "[".repeat(5000) + "a" + "](https://x.test)".repeat(5000);
+
+/**
+ * What must survive of that input once the outer `[label](destination)` pair is
+ * spent on the one link: the outer `[` and the last `(https://x.test)` are the
+ * link's own syntax, every other character stays verbatim in the label.
+ */
+const DEEP_BRACKETS_SURVIVING_TEXT = DEEP_BRACKETS_INPUT.slice(1, -17);
+
 test("a deep run of brackets with a link tail does not overflow and parses in linear time", () => {
-  const input = "[".repeat(5000) + "a" + "](https://x.test)".repeat(5000);
+  const input = DEEP_BRACKETS_INPUT;
   const started = Date.now();
   const tree = parseInline(input);
   const elapsed = Date.now() - started;
   assert.ok(elapsed < 2_000, `took ${elapsed} ms`);
   // Nothing was lost: every character of the label and every URL survives.
-  const text = inlineToText(tree);
-  assert.ok(text.includes("a"), "label text survives");
-  assert.ok(text.includes("https://x.test"), "destination text survives");
+  // The whole tree, compared exactly: one link whose label carries all 5000
+  // opening brackets, the `a`, and the remaining destination text.
+  assert.deepEqual(tree.map((node) => node.kind), ["link"]);
+  assert.equal(tree[0]?.kind === "link" ? tree[0].href : null, "https://x.test/");
+  assert.equal(inlineToText(tree), DEEP_BRACKETS_SURVIVING_TEXT);
+  assert.equal(inlineToText(tree).length, 89_983);
+  // 4999 destination units still read as text inside the label, plus the one
+  // that became the href: not a character of the tail was dropped.
+  assert.equal(inlineToText(tree).split("](https://x.test)").length - 1, 4999);
 });
 
 test("inline nesting is bounded: a link never contains another link", () => {
   const tree = parseInline("[outer [inner](https://in.test) here](https://out.test)");
-  const flat = JSON.stringify(tree);
-  // Either the inner link won and the outer is text, or the outer is a link
-  // whose children hold no link node. What must never happen is nested links.
-  const hasLink = flat.includes('"kind":"link"');
-  assert.ok(hasLink, "a link node exists");
+  // The outer link wins; its label is one literal text node, so the inner
+  // `[inner](...)` is never turned into a link node inside it.
+  assert.deepEqual(tree, [
+    {
+      kind: "link",
+      href: "https://out.test/",
+      children: [{ kind: "text", value: "outer [inner](https://in.test) here" }],
+      showDestination: true,
+    },
+  ]);
+  // No link node anywhere under a link node: the tree has exactly one link.
   const links: unknown[] = [];
   const walk = (nodes: unknown): void => {
     if (!Array.isArray(nodes)) return;
@@ -62,20 +87,7 @@ test("inline nesting is bounded: a link never contains another link", () => {
     }
   };
   walk(tree);
-  assert.ok(links.length >= 1);
-  // No link node's children contain a link node (checked by walking the tree
-  // looking for links inside links).
-  const containsLink = (nodes: unknown): boolean => {
-    if (!Array.isArray(nodes)) return false;
-    for (const node of nodes as Array<{ kind?: string; children?: unknown }>) {
-      if (node.kind === "link") return true;
-      if (node.children && containsLink(node.children)) return true;
-    }
-    return false;
-  };
-  for (const link of links as Array<{ children?: unknown }>) {
-    assert.equal(containsLink(link.children), false, "a link contains another link");
-  }
+  assert.equal(links.length, 1);
 });
 
 test("a chain of emphasis never nests past MAX_DEPTH and keeps its text", () => {
@@ -92,16 +104,19 @@ test("a chain of emphasis never nests past MAX_DEPTH and keeps its text", () => 
     nodes = only.children;
   }
   assert.ok(depth <= MAX_DEPTH, `inline depth ${depth} > ${MAX_DEPTH}`);
-  assert.ok(inlineToText(tree).includes("x"));
+  assert.equal(inlineToText(tree), "x");
 });
 
 test("nested brackets and parens through a whole document stay bounded and fast", () => {
-  const input = "[".repeat(5000) + "a" + "](https://x.test)".repeat(5000);
   const started = Date.now();
-  const blocks = parseMarkdown(input);
+  const blocks = parseMarkdown(DEEP_BRACKETS_INPUT);
   const elapsed = Date.now() - started;
   assert.ok(elapsed < 3_000, `took ${elapsed} ms`);
-  assert.ok(markdownToPlainText(blocks).includes("x.test"));
+  assert.deepEqual(blocks.map((b) => b.kind), ["paragraph"]);
+  assert.equal(blocks.length, 1);
+  // The document is one paragraph holding the same link the inline parse
+  // builds, and the plain text is that link's label, character for character.
+  assert.equal(markdownToPlainText(blocks), DEEP_BRACKETS_SURVIVING_TEXT);
 });
 
 /* ------------------------------------------------------------------------- */
@@ -125,11 +140,14 @@ test("a table with a million cells becomes text, not a million nodes, and stops 
   assert.ok(elapsed < 300, `took ${elapsed} ms`);
   // Past the budget the table is NOT a table node: it is shown as text and
   // keeps the content.
-  assert.equal(blocks.some((b) => b.kind === "table"), false, "an oversized table must not become a table node");
+  assert.deepEqual(blocks.map((b) => b.kind), ["text"]);
+  // Every source line survives as its own line of the raw text block, unchanged.
   const text = markdownToPlainText(blocks);
-  assert.ok(text.includes("c"), "header cell survives");
-  assert.ok(text.includes("1"), "body cell survives");
+  assert.equal(text, doc.trimEnd());
   assert.equal(text.split("\n").length, rows + 2, "every source line survives");
+  assert.equal(text.split("\n")[0], header);
+  assert.equal(text.split("\n")[1], align);
+  assert.equal(text.split("\n")[2], `|${"1|".repeat(cols)}`);
 });
 
 test("a 3000-column table whose first body row already exceeds the budget costs one line", () => {
@@ -145,10 +163,9 @@ test("a 3000-column table whose first body row already exceeds the budget costs 
   const blocks = parseMarkdown(doc);
   const elapsed = Date.now() - started;
   assert.ok(elapsed < 150, `took ${elapsed} ms`);
-  assert.equal(blocks.some((b) => b.kind === "table"), false, "over budget must be text");
-  const text = markdownToPlainText(blocks);
-  assert.ok(text.includes("c"), "header survives");
-  assert.ok(text.includes("1"), "the first body row survives as text");
+  assert.deepEqual(blocks.map((b) => b.kind), ["text"]);
+  // All three source lines survive, the body row included.
+  assert.equal(markdownToPlainText(blocks), doc.trimEnd());
 });
 
 test("a table just over the cell budget becomes text; one under it stays a table", () => {
@@ -158,12 +175,23 @@ test("a table just over the cell budget becomes text; one under it stays a table
   const okRows = 499; // 500 rows * 10 cols = 5000 cells: under the limit
   const okDoc = `${header}\n${align}\n${(`| ${"v | ".repeat(cols - 1)}v |\n`).repeat(okRows)}`;
   const under = parseMarkdown(okDoc);
-  assert.ok(under.some((b) => b.kind === "table"), "under the budget is still a table");
+  assert.deepEqual(under.map((b) => b.kind), ["table"]);
+  const table = under[0];
+  if (table.kind !== "table") throw new Error("expected a table node");
+  // The whole grid arrived intact: 10 header cells and 499 body rows of 10 cells.
+  assert.equal(table.header.length, cols);
+  assert.equal(table.rows.length, okRows);
+  assert.deepEqual(table.header[0], [{ kind: "text", value: "h0" }]);
+  assert.deepEqual(table.header[9], [{ kind: "text", value: "h9" }]);
+  assert.deepEqual(table.rows[0], Array.from({ length: cols }, () => [{ kind: "text", value: "v" }]));
   const overRows = okRows + 200; // 699 rows * 10 cols = 6990 cells: over
   const overDoc = `${header}\n${align}\n${(`| ${"v | ".repeat(cols - 1)}v |\n`).repeat(overRows)}`;
   const over = parseMarkdown(overDoc);
-  assert.equal(over.some((b) => b.kind === "table"), false, "over the budget is text");
-  assert.ok(markdownToPlainText(over).includes("h9"), "header survives as text");
+  assert.deepEqual(over.map((b) => b.kind), ["text"]);
+  // Past the budget the source survives line for line, unchanged.
+  assert.equal(markdownToPlainText(over), overDoc.trimEnd());
+  assert.equal(markdownToPlainText(over).split("\n")[0], header);
+  assert.equal(markdownToPlainText(over).split("\n")[2], `| ${"v | ".repeat(cols - 1)}v |`);
 });
 
 test("a table whose header overflows the budget is text, never a table", () => {
@@ -174,9 +202,9 @@ test("a table whose header overflows the budget is text, never a table", () => {
   const blocks = parseMarkdown(doc);
   const elapsed = Date.now() - started;
   assert.ok(elapsed < 150, `took ${elapsed} ms`);
-  assert.equal(blocks.some((b) => b.kind === "table"), false, "over budget must be text");
   assert.deepEqual(blocks.map((b) => b.kind), ["text"]);
-  assert.ok(markdownToPlainText(blocks).includes("c"));
+  assert.equal(markdownToPlainText(blocks), doc.trimEnd());
+  assert.equal(markdownToPlainText(blocks).split("\n")[0], `|${"c|".repeat(cols)}`);
 });
 
 /* ------------------------------------------------------------------------- */
