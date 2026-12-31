@@ -42,6 +42,7 @@ import {
 } from "./editorModel";
 import {
   applyPollRows,
+  canSendFlow,
   createEditorMachine,
   selectFlow,
   type EditorMachine,
@@ -146,7 +147,9 @@ export function InterceptorPage() {
     return built.error;
   }, [detail, draft]);
 
-  const canSend = detail !== null && draft !== null && !gone && !busy && headerError === null;
+  // The one rule is `canSendFlow` (machine): also blocks a flow that moved to
+  // another phase under unsent edits. Here only the page's own conditions add.
+  const canSend = canSendFlow(editor) && !busy && headerError === null;
 
   const beginBusy = () => {
     if (busyRef.current) return false;
@@ -165,7 +168,7 @@ export function InterceptorPage() {
     const current = machine.getState();
     const shown = current.detail;
     const shownDraft = current.draft;
-    if (!shown || !shownDraft || !beginBusy()) return;
+    if (!shown || !shownDraft || !canSendFlow(current) || !beginBusy()) return;
     const built = buildEditBody(shown, shownDraft);
     if (built.error) {
       setActionError(built.error);
@@ -293,7 +296,9 @@ export function InterceptorPage() {
   }
 
   const selectRow = (id: string) => {
-    if (id === selectedId) return;
+    // Clicking the selected row is a no-op only while its detail is shown;
+    // with the detail missing (a failed load) the click is the retry.
+    if (id === selectedId && detail !== null) return;
     void select(id);
   };
 
@@ -413,12 +418,26 @@ export function InterceptorPage() {
         {/* Editor */}
         <section aria-label="Held flow editor" class="min-w-0">
           {detailError && (
-            <div role="alert" class="mb-3 rounded-md border border-danger-800 bg-danger-900/20 px-3 py-2 text-xs text-danger-300">
-              {detailError}
+            <div role="alert" class="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-danger-800 bg-danger-900/20 px-3 py-2 text-xs text-danger-300">
+              <span class="min-w-0 flex-1">{detailError}</span>
+              <button
+                type="button"
+                class={SUBTLE}
+                onClick={() => selectedId !== null && void select(selectedId)}
+                disabled={busy || selectedId === null}
+              >
+                Retry
+              </button>
             </div>
           )}
           {!detail || !draft ? (
-            <EmptyState title="Select a held flow" hint="Pick a request or response on the left to see and edit it." />
+            selectedId === null ? (
+              <EmptyState title="Select a held flow" hint="Pick a request or response on the left to see and edit it." />
+            ) : (
+              !detailError && (
+                <EmptyState title="Loading…" hint="Reading the held flow from the server." />
+              )
+            )
           ) : (
             <div class="space-y-3 rounded-lg border border-neutral-800 bg-neutral-950 p-4">
               {gone && (

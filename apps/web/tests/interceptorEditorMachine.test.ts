@@ -20,6 +20,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   applyPollRows,
+  canSendFlow,
   createEditorMachine,
   loadTicket,
   sameDetail,
@@ -376,6 +377,69 @@ test("the selection stays when the queue grows around it", () => {
   assert.equal(machine.getState().selectedId, "b");
   assert.equal(machine.getState().detail?.id, "b");
   assert.equal(notifications(), 0);
+});
+
+// --- detail load failed: Retry and re-clicking the row are ways out --------
+
+test("a failed detail load is retried by loading the selected flow again", async () => {
+  const machine = createEditorMachine();
+  await selectFlow(machine, "A", { getDetail: () => Promise.reject(new Error("boom")) });
+  assert.deepEqual(
+    { selectedId: machine.getState().selectedId, detail: machine.getState().detail, detailError: machine.getState().detailError },
+    { selectedId: "A", detail: null, detailError: "boom" },
+  );
+  // Retry: same selection, fresh ticket, a new request for the same id.
+  const ticket = machine.select("A");
+  assert.deepEqual({ id: ticket.id, generation: ticket.generation }, { id: "A", generation: 2 });
+  machine.detailLoaded(ticket, detail({ id: "A" }));
+  assert.deepEqual(
+    { detail: machine.getState().detail?.id, detailError: machine.getState().detailError, dirty: machine.getState().dirty },
+    { detail: "A", detailError: null, dirty: false },
+  );
+});
+
+test("a poll with no detail loaded yet does not itself reload; retry is an explicit select", async () => {
+  const machine = createEditorMachine();
+  await selectFlow(machine, "A", { getDetail: () => Promise.reject(new Error("boom")) });
+  const calls: string[] = [];
+  await applyPollRows(machine, machine.rowsTicket(), [row("A")], {
+    getDetail: (id) => {
+      calls.push(id);
+      return Promise.reject(new Error("still down"));
+    },
+  });
+  assert.deepEqual(calls, []);
+  assert.equal(machine.getState().detailError, "boom");
+  assert.equal(machine.getState().selectedId, "A");
+});
+
+// --- send is refused while the flow moved to another phase -----------------
+
+test("a flow that moved on while edits are unsent cannot be sent", async () => {
+  const machine = loaded("A");
+  machine.edit({ body: "amount=99 typed" });
+  assert.equal(canSendFlow(machine.getState()), true);
+  machine.rowsUpdated(machine.rowsTicket(), [row("A", "response")]);
+  assert.equal(machine.getState().movedPhase, "response");
+  assert.equal(canSendFlow(machine.getState()), false);
+  // Loading the current phase makes it sendable again.
+  const p = deferred<PendingFlowDetail>();
+  const s = selectFlow(machine, "A", { getDetail: () => p.promise });
+  p.resolve(detail({ id: "A", phase: "response", status_code: 200, response_body: "ok", response_headers: [] }));
+  await s;
+  assert.equal(machine.getState().movedPhase, null);
+  assert.equal(canSendFlow(machine.getState()), true);
+});
+
+test("canSendFlow is false without a detail, while gone, and true for a clean loaded flow", () => {
+  const machine = createEditorMachine();
+  assert.equal(canSendFlow(machine.getState()), false);
+  const loadedMachine = loaded("A");
+  assert.equal(canSendFlow(loadedMachine.getState()), true);
+  loadedMachine.edit({ body: "changed" });
+  loadedMachine.rowsUpdated(loadedMachine.rowsTicket(), []);
+  assert.equal(loadedMachine.getState().gone, true);
+  assert.equal(canSendFlow(loadedMachine.getState()), false);
 });
 
 // --- reset & detailFailed -------------------------------------------------

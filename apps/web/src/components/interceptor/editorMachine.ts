@@ -275,6 +275,18 @@ function errorText(err: unknown, fallback: string): string {
 }
 
 /**
+ * Whether the selected flow may be forwarded right now, whatever the page
+ * does with it (button state and the send path both read this one rule):
+ * it needs a loaded detail and draft, must not have left the queue (`gone`),
+ * and must not have moved to another phase under unsent edits
+ * (`movedPhase`): edits made against the request cannot be forwarded once
+ * the response is held. Loading the current phase clears the block.
+ */
+export function canSendFlow(state: EditorState): boolean {
+  return state.detail !== null && state.draft !== null && !state.gone && state.movedPhase === null;
+}
+
+/**
  * Load *ticket*'s detail and hand it to the machine. The ticket was taken
  * before awaiting, so a slower answer from an earlier row (or of a flow the
  * person already moved away from) is ignored by the machine.
