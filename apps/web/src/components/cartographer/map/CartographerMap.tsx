@@ -86,6 +86,7 @@ import type { CartographerTreeState, RouteCard, RouteSelection, VisibleTreeItem 
 import { ensureVisibleOffset, layoutTree } from "./treeLayout";
 import { CHROME_INSETS, MAX_INITIAL_ZOOM, MIN_INITIAL_ZOOM, fitTransform, nextSearchActive, searchLoadedNodes, visibleMapWidth } from "./overlayState";
 import type { LoadedNode } from "./overlayState";
+import { methodChipKind, methodLabel, methodUnknownHint } from "./methodLabel";
 import type { LayoutConnection, LayoutNode, MapNodeKind, TreeLayout } from "./treeLayout";
 
 /** The page's applied-filter shape: the map requests every level with these
@@ -2273,7 +2274,11 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
         </span>
         {single ? (
           <span id={`${cardId}-c`} class="mt-0.5 flex items-center gap-1.5">
-            <span class="rounded border border-neutral-700 px-1 font-mono text-[10px] text-neutral-100">{single.method || "—"}</span>
+            {methodChipKind(single.method) === "method" ? (
+              <span class="rounded border border-neutral-700 px-1 font-mono text-[10px] text-neutral-100">{methodLabel(single.method)}</span>
+            ) : (
+              <span class="shrink-0 text-[10px] text-neutral-400" title={methodUnknownHint()}>{methodLabel(single.method)}</span>
+            )}
             <span class="truncate font-mono text-[10px] text-neutral-300">
               {single.operation_key ? `${single.operation_key} · ` : ""}
               {single.observed_statuses.length > 0
@@ -2297,18 +2302,27 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
                 tree.selectedRoute !== null &&
                 routeRowMatches(tree.selectedRoute, entry);
               const testedSuffix = testedTitleSuffix(entry.tested);
+              const statusWord = entry.observed_statuses.join(" ") || (entry.kind === "shadow" ? "JS only" : "");
+              const rowTitle = `${methodLabel(entry.method)}${statusWord ? ` ${statusWord}` : ""}${testedSuffix ? ` · ${testedSuffix}` : ""}`;
               return (
                 <span
                   key={`${entry.method}:${entry.operation_key}:${index}`}
                   data-row-method={entry.method}
                   data-row-operation={entry.operation_key}
-                  title={testedSuffix ? `${entry.method} ${entry.observed_statuses.join(" ") || (entry.kind === "shadow" ? "JS only" : "")} · ${testedSuffix}` : `${entry.method} ${entry.observed_statuses.join(" ") || (entry.kind === "shadow" ? "JS only" : "")}`}
-                  class={`inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-mono text-[10px] ${
+                  title={rowTitle}
+                  class={`inline-flex max-w-full cursor-pointer items-center gap-1 rounded px-1 py-0.5 font-mono text-[10px] ${
                     rowSelected ? "border border-primary-400 text-neutral-100" : "border border-transparent text-neutral-300 hover:border-neutral-600"
                   }`}
                 >
-                  <span class="rounded border border-neutral-700 px-1 text-neutral-100">{entry.method || "—"}</span>
-                  <span>
+                  {/* UNKNOWN is not a method word: discreet text, no chip.
+                      `data-row-method` keeps the server's raw value so filters
+                      and selection still use it. */}
+                  {methodChipKind(entry.method) === "method" ? (
+                    <span class="rounded border border-neutral-700 px-1 text-neutral-100">{methodLabel(entry.method)}</span>
+                  ) : (
+                    <span class="shrink-0 text-neutral-400">{methodLabel(entry.method)}</span>
+                  )}
+                  <span class="min-w-0 truncate">
                     {entry.operation_key ? `${entry.operation_key} ` : ""}
                     {entry.observed_statuses.length > 0 ? entry.observed_statuses.join(" ") : entry.kind === "shadow" ? "JS only" : "—"}
                   </span>
@@ -2924,7 +2938,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
               )}
             </div>
           </div>
-          <details class="absolute bottom-3 left-3 z-20 w-52 rounded-md border border-neutral-800 bg-neutral-900/90">
+          <details class="absolute bottom-3 left-3 z-20 w-64 max-w-[calc(100%-1.5rem)] rounded-md border border-neutral-800 bg-neutral-900/90">
             <summary class="cursor-pointer px-2.5 py-1.5 text-xs font-medium text-neutral-200 focus-visible:outline-2 focus-visible:outline-primary-200">Legend</summary>
             <ul class="space-y-1 px-2.5 pb-2 pt-1 text-[11px] text-neutral-300">
               <li class="flex items-center gap-2"><span class="h-3 w-1 flex-none rounded-sm bg-red-400" /> Card stripe: high risk</li>
@@ -2934,6 +2948,7 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
               <li class="flex items-center gap-2"><span class="h-px w-4 flex-none bg-neutral-500" /> Hierarchy (parent → child)</li>
               <li class="flex items-center gap-2"><span class="h-px w-4 flex-none bg-primary-400" /> Path to the selection</li>
               <li class="flex items-center gap-2"><span class="h-px w-4 flex-none border-t border-dashed border-info-300" /> Shared id link (chip names it)</li>
+              <li><span class="text-neutral-200">Method unknown</span> — {methodUnknownHint()}</li>
             </ul>
           </details>
           <div

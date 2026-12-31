@@ -37,6 +37,7 @@ import { DiscardCardTrigger, DiscardControls } from "./discardControls";
 import type { DiscardApi } from "./discardControls";
 import { rowsForRouteCard } from "./treeState";
 import type { RouteSelection } from "./treeState";
+import { methodChipKind, methodLabel, methodUnknownHint } from "./methodLabel";
 
 const sectionLabelCls = "text-[11px] font-semibold uppercase tracking-wide text-neutral-300";
 const chipCls =
@@ -106,7 +107,9 @@ function TrailButton({
 }
 
 function sideRouteText(side: CartographerConnectionSide): string {
-  const method = side.method ? `${side.method} ` : "";
+  // A side with no method (the usual read side) prints nothing; an UNKNOWN
+  // one prints the same discreet words the cards use, never the raw value.
+  const method = side.method ? `${methodLabel(side.method)} ` : "";
   return `${method}${side.host}${side.path_template}`.trim();
 }
 
@@ -121,7 +124,7 @@ function entitySentence(
     return `"${fieldKey}" is sent by ${sideRouteText(write)} but never read back`;
   }
   // unsent entity field (and any other direction): read, never sent.
-  const writeMethod = write.method ? `${write.method} ` : "";
+  const writeMethod = write.method ? `${methodLabel(write.method)} ` : "";
   return `"${fieldKey}" is read in ${sideRouteText(read)}, never sent by ${writeMethod}${write.host}${write.path_template}`;
 }
 
@@ -236,7 +239,7 @@ export function BranchPanel({ node, level, tested, onOpenTrail, discardApi, cove
                 <p class="mt-1 flex flex-wrap items-center gap-2">
                   <TrailButton
                     request={{ trail: entity.write.trail, host: entity.write.host, pathTemplate: entity.write.path_template }}
-                    label={`${entity.write.method ?? ""} ${entity.write.host}${entity.write.path_template}`.trim()}
+                    label={`${entity.write.method ? methodLabel(entity.write.method) : ""} ${entity.write.host}${entity.write.path_template}`.trim()}
                     text="Open writer"
                     onOpenTrail={onOpenTrail}
                   />
@@ -348,9 +351,17 @@ function RouteRow({
         aria-pressed={selected}
         onClick={() => onPick(row)}
       >
-        <span class={`rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${methodChipClass(row.method)}`}>
-          {row.method || "—"}
-        </span>
+        {methodChipKind(row.method) === "method" ? (
+          <span class={`rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${methodChipClass(row.method)}`}>
+            {methodLabel(row.method)}
+          </span>
+        ) : (
+          // UNKNOWN is not a method: discreet text, no chip border, no error
+          // look. `row.method` itself is untouched for selection and actions.
+          <span class="text-[11px] text-neutral-400" title={methodUnknownHint()}>
+            {methodLabel(row.method)}
+          </span>
+        )}
         {row.operation_key && (
           <span class="font-mono text-[11px] text-neutral-200" title={row.operation_key}>
             {row.operation_key}
