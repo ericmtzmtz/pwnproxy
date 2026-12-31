@@ -24,13 +24,14 @@ price", and a failed fetch is cached for a short while so an unreachable or
 priceless endpoint never slows a generation down. Callers get ``None`` when
 no price is known, never a guess.
 
-The cache key is ``(base_url, digest of the API key)`` so two accounts on the
-same gateway do not share prices, without ever storing the raw key.
+The cache key is ``(base_url, api_key or "")`` in process memory only, so two
+accounts on the same gateway do not share prices. The provider already holds
+the raw key; it just never appears in a log line, an exception text or a
+``repr``.
 """
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import math
@@ -183,13 +184,6 @@ def price_from_catalog(data: object, model: str) -> ModelPrice | None:
     return None
 
 
-def _key_fingerprint(api_key: str | None) -> str:
-    """Short digest of *api_key* used as part of the cache key."""
-    if not api_key:
-        return ""
-    return hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
-
-
 class PriceSource:
     """Per-process cache of provider-published prices.
 
@@ -205,12 +199,16 @@ class PriceSource:
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        #: ``(base_url, fingerprint)`` -> ``(catalog_prices, fetched_at)``.
+        #: ``(base_url, api_key or "")`` -> ``(catalog_prices, fetched_at)``.
         self._good: dict[tuple[str, str], tuple[dict[str, ModelPrice], float]] = {}
-        #: ``(base_url, fingerprint)`` -> time the failure was remembered.
+        #: ``(base_url, api_key or "")`` -> time the failure was remembered.
         self._failed_at: dict[tuple[str, str], float] = {}
-        #: ``(base_url, fingerprint)`` -> lock serializing its fetch.
+        #: ``(base_url, api_key or "")`` -> lock serializing its fetch.
         self._locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def __repr__(self) -> str:
+        """Never show the cache keys: they hold the API key."""
+        return f"PriceSource(catalogues={len(self._good)})"
 
     def _fresh(self, key: tuple[str, str], now: float) -> dict[str, ModelPrice] | None:
         entry = self._good.get(key)
@@ -237,7 +235,7 @@ class PriceSource:
         key, the body or the full URL.
         """
         base = base_url.rstrip("/")
-        key = (base, _key_fingerprint(api_key))
+        key = (base, api_key or "")
         if self._fresh(key, self._clock()) is None and not self._recently_failed(
             key, self._clock()
         ):

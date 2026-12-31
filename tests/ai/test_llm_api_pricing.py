@@ -429,7 +429,7 @@ class TestPriceSource:
         assert first == second == WAFER_PRICE
 
     @pytest.mark.asyncio
-    async def test_cache_key_separates_accounts_without_storing_the_key(self):
+    async def test_cache_key_separates_accounts(self):
         handler = _Handler(_wafer_catalog())
         source = PriceSource()
         async with handler.http() as http:
@@ -437,10 +437,29 @@ class TestPriceSource:
             await source.price_for("https://api.wafer.ai/v1", WAFER_MODEL, api_key="key-two", http=http)
         # Two accounts on one gateway still fetch separately.
         assert handler.catalog_calls == 2
-        # The raw key never reaches the cache structures.
-        for key in source._good:
-            assert "key-one" not in " ".join(key)
-            assert "key-two" not in " ".join(key)
+
+    @pytest.mark.asyncio
+    async def test_repr_and_warning_logs_never_contain_the_api_key(self, caplog):
+        secret = "sk-super-secret-key-value"
+        handler = _Handler(_wafer_catalog())
+        handler.status = 200
+        source = PriceSource()
+        async with handler.http() as http:
+            await source.price_for("https://api.wafer.ai/v1", WAFER_MODEL, api_key=secret, http=http)
+
+        failing = _Handler(status=500)
+        with caplog.at_level(logging.WARNING, logger="pwnproxy.ai.llm.pricing"):
+            async with failing.http() as http:
+                await source.price_for(
+                    "https://api.wafer.ai/v2", WAFER_MODEL, api_key=secret, http=http
+                )
+
+        assert repr(source) == "PriceSource(catalogues=1)"
+        assert secret not in repr(source)
+        assert [r.getMessage() for r in caplog.records] and all(
+            secret not in r.getMessage() for r in caplog.records
+        )
+        assert all(secret not in str(r.args) for r in caplog.records)
 
     @pytest.mark.asyncio
     async def test_authorization_header_sent_to_the_catalogue(self):
