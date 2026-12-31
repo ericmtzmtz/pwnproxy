@@ -258,6 +258,8 @@ class TestToolsRoute:
                 "get_scope",
                 "ask_human",
                 "finish_task",
+                "finish_review",
+                "propose_task",
             ],
         )
 
@@ -380,7 +382,9 @@ class TestConfigurableNamesGuard:
         body = catalog_app.client.get(TOOLS_BASE).json()
         configurable = {tool["name"] for tool in body["tools"] if tool["configurable"]}
         assert configurable & NON_CONFIGURABLE == set()
-        assert set(NON_CONFIGURABLE) == {"finish_task"}
+        # Lot 2 adds ``finish_review``, which the specialist loop owns as a
+        # signal exactly like ``finish_task`` (tools-catalog-api.md section 3).
+        assert set(NON_CONFIGURABLE) == {"finish_task", "finish_review"}
 
     def test_modes_are_the_three_grant_modes_of_the_storage(self):
         assert MODES == (

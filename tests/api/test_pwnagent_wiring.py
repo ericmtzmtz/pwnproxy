@@ -28,6 +28,9 @@ from pwnproxy.services.pwnagent.storage import PwnAgentStorage
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.transport.rest.app import app
 
+#: Acceptance every create_task action carries (tasks.md 2.2: it is required).
+_ACC = [{"id": "c1", "text": "the answer is recorded"}]
+
 
 class _NoopTaskStore:
     """TaskStore double: accepts the worker's tracked coroutine and closes it."""
@@ -286,7 +289,7 @@ def test_host_excluded_mid_run_rejects_the_next_decision_without_restarting(tmp_
                 run_id,
                 [
                     {
-                        "action": "create_task",
+                        "action": "create_task", "acceptance": _ACC,
                         "role": "api-audit",
                         "title": "before exclusion",
                         "host": "api.example.com",
@@ -312,7 +315,7 @@ def test_host_excluded_mid_run_rejects_the_next_decision_without_restarting(tmp_
                 run_id,
                 [
                     {
-                        "action": "create_task",
+                        "action": "create_task", "acceptance": _ACC,
                         "role": "api-audit",
                         "title": "after exclusion",
                         "host": "api.example.com",
@@ -382,13 +385,13 @@ def test_session_switch_reads_the_new_sessions_scope(tmp_path, monkeypatch):
                 run_b,
                 [
                     {
-                        "action": "create_task",
+                        "action": "create_task", "acceptance": _ACC,
                         "role": "api-audit",
                         "title": "b host",
                         "host": "b.example.com",
                     },
                     {
-                        "action": "create_task",
+                        "action": "create_task", "acceptance": _ACC,
                         "role": "api-audit",
                         "title": "a host",
                         "host": "a.example.com",
