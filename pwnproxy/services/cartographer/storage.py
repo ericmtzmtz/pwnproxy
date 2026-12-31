@@ -47,6 +47,8 @@ from pwnproxy.services.cartographer.discards import (
 from pwnproxy.services.cartographer.merge import (
     MergeRecord,
     group_inferred_hosts,
+    is_current_analysis_rules,
+    is_older_rules,
     merge_boundaries,
     merge_chunks,
     merge_endpoints,
@@ -896,11 +898,14 @@ class CartographerStorage:
 
         - P new-format: inherit the ``first_run_id`` of its row with the same
           view key (several rows of the run sharing the key: the oldest one);
-          with no row or a null value, this run.
+          with no row or a null value, fall back to P's ``shadow`` row with
+          the same path and another method (a JS-only mention whose method
+          was corrected — GET -> POST — keeps its origin so a discard does
+          not read the route as new), else this run.
         - P old-format (or no earlier run at all): the OLDEST run of the
           session where the key was confirmed or in the JS, derived
-          over ONE pass of the historic rows (never a query per key); with no
-          hit, this run.
+          over ONE pass of the historic rows (never a query per key), with the
+          same shadow-path fallback; with no hit, this run.
 
         Rows that are neither confirmed nor in the JS keep NULL (an image
         that only ever answered 404 carries no origin: without this rule it
@@ -931,11 +936,13 @@ class CartographerStorage:
                 EndpointORM.path_template,
                 EndpointORM.operation_key,
                 EndpointORM.first_run_id,
+                EndpointORM.kind,
             )
             # Batched read: materializing every row of P in the loop at once
             # stalled it for ~100 ms; each batch is folded in a worker thread
             # and only the small partial maps cross back.
             key_map: dict[tuple[str, str, str, str], tuple[tuple[int, int], str]] = {}
+            shadow_path_map: dict[tuple[str, str, str], tuple[tuple[int, int], str]] = {}
             last_id = 0
             while True:
                 batch = (
@@ -952,15 +959,25 @@ class CartographerStorage:
                 if not batch:
                     break
                 last_id = batch[-1].id
-                partial = await asyncio.to_thread(
+                partial, partial_shadows = await asyncio.to_thread(
                     _previous_run_key_batch, batch, run_order
                 )
                 for key, candidate in partial.items():
                     current = key_map.get(key)
                     if current is None or candidate < current:
                         key_map[key] = candidate
+                for path_key, candidate in partial_shadows.items():
+                    current = shadow_path_map.get(path_key)
+                    if current is None or candidate < current:
+                        shadow_path_map[path_key] = candidate
             for params, key in qualified:
                 found = key_map.get(key)
+                if found is None:
+                    # GET -> POST correction (rules 2.1): a JS-only mention of P
+                    # under the same path but another method keeps its origin —
+                    # the route was there before, and a discard covers a path
+                    # prefix, so the corrected route must not read as new.
+                    found = shadow_path_map.get(key[1:])
                 inherited = found[1] if found is not None else None
                 params["first_run_id"] = inherited if inherited is not None else own_run_id
             return
@@ -981,6 +998,7 @@ class CartographerStorage:
         # event loop at once.
         rank = {run_id: index for index, run_id in enumerate(earlier_ids)}
         earliest_index: dict[tuple[str, str, str, str], int] = {}
+        shadow_earliest_index: dict[tuple[str, str, str], int] = {}
         last_id = 0
         while earlier_ids:
             batch = (
@@ -997,16 +1015,28 @@ class CartographerStorage:
             if not batch:
                 break
             last_id = batch[-1].id
-            partial = await asyncio.to_thread(_signal_batch_fold, batch, rank)
+            partial, partial_shadows = await asyncio.to_thread(
+                _signal_batch_fold, batch, rank
+            )
             for key, index in partial.items():
                 current = earliest_index.get(key)
                 if current is None or index < current:
                     earliest_index[key] = index
+            for path_key, index in partial_shadows.items():
+                current = shadow_earliest_index.get(path_key)
+                if current is None or index < current:
+                    shadow_earliest_index[path_key] = index
         earliest = {
             key: earlier_ids[index] for key, index in earliest_index.items()
         }
+        shadow_earliest = {
+            path_key: earlier_ids[index] for path_key, index in shadow_earliest_index.items()
+        }
         for params, key in qualified:
-            params["first_run_id"] = earliest.get(key, own_run_id)
+            origin = earliest.get(key)
+            if origin is None:
+                origin = shadow_earliest.get(key[1:])
+            params["first_run_id"] = origin if origin is not None else own_run_id
 
     # -- caches ---------------------------------------------------------------
 
@@ -2203,11 +2233,33 @@ def _prepare_endpoint_rows(
     return prepared
 
 
+def _is_stale_shadow_row(row: Any) -> bool:
+    """Whether a stored row is a JS-only shadow row with NO traffic evidence.
+
+    ``kind == shadow`` with ``hit_count == 0`` and no observed status. Only
+    such rows of an older-rules run are retired read-side; a row with any
+    traffic evidence (observed, blocked, a 404-only hit) is never retired.
+    """
+    return (
+        str(row.kind or "") == "shadow"
+        and int(row.hit_count or 0) == 0
+        and not _load_json_list(row.observed_statuses)
+    )
+
+
 def _previous_run_key_batch(
     rows: Sequence[Any],
     run_order: Sequence[str],
-) -> dict[tuple[str, str, str, str], tuple[tuple[int, int], str]]:
+) -> tuple[
+    dict[tuple[str, str, str, str], tuple[tuple[int, int], str]],
+    dict[tuple[str, str, str], tuple[tuple[int, int], str]],
+]:
     """View key -> best ``(rank, first_run_id)`` over ONE batch of P's rows.
+
+    Returns the SAME-KEY map and a SHADOW-PATH map (view key without the
+    method, only for ``kind == "shadow"`` rows: a JS-only mention of P whose
+    method the older slicer got wrong keeps its origin across a GET -> POST
+    correction).
 
     Several rows of the run may share a view key. The inheritance takes the
     OLDEST RUN among their ``first_run_id`` values, in the view's order
@@ -2220,6 +2272,7 @@ def _previous_run_key_batch(
     """
     rank = {run_id: index for index, run_id in enumerate(run_order)}
     best: dict[tuple[str, str, str, str], tuple[tuple[int, int], str]] = {}
+    shadow_best: dict[tuple[str, str, str], tuple[tuple[int, int], str]] = {}
     for row in rows:
         fid = row.first_run_id
         if fid is None:
@@ -2230,13 +2283,18 @@ def _previous_run_key_batch(
         current = best.get(key)
         if current is None or candidate < current:
             best[key] = candidate
-    return best
+        if str(row.kind or "") == "shadow":
+            path_key = key[1:]
+            current = shadow_best.get(path_key)
+            if current is None or candidate < current:
+                shadow_best[path_key] = candidate
+    return best, shadow_best
 
 
 def _signal_batch_fold(
     rows: Sequence[Any],
     rank: Mapping[str, int],
-) -> dict[tuple[str, str, str, str], int]:
+) -> tuple[dict[tuple[str, str, str, str], int], dict[tuple[str, str, str], int]]:
     """View key -> earliest signal-run index over ONE batch of historic rows.
 
     Old-P ``first_run_id`` derivation, batched: every historic row
@@ -2244,9 +2302,12 @@ def _signal_batch_fold(
     kind/source asset, NEVER the stored values, even on rows of newer-format
     runs stored before — so what the map used to teach decides. Only the
     smallest index per key crosses back to the loop; the caller merges the
-    batches by keeping the minimum. Worker thread; no query per key.
+    batches by keeping the minimum. The second map is the SHADOW-PATH one (the
+    view key without the method, for ``kind == "shadow"`` rows) that keeps the
+    origin across a method correction. Worker thread; no query per key.
     """
     folded: dict[tuple[str, str, str, str], int] = {}
+    shadow_folded: dict[tuple[str, str, str], int] = {}
     for row in rows:
         evidence = evidence_from_statuses(_load_json_list(row.observed_statuses))
         in_js = in_js_from_data({"kind": row.kind, "source_asset": row.source_asset})
@@ -2257,7 +2318,12 @@ def _signal_batch_fold(
         current = folded.get(key)
         if current is None or index < current:
             folded[key] = index
-    return folded
+        if str(row.kind or "") == "shadow":
+            path_key = key[1:]
+            current = shadow_folded.get(path_key)
+            if current is None or index < current:
+                shadow_folded[path_key] = index
+    return folded, shadow_folded
 
 
 def _assemble_session_rows(rows: Sequence[Any]) -> list[SessionEndpointRow]:
@@ -2305,14 +2371,33 @@ def _build_endpoint_view(
     """
     records: list[MergeRecord] = []
     key_rows: dict[EndpointKey, list[tuple[int, int]]] = {}
+    parsed_rows: list[tuple[Any, str]] = []
+    analysed_assets: set[str] = set()
     for raw in raw_rows:
         row = SimpleNamespace(**dict(zip(_LIGHT_ROW_FIELDS, raw, strict=True)))
+        rules = run_versions.get(row.run_id, "")
+        parsed_rows.append((row, rules))
+        asset = str(row.source_asset or "")
+        if asset and is_current_analysis_rules(rules):
+            analysed_assets.add(asset)
+    for row, rules in parsed_rows:
+        # Read-side retirement (C.2): an older-rules JS-only shadow row of a
+        # bundle a current-rules run analysed again is superseded by that
+        # run's rows; its same-asset twins are in the read. Nothing is deleted
+        # and traffic-backed rows (observed/blocked), discards and the origin
+        # (``first_run_id`` -> ``first_run_ordinal``) are untouched.
+        if (
+            is_older_rules(rules)
+            and _is_stale_shadow_row(row)
+            and str(row.source_asset or "") in analysed_assets
+        ):
+            continue
         ordinal = ordinals[row.run_id]
         record = MergeRecord(
             data=_endpoint_data_light(row),
             row_id=row.id,
             run_ordinal=ordinal,
-            run_rules_version=run_versions.get(row.run_id, ""),
+            run_rules_version=rules,
         )
         # provenance: a row inherited from an earlier run reports THAT
         # run ("was this route seen before the discard was decided?"); a null

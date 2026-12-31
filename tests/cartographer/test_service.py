@@ -818,7 +818,7 @@ class TestResolvedSignalPipeline:
                     select(RunORM.rules_version).where(RunORM.run_id == summary.run_id)
                 )
             ).scalar_one()
-        assert stored_rules == CART_RULES_VERSION == "2.0"
+        assert stored_rules == CART_RULES_VERSION == "2.1"
 
         # Mandatory negative: a 404 of a third party is third_party (not
         # unknown visible); the default view hides it. D20 stores EVERY

@@ -57,7 +57,14 @@ def _legacy(row_id: int, ordinal: int, *, first: int | None = None, **overrides:
     )
 
 
-def _new(row_id: int, ordinal: int, *, first: int | None = None, **overrides: Any) -> MergeRecord:
+def _new(
+    row_id: int,
+    ordinal: int,
+    *,
+    first: int | None = None,
+    rules_version: str = CART_RULES_VERSION,
+    **overrides: Any,
+) -> MergeRecord:
     """A new-FORMAT row: carries ``evidence`` and ``in_js`` as stored."""
     overrides.setdefault("evidence", "none")
     overrides.setdefault("in_js", True)
@@ -65,7 +72,7 @@ def _new(row_id: int, ordinal: int, *, first: int | None = None, **overrides: An
         data=_data(**overrides),
         row_id=row_id,
         run_ordinal=ordinal,
-        run_rules_version=CART_RULES_VERSION,
+        run_rules_version=rules_version,
         first_run_ordinal=ordinal if first is None else first,
     )
 
@@ -329,6 +336,19 @@ class TestLlmUplift:
         # D9 strips the legacy annotation BEFORE anything else looks at it.
         assert row.data["risk"] == "medium"
         assert row.data["semantic_notes"] == ""
+
+    def test_rules_2_0_mention_keeps_uplift_and_notes_next_to_a_2_1_run(self):
+        """The legacy floor is 2.0, not the CURRENT version: bumping the rules
+        to 2.1 must not turn a 2.0 run into a legacy one (C.3)."""
+        records = [
+            _new(1, 0, kind="shadow", path_template="/api/admin", risk="high",
+                 semantic_notes="admin panel reachable", rules_version="2.0"),
+            _new(2, 1, kind="observed", evidence="confirmed", in_js=False, path_template="/api/items",
+                 observed_statuses=[200], hit_count=1, risk="low"),
+        ]
+        result = merge_session_rows(records, newest_ordinal=1)
+        row = _by_key(result.records)[("GET", "app.acme.example", "", "/api/admin")]
+        assert (row.data["risk"], row.data["semantic_notes"]) == ("high", "admin panel reachable")
 
     def test_negative_row_at_base_risk_carries_no_uplift(self):
         records = [

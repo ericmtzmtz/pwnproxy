@@ -666,7 +666,7 @@ class TestSchemaJsonSafety:
     def test_rules_version_round_trip_and_old_payload_default(self):
         summary = _sample_summary(rules_version=CART_RULES_VERSION)
         encoded = json.loads(json.dumps(summary.to_dict()))
-        assert encoded["rules_version"] == "2.0"
+        assert encoded["rules_version"] == "2.1"
         assert CartographerRunSummary.from_dict(encoded) == summary
         old_payload = {"run_id": "r", "session_id": "s", "status": "completed"}
         assert CartographerRunSummary.from_dict(old_payload).rules_version == ""
