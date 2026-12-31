@@ -429,11 +429,35 @@ _TASK_CONFIG_KEYS = (
     "method",
     "source",
     "flow_id",
+    "method_sent",
+    "url_sent",
+    "session_flow_id",
     "fetch_static_assets",
     "use_llm",
     "max_llm_slices",
     "max_static_requests",
 )
+
+#: Keys a ``repeater`` task's result carries for the model (F9): the status
+#: and the bounded body of the request that was actually sent, never the
+#: headers (a response can carry ``Set-Cookie``).
+_REPEATER_RESULT_KEYS = ("status_code", "body", "body_truncated", "duration_ms", "error")
+
+#: Body kept from a repeater task result (characters), same cap ``replay_flow``
+#: applies before ``_render`` cuts the whole answer to ``MAX_CONTENT_BYTES``.
+_REPEATER_BODY_MAX_CHARS = 1200
+
+
+def _project_repeater_result(result: Mapping[str, Any]) -> dict[str, Any]:
+    """Bounded, sanitized view of a replay's sent request and answer (F9)."""
+    out: dict[str, Any] = {}
+    for key in _REPEATER_RESULT_KEYS:
+        if key in result:
+            out[key] = result[key]
+    body = out.get("body")
+    if isinstance(body, str):
+        out["body"] = _truncate_text(body, _REPEATER_BODY_MAX_CHARS)
+    return out
 
 
 def _project_task(data: Mapping[str, Any]) -> dict[str, Any]:
@@ -447,6 +471,8 @@ def _project_task(data: Mapping[str, Any]) -> dict[str, Any]:
     result = data.get("result")
     if isinstance(result, dict) and ("findings" in result or "coverage" in result):
         out["result"] = _project_scan(result)
+    elif isinstance(result, dict) and data.get("type") == "repeater":
+        out["result"] = _project_repeater_result(result)
     elif result is not None:
         out["result"] = result
     return out
@@ -726,7 +752,21 @@ class TriggerScanArgs(_Args):
 
 
 class ReplayFlowArgs(_Args):
-    flow_id: int = Field(ge=1, description="Captured flow to re-send.")
+    """Arguments of ``replay_flow``: re-send a captured flow with mutations.
+
+    Q/F9: ``flow_id`` is the **template** (its URL, method, body and headers
+    are the starting point), NOT the request that was sent. Every replay is
+    its own ``task_id``: cite it with ``get_task`` (``method_sent``,
+    ``url_sent``, ``flow_id``, ``session_flow_id``, ``status_code`` and the
+    bounded body) instead of pointing at the template flow.
+
+    F10: ``session_flow_id`` sends the template's request with the session
+    headers (``Cookie``/``Authorization``) of that other flow, same origin
+    only; without it the template's own session is used. Its values never
+    appear in the answer.
+    """
+
+    flow_id: int = Field(ge=1, description="Template flow to re-send (its URL/method/body).")
     method: str | None = Field(default=None, max_length=10, description="Override method.")
     url: str | None = Field(default=None, max_length=8192, description="Override absolute URL.")
     path: str | None = Field(default=None, max_length=4096, description="Override path (not with url).")
@@ -737,6 +777,14 @@ class ReplayFlowArgs(_Args):
     body: str | None = Field(default=None, max_length=65536, description="Literal body replacement.")
     save_tab: bool = Field(default=False, description="Save the sent request as a Repeater tab.")
     tab_name: str | None = Field(default=None, max_length=256, description="Tab name when saving.")
+    session_flow_id: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Send flow_id's request with the session (Cookie/Authorization) of this "
+            "other flow of the same origin, captured with that login."
+        ),
+    )
     keep_content_length: bool = Field(default=False, description="Send the captured Content-Length as written.")
 
 
@@ -1509,6 +1557,7 @@ def build_tool_registry(
             ("json_patch", args.json_patch),
             ("body", args.body),
             ("tab_name", args.tab_name),
+            ("session_flow_id", args.session_flow_id),
         ):
             if value is not None:
                 body[key] = value
@@ -1522,7 +1571,15 @@ def build_tool_registry(
         data = reply.data if isinstance(reply.data, dict) else {}
         payload = _pick(
             data,
-            ("task_id", "status_code", "body_truncated", "elapsed_ms", "url_sent", "method_sent"),
+            (
+                "task_id",
+                "status_code",
+                "body_truncated",
+                "elapsed_ms",
+                "url_sent",
+                "method_sent",
+                "session_flow_id",
+            ),
         )
         if isinstance(data.get("headers"), dict):
             payload["headers"] = data["headers"]
@@ -1661,7 +1718,18 @@ def build_tool_registry(
         _local("get_app_tree", "Read one level of the application endpoint tree.", GetAppTreeArgs, get_app_tree),
         _local("list_findings", "List stored findings, optionally for one scanner.", ListFindingsArgs, list_findings),
         _local("get_scan_results", "Scan status, findings and per-scanner coverage.", GetScanResultsArgs, get_scan_results),
-        _local("get_task", "Read a background task by id (scan, cartographer, plugin action).", GetTaskArgs, get_task),
+        _local(
+            "get_task",
+            (
+                "Read a background task by id (scan, cartographer, plugin action, replay). "
+                "A replay_flow call is cited by its task_id: this returns what was actually "
+                "sent (method_sent, url_sent, flow_id, session_flow_id), status_code and the "
+                "bounded body. flow_id is the template the replay started from, not the "
+                "request that was sent."
+            ),
+            GetTaskArgs,
+            get_task,
+        ),
         _local("get_scope", "Read the active session scope and whether active work is allowed.", GetScopeArgs, get_scope),
         _local("request_canary", "Mint a fresh OOB canary (DNS channel) to safely test a Host-header value that calls back to us, never to a third party.", RequestCanaryArgs, request_canary),
         _local("plugin_collection_list", "List one declared collection of a plugin.", PluginCollectionListArgs, plugin_collection_list),
@@ -1697,9 +1765,12 @@ def build_tool_registry(
         _request(
             "replay_flow",
             (
-                "Re-send a captured flow with mutations. Reuses its session server-side. "
-                "Stores no new flow: paste this answer as add_finding.response_data to cite "
-                "the evidence (no flow_id needed)."
+                "Re-send a captured flow with mutations. Reuses its session server-side "
+                "(or another flow's with session_flow_id, same origin only). flow_id is the "
+                "template, not the request sent: cite a replay by its task_id (get_task "
+                "shows method_sent, url_sent, status_code and the body). Stores no new "
+                "flow: paste this answer as add_finding.response_data to cite the evidence "
+                "(no flow_id needed)."
             ),
             ReplayFlowArgs,
             replay_flow,

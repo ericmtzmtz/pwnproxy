@@ -112,6 +112,11 @@ class PwnAgentWorker:
             covers the ``claim_turn`` call, so a generous TTL would slow down
             the recovery of a process that died mid-claim.
         poll_interval_s: Idle/cancel-observer polling interval, in seconds.
+        list_findings: Reader of the session's stored findings for the
+            orchestrator digest (F8), called with the row limit to read and
+            returning ``(rows, total)``: ``FindingStorage.digest_rows`` is
+            the production value. ``None`` (the default) means the digest
+            carries no findings.
     """
 
     def __init__(
@@ -131,11 +136,13 @@ class PwnAgentWorker:
         poll_interval_s: float = 1.0,
         get_policies: Callable[[], Awaitable[list[Any]]] | None = None,
         lessons: Any = None,
+        list_findings: Callable[[int], Awaitable[tuple[list[dict[str, Any]], int]]] | None = None,
     ) -> None:
         self._service = service
         self._hunt = hunt
         self._agents = agents
         self._lessons = lessons
+        self._list_findings = list_findings
         self._get_scope = get_scope
         self._llm = llm
         self._config = config
@@ -470,6 +477,7 @@ class PwnAgentWorker:
             get_policies=self._get_policies,
             lessons=self._lessons,
             get_session_name=lambda: self._session_manager.active_name,
+            list_findings=self._list_findings,
         )
         limits = LoopLimits(
             max_steps=self._config.max_steps,

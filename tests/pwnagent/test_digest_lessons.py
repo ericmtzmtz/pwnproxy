@@ -320,6 +320,7 @@ def test_hand_built_inputs_without_lessons_keep_their_exact_keys():
     assert sorted(parsed) == [
         "budget",
         "candidates",
+        "findings",
         "messages",
         "pending_approvals",
         "run",

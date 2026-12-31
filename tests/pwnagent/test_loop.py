@@ -1059,7 +1059,10 @@ async def test_approved_with_redacted_saved_arguments_does_not_execute(make_env)
     assert result.outcome is LoopOutcome.DONE
     assert _executed_names(env) == []
     assert _tool_messages(fake2.calls[0].messages)["c1"].content == (
-        "error: saved arguments were redacted; call the tool again without credentials"
+        "error: saved arguments were redacted; call the tool again without credentials. "
+        "To use another identity, call replay_flow again with session_flow_id set to a flow "
+        "captured with that session; without session_flow_id the session of the original "
+        "flow is used"
     )
 
 

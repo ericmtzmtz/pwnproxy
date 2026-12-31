@@ -55,6 +55,7 @@ from pwnproxy.services.pwnagent.service import (
 )
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM
 from pwnproxy.services.session.manager import ScopeConfig
+from pwnproxy.shared.findings.storage import is_confirmed_finding as _is_confirmed_finding
 
 __all__ = [
     "AppliedAction",
@@ -74,6 +75,20 @@ __all__ = [
 
 #: Hard byte cap of the serialized digest (UTF-8, compact JSON).
 DIGEST_MAX_BYTES = 6144
+
+#: Findings carried by the digest (F8) and where their section is capped:
+#: at most ``DIGEST_FINDINGS_MAX_ROWS`` compact rows and
+#: ``DIGEST_FINDINGS_MAX_BYTES`` JSON bytes; what does not fit is counted in
+#: ``omitted_findings``. Never a body, header, payload, evidence or cookie.
+DIGEST_FINDINGS_MAX_ROWS = 10
+DIGEST_FINDINGS_MAX_BYTES = 1024
+
+#: Characters of a finding URL kept in the digest (query already stripped).
+DIGEST_FINDING_URL_MAX_CHARS = 120
+
+#: Shortest URL kept when the findings byte cap forces a longer path to be
+#: cut before a whole finding is dropped.
+_DIGEST_FINDING_URL_SHORT_CHARS = 40
 
 #: How many chat messages the digest carries (``progress`` lines excluded:
 #: they are specialists' advance lines and would crowd out what a person
@@ -221,6 +236,12 @@ it. It binds every task you create: never create a task that contradicts a \
 restriction it states (a banned technique or topic, a target limit) and \
 never widen the scope because a specialist asked for it. If a task you \
 were about to create conflicts with the goal, do not create it.
+- `findings` are the facts already saved in the session: each row carries \
+the stored finding's `id`, `scanner`, `method`, `url` (no query string), \
+`severity`, `confidence` and `triage_verdict`. They are recorded results, \
+not proposals: when the digest lists a finding as confirmed, report it as \
+confirmed. Never ask for a finding to be validated again, nor for a report \
+of a confirmed one, unless you have new evidence that contradicts it.
 - If you neither dispatch a task nor ask the human anything this turn, the \
 run simply waits for a person. Waiting is a valid answer.
 """
@@ -253,6 +274,17 @@ class OrchestratorDeps:
     #: Active session name provider; the lesson memory needs it (a
     #: ``target_fact`` belongs to one session).
     get_session_name: Callable[[], str | None] | None = None
+    #: Reader of the session's stored findings (F8), called with the row
+    #: limit: :meth:`FindingStorage.digest_rows` is the production value --
+    #: it selects only the digest columns, ranks confirmed findings first
+    #: then ``id DESC`` in SQL, applies the limit, and returns ``(rows,
+    #: total)`` where ``total`` is every finding stored (so rows never read
+    #: because of the limit count in ``omitted_findings`` too). ``None``
+    #: (the default, for hand-built deps in tests) means the digest carries
+    #: no findings at all; an empty list renders ``"findings": []``.
+    list_findings: (
+        Callable[[int], Awaitable[tuple[list[dict[str, Any]], int]]] | None
+    ) = None
 
 
 @dataclass(frozen=True)
@@ -343,6 +375,20 @@ class DigestInputs:
     #: Empty (the default, for inputs built by hand) renders no ``lessons``
     #: section at all.
     lessons: tuple[dict[str, Any], ...] = ()
+    #: The session's stored findings (F8): ``id``, ``scanner``, ``method``,
+    #: ``url``, ``severity``, ``confidence``, ``triage_verdict`` -- never
+    #: bodies, headers, payloads or evidence. Already ordered confirmed
+    #: first, then newest first (the reader ranks in SQL; the renderer
+    #: keeps that order); capped at ``DIGEST_FINDINGS_MAX_ROWS`` rows and
+    #: ``DIGEST_FINDINGS_MAX_BYTES`` JSON bytes. ``()`` (the default) renders
+    #: an empty list.
+    findings: tuple[dict[str, Any], ...] = ()
+    #: Every finding stored in the session (F8), as the reader reported it,
+    #: including rows never read because of the limit. ``None`` (the
+    #: default, for hand-built inputs) means ``len(findings)``.
+    #: ``omitted_findings`` is ``findings_total - rows shown`` after the
+    #: caps and any global trim.
+    findings_total: int | None = None
     #: The run's goal: its first human ``text`` message (``kick`` posts the
     #: title and goal there). Rendered as ``run.goal``, capped to
     #: ``DIGEST_GOAL_MAX_BYTES`` UTF-8 bytes and never trimmed by the byte
@@ -483,6 +529,7 @@ async def collect_digest_inputs(
                 trigger_untrusted = message.get("author_kind") == "external"
                 break
     lessons = await _digest_lessons(deps, run_id=run_id, scope=scope)
+    findings, findings_total = await _digest_findings(deps)
     goal_change = await deps.pwnagent.first_human_message(run_id)
     goal = str(goal_change.item["body"]) if goal_change is not None else None
     return DigestInputs(
@@ -503,7 +550,138 @@ async def collect_digest_inputs(
         trigger_untrusted=trigger_untrusted,
         lessons=lessons,
         goal=goal,
+        findings=findings,
+        findings_total=findings_total,
     )
+
+
+#: Finding fields the orchestrator digest keeps, and nothing else: no
+#: payload, evidence, request/response data, headers or cookies can ever be
+#: selected here.
+_FINDING_DIGEST_KEYS: tuple[str, ...] = (
+    "id",
+    "scanner",
+    "method",
+    "url",
+    "severity",
+    "confidence",
+    "triage_verdict",
+)
+
+
+def _finding_url_without_query(url: Any, max_chars: int = DIGEST_FINDING_URL_MAX_CHARS) -> str:
+    """Finding URL for the digest: no query string, no fragment, cut to
+    *max_chars* characters.
+
+    A query string is where credentials and payloads travel, and the model
+    only needs the resource (host and path) to recognize the finding.
+    """
+    if url is None:
+        return ""
+    text = str(url).split("?", 1)[0].split("#", 1)[0]
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + "..."
+
+
+def _finding_row(finding: dict[str, Any]) -> dict[str, Any]:
+    """One compact digest row for a stored finding (F8, pure).
+
+    Fixed keys only (``_FINDING_DIGEST_KEYS``): whatever else the stored row
+    carries -- ``payload``, ``evidence``, ``request_data``, ``response_data``,
+    headers, cookies -- is dropped here, never copied.
+    """
+    out: dict[str, Any] = {}
+    for key in _FINDING_DIGEST_KEYS:
+        value = finding.get(key)
+        if key == "url":
+            out[key] = _finding_url_without_query(value)
+        elif key == "id":
+            out[key] = int(value) if isinstance(value, int) and not isinstance(value, bool) else value
+        else:
+            out[key] = None if value is None else str(value)
+    return out
+
+
+def _digest_finding_rows(
+    findings: Sequence[dict[str, Any]], total: int | None = None
+) -> tuple[list[dict[str, Any]], int]:
+    """Capped digest rows and how many findings were left out.
+
+    Order: the reader already ranked confirmed findings first and then
+    newest first in SQL (``FindingStorage.digest_rows``); the stable
+    re-rank here keeps that order for hand-built inputs too, using the one
+    shared predicate :func:`pwnproxy.shared.findings.storage.is_confirmed_finding`
+    (triage ``false_positive`` vetoes; otherwise ``confidence =
+    'confirmed'`` or ``triage_verdict = 'true_positive'``), then ``id DESC``.
+    Caps: at most ``DIGEST_FINDINGS_MAX_ROWS`` rows and at most
+    ``DIGEST_FINDINGS_MAX_BYTES`` compact JSON bytes for the whole section.
+    ``omitted`` is ``total - rows kept``: *total* is every finding stored
+    (default ``len(findings)``), so a row never read because of the reader's
+    limit counts as omitted too.
+    """
+    indexed = [
+        (index, finding)
+        for index, finding in enumerate(findings)
+        if isinstance(finding, dict)
+    ]
+    ranked = sorted(
+        indexed,
+        key=lambda pair: (
+            0 if _is_confirmed_finding(pair[1]) else 1,
+            -(
+                int(pair[1]["id"])
+                if _is_plain_int(pair[1].get("id"))
+                else 0
+            ),
+            pair[0],
+        ),
+    )
+
+    def _row_size(row: dict[str, Any]) -> int:
+        return len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+    rows: list[dict[str, Any]] = []
+    budget = DIGEST_FINDINGS_MAX_BYTES
+    for _index, finding in ranked:
+        if len(rows) >= DIGEST_FINDINGS_MAX_ROWS:
+            break
+        row = _finding_row(finding)
+        size = _row_size(row)
+        size += 1 if rows else 0  # the comma joining this row to the previous one
+        if budget - size < 2:  # always leaves room for the enclosing "[]"
+            # A long URL is cut before a row is dropped: the finding itself is
+            # never lost just because its path is long.
+            row["url"] = _finding_url_without_query(row["url"], _DIGEST_FINDING_URL_SHORT_CHARS)
+            size = _row_size(row) + (1 if rows else 0)
+            if budget - size < 2:
+                break
+        rows.append(row)
+        budget -= size
+    all_stored = total if total is not None else len(indexed)
+    return rows, max(all_stored - len(rows), 0)
+
+
+async def _digest_findings(
+    deps: OrchestratorDeps,
+) -> tuple[tuple[dict[str, Any], ...], int | None]:
+    """Stored findings for the digest, or ``((), None)`` when no reader is wired.
+
+    The reader contract is ``FindingStorage.digest_rows(limit)``: it returns
+    ``(rows, total)`` where *total* is every finding stored, so rows that
+    did not fit in *limit* still count in ``omitted_findings``. A failure
+    reading the finding store is logged and swallowed: the turn must not
+    fail because the digest could not show the findings (it renders an
+    empty list instead).
+    """
+    if deps.list_findings is None:
+        return (), None
+    try:
+        rows, total = await deps.list_findings(DIGEST_FINDINGS_MAX_ROWS)
+    except Exception:
+        logger.warning("finding store read for the digest failed", exc_info=True)
+        return (), None
+    return tuple(row for row in rows if isinstance(row, dict)), int(total)
 
 
 async def _digest_lessons(
@@ -703,12 +881,22 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     run (``LessonService.recall`` dedupes by ``run_id``).
 
     Shape: ``run``, ``scope``, ``trigger``, ``tasks``,
-    ``pending_approvals``, ``messages``, ``candidates``, ``budget``,
-    ``capacity`` (only when ``inputs.capacity`` was collected, D19) --
-    plus ``omitted_messages``/``omitted_tasks``/``omitted_candidates`` when
-    trimming dropped rows. Task ids are the 8-character prefix the model
-    can reference back; titles, summaries, message bodies and hypotheses
-    are truncated (100/200/300/200 chars).
+    ``pending_approvals``, ``messages``, ``candidates``, ``findings``,
+    ``budget``, ``capacity`` (only when ``inputs.capacity`` was collected,
+    D19) -- plus ``omitted_messages``/``omitted_tasks``/``omitted_candidates``
+    /``omitted_findings`` when trimming dropped rows. Task ids are the
+    8-character prefix the model can reference back; titles, summaries,
+    message bodies and hypotheses are truncated (100/200/300/200 chars).
+    ``findings`` is a compact list of the session's stored findings (F8):
+    ``id``, ``scanner``, ``method``, ``url`` (no query string, cut to
+    ``DIGEST_FINDING_URL_MAX_CHARS``), ``severity``, ``confidence`` and
+    ``triage_verdict`` -- never a body, header, payload, evidence or cookie.
+    Confirmed ones come first (the reader ranks in SQL; the shared
+    predicate is ``is_confirmed_finding``), then newest first; capped at
+    ``DIGEST_FINDINGS_MAX_ROWS`` rows and ``DIGEST_FINDINGS_MAX_BYTES`` JSON
+    bytes, the rest counted in ``omitted_findings`` -- including findings
+    never read because of the reader's limit (``findings_total``).
+    Without findings the key is an empty list.
 
     Per-section caps apply first, so one fat section cannot blind the
     rest: ``scope.in_scope`` fits 1024 JSON bytes and ``scope.out_of_scope``
@@ -716,14 +904,16 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     ``scope.omitted_in_scope``/``scope.omitted_out_of_scope``); every text
     inside a pending approval's ``action`` is cut to 200 chars;
     ``budget.hosts`` keeps the 10 hosts with most spent and counts the
-    rest in ``budget.omitted_hosts``.
+    rest in ``budget.omitted_hosts``; ``findings`` keeps at most 10 rows and
+    1024 JSON bytes.
 
     The serialized UTF-8 length never exceeds ``DIGEST_MAX_BYTES``.
-    General trimming order: oldest messages down to the last 5, oldest
-    terminal tasks, task summaries (oldest first), candidates (``proposed``
-    before ``testing``, oldest first), the remaining messages, open tasks
-    of the lowest priority (largest priority number; ties, the oldest),
-    then half the trigger text.
+    General trimming order: lessons, oldest messages down to the last 5,
+    oldest terminal tasks, task summaries (oldest first), candidates
+    (``proposed`` before ``testing``, oldest first), findings rows (least
+    important first), the remaining messages, open tasks of the lowest
+    priority (largest priority number; ties, the oldest), then half the
+    trigger text.
 
     Args:
         inputs: The raw reads from :func:`collect_digest_inputs`.
@@ -794,6 +984,9 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     budget_row = _capped_budget(inputs.budget)
     trigger_text = inputs.trigger_text or ""
     goal_text = _cap_goal(inputs.goal, DIGEST_GOAL_MAX_BYTES) if inputs.goal else ""
+    finding_rows, omitted_findings = _digest_finding_rows(
+        inputs.findings, inputs.findings_total
+    )
     omitted_messages = 0
     omitted_tasks = 0
     omitted_candidates = 0
@@ -844,6 +1037,7 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
             "pending_approvals": pending_rows,
             "messages": message_rows,
             "candidates": candidate_rows,
+            "findings": finding_rows,
             "budget": budget_row,
         }
         if inputs.capacity is not None:
@@ -865,6 +1059,8 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
             digest["omitted_tasks"] = omitted_tasks
         if omitted_candidates:
             digest["omitted_candidates"] = omitted_candidates
+        if omitted_findings:
+            digest["omitted_findings"] = omitted_findings
         return json.dumps(digest, ensure_ascii=False, separators=(",", ":"))
 
     def _size() -> int:
@@ -904,6 +1100,13 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
         if candidate_index is not None:
             candidate_rows.pop(candidate_index)
             omitted_candidates += 1
+            continue
+        # Findings (F8) go after old messages, terminal tasks, task summaries
+        # and candidates, and just before the remaining messages: the
+        # oldest/least important finding row goes first.
+        if finding_rows:
+            finding_rows.pop()
+            omitted_findings += 1
             continue
         if message_rows:
             message_rows.pop(0)

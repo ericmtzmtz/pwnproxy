@@ -1118,3 +1118,477 @@ class TestF7AddFindingDescribesReplayPayload:
         assert "add_finding" in lowered
         assert "response_data" in lowered
         assert "flow_id" in lowered
+
+
+# ── F8: findings in the orchestrator digest ──────────────────────────────────
+
+
+def _finding_row(finding_id: int, **overrides) -> dict:
+    """A stored finding row as FindingStorage.list returns it (public_row_dict)."""
+    row = {
+        "id": finding_id,
+        "scanner": "sqli",
+        "url": f"https://example.com/api/orders/{finding_id}?token=SECRET-QUERY-{finding_id}",
+        "method": "GET",
+        "param_name": "id",
+        "param_location": "query",
+        "technique": "boolean",
+        "severity": "high",
+        "confidence": "tentative",
+        "payload": "' OR 1=1--",
+        "evidence": "SECRET-EVIDENCE-TEXT",
+        "timestamp": "2026-12-30T00:00:00+00:00",
+        "extra": {"k": "v"},
+        "request_data": {"headers": {"Cookie": "SECRET-COOKIE"}},
+        "response_data": {"body": "SECRET-RESPONSE-BODY"},
+        "triage_score": None,
+        "triage_verdict": None,
+        "triage_method": None,
+        "triage_reason": None,
+        "cvss_vector": None,
+        "cvss_score": None,
+        "cvss_severity": None,
+        "occurrences": 1,
+        "last_seen": "2026-12-30T00:00:00+00:00",
+    }
+    row.update(overrides)
+    return row
+
+
+class TestF8FindingsInDigest:
+    def test_confirmed_findings_come_first_and_show_only_safe_fields(self):
+        findings = (
+            _finding_row(1, url="https://example.com/p1?x=1"),
+            _finding_row(2, url="https://example.com/p2?x=1", confidence="confirmed", severity="critical"),
+            _finding_row(3, url="https://example.com/p3?x=1", triage_verdict="true_positive"),
+        )
+        parsed = json.loads(build_digest(_pure_inputs(findings=findings)))
+
+        # Confirmed (confidence or triage true_positive) first, newest first;
+        # the tentative one last.
+        assert parsed["findings"] == [
+            {"id": 3, "scanner": "sqli", "method": "GET", "url": "https://example.com/p3",
+             "severity": "high", "confidence": "tentative", "triage_verdict": "true_positive"},
+            {"id": 2, "scanner": "sqli", "method": "GET", "url": "https://example.com/p2",
+             "severity": "critical", "confidence": "confirmed", "triage_verdict": None},
+            {"id": 1, "scanner": "sqli", "method": "GET", "url": "https://example.com/p1",
+             "severity": "high", "confidence": "tentative", "triage_verdict": None},
+        ]
+        assert "omitted_findings" not in parsed
+
+    def test_no_secret_field_reaches_the_digest(self):
+        findings = (_finding_row(1),)
+        rendered = build_digest(_pure_inputs(findings=findings))
+
+        for forbidden in ("payload", "evidence", "request_data", "response_data", "extra",
+                          "SECRET-COOKIE", "SECRET-RESPONSE-BODY", "SECRET-EVIDENCE-TEXT",
+                          "SECRET-QUERY-1", "' OR 1=1--"):
+            assert forbidden not in rendered
+
+    def test_rows_capped_at_ten_with_remainder_counted(self):
+        # Tiny values so the byte cap does not bind: 10 rows of ~100 bytes fit
+        # in 1024 bytes, the 11th is over the row cap, not over bytes.
+        findings = tuple(
+            {"id": i, "scanner": "s", "method": "G", "url": "h", "severity": "h",
+             "confidence": "c", "triage_verdict": "tp"}
+            for i in range(1, 16)
+        )
+        parsed = json.loads(build_digest(_pure_inputs(findings=findings)))
+
+        assert len(parsed["findings"]) == 10
+        assert parsed["omitted_findings"] == 5
+        # Newest first (highest id) after the confirmed-first ranking (all
+        # true_positive here, so all confirmed).
+        assert [r["id"] for r in parsed["findings"]] == [15, 14, 13, 12, 11, 10, 9, 8, 7, 6]
+
+    def test_section_bytes_capped_and_remainder_counted(self):
+        from pwnproxy.services.pwnagent import orchestrator as orchestrator_module
+
+        long_path = "/" + "p" * 115
+        findings = tuple(_finding_row(i, url=f"https://example.com{i}{long_path}") for i in range(1, 11))
+        parsed = json.loads(build_digest(_pure_inputs(findings=findings)))
+
+        section = json.dumps(parsed["findings"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        assert len(parsed["findings"]) < 10
+        assert len(section) <= orchestrator_module.DIGEST_FINDINGS_MAX_BYTES
+        assert parsed["omitted_findings"] == 10 - len(parsed["findings"])
+
+    def test_without_findings_the_key_is_an_empty_list(self):
+        parsed = json.loads(build_digest(_pure_inputs()))
+
+        assert parsed["findings"] == []
+        assert "omitted_findings" not in parsed
+
+    def test_digest_stays_within_the_hard_byte_cap_with_many_findings(self):
+        findings = tuple(_finding_row(i, url=f"https://example.com/{'x' * 100}{i}") for i in range(1, 30))
+        messages = tuple(
+            {"author": "person-1", "kind": "text", "body": f"m{i}:" + "y" * 290} for i in range(20)
+        )
+        rendered = build_digest(_pure_inputs(findings=findings, messages=messages))
+
+        assert len(rendered.encode("utf-8")) <= DIGEST_MAX_BYTES
+
+    def test_rules_guidance_names_findings_as_saved_facts(self):
+        from pwnproxy.services.pwnagent.orchestrator import _RULES_GUIDANCE
+
+        lowered = _RULES_GUIDANCE.lower()
+        assert "findings" in lowered
+        assert "confirmed" in lowered
+        assert "validated again" in lowered
+
+    @pytest.mark.asyncio
+    async def test_collect_reads_findings_through_the_deps_reader(self, make_env):
+        env = await make_env()
+        seen: list[int] = []
+
+        async def reader(limit: int) -> tuple[list[dict], int]:
+            seen.append(limit)
+            return [_finding_row(1, confidence="confirmed")], 7
+
+        deps = OrchestratorDeps(
+            pwnagent=env.pwnagent,
+            hunt=env.hunt,
+            agents=env.agents,
+            get_scope=lambda: SCOPE,
+            list_findings=reader,
+        )
+        inputs = await collect_digest_inputs(
+            deps, run_id=env.run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+        )
+        parsed = json.loads(build_digest(inputs))
+
+        assert seen == [10]
+        assert [r["id"] for r in parsed["findings"]] == [1]
+        assert parsed["findings"][0]["confidence"] == "confirmed"
+        # 7 stored, 1 shown: the 6 never read because of the limit are omitted too.
+        assert parsed["omitted_findings"] == 6
+
+    @pytest.mark.asyncio
+    async def test_collect_without_reader_renders_empty_findings(self, make_env):
+        env = await make_env()
+        inputs = await collect_digest_inputs(
+            env.deps, run_id=env.run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+        )
+
+        assert json.loads(build_digest(inputs))["findings"] == []
+
+
+    def test_trim_order_findings_go_after_summaries_and_candidates(self):
+        """F8 trim order: lessons, old messages, terminal tasks, summaries,
+        candidates, findings, remaining messages, open tasks.
+
+        A cap just above the five protected messages' size forces every
+        earlier stage to run without touching them: old messages go, the
+        terminal task goes, its summary goes, the candidate goes, and only
+        then do the findings drop. The five protected messages stay intact
+        while a finding row is already being dropped.
+        """
+        import pwnproxy.services.pwnagent.orchestrator as orchestrator
+        from pwnproxy.services.pwnagent.orchestrator import DIGEST_MAX_BYTES
+
+        def _digest_with(findings, messages, cap):
+            assert cap <= DIGEST_MAX_BYTES
+            original = orchestrator.DIGEST_MAX_BYTES
+            orchestrator.DIGEST_MAX_BYTES = cap
+            try:
+                return build_digest(_pure_inputs(
+                    findings=tuple(findings),
+                    messages=tuple(messages),
+                    tasks=(
+                        {
+                            "id": "t-open-1",
+                            "title": "open task",
+                            "status": "in_progress",
+                            "priority": 50,
+                            "role": ROLE,
+                            "host": "example.com",
+                            "question": "q",
+                            "summary": "S" * 200,
+                        },
+                        {
+                            "id": "t-done-1",
+                            "title": "done task",
+                            "status": "done",
+                            "priority": 50,
+                            "role": ROLE,
+                            "host": "example.com",
+                            "question": "q",
+                            "summary": "D" * 200,
+                        },
+                    ),
+                    candidates=(
+                        {"id": "c1", "status": "proposed", "hypothesis": "H" * 200},
+                    ),
+                ))
+            finally:
+                orchestrator.DIGEST_MAX_BYTES = original
+
+        many_findings = [_finding_row(i, url=f"https://example.com/p{i}") for i in range(1, 10)]
+        messages = [
+            {"author": "person-1", "kind": "text", "body": "m" * 300} for _ in range(14)
+        ]
+
+        # 3200 bytes: all four stages before findings have fired and the
+        # findings are the only section that lost rows. The section cap
+        # (1024 bytes for 7 rows) is what trims, not the global cap.
+        tight = _digest_with(many_findings, messages, 3200)
+        parsed = json.loads(tight)
+        assert len(tight.encode("utf-8")) <= 3200
+        assert parsed["omitted_candidates"] == 1
+        assert parsed["candidates"] == []
+        assert parsed["omitted_tasks"] == 1
+        assert [t["id"] for t in parsed["tasks"]] == ["t-open-1"]
+        assert "summary" not in parsed["tasks"][0]
+        assert parsed["omitted_messages"] == 9
+        assert len(parsed["messages"]) == 5
+        assert parsed["omitted_findings"] == 2
+        assert len(parsed["findings"]) == 7
+
+        # A little tighter still: findings keep dropping while the five
+        # protected messages are still all there.
+        tighter = json.loads(_digest_with(many_findings, messages, 2700))
+        assert tighter["omitted_findings"] == 6
+        assert len(tighter["findings"]) == 3
+        assert len(tighter["messages"]) == 5
+
+
+# ── F8 with a REAL FindingStorage on temporary SQLite ────────────────────────
+
+
+async def _real_findings_env(tmp_path):
+    """Temporary scanner SQLite with the REAL FindingStorage, table created."""
+    from pwnproxy.shared.findings.storage import FindingStorage
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'scanner.db').as_posix()}")
+    storage = FindingStorage(engine)
+    await storage.create_table()
+    return engine, storage
+
+
+async def _insert_finding(storage, **columns) -> int:
+    from pwnproxy.shared.findings.storage import FindingORM
+
+    defaults = {
+        "scanner": "sqli",
+        "url": "https://example.com/api/x",
+        "method": "GET",
+        "severity": "high",
+        "confidence": "tentative",
+        "triage_verdict": None,
+        "payload": "SECRET-PAYLOAD",
+        "evidence": "SECRET-EVIDENCE",
+        "request_data": {"headers": {"Cookie": "SECRET-COOKIE"}},
+        "response_data": {"body": "SECRET-BODY"},
+    }
+    defaults.update(columns)
+    if not defaults.get("fingerprint"):
+        defaults["fingerprint"] = (
+            f"fp-{defaults['url']}-{defaults['confidence']}-{defaults['triage_verdict']}"
+        )
+    async with storage._factory() as session:
+        row = FindingORM(**defaults)
+        session.add(row)
+        await session.commit()
+        return int(row.id)
+
+
+class TestF8RealFindingStorage:
+    @pytest.mark.asyncio
+    async def test_two_old_confirmed_beat_twelve_new_tentative(self, tmp_path):
+        engine, storage = await _real_findings_env(tmp_path)
+        try:
+            confirmed_ids = [
+                await _insert_finding(
+                    storage, url=f"https://example.com/sqli/{i}",
+                    confidence="confirmed", severity="critical",
+                )
+                for i in (1, 2)
+            ]
+            for i in range(12):
+                await _insert_finding(
+                    storage, url=f"https://example.com/jwt/{i}",
+                    scanner="jwt", confidence="tentative",
+                )
+
+            rows, total = await storage.digest_rows(10)
+
+            assert total == 14
+            assert [r["id"] for r in rows[:2]] == list(reversed(confirmed_ids))
+            assert len(rows) == 10
+            # Only the seven digest columns are read, never the secret ones.
+            expected_keys = sorted([
+                "id", "scanner", "method", "url", "severity", "confidence", "triage_verdict",
+            ])
+            assert [sorted(r) for r in rows] == [expected_keys] * 10
+
+            parsed = json.loads(build_digest(
+                _pure_inputs(findings=tuple(rows), findings_total=total)
+            ))
+            assert [r["id"] for r in parsed["findings"][:2]] == list(reversed(confirmed_ids))
+            # 14 stored; the section cap keeps 7 (1024 bytes), so 7 are
+            # omitted -- the 4 never read by the limit plus the 3 trimmed.
+            assert len(parsed["findings"]) == 7
+            assert parsed["omitted_findings"] == 14 - len(parsed["findings"])
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_confirmed_plus_false_positive_does_not_rank_first(self, tmp_path):
+        engine, storage = await _real_findings_env(tmp_path)
+        try:
+            triaged_fp = await _insert_finding(
+                storage, url="https://example.com/a", confidence="confirmed",
+                triage_verdict="false_positive",
+            )
+            tentative = await _insert_finding(storage, url="https://example.com/b")
+            rows, _total = await storage.digest_rows(10)
+
+            assert [r["id"] for r in rows] == [tentative, triaged_fp]
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_true_positive_verdict_counts_as_confirmed(self, tmp_path):
+        engine, storage = await _real_findings_env(tmp_path)
+        try:
+            tp = await _insert_finding(
+                storage, url="https://example.com/a", confidence="tentative",
+                triage_verdict="TRUE_POSITIVE",
+            )
+            newer = await _insert_finding(storage, url="https://example.com/b")
+            rows, _total = await storage.digest_rows(10)
+
+            assert [r["id"] for r in rows] == [tp, newer]
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_no_findings_is_empty(self, tmp_path):
+        engine, storage = await _real_findings_env(tmp_path)
+        try:
+            assert await storage.digest_rows(10) == ([], 0)
+        finally:
+            await engine.dispose()
+
+# ── F9: replay is cited by task_id; get_task shows what was sent ─────────────
+
+
+_REPLAY_TASK_ROW = {
+    "id": "t-rep-1",
+    "type": "repeater",
+    "status": "completed",
+    "progress": 1,
+    "total": 1,
+    "error": None,
+    "created_at": "2026-12-30T00:00:00+00:00",
+    "completed_at": "2026-12-30T00:00:01+00:00",
+    "config": {
+        "source": "replay_flow",
+        "flow_id": 4,
+        "method_sent": "DELETE",
+        "url_sent": "https://example.com/api/orders/11",
+        "session_flow_id": 8,
+        "raw_request": "DELETE http://example.com/ HTTP/1.1\r\nCookie: s=SECRET",
+        "cookies": "SECRET",
+    },
+    "result": {
+        "status_code": 200,
+        "headers": {"set-cookie": "s=SECRET", "content-type": "text/plain"},
+        "body": "x" * 3000,
+        "duration_ms": 3.1,
+    },
+}
+
+
+class TestF9ReplayParamsAndCitation:
+    @pytest.mark.asyncio
+    async def test_get_task_projects_a_replay_to_what_was_sent(self):
+        api = _FakeApi().queue("GET", "/api/v1/tasks/", ApiReply(200, _REPLAY_TASK_ROW))
+        result = await _run_tool(_registry(api), "get_task", task_id="t-rep-1")
+        payload = json.loads(result.content)
+
+        assert payload["id"] == "t-rep-1"
+        assert payload["config"] == {
+            "source": "replay_flow",
+            "flow_id": 4,
+            "method_sent": "DELETE",
+            "url_sent": "https://example.com/api/orders/11",
+            "session_flow_id": 8,
+        }
+        assert payload["result"] == {
+            "status_code": 200,
+            "body": ("x" * 1200) + "...[truncated 1800 chars]",
+            "duration_ms": 3.1,
+        }
+        assert "SECRET" not in result.content
+        assert "headers" not in payload["result"]
+
+    def test_replay_flow_args_accept_session_flow_id(self):
+        registry = build_tool_registry(_FakeApi(), wait_s=0, poll_s=1, sleep=_no_sleep)
+        args_model = registry["replay_flow"].args_model
+
+        assert args_model(flow_id=1, session_flow_id=8).session_flow_id == 8
+        with pytest.raises(ValueError):
+            args_model(flow_id=1, session_flow_id=0)
+
+    def test_replay_flow_description_says_task_id_cites_and_flow_id_is_template(self):
+        registry = build_tool_registry(_FakeApi(), wait_s=0, poll_s=1, sleep=_no_sleep)
+        description = registry["replay_flow"].spec().description.lower()
+
+        assert "task_id" in description
+        assert "template" in description
+        assert "session_flow_id" in description
+
+    def test_get_task_description_names_the_replay_fields(self):
+        registry = build_tool_registry(_FakeApi(), wait_s=0, poll_s=1, sleep=_no_sleep)
+        description = registry["get_task"].spec().description.lower()
+
+        assert "method_sent" in description
+        assert "url_sent" in description
+        assert "session_flow_id" in description
+        assert "template" in description
+
+
+# ── F10: another flow's session, never shown ─────────────────────────────────
+
+
+class TestF10SessionFlowTool:
+    @pytest.mark.asyncio
+    async def test_replay_flow_forwards_session_flow_id_and_returns_it(self):
+        api = _FakeApi().queue(
+            "POST",
+            "/api/v1/repeater/replay-flow",
+            ApiReply(
+                200,
+                {
+                    "task_id": "t-rep-2",
+                    "status_code": 200,
+                    "headers": {},
+                    "body": "ok",
+                    "body_truncated": False,
+                    "elapsed_ms": 2.0,
+                    "url_sent": "https://example.com/api/orders/11",
+                    "method_sent": "POST",
+                    "session_flow_id": 8,
+                },
+            ),
+        )
+        result = await _run_tool(
+            _registry(api), "replay_flow", flow_id=4, path="/api/orders/11", session_flow_id=8
+        )
+        sent = api.calls[0][3]
+        payload = json.loads(result.content)
+
+        assert sent == {"flow_id": 4, "path": "/api/orders/11", "session_flow_id": 8}
+        assert payload["session_flow_id"] == 8
+        assert payload["task_id"] == "t-rep-2"
+
+    def test_redaction_message_names_session_flow_id_and_the_default_session(self):
+        from pwnproxy.services.pwnagent.loop import REDACTED_ARGUMENTS_ERROR
+
+        assert REDACTED_ARGUMENTS_ERROR == (
+            "error: saved arguments were redacted; call the tool again without credentials. "
+            "To use another identity, call replay_flow again with session_flow_id set to a flow "
+            "captured with that session; without session_flow_id the session of the original "
+            "flow is used"
+        )

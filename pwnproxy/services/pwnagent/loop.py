@@ -163,6 +163,18 @@ INTERRUPTED_CALL_ERROR = (
     "error: this call was interrupted while it was running; it may or may not have "
     "reached the target. Check the current state before asking for it again"
 )
+#: F10: answer given when a resumed call's saved arguments were redacted (a
+#: credential never lands in ``agent_state``), so the call is not executed
+#: again: it says what to do -- repeat the tool call without credentials, and
+#: to use another login, call ``replay_flow`` again naming ``session_flow_id``
+#: of a flow captured with that session; without it the original flow's
+#: session is used.
+REDACTED_ARGUMENTS_ERROR = (
+    "error: saved arguments were redacted; call the tool again without credentials. "
+    "To use another identity, call replay_flow again with session_flow_id set to a flow "
+    "captured with that session; without session_flow_id the session of the original "
+    "flow is used"
+)
 #: A closing tag inside tool content is neutralized to this form so the
 #: content can never terminate its own ``<tool_output>`` block early.
 _CLOSING_TAG_RE = re.compile(r"(?i)</tool_output")
@@ -1285,7 +1297,7 @@ class SpecialistLoop:
                 self._append_tool_message(
                     state,
                     call,
-                    "error: saved arguments were redacted; call the tool again without credentials",
+                    REDACTED_ARGUMENTS_ERROR,
                 )
                 continue
             definition = definitions.get(name)
@@ -1483,7 +1495,7 @@ class SpecialistLoop:
             self._append_tool_message(
                 state,
                 call,
-                "error: saved arguments were redacted; call the tool again without credentials",
+                REDACTED_ARGUMENTS_ERROR,
             )
         else:
             definition = definitions.get(call.name)
