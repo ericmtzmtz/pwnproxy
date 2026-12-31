@@ -129,6 +129,16 @@ test("the specialist name comes from the catalog when it is known, key-derived o
   assert.equal(specialistName("api-audit", undefined), "Api audit");
   // Key casing/whitespace is normalised before the lookup.
   assert.equal(specialistName(" API-AUDIT ", names), "API audit");
+  // A catalog name equal to the role key (how the imported hunt catalog
+  // reads) is ignored: the key-derived label wins.
+  const sameAsKey = { "pwnproxy-scope": "pwnproxy-scope", "api-audit": "api-audit" };
+  assert.equal(specialistName("pwnproxy-scope", sameAsKey), "Pwnproxy scope");
+  assert.equal(specialistName("api-audit", sameAsKey), "Api audit");
+  // A distinct catalog name is respected as given.
+  const distinct = { "pwnproxy-scope": "Pwnproxy scope", "api-audit": "API audit", "custom": "Cartógrafo" };
+  assert.equal(specialistName("pwnproxy-scope", distinct), "Pwnproxy scope");
+  assert.equal(specialistName("api-audit", distinct), "API audit");
+  assert.equal(specialistName("custom", distinct), "Cartógrafo");
 });
 
 // --- requests: total only -------------------------------------------------

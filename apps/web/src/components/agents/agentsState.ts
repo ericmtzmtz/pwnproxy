@@ -323,6 +323,34 @@ export function workspaceNotice(origin: string | null | undefined): string | nul
   return "Run origin is unknown: controls are hidden to stay safe";
 }
 
+/**
+ * What sits where the chat composer is, given the run's origin and status.
+ *
+ * - `compose`: a live run this page controls — the textarea and Send, as before.
+ * - `ended`: a pwnagent run that is over — the composer never disappears
+ *   silently: it says the run ended and offers the New run dialog of the page.
+ * - `notice`: a run another client controls (external or unknown origin) — the
+ *   page's own notice sentence, with no button: nothing is started from here.
+ *
+ * `canCompose` follows the same rule: only `compose` can write.
+ */
+export type ChatComposerState =
+  | { kind: "compose" }
+  | { kind: "ended" }
+  | { kind: "notice"; reason: string };
+
+export function chatComposerState(
+  origin: string | null | undefined,
+  status: string | null | undefined,
+): ChatComposerState {
+  const normalized = normalizeRunOrigin(origin);
+  // Another client controls the run whatever its status: its own notice, no
+  // "New run" button (nothing is started from an external run's Workspace).
+  if (normalized !== "pwnagent") return { kind: "notice", reason: workspaceNotice(origin) ?? "" };
+  if (isTerminalRunStatus(status)) return { kind: "ended" };
+  return { kind: "compose" };
+}
+
 const EVENT_TYPE_LABELS: LabelMap = {
   started: "Started",
   progress: "Progress",

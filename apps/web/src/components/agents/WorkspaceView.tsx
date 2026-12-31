@@ -27,6 +27,7 @@ import { TaskBoard, type BoardGroupMode } from "./TaskBoard";
 import { TaskGraph } from "./TaskGraph";
 import { TurnDialog } from "./TurnDialog";
 import {
+  chatComposerState,
   effectiveRunStatus,
   endpointSummary,
   errorMessage,
@@ -92,6 +93,8 @@ export interface WorkspaceViewProps {
   /** Which central layout is on screen, owned by the page (URL `?layout=`). */
   layout: WorkspaceLayout;
   onLayoutChange: (layout: WorkspaceLayout) => void;
+  /** Open the page's New run dialog (the chat's ending note offers it). */
+  onNewRun: () => void;
 }
 
 /**
@@ -127,6 +130,7 @@ export function WorkspaceView({
   clearStatus,
   layout,
   onLayoutChange,
+  onNewRun,
 }: WorkspaceViewProps) {
   const pwnagent = normalizeRunOrigin(run.origin) === "pwnagent";
   const ws = useWorkspaceRun({
@@ -794,9 +798,10 @@ export function WorkspaceView({
                   >
                     <ChatPanel
                       messages={ws.messages}
-                      canCompose={caps.canCompose}
+                      composer={chatComposerState(run.origin, effectiveStatus)}
                       posting={postingChat}
                       onSend={onPostChat}
+                      onNewRun={onNewRun}
                       participants={ws.state?.participants ?? []}
                       participantId={participantId}
                       onParticipantChange={setParticipantId}

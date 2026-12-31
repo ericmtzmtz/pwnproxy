@@ -8,6 +8,7 @@ import {
   brakeLabel,
   chatAuthorLabel,
   chatScrollAction,
+  type ChatComposerState,
 } from "./agentsState";
 import { formatPwnAgentMessageText, pwnAgentMessageLinks } from "./pwnagentState";
 
@@ -15,10 +16,18 @@ const DRAFT_KEY = "agents-chat-draft";
 
 export interface ChatPanelProps {
   messages: PwnAgentMessage[];
-  canCompose: boolean;
+  /**
+   * What sits where the composer is: the textarea on a live run this page
+   * controls, the ending note with "New run" on a finished pwnagent run, or
+   * the page's own notice on a run another client controls. Always shown, so
+   * the box never disappears without a word.
+   */
+  composer: ChatComposerState;
   posting: boolean;
   /** Send the message; resolves to null on success or the error message. */
   onSend: (text: string, replyToId: number | null) => Promise<string | null>;
+  /** Open the page's New run dialog (only used when the run has ended). */
+  onNewRun: () => void;
   participants: PwnAgentParticipant[];
   participantId: string;
   onParticipantChange: (id: string) => void;
@@ -34,9 +43,10 @@ export interface ChatPanelProps {
  */
 export function ChatPanel({
   messages,
-  canCompose,
+  composer,
   posting,
   onSend,
+  onNewRun,
   participants,
   participantId,
   onParticipantChange,
@@ -44,6 +54,7 @@ export function ChatPanel({
   onAddParticipant,
   addingParticipant,
 }: ChatPanelProps) {
+  const canCompose = composer.kind === "compose";
   const [chatText, setChatText] = useState<string>(() => {
     try {
       return window.sessionStorage.getItem(DRAFT_KEY) ?? "";
@@ -204,7 +215,10 @@ export function ChatPanel({
         )}
       </div>
 
-      {canCompose && (
+      {/* The footer is always there: a finished run says so instead of
+          losing the box, and a run another client controls shows the page's
+          own notice. */}
+      {composer.kind === "compose" ? (
         <div class="flex-none border-t border-neutral-800">
           <form onSubmit={submit} class="space-y-2 p-3 pb-2">
             {replyToId !== null && (
@@ -260,6 +274,19 @@ export function ChatPanel({
               </button>
             </div>
           </form>
+        </div>
+      ) : composer.kind === "ended" ? (
+        <div class="flex-none border-t border-neutral-800 p-3">
+          <p class="text-xs text-neutral-300">
+            This run has ended. Start a new run to keep talking to the agents.
+          </p>
+          <button type="button" class={`${BTN_PRIMARY} mt-2`} onClick={onNewRun}>
+            New run
+          </button>
+        </div>
+      ) : (
+        <div class="flex-none border-t border-neutral-800 p-3">
+          <p class="text-xs text-neutral-400">{composer.reason}</p>
         </div>
       )}
       {canAddParticipant && (

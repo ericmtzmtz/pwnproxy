@@ -448,6 +448,7 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
               clearStatus={clearStatus}
               layout={layout}
               onLayoutChange={(next) => navigate({ layout: next })}
+              onNewRun={openNewRun}
             />
           ) : (
             <ActivityView

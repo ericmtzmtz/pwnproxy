@@ -1,16 +1,26 @@
 /** @jsxImportSource preact */
+import { Fragment } from "preact";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { PwnAgentTask } from "@/api/pwnagent/types";
 import { categoryOf, roleInitials } from "@/components/pwnagent/rolesCategory";
 import {
   branchKeys,
   buildGraphModel,
+  columnMinWidths,
   foldedNodeKey,
+  GRAPH_CHANNEL_GAP,
+  GRAPH_EMPTY_COLUMN,
+  GRAPH_WORK_FLOOR,
+  gutterWidths,
   isFinishedTask,
   layoutGraph,
   originLit,
   stationStateLabel,
+  taskColumns,
+  type GraphModel,
   type GraphStation,
+  type GraphTextMeasure,
+  type GraphTextWeight,
   type MeasuredBox,
   type GraphMeasure,
   type RailTone,
@@ -30,10 +40,44 @@ export interface TaskGraphProps {
 }
 
 const PAD = 8;
-/** Real gutter between two columns: the channel where origin lines run. */
-const CHANNEL_GAP = 24;
-/** Channel kept right of the LAST column (its own origin lines route there). */
-const CHANNEL_TRAIL = 22;
+/**
+ * The `p-2` the scroller around the canvas adds on each side. The canvas's
+ * `minWidth` is the row's own total, so it never adds this back: the scroller
+ * already spends it, and counting it twice puts a scrollbar under a graph that
+ * fits.
+ */
+const SCROLLER_PAD = 8;
+
+/**
+ * Measures text with the real font: a canvas 2D context in the browser, and a
+ * conservative per-character estimate when there is no canvas (tests, a
+ * detached render). The estimate errs wide (0.62 em per character plus the
+ * widest glyphs), so a column sized from it never clips a word.
+ */
+const measureFallback = (text: string, size: number, weight: GraphTextWeight): number => {
+  let em = 0;
+  for (const ch of text) {
+    if ("iljtfr1|:.,;'!".includes(ch)) em += 0.28;
+    else if ("mwMW".includes(ch)) em += 0.9;
+    else if (ch === ch.toUpperCase() && ch !== ch.toLowerCase()) em += 0.68;
+    else em += 0.56;
+  }
+  const boost = weight === 600 ? 1.04 : weight === 500 ? 1.02 : 1;
+  return Math.ceil(em * size * boost * 100) / 100;
+};
+
+let textContext: CanvasRenderingContext2D | null | undefined;
+const measureText: GraphTextMeasure = (text, size, weight) => {
+  if (textContext === undefined) {
+    textContext =
+      typeof document !== "undefined"
+        ? document.createElement("canvas").getContext("2d")
+        : null;
+  }
+  if (!textContext) return measureFallback(text, size, weight);
+  textContext.font = `${weight} ${size}px Inter, ui-sans-serif, system-ui, sans-serif`;
+  return Math.ceil(textContext.measureText(text).width * 100) / 100;
+};
 
 /** Circle of a station, by state. A task waiting for the person wins over "working". */
 const STATION_ICON: Record<string, { glyph: string; cls: string }> = {
@@ -118,7 +162,34 @@ export function TaskGraph({
   const [pinned, setPinned] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [measure, setMeasure] = useState<GraphMeasure | null>(null);
+  const [viewWidth, setViewWidth] = useState(0);
+  // Bumped when the web font finishes loading: the canvas measures with the
+  // fallback face until then, and columns sized from that shorter width would
+  // break a word inside itself once Inter arrives.
+  const [fontReady, setFontReady] = useState(0);
+  useEffect(() => {
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    if (!fonts) return;
+    const bump = () => setFontReady((n) => n + 1);
+    fonts.addEventListener?.("loadingdone", bump);
+    fonts.ready.then(bump);
+    // The Google Fonts stylesheet can arrive after `ready` resolved; check for
+    // the face itself a few times (and once more when it shows up).
+    let tries = 0;
+    const timer = setInterval(() => {
+      tries += 1;
+      if (fonts.check("11px Inter") || tries >= 20) {
+        clearInterval(timer);
+        bump();
+      }
+    }, 100);
+    return () => {
+      clearInterval(timer);
+      fonts.removeEventListener?.("loadingdone", bump);
+    };
+  }, []);
   const canvasRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const model = useMemo(() => buildGraphModel(tasks, roleNames, openDone), [tasks, roleNames, openDone]);
   const counts = useMemo(() => countTasks(tasks), [tasks]);
 
@@ -285,6 +356,20 @@ export function TaskGraph({
     return () => ro.disconnect();
   }, [measureNow]);
 
+  // The width the scroller gives the canvas: the graph asks for the columns
+  // that fit in it (see `columnMinWidths`) instead of a fixed page width the
+  // sidebar and the open chat already took.
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const read = (): void => setViewWidth(scroller.clientWidth - SCROLLER_PAD * 2);
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(read);
+    ro.observe(scroller);
+    return () => ro.disconnect();
+  }, []);
+
   // "Show in graph": bring the selected node into view once per request,
   // after the layout that follows it (a folded node may just have opened).
   const revealed = useRef<number | null>(null);
@@ -355,44 +440,73 @@ export function TaskGraph({
     );
   }
 
-  // The canvas always leaves a channel to the right of the LAST column: an
-  // origin line in the last column routes in that channel too. Each column's
-  // minimum is its share of that budget: a column whose longest title needs
-  // more lines gets more width, so a title wraps up to 4 lines instead of
-  // being cut.
-  const columnMin = columnMinWidths(model.stations);
+  // The canvas leaves a channel to the right of the LAST column (an origin
+  // line in the last column routes there), and a gutter between two columns
+  // only opens wide when an origin line runs through it: `gutterWidths` says
+  // which gutters need `GRAPH_CHANNEL_GAP` and leaves the rest at
+  // `GRAPH_GUTTER_LEAN`. Each column's minimum is the width its longest word
+  // needs (measured with the real font, see `columnMinWidths`), never under
+  // `GRAPH_WORK_FLOOR`; when the floors do not fit the scroller scrolls.
+  //
+  // The width the canvas asks for is the row's own total (its horizontal
+  // padding, the columns, the gutters, the trailing channel) — never more,
+  // or the `p-2` scroller would get a horizontal bar from its own padding.
+  const gutters = gutterWidths(model.stations, model.edges, taskColumns(model));
+  // Re-measured when the web font arrives (`fontReady`): the canvas measures
+  // with the fallback face until then. `openDone` goes in because an opened
+  // folded node draws its finished tasks as nodes, and their titles set a
+  // floor of their own.
+  const columnMin = useMemo(
+    () => columnMinWidths(model.stations, viewWidth, gutters, measureText, openDone),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fontReady is the trigger
+    [model.stations, viewWidth, gutters, openDone, fontReady],
+  );
+  // The gutters between columns are `gutters[0..n-2]`; `gutters[n-1]` is the
+  // trailing channel right of the last column.
+  const trail = gutters[model.stations.length - 1] ?? GRAPH_CHANNEL_GAP;
   const minWidth =
     PAD * 2 +
     columnMin.reduce((sum, w) => sum + w, 0) +
-    Math.max(0, model.stations.length - 1) * CHANNEL_GAP +
-    CHANNEL_GAP +
-    CHANNEL_TRAIL;
+    gutters.slice(0, model.stations.length - 1).reduce((sum, w) => sum + w, 0) +
+    trail;
   const svgHeight = measure ? Math.max(measure.height, measure.bottom + 24) : 0;
 
   return (
     <section class="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label="Task graph">
-      <div class="hidden min-h-0 flex-1 overflow-auto p-2 sm:block">
+      <div ref={scrollRef} class="hidden min-h-0 flex-1 overflow-auto p-2 sm:block">
         <div ref={canvasRef} class="relative min-h-full" style={{ minWidth: `${minWidth}px` }}>
-          <div class="flex items-stretch" style={{ padding: `0 ${PAD}px`, gap: `${CHANNEL_GAP}px` }}>
+          <div class="flex items-stretch" style={{ padding: `0 ${PAD}px` }}>
             {model.stations.map((station, columnIndex) => (
-              <GraphColumn
-                key={station.area.id}
-                station={station}
-                columnIndex={columnIndex}
-                columnMin={columnMin[columnIndex] ?? 118}
-                selectedKey={selectedTaskId}
-                pinnedKey={pinned}
-                lit={lit}
-                openDone={openDone}
-                onPin={pin}
-                onHover={setHover}
-                onSelectTask={selectTask}
-                onToggleDone={toggleDone}
-              />
+              <Fragment key={station.area.id}>
+                {columnIndex > 0 && (
+                  <div
+                    aria-hidden="true"
+                    class="flex-none"
+                    style={{ width: `${gutters[columnIndex - 1] ?? GRAPH_CHANNEL_GAP}px` }}
+                  />
+                )}
+                <GraphColumn
+                  station={station}
+                  columnIndex={columnIndex}
+                  columnMin={columnMin[columnIndex] ?? GRAPH_WORK_FLOOR}
+                  selectedKey={selectedTaskId}
+                  pinnedKey={pinned}
+                  lit={lit}
+                  openDone={openDone}
+                  onPin={pin}
+                  onHover={setHover}
+                  onSelectTask={selectTask}
+                  onToggleDone={toggleDone}
+                />
+              </Fragment>
             ))}
             {/* The trailing channel: an origin line in the LAST column routes
                 in the gutter right of it, never under the canvas bottom. */}
-            <div aria-hidden="true" class="flex-none" style={{ width: `${CHANNEL_TRAIL}px` }} />
+            <div
+              aria-hidden="true"
+              class="flex-none"
+              style={{ width: `${trail}px` }}
+            />
           </div>
 
           {measure && routes && (
@@ -515,41 +629,6 @@ function StationCircle({ state, small }: { state: string; small?: boolean }) {
   );
 }
 
-/**
- * Minimum width of every column of the graph, summing to the width the
- * 118 px-per-column layout always had (so the page still fits at 1280 with
- * the chat open). A column's minimum is 118 px, or more when its longest
- * task title does not fit in three lines at that width (the title block has
- * 66 px there). Width above 118 px comes from the columns that do not need
- * it, proportionally, and a column never shrinks below 90 px (the folded
- * node's label must still fit).
- */
-function columnMinWidths(stations: GraphStation[]): number[] {
-  const budget = stations.reduce((sum, s) => sum + (s.hasWork ? 118 : 76), 0);
-  const need = stations.map((s) => {
-    if (!s.hasWork) return 76;
-    let longest = 0;
-    for (const agent of s.agents) {
-      for (const task of agent.tasks) longest = Math.max(longest, task.title.length);
-    }
-    // An 11 px title averages ~5.4 px per character; three lines need a text
-    // block of `ceil(longest * 5.4 / 3)` px, plus the node indent (32), dot
-    // gutter (12), text pad (6) and right margin (4).
-    const threeLines = Math.ceil((longest * 5.4) / 3) + 54;
-    return Math.min(200, Math.max(118, threeLines));
-  });
-  const asked = need.reduce((sum, w) => sum + w, 0);
-  if (asked <= budget) return need;
-  // Over budget: the surplus comes off the columns that are still at 118,
-  // never below 90 px.
-  const over = asked - budget;
-  const floor = 90;
-  const donors = need.filter((w) => w === 118).length;
-  if (donors === 0) return need;
-  const cut = Math.min(over / donors, 118 - floor);
-  return need.map((w) => (w === 118 ? w - cut : w));
-}
-
 function GraphColumn({
   station,
   columnIndex,
@@ -588,15 +667,18 @@ function GraphColumn({
   return (
     <div
       data-graph-column-box={station.area.id}
+      data-graph-empty={station.hasWork ? undefined : "true"}
+      class={`flex flex-col ${station.hasWork ? "flex-1 basis-0" : "min-w-0 flex-none"}`}
       style={
         station.hasWork
           ? { flexGrow: Math.max(1, Math.min(6, work)), minWidth: `${Math.round(columnMin)}px` }
-          : undefined
+          : { width: `${GRAPH_EMPTY_COLUMN}px` }
       }
-      class={`flex flex-col ${station.hasWork ? "flex-1 basis-0" : "w-[76px] min-w-0 flex-none"}`}
     >
       {/* The station: the circle sits left of the column and its centre is the
-          rail's x; the name and count hang below it, right of the rail. */}
+          rail's x; the name and count hang below it, right of the rail. An
+          empty area is the same station in small type: the circle, then the
+          name under it. */}
       <button
         type="button"
         data-graph-station={station.area.id}
@@ -617,17 +699,22 @@ function GraphColumn({
           pinned ? "bg-primary-900/20 ring-1 ring-primary-400" : "hover:bg-neutral-800/40"
         }`}
       >
-        <StationCircle state={stationCircleState(station)} />
-        <span class="mt-1 flex w-full min-w-0 flex-col pl-[20px]">
+        <StationCircle state={stationCircleState(station)} small={!station.hasWork} />
+        {station.hasWork ? (
+          <span class="mt-1 flex w-full min-w-0 flex-col pl-[20px]">
+            <span class="text-[12px] font-semibold leading-tight text-neutral-100">
+              {station.area.label}
+            </span>
+            <span class="text-[10px] leading-tight text-neutral-400">{station.countLabel || "No tasks"}</span>
+          </span>
+        ) : (
           <span
-            class={`text-[12px] font-semibold leading-tight ${
-              station.hasWork ? "text-neutral-100" : "text-neutral-400"
-            }`}
+            class="mt-1 min-w-0 text-[11px] leading-tight font-medium break-words text-neutral-400 [overflow-wrap:anywhere]"
+            title={station.area.label}
           >
             {station.area.label}
           </span>
-          <span class="text-[10px] leading-tight text-neutral-400">{station.countLabel || "No tasks"}</span>
-        </span>
+        )}
       </button>
 
       <div class="flex min-w-0 flex-1 flex-col gap-2 pt-3">
@@ -664,13 +751,17 @@ function GraphColumn({
                 </span>
                 <span class="flex min-w-0 flex-col">
                   <span
-                    class="line-clamp-2 min-w-0 break-normal hyphens-none text-[12px] font-medium leading-tight text-neutral-50"
+                    class="line-clamp-2 min-w-0 text-[12px] font-medium leading-tight text-neutral-50 [overflow-wrap:anywhere]"
                     title={agent.label}
                   >
                     {agent.label}
                   </span>
+                  {/* The state word is part of the column's word floor (see
+                      `columnWordWidth`): it stays whole at any width the
+                      column keeps. The wrapping is the last resort for a word
+                      wider than `GRAPH_WORK_CAP`. */}
                   <span
-                    class={`text-[10px] leading-tight ${
+                    class={`text-[10px] leading-tight [overflow-wrap:anywhere] ${
                       agent.tone === "active" ? "text-primary-300" : "text-neutral-400"
                     }`}
                   >
@@ -830,7 +921,10 @@ function GraphTaskNode({
       <span class="mt-[3px] flex h-3 w-[12px] flex-none items-center justify-start pl-[6px]" aria-hidden="true">
         <span data-graph-mark="status" class={`inline-block h-1.5 w-1.5 rounded-full ${dot}`} />
       </span>
-      <span class="line-clamp-4 min-w-0 break-normal hyphens-none pl-[6px] text-[11px] leading-snug text-neutral-100" title={task.title}>
+      <span
+        class="line-clamp-6 min-w-0 pl-[6px] text-[11px] leading-snug text-neutral-100 [overflow-wrap:anywhere]"
+        title={task.title}
+      >
         {task.title}
       </span>
     </button>
@@ -871,7 +965,7 @@ function FoldedNode({
       onFocus={() => onHover(foldedKey)}
       onBlur={() => onHover(null)}
       onClick={() => onToggle(foldedKey)}
-      class={`ml-[32px] mr-1 flex min-w-0 items-start rounded-md py-1 pr-1 text-left text-[11px] text-neutral-300 hover:bg-neutral-800/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 ${
+      class={`ml-[20px] mr-1 flex min-w-0 items-start rounded-md py-1 pr-1 text-left text-[11px] text-neutral-300 hover:bg-neutral-800/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 ${
         lit !== null && !lit.has(foldedKey) ? "opacity-50" : ""
       }`}
     >
@@ -884,12 +978,17 @@ function FoldedNode({
         </span>
       </span>
       {/* A hanging indent: a wrapped line lines up with the first one (the
-          arrow glyph sits inside the text block, not outside it). */}
-      <span class="flex min-w-0 pl-1.5 leading-tight">
+          arrow glyph sits inside the text block, not outside it). The label's
+          words are part of the column's word floor (see `columnWordWidth`), so
+          "1 discarded" and "1 done" stay whole; the wrapping is the last
+          resort for a word wider than `GRAPH_WORK_CAP`. */}
+      <span class="flex min-w-0 pl-1.5 leading-tight [overflow-wrap:anywhere]">
         <span aria-hidden="true" class="w-[10px] flex-none">
           {open ? "▾" : "▸"}
         </span>
-        <span class="min-w-0">{agent.foldedLabel}</span>
+        <span class="min-w-0" title={agent.foldedLabel}>
+          {agent.foldedLabel}
+        </span>
       </span>
     </button>
   );
