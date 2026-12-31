@@ -86,6 +86,11 @@ class _FakeManager:
     def get_hunt_engine(self):
         return self._engines[self.active_name]
 
+    def get_scanner_engine(self):
+        # The digest reads the session's findings, and this double shares the
+        # hunt engine, so the finding list comes back empty (swallowed by design).
+        return self._engines[self.active_name]
+
 
 class _RecordingBus:
     def __init__(self) -> None:
