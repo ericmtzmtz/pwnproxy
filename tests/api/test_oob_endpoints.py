@@ -15,16 +15,23 @@ Contract:
   validation ``pwnproxy start`` runs (``check_public_address``): a pasted URL
   or an invalid scheme is ``422`` with the exact ``ValueError`` message; with
   no running server it is ``503``.
+- Only the ``full`` token may ``PUT /api/v1/oob/public-address``
+  (``Depends(require_scope("full"))``): an ``agent`` token gets ``403`` and the
+  advertised address is left untouched. ``GET /api/v1/oob/status`` stays open
+  to both scopes.
 """
 import pytest
 
 from pwnproxy.shared import dns_server as dns_server_module
 from pwnproxy.shared import http_server as http_server_module
+from pwnproxy.shared.api_token import SCOPE_AGENT, write_token
 from pwnproxy.shared.http_server import HTTPCallbackServer
 from pwnproxy.transport.rest.app import app
 
 STATUS_URL = "/api/v1/oob/status"
 PUBLIC_ADDRESS_URL = "/api/v1/oob/public-address"
+WHOAMI_URL = "/api/v1/auth/whoami"
+AGENT_TOKEN = "test-agent-token-oob-4f7a2c9d1e0b"
 
 
 @pytest.fixture
@@ -74,6 +81,16 @@ def running_server(monkeypatch):
     monkeypatch.setattr(http_server_module, "_server", server)
     monkeypatch.setattr(dns_server_module, "_server", dns)
     return server
+
+
+@pytest.fixture
+def agent_headers(tmp_path, monkeypatch):
+    """Headers of an ``agent`` token written to a temporary config dir."""
+    config_dir = tmp_path / "agent-config"
+    config_dir.mkdir()
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(config_dir))
+    write_token(SCOPE_AGENT, AGENT_TOKEN)
+    return {"Authorization": f"Bearer {AGENT_TOKEN}"}
 
 
 @pytest.mark.asyncio
@@ -204,5 +221,67 @@ async def test_put_host_none_clears_the_public_address(running_server, api_clien
             running_server.public_host,
             running_server.public_port,
         ) == (None, None)
+    finally:
+        await running_server.stop()
+
+
+def test_agent_headers_authenticate_as_agent(api_client, agent_headers):
+    """Sanity check for the negative tests: the fixture is an ``agent`` token."""
+    with api_client(app) as client:
+        resp = client.get(WHOAMI_URL, headers=agent_headers)
+    assert (resp.status_code, resp.json()) == (200, {"scope": "agent"})
+
+
+@pytest.mark.asyncio
+async def test_put_with_agent_token_is_403_and_leaves_address_untouched(
+    running_server, api_client, agent_headers
+):
+    """An ``agent`` token cannot redirect where blind callbacks are delivered."""
+    await running_server.start()
+    try:
+        running_server.public_host = "keep.example"
+        running_server.public_port = 8443
+        running_server.public_scheme = "https"
+        with api_client(app) as client:
+            resp = client.put(
+                PUBLIC_ADDRESS_URL,
+                json={"host": "elsewhere.example", "port": 443, "scheme": "https"},
+                headers=agent_headers,
+            )
+        assert (resp.status_code, resp.json()) == (
+            403,
+            {"detail": "This token does not grant access to this resource"},
+        )
+        assert (
+            running_server.public_host,
+            running_server.public_port,
+            running_server.public_scheme,
+        ) == ("keep.example", 8443, "https")
+        assert running_server.get_callback_url("t") == "https://keep.example:8443/t"
+    finally:
+        await running_server.stop()
+
+
+@pytest.mark.asyncio
+async def test_status_with_agent_token_is_200(
+    running_server, api_client, agent_headers
+):
+    """Reads stay open: an ``agent`` token still sees the OOB status."""
+    await running_server.start()
+    try:
+        with api_client(app) as client:
+            resp = client.get(STATUS_URL, headers=agent_headers)
+        assert (resp.status_code, resp.json()["http"]) == (
+            200,
+            {
+                "bind_host": "127.0.0.1",
+                "bind_port": running_server.port,
+                "public_host": None,
+                "public_port": None,
+                "public_scheme": "http",
+                "is_running": True,
+                "sample_callback_url": f"http://127.0.0.1:{running_server.port}/sample",
+            },
+        )
     finally:
         await running_server.stop()
