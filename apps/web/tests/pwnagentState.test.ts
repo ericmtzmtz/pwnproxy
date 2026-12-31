@@ -23,6 +23,9 @@ import {
   mergePwnAgentMessages,
   mergePwnAgentTasks,
   pwnAgentMessageLinks,
+  reconcileHuntApprovals,
+  reconcileList,
+  sameJsonValue,
 } from "../src/components/agents/pwnagentState.ts";
 import type { PwnAgentMessage, PwnAgentTask } from "../src/api/pwnagent/types.ts";
 
@@ -177,4 +180,95 @@ test("merging tasks upserts by id (live notice replaces the row)", () => {
       ["b", "proposed"],
     ],
   );
+});
+
+test("an unchanged row keeps its object and an unchanged list keeps its array", () => {
+  const a = task({ id: "a", status: "proposed", priority: 50 });
+  const b = task({ id: "b", status: "proposed", priority: 10 });
+  const before = [a, b];
+  const merged = mergePwnAgentTasks(before, [{ ...a }, { ...b }]);
+  assert.equal(merged, before); // same array
+  assert.equal(merged[0], a); // same object
+  assert.equal(merged[1], b);
+});
+
+test("merging a live task that changed only one field keeps the other rows", () => {
+  const a = task({ id: "a", status: "proposed", priority: 50 });
+  const b = task({ id: "b", status: "proposed", priority: 10 });
+  const bCopy = { ...b };
+  const before = [a, b];
+  const next = mergePwnAgentTasks(before, [{ ...a, priority: 99 }]);
+  assert.notEqual(next, before); // the list changed
+  assert.deepEqual(next[0].priority, 99);
+  assert.equal(next[1], b); // untouched row keeps its object
+  assert.notEqual(next[1], bCopy);
+});
+
+test("merging a message that did not change keeps the old object and the old array", () => {
+  const one = message({ id: 1, body: "hola" });
+  const two = message({ id: 2, body: "adios" });
+  const before = [one, two];
+  const next = mergePwnAgentMessages(before, [{ ...one }, { ...two }]);
+  assert.equal(next, before);
+  assert.equal(next[0], one);
+});
+
+test("sameJsonValue compares nested content, not just updated_at", () => {
+  assert.equal(sameJsonValue({ a: 1, b: [1, { c: 2 }] }, { a: 1, b: [1, { c: 2 }] }), true);
+  assert.equal(sameJsonValue({ a: 1, b: [1, { c: 2 }] }, { a: 1, b: [1, { c: 3 }] }), false);
+  assert.equal(sameJsonValue({ a: 1, b: null }, { a: 1, b: null }), true);
+  assert.equal(sameJsonValue({ a: 1 }, { a: 1, b: 2 }), false);
+  assert.equal(sameJsonValue([1, 2], [2, 1]), false);
+  assert.equal(sameJsonValue(null, undefined), false);
+  assert.equal(sameJsonValue(1, 1), true);
+  assert.equal(sameJsonValue("x", { x: "x" }), false);
+});
+
+test("reconcileList keeps old objects and returns the old array when nothing changed", () => {
+  const a = task({ id: "a", status: "proposed" });
+  const b = task({ id: "b", status: "done" });
+  const before = [a, b];
+  const next = reconcileList(before, [{ ...a }, { ...b }], (t) => t.id);
+  assert.equal(next, before);
+  // A real change replaces only that row.
+  const changed = reconcileList(before, [{ ...a }, { ...b, status: "failed" }], (t) => t.id);
+  assert.equal(changed[0], a);
+  assert.deepEqual(changed[1].status, "failed");
+  assert.notEqual(changed[1], b);
+});
+
+test("reconcileList respects a deletion (incoming list is the authority)", () => {
+  const a = task({ id: "a" });
+  const b = task({ id: "b" });
+  const next = reconcileList([a, b], [{ ...b }], (t) => t.id);
+  assert.deepEqual(
+    next.map((t) => t.id),
+    ["b"],
+  );
+  assert.equal(next[0], b); // the surviving row keeps its object
+});
+
+test("reconcileList handles reorder: same content, new order, new array", () => {
+  const a = task({ id: "a" });
+  const b = task({ id: "b" });
+  const before = [a, b];
+  const next = reconcileList(before, [{ ...b }, { ...a }], (t) => t.id);
+  assert.notEqual(next, before);
+  assert.equal(next[0], b);
+  assert.equal(next[1], a);
+});
+
+test("reconcileHuntApprovals reuses unchanged approvals and drops decided ones", () => {
+  const pending = { id: 1, run_id: "r", action: {}, status: "pending", requested_at: "t", decided_at: null, decided_by: null, decision_reason: null };
+  const kept = { ...pending, id: 2 };
+  const before = [pending, kept];
+  const same = reconcileHuntApprovals(before, [{ ...pending }, { ...kept }]);
+  assert.equal(same, before);
+  // One approval decided and removed from the pending list.
+  const next = reconcileHuntApprovals(before, [{ ...kept }]);
+  assert.deepEqual(
+    next.map((x) => x.id),
+    [2],
+  );
+  assert.equal(next[0], kept);
 });
