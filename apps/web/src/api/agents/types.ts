@@ -95,3 +95,42 @@ export interface AgentToolsResponse {
   key: string;
   tools: Record<string, AgentToolMode>;
 }
+
+/**
+ * `GET /api/v1/pwnagent/tools` (contract `tools-catalog-api.md`): the tool
+ * catalog the server builds from its real registry. `modes`, `effects`,
+ * `groups` and `tools` arrive in presentation order.
+ */
+export interface PwnToolModeOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface PwnToolEffectOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface PwnToolGroup {
+  id: string;
+  label: string;
+}
+
+export interface PwnTool {
+  name: string;
+  label: string;
+  description: string;
+  group: string;
+  effect: string;
+  configurable: boolean;
+}
+
+export interface PwnToolsCatalog {
+  default_mode: string;
+  modes: PwnToolModeOption[];
+  effects: PwnToolEffectOption[];
+  groups: PwnToolGroup[];
+  tools: PwnTool[];
+}

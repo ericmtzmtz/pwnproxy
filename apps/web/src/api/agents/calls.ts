@@ -11,6 +11,7 @@ import type {
   AgentToolsResponse,
   AgentUpdateRequest,
   AgentVersionsResponse,
+  PwnToolsCatalog,
 } from "./types";
 
 async function errorDetail(res: Response): Promise<string> {
@@ -111,4 +112,14 @@ export async function setAgentTools(
     `/agents/${encodeURIComponent(key)}/tools`,
     jsonInit("PUT", grants),
   );
+}
+
+/**
+ * The PwnAgent tool catalog (`GET /pwnagent/tools`, contract
+ * `tools-catalog-api.md`): every tool with its label, description, group,
+ * effect and whether a role's mode controls it, plus the modes with their
+ * descriptions. Any token; no session needed.
+ */
+export async function getPwnTools(): Promise<PwnToolsCatalog> {
+  return getJson<PwnToolsCatalog>("/pwnagent/tools");
 }
