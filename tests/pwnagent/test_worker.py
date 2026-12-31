@@ -110,8 +110,21 @@ class FakeLoop:
     runs: list[str] = field(default_factory=list)
     started: asyncio.Event = field(default_factory=asyncio.Event)
 
-    def __init__(self, *, service, agents, get_scope, llm, registry, limits, on_progress=None):
+    def __init__(
+        self,
+        *,
+        service,
+        agents,
+        get_scope,
+        llm,
+        registry,
+        limits,
+        on_progress=None,
+        on_scope_refused=None,
+        get_dns_domain=None,
+    ):
         self._on_progress = on_progress
+        self._on_scope_refused = on_scope_refused
 
     async def run(self, task_id: str, *, resume=None) -> LoopResult:
         cls = type(self)

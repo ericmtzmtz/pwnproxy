@@ -18,8 +18,8 @@ from pwnproxy.plugins.core.loader import (
     PluginUnavailableError,
 )
 from pwnproxy.services.session.host_judgment import (
-    DEFAULT_DNS_DOMAIN,
     judge_host_header,
+    resolve_dns_domain,
 )
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.services.session.target_policy import TARGET_OUT_OF_SCOPE
@@ -229,12 +229,11 @@ def _dns_domain() -> str:
 
     Without a live server no DNS canary can be minted (``POST /oob/canary``
     answers ``503``), so the default only feeds the comparison of the ``Host``
-    judgment — it must never raise here for a missing server.
+    judgment — it must never raise here for a missing server. The single
+    source is :func:`~pwnproxy.services.session.host_judgment.resolve_dns_domain`;
+    this name stays because several modules import it.
     """
-    from pwnproxy.shared import dns_server as dns_server_module
-
-    server = dns_server_module._server
-    return server.domain if server is not None else DEFAULT_DNS_DOMAIN
+    return resolve_dns_domain()
 
 
 def enforce_scan_scope(

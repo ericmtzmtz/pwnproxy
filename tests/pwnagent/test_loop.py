@@ -40,6 +40,7 @@ from pwnproxy.services.pwnagent.storage import PwnAgentStorage
 from pwnproxy.services.pwnagent.tool_contract import (
     AskHumanArgs,
     FinishTaskArgs,
+    RequestTarget,
     ToolContext,
     ToolDefinition,
     ToolResult,
@@ -192,6 +193,7 @@ def _registry(recorder, *, contents: dict[str, str] | None = None, handlers: dic
         "repeater_send": ToolDefinition(
             name="repeater_send", description="Send a request.", tool_class="request",
             args_model=_UrlArgs, handler=make("repeater_send"),
+            targets=lambda model: (RequestTarget(url=model.url),),
         ),
         "set_password": ToolDefinition(
             name="set_password", description="Set a password.", tool_class="local",

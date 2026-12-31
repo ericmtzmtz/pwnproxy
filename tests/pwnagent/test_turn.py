@@ -97,8 +97,22 @@ class FakeLoop:
     concurrent: int = 0
     max_concurrent: int = 0
 
-    def __init__(self, *, service, agents, get_scope, llm, registry, limits, on_progress=None):
+    def __init__(
+        self,
+        *,
+        service,
+        agents,
+        get_scope,
+        llm,
+        registry,
+        limits,
+        on_progress=None,
+        on_scope_refused=None,
+        get_dns_domain=None,
+    ):
         self._on_progress = on_progress
+        self._on_scope_refused = on_scope_refused
+        self._get_dns_domain = get_dns_domain
         self.get_scope = get_scope
         self.limits = limits
         self.registry = registry

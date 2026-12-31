@@ -42,10 +42,12 @@ from pwnproxy.services.pwnagent.api_client import AgentApi, ApiReply
 from pwnproxy.services.pwnagent.tool_contract import (
     AskHumanArgs,
     FinishTaskArgs,
+    RequestTarget,
     ToolContext,
     ToolDefinition,
     ToolResult,
 )
+from pwnproxy.services.repeater.parser import parse_raw_request, resolve_request_url
 
 #: Byte budget for one tool answer (the loop re-cuts at 4096).
 MAX_CONTENT_BYTES = 3800
@@ -699,6 +701,75 @@ class PluginActionArgs(_Args):
     name: str = Field(min_length=1, max_length=128, description="Plugin name.")
     action: str = Field(min_length=1, max_length=128, description="Action name.")
     parameters: dict[str, Any] = Field(default_factory=dict, description="Action parameters object.")
+
+
+# ── Targets a request call reaches (Capa 1, design D0) ───────────────────────
+
+
+def _host_header_values(headers: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Every ``Host`` value of *headers*, whatever its casing.
+
+    JSON keys are arbitrary strings: ``host``, ``Host`` and ``HOST`` are three
+    distinct keys, and each one is a value the request could carry. All of
+    them are judged (insertion order); empty or whitespace-only values name no
+    host and are kept out.
+    """
+    if not headers:
+        return ()
+    return tuple(
+        value
+        for key, value in headers.items()
+        if isinstance(key, str)
+        and key.lower() == "host"
+        and isinstance(value, str)
+        and value.strip()
+    )
+
+
+def trigger_scan_targets(model: BaseModel) -> tuple[RequestTarget, ...]:
+    """Targets of ``trigger_scan``: the URL plus every ``Host`` of ``headers``."""
+    args = TriggerScanArgs.model_validate(model)
+    return (
+        RequestTarget(url=args.url, host_header=None),
+        *(RequestTarget(url=args.url, host_header=value) for value in _host_header_values(args.headers)),
+    )
+
+
+def replay_flow_targets(model: BaseModel) -> tuple[RequestTarget, ...]:
+    """Targets of ``replay_flow``: only when ``url`` is given.
+
+    Without ``url`` the call replays a stored flow whose destination only the
+    server knows, so the tuple is empty and ``server_judged`` explains it.
+    """
+    args = ReplayFlowArgs.model_validate(model)
+    if not args.url:
+        return ()
+    return (
+        RequestTarget(url=args.url, host_header=None),
+        *(RequestTarget(url=args.url, host_header=value) for value in _host_header_values(args.header_overrides)),
+    )
+
+
+def repeater_send_targets(model: BaseModel) -> tuple[RequestTarget, ...]:
+    """Targets of ``repeater_send``: the URL the raw request resolves to and its ``Host``.
+
+    Reuses the Repeater's own parser and resolver (``services/repeater/parser``)
+    so the loop judges the very URL the REST gate and the HTTP client derive.
+    An unparseable request is a contract error of this extractor: the loop
+    fails closed and refuses the call.
+    """
+    args = RepeaterSendArgs.model_validate(model)
+    parsed = parse_raw_request(args.raw_request)
+    url = resolve_request_url(parsed)
+    # Standard mode sends the header value as written: with an absolute-form
+    # target the URL names one host while a ``Host`` header can name another,
+    # so every ``Host`` header of the parsed request is a target of its own
+    # (httpx sends both ``Host`` and ``host`` when both are present).
+    host_values = _host_header_values(parsed.get("headers"))
+    return (
+        RequestTarget(url=url, host_header=None),
+        *(RequestTarget(url=url, host_header=value) for value in host_values),
+    )
 
 
 # ── Polling shared by the background tools ───────────────────────────────────
@@ -1385,13 +1456,23 @@ def build_tool_registry(
             handler=handler,
         )
 
-    def _request(name: str, description: str, args_model: type[BaseModel], handler: Any) -> ToolDefinition:
+    def _request(
+        name: str,
+        description: str,
+        args_model: type[BaseModel],
+        handler: Any,
+        *,
+        targets: Callable[[BaseModel], tuple[RequestTarget, ...]] | None = None,
+        server_judged: str | None = None,
+    ) -> ToolDefinition:
         return ToolDefinition(
             name=name,
             description=description,
             tool_class="request",
             args_model=args_model,
             handler=handler,
+            targets=targets,
+            server_judged=server_judged,
         )
 
     definitions: list[ToolDefinition] = [
@@ -1414,11 +1495,50 @@ def build_tool_registry(
         _local("set_finding_cvss", "Record the CVSS vector and score of a stored finding.", SetFindingCvssArgs, set_finding_cvss),
         ToolDefinition(name="ask_human", description="Ask the human a question (loop signal).", tool_class="local", args_model=AskHumanArgs, handler=None),
         ToolDefinition(name="finish_task", description="Finish the task with a summary (loop signal).", tool_class="local", args_model=FinishTaskArgs, handler=None),
-        _request("trigger_scan", "Scan a URL. Waits for completion unless wait_s runs out.", TriggerScanArgs, trigger_scan),
-        _request("replay_flow", "Re-send a captured flow with mutations. Reuses its session server-side.", ReplayFlowArgs, replay_flow),
-        _request("repeater_send", "Send a raw HTTP request (standard mode).", RepeaterSendArgs, repeater_send),
-        _request("run_cartographer", "Run the cartographer. Waits for completion unless wait_s runs out.", RunCartographerArgs, run_cartographer),
-        _request("plugin_action", "Run a plugin action. Long actions poll to completion.", PluginActionArgs, plugin_action),
+        _request(
+            "trigger_scan",
+            "Scan a URL. Waits for completion unless wait_s runs out.",
+            TriggerScanArgs,
+            trigger_scan,
+            targets=trigger_scan_targets,
+        ),
+        _request(
+            "replay_flow",
+            "Re-send a captured flow with mutations. Reuses its session server-side.",
+            ReplayFlowArgs,
+            replay_flow,
+            targets=replay_flow_targets,
+            server_judged=(
+                "Replays a stored flow: without a url override the destination of the "
+                "saved flow is known only to the server"
+            ),
+        ),
+        _request(
+            "repeater_send",
+            "Send a raw HTTP request (standard mode).",
+            RepeaterSendArgs,
+            repeater_send,
+            targets=repeater_send_targets,
+        ),
+        _request(
+            "run_cartographer",
+            "Run the cartographer. Waits for completion unless wait_s runs out.",
+            RunCartographerArgs,
+            run_cartographer,
+            server_judged=(
+                "The target is the active session scope: run_cartographer takes no target argument"
+            ),
+        ),
+        _request(
+            "plugin_action",
+            "Run a plugin action. Long actions poll to completion.",
+            PluginActionArgs,
+            plugin_action,
+            server_judged=(
+                "A plugin action takes an opaque parameters object: the target host lives "
+                "inside the plugin and only the server's scope gate sees it"
+            ),
+        ),
     ]
     return {definition.name: definition for definition in definitions}
 
@@ -1449,4 +1569,7 @@ __all__ = [
     "TriageCandidateArgs",
     "UpdateChainCandidateArgs",
     "build_tool_registry",
+    "repeater_send_targets",
+    "replay_flow_targets",
+    "trigger_scan_targets",
 ]

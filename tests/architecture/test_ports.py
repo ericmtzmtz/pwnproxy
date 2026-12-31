@@ -106,7 +106,7 @@ WHITELIST: dict[str, str] = {
         "docstring con un ejemplo de patrón de scope ('http://host:8080/*') "
         "sobre un host ajeno, no el puerto de pwnproxy"
     ),
-    "pwnproxy/services/pwnagent/tool_contract.py:70": (
+    "pwnproxy/services/pwnagent/tool_contract.py:117": (
         "max_length=8000 — límite de caracteres del resumen de finish_task, "
         "no un puerto (lote B0, commit de contrato 37366b2)"
     ),

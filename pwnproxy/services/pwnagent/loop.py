@@ -83,8 +83,19 @@ from pwnproxy.services.pwnagent.content_guard import scan_content_flags, strip_h
 from pwnproxy.services.pwnagent.tool_contract import (
     AskHumanArgs,
     FinishTaskArgs,
+    RequestTarget,
     ToolContext,
     ToolDefinition,
+)
+from pwnproxy.services.session.host_judgment import (
+    host_part,
+    judge_host_header,
+    resolve_dns_domain,
+    url_host,
+)
+from pwnproxy.services.session.target_policy import (
+    TARGET_OUT_OF_SCOPE,
+    build_target_blocked_message,
 )
 
 if TYPE_CHECKING:
@@ -232,6 +243,26 @@ class LoopProgress:
     step: int
     tools: tuple[str, ...]  # tools that ran in this step, in order
     request_calls: int  # total of the task so far
+
+
+@dataclass(frozen=True)
+class ScopeRefusal:
+    """One ``request`` tool call refused by the scope gate (Capa 1, design D0).
+
+    Delivered to the loop's ``on_scope_refused`` callback so the caller can
+    record it in ``hunt_events``: an agent trying to reach out of scope is a
+    signal of a possible prompt injection. ``host`` is the bare host that was
+    refused (the URL's host, or the ``Host`` header when that was the
+    offending value); it never carries a path, query or headers. ``reason`` is
+    the target-policy code (``scope_off`` / ``scope_no_rules`` /
+    ``out_of_scope``) or an extractor error code (``invalid_target``).
+    """
+
+    task_id: str
+    role: str
+    tool: str
+    host: str
+    reason: str
 
 
 class _StateTooLarge(Exception):
@@ -415,6 +446,98 @@ def _validate_call_args(definition: ToolDefinition, call: LLMToolCall) -> tuple[
         return None, f"error: invalid arguments for {call.name}: {'; '.join(parts)}"
 
 
+#: Reason code reported when a tool's own target extractor fails (its arguments
+#: could not be turned into a URL, e.g. an unparseable raw request). The gate
+#: fails closed: the call is refused instead of guessing where it would go.
+_SCOPE_INVALID_TARGET = "invalid_target"
+
+
+@dataclass(frozen=True)
+class _ScopeVerdict:
+    """The scope gate's answer for one ``request`` tool call."""
+
+    message: str  # tool message for the model when refused (``""`` when allowed)
+    refusal: ScopeRefusal | None  # None when the call may proceed
+
+
+def _refusal_message(tool: str, target: str, reason: str) -> str:
+    """Readable refusal for the model: what target, which host, and why."""
+    if reason == _SCOPE_INVALID_TARGET:
+        return f"error: scope gate refused {tool}: could not read the target of this call ({target})"
+    sentence = build_target_blocked_message(reason, urls=(target,) if reason == TARGET_OUT_OF_SCOPE else ())
+    return f"error: scope gate refused {tool}: {sentence}"
+
+
+def _scope_verdict(
+    *,
+    definition: ToolDefinition,
+    validated: BaseModel,
+    scope: ScopeConfig,
+    dns_domain: str,
+    task_id: str,
+    role: str,
+) -> _ScopeVerdict:
+    """Judge one ``request`` tool call against the live scope (Capa 1, D0).
+
+    The ONE scope gate of the specialist loop, called from ``_process_calls``
+    (fresh calls and the calls remaining after a pause) and from
+    ``_resume_pending``: after the arguments are validated and before the
+    request budget, the ``ask`` permission and execution. ``request`` tools
+    only; a ``local`` tool never reaches the target and is allowed.
+
+    Every target the tool's ``targets`` extractor yields is judged with
+    :func:`~pwnproxy.services.session.host_judgment.judge_host_header` — the
+    URL first, then its ``Host`` header (a live DNS canary ``Host`` is the
+    single exception). The strict verdict is used, never ``is_in_scope``: a
+    scope that is off or has no include rules refuses everything.
+
+    Fails closed: if ``targets`` raises — its arguments do not yield a URL —
+    the call is refused with an ``invalid_target`` reason instead of letting
+    the loop crash or the call through. A tool that only the server can judge
+    (``server_judged`` and an empty target list) has nothing for the loop to
+    check here and the server's own gate decides.
+    """
+    if definition.tool_class != "request":
+        return _ScopeVerdict(message="", refusal=None)
+    targets: tuple[RequestTarget, ...]
+    try:
+        targets = definition.targets(validated) if definition.targets is not None else ()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # The extractor failed: never guess and never let the call through.
+        detail = sanitize_text(str(exc))[:200]
+        message = _refusal_message(definition.name, detail or "unreadable target", _SCOPE_INVALID_TARGET)
+        return _ScopeVerdict(
+            message=message,
+            refusal=ScopeRefusal(
+                task_id=task_id,
+                role=role,
+                tool=definition.name,
+                host="",
+                reason=_SCOPE_INVALID_TARGET,
+            ),
+        )
+    for target in targets:
+        reason = judge_host_header(scope, target.url, target.host_header, dns_domain)
+        if reason is None:
+            continue
+        offending = target.host_header or target.url
+        host = host_part(target.host_header) if target.host_header else url_host(target.url)
+        message = _refusal_message(definition.name, offending, reason)
+        return _ScopeVerdict(
+            message=message,
+            refusal=ScopeRefusal(
+                task_id=task_id,
+                role=role,
+                tool=definition.name,
+                host=host,
+                reason=reason,
+            ),
+        )
+    return _ScopeVerdict(message="", refusal=None)
+
+
 def _question_from_call(call: LLMToolCall) -> str:
     """The question text of an ``ask_human`` call (already validated when the
     loop paused; falls back to the raw argument for a hand-built checkpoint)."""
@@ -555,6 +678,14 @@ class SpecialistLoop:
         on_progress: Called after each completed step that ran a tool, so the
             caller can show progress during a loop that may take minutes. An
             exception from it is logged and swallowed; the loop continues.
+        get_dns_domain: Provider of the active DNS callback domain (the same
+            source the REST gate reads, ``resolve_dns_domain``). Passed as a
+            provider instead of a value so a server started mid-run is seen.
+            Defaults to :func:`resolve_dns_domain`.
+        on_scope_refused: Called once for every ``request`` tool call the
+            scope gate refuses (Capa 1, design D0), so the caller can record
+            it in ``hunt_events``. An exception from it is logged and
+            swallowed: a logging failure never turns a refusal into a permit.
     """
 
     def __init__(
@@ -567,6 +698,8 @@ class SpecialistLoop:
         registry: Mapping[str, ToolDefinition],
         limits: LoopLimits = LoopLimits(),
         on_progress: Callable[[LoopProgress], Awaitable[None]] | None = None,
+        get_dns_domain: Callable[[], str] | None = None,
+        on_scope_refused: Callable[[ScopeRefusal], Awaitable[None]] | None = None,
     ) -> None:
         self._service = service
         self._agents = agents
@@ -575,6 +708,8 @@ class SpecialistLoop:
         self._registry = registry
         self._limits = limits
         self._on_progress = on_progress
+        self._get_dns_domain = get_dns_domain or resolve_dns_domain
+        self._on_scope_refused = on_scope_refused
 
     # -- prompt ----------------------------------------------------------------
 
@@ -833,6 +968,55 @@ class SpecialistLoop:
             return self._make_result(state, ctx, LoopOutcome.BLOCKED, reason="agent_state too large")
         return None
 
+    async def _emit_scope_refused(self, refusal: ScopeRefusal) -> None:
+        """Notify the caller of one refused call; callback errors are logged."""
+        if self._on_scope_refused is None:
+            return
+        try:
+            await self._on_scope_refused(refusal)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "pwnagent on_scope_refused callback failed (task=%s tool=%s)",
+                refusal.task_id,
+                refusal.tool,
+                exc_info=True,
+            )
+
+    async def _check_scope(
+        self,
+        definition: ToolDefinition,
+        validated: BaseModel,
+        task_id: str,
+        role: str,
+    ) -> str | None:
+        """Judge *definition*'s target(s) against the LIVE scope, before any spend.
+
+        Returns the refusal message for the model, or ``None`` when the call
+        may proceed. The gate runs on every ``request`` tool call, fresh or
+        resumed: reading the scope provider each time means a scope edited or
+        switched mid-task is honoured without a restart. A refusal is reported
+        to ``on_scope_refused`` (logged as an event by the caller).
+
+        Logging failure never changes the verdict: the returned message is the
+        refusal regardless of what the callback does.
+        """
+        if definition.tool_class != "request":
+            return None
+        verdict = _scope_verdict(
+            definition=definition,
+            validated=validated,
+            scope=self._get_scope(),
+            dns_domain=self._get_dns_domain(),
+            task_id=task_id,
+            role=role,
+        )
+        if verdict.refusal is not None:
+            await self._emit_scope_refused(verdict.refusal)
+            return verdict.message
+        return None
+
     # -- tool execution ------------------------------------------------------------
 
     async def _execute_tool(
@@ -894,10 +1078,18 @@ class SpecialistLoop:
         """Answer one step's calls in order, applying the per-call table.
 
         Check order per call: resumed-args fingerprint, offered/deny,
-        argument validation, ``finish_task``, request budget, ``ask`` gate,
-        ``ask_human``, execution. Every call gets exactly one ``tool``
-        message except the ones at and after a pause point, which stay
-        unanswered in the stored ``pending`` until a resume answers them.
+        argument validation, ``finish_task``, scope gate (``request`` tools,
+        Capa 1 of design D0), request budget, ``ask`` gate, ``ask_human``,
+        execution. Every call gets exactly one ``tool`` message except the
+        ones at and after a pause point, which stay unanswered in the stored
+        ``pending`` until a resume answers them.
+
+        The scope gate runs BEFORE the budget and the ``ask`` permission: an
+        out-of-scope call is refused even with the budget spent (it gets the
+        scope message, not ``request budget exhausted``) and never creates an
+        approval. A refusal does not count as a request call, does not mark
+        ``budget_warned_step``, does not execute and does not enter
+        ``executed``; the other calls of the step keep their course.
         """
         executed: list[str] = list(initial_executed)
         offered_set = set(offered)
@@ -944,6 +1136,10 @@ class SpecialistLoop:
                 return _ProcessOutcome(
                     kind="done", executed=tuple(executed), finish_args=validated
                 )
+            scope_refusal = await self._check_scope(definition, validated, task_id, role)
+            if scope_refusal is not None:
+                self._append_tool_message(state, call, scope_refusal)
+                continue
             if definition.tool_class == "request" and budget is not None and state.request_calls >= budget:
                 if self._budget_blocked(state, step_number, budget):
                     self._append_tool_message(state, call, "error: request budget exhausted")
@@ -1128,56 +1324,70 @@ class SpecialistLoop:
                             ),
                             step_number=step_number,
                         )
-                    elif (
-                        definition.tool_class == "request"
-                        and budget is not None
-                        and state.request_calls >= budget
-                    ):
-                        if self._budget_blocked(state, step_number, budget):
-                            self._append_tool_message(state, call, "error: request budget exhausted")
-                            for item in pending.remaining:
-                                self._append_tool_message(
-                                    state, item.call, "error: not executed; task blocked"
-                                )
-                            state.pending = None
-                            return await self._finish_after_process(
-                                state=state,
-                                ctx=ctx,
-                                task_id=task_id,
-                                role=role,
-                                outcome=_ProcessOutcome(
-                                    kind="blocked",
-                                    executed=tuple(executed),
-                                    reason="request budget exhausted",
-                                ),
-                                step_number=step_number,
-                            )
-                        state.budget_warned_step = step_number
-                        self._append_tool_message(state, call, "error: request budget exhausted")
-                    elif definition.handler is None:
-                        self._append_tool_message(
-                            state, call, f"error: tool {call.name} is not executable"
-                        )
                     else:
-                        if definition.tool_class == "request":
-                            state.request_calls += 1
-                        # Checkpoint BEFORE executing: the human approved
-                        # this call once. If the turn is cancelled or the
-                        # app dies inside the handler, the stored pending
-                        # carries started=True (and the request already
-                        # counted), so a later run answers it with the
-                        # interrupted-call error instead of sending it again.
-                        state.pending = replace(
-                            pending, started=True, executed_tools=tuple(executed)
+                        scope_refusal = await self._check_scope(
+                            definition, validated, task_id, role
                         )
-                        blocked_save = await self._try_save(state, task_id, ctx)
-                        if blocked_save is not None:
-                            return blocked_save
-                        content = await self._execute_tool(
-                            definition, validated, task_id, run_id, role
-                        )
-                        self._append_tool_message(state, call, content)
-                        executed.append(call.name)
+                        if scope_refusal is not None:
+                            # Approved earlier, but the scope may have been edited
+                            # (host excluded, scope off) while the call waited: a
+                            # human approval does NOT widen the scope. The call is
+                            # answered with the refusal and the step continues.
+                            self._append_tool_message(state, call, scope_refusal)
+                        elif (
+                            definition.tool_class == "request"
+                            and budget is not None
+                            and state.request_calls >= budget
+                        ):
+                            if self._budget_blocked(state, step_number, budget):
+                                self._append_tool_message(
+                                    state, call, "error: request budget exhausted"
+                                )
+                                for item in pending.remaining:
+                                    self._append_tool_message(
+                                        state, item.call, "error: not executed; task blocked"
+                                    )
+                                state.pending = None
+                                return await self._finish_after_process(
+                                    state=state,
+                                    ctx=ctx,
+                                    task_id=task_id,
+                                    role=role,
+                                    outcome=_ProcessOutcome(
+                                        kind="blocked",
+                                        executed=tuple(executed),
+                                        reason="request budget exhausted",
+                                    ),
+                                    step_number=step_number,
+                                )
+                            state.budget_warned_step = step_number
+                            self._append_tool_message(
+                                state, call, "error: request budget exhausted"
+                            )
+                        elif definition.handler is None:
+                            self._append_tool_message(
+                                state, call, f"error: tool {call.name} is not executable"
+                            )
+                        else:
+                            if definition.tool_class == "request":
+                                state.request_calls += 1
+                            # Checkpoint BEFORE executing: the human approved
+                            # this call once. If the turn is cancelled or the
+                            # app dies inside the handler, the stored pending
+                            # carries started=True (and the request already
+                            # counted), so a later run answers it with the
+                            # interrupted-call error instead of sending it again.
+                            state.pending = replace(
+                                pending, started=True, executed_tools=tuple(executed)
+                            )
+                            blocked_save = await self._try_save(state, task_id, ctx)
+                            if blocked_save is not None:
+                                return blocked_save
+                            content = await self._execute_tool(
+                                definition, validated, task_id, run_id, role
+                            )
+                            self._append_tool_message(state, call, content)
+                            executed.append(call.name)
 
         return await self._complete_pending_step(
             state=state,
