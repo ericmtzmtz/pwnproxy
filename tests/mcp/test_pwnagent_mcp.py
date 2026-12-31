@@ -65,6 +65,54 @@ _COVERAGE_SHAPE = {
     "gaps_total": 2,
 }
 
+#: One board task row from the real route (contract section 1, lot 2 added
+#: ``kind``/``acceptance``/``verdict``/``waiting`` and lot 2b ``depth``/
+#: ``proposal``/``discard_reason``). The MCP passes the row through whole: an
+#: agent reading by MCP must keep the review verdict and the waiting kind.
+_BOARD_TASK_SHAPE = {
+    "id": "t-1",
+    "run_id": "r-1",
+    "title": "Review the SQLi candidate",
+    "role": "exploit-validator",
+    "role_version": 1,
+    "host": "api.shop.test",
+    "question": None,
+    "hypothesis": "the id is reused across tenants",
+    "request": None,
+    "expected": None,
+    "budget": None,
+    "status": "awaiting_human",
+    "priority": 50,
+    "parent_id": "t-0",
+    "created_by": "orchestrator",
+    "created_at": "2026-12-31T10:00:00Z",
+    "updated_at": "2026-12-31T10:05:00Z",
+    "closed_at": None,
+    "summary": None,
+    "summary_truncated": False,
+    "agent_state": None,
+    "report_id": None,
+    "evidence_task_ids": ["t-0"],
+    "kind": "review",
+    "acceptance": [{"id": "c1", "text": "evidence cited"}],
+    "criteria_result": None,
+    "result": None,
+    "candidate_id": None,
+    "review_requested": False,
+    "review": None,
+    "verdict": "refuted",
+    "verdict_reasons": ["the response was a 404"],
+    "depth": 1,
+    "proposal": None,
+    "discard_reason": None,
+    "waiting": {
+        "kind": "question",
+        "text": "Is the finding confirmed?",
+        "message_id": 12,
+        "since": "2026-12-31T10:05:00Z",
+    },
+}
+
 
 class FakeApi:
     """In-memory API behind ``httpx.MockTransport`` (same shape as the MCP suite)."""
@@ -185,6 +233,18 @@ class TestPwnAgentToolsCallTheirRoute:
         ]
 
     @pytest.mark.asyncio
+    async def test_pwnagent_board_passes_the_whole_task_row_through(self, api):
+        """The MCP projects nothing: kind, acceptance, verdict and waiting survive the hop."""
+        api.replies[("GET", f"{_BASE}/board")] = (200, {"data": [_BOARD_TASK_SHAPE]})
+
+        result = await server.handle_call("pwnagent_board", {"run_id": "r-1"})
+
+        assert result == {"data": [_BOARD_TASK_SHAPE]}
+        assert result["data"][0]["kind"] == "review"
+        assert result["data"][0]["verdict"] == "refuted"
+        assert result["data"][0]["waiting"]["kind"] == "question"
+
+    @pytest.mark.asyncio
     async def test_pwnagent_board_defaults_send_no_query(self, api):
         await server.handle_call("pwnagent_board", {})
 
@@ -272,7 +332,7 @@ class TestPwnAgentErrorsAreSurfacedNotRetried:
         [
             (403, "Forbidden"),
             (404, "Run not found"),
-            (409, "No active pwnagent run - kick one first"),
+            (409, "No active pwnagent run \u2014 kick one first"),
             (422, "External message body exceeds 2048 bytes"),
             (503, "Pwnagent storage engine not available"),
             (429, "Too many external messages; retry later"),
@@ -478,13 +538,10 @@ def test_pwnagent_routes_used_by_the_tools_exist_in_the_real_routers():
         ("GET", f"{_BASE}/state"),
         ("GET", f"{_BASE}/chat"),
         ("GET", f"{_BASE}/board"),
+        ("GET", f"{_BASE}/coverage"),
         ("POST", f"{_BASE}/external/messages"),
     ]
     assert [row for row in expected if row not in declared] == []
-    # ``GET /api/v1/pwnagent/coverage`` arrives with the ``pwnagent-verification``
-    # branch and does not exist in master yet, so this test does not check it
-    # here (and does not skip it either: the row is simply not in ``expected``).
-    # Add ("GET", f"{_BASE}/coverage") to ``expected`` once that branch merges.
 
 
 # ── The MCP surface says the untrusted-data rule ───────────────────────────
