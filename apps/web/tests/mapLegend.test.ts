@@ -76,9 +76,48 @@ test("no legend entry has an empty note, and every block has a heading and rows"
     for (const entry of block.entries) {
       assert.ok(entry.note.trim().length > 20, `entry ${entry.id} needs a real sentence`);
       if (entry.kind === "word") assert.ok(entry.text.length > 0, `word entry ${entry.id} needs text`);
+      if (entry.kind === "mark") assert.ok(entry.name.trim().length > 0, `mark entry ${entry.id} needs a name`);
     }
   }
   assert.equal(LEGEND_BLOCKS.length, 5);
+});
+
+test("every row has a sample and a note; every note starts on one fixed x", () => {
+  // Every row is drawn by the same two-column grid: the sample cell has one
+  // fixed width (never sized to its content) and the note always starts after
+  // it, so all notes share the same left edge.
+  const rowTag = /<li class="([^"]+)">/.exec(LEGEND_SOURCE)?.[0] ?? "";
+  assert.ok(rowTag.length > 0);
+  assert.match(rowTag, /grid-cols-\[6rem_minmax\(0,1fr\)\]/);
+  // Every row renders both cells: the sample and the note.
+  assert.match(LEGEND_SOURCE, /data-legend-sample/);
+  assert.match(LEGEND_SOURCE, /data-legend-note/);
+  // The sample cell is never sized to its content (`w-auto`/`w-full` on the
+  // cell would let a long word push the note to another x): its class is one
+  // literal width, the same one the row's grid reserves.
+  assert.match(LEGEND_SOURCE, /export const LEGEND_SAMPLE_COLUMN = "w-24"/);
+  assert.match(LEGEND_SOURCE, /grid-cols-\[6rem_minmax\(0,1fr\)\]/);
+});
+
+test("no row starts by repeating the name its own sample already shows", () => {
+  for (const block of LEGEND_BLOCKS) {
+    for (const entry of block.entries) {
+      if (entry.kind === "word") {
+        const sample = entry.text.trim().toLowerCase();
+        assert.ok(sample.length > 0, `word entry ${entry.id} needs a sample`);
+        assert.ok(
+          !entry.note.trim().toLowerCase().startsWith(sample),
+          `entry ${entry.id} repeats its sample "${entry.text}" in the note: "${entry.note}"`,
+        );
+      } else {
+        const name = entry.name.trim().toLowerCase();
+        assert.ok(
+          !entry.note.trim().toLowerCase().startsWith(name),
+          `entry ${entry.id} repeats its name "${entry.name}" in the note: "${entry.note}"`,
+        );
+      }
+    }
+  }
 });
 
 test("legendEntry finds by id and throws on an unknown id", () => {
@@ -97,10 +136,12 @@ test("the green check says what 'tested' means and that it does not mean safe", 
 });
 
 test("the kind words come from the route_evidence table", () => {
-  assert.equal(KIND_NOTES.shadow, "Shadow: named in the JavaScript, but no response confirmed it.");
-  assert.equal(KIND_NOTES.blocked, "Blocked in traffic: it exists, but every useful answer denied access.");
-  assert.equal(KIND_NOTES.observed, "Observed: seen answering in the captured traffic.");
-  assert.equal(KIND_NOTES.accessVaries, "Access varies: some requests got in and others were denied.");
+  // The sample is the word the map prints on the card, so the note is only
+  // the explanation — never the name again.
+  assert.equal(KIND_NOTES.shadow, "Named in the JavaScript, but no response confirmed it.");
+  assert.equal(KIND_NOTES.blocked, "It exists, but every useful answer denied access.");
+  assert.equal(KIND_NOTES.observed, "Seen answering in the captured traffic.");
+  assert.equal(KIND_NOTES.accessVaries, "Some requests got in and others were denied.");
   assert.equal(legendEntry("kindShadow").note, KIND_NOTES.shadow);
   assert.equal(legendEntry("kindBlocked").note, KIND_NOTES.blocked);
   assert.equal(legendEntry("kindObserved").note, KIND_NOTES.observed);
@@ -115,19 +156,35 @@ test("Method unknown reads the map's own wording, never a copy", () => {
 });
 
 test("the count-line sample is the map's own testedLine output, not a literal", () => {
+  // The card prints «71 routes · 11 tested»; the sample cell is fixed width,
+  // so the sample is the lead (the part that names it) and the note carries
+  // the tested half — the full line is still proven by the title and the note.
   const counts = legendEntry("routeCounts");
   assert.equal(counts.kind, "word");
-  assert.equal(counts.text, "71 routes · 11 tested");
+  assert.equal(counts.text, "71 routes");
+  assert.equal(counts.title, "71 routes · 11 tested");
+  assert.match(counts.note, /71 routes/);
+  assert.match(counts.note, /11 tested/);
   const high = legendEntry("highCount");
   assert.equal(high.kind, "word");
   assert.equal(high.text, "3 high");
+});
+
+test("the kind word of a blocked route is the name the map prints, short enough for the cell", () => {
+  const entry = legendEntry("kindBlocked");
+  assert.equal(entry.kind, "word");
+  // The map's label is «Blocked in traffic» (cartographerLabels.ts); the
+  // fixed sample cell cannot hold it, so the sample is the short name and the
+  // title keeps the full label.
+  assert.equal(entry.text, "Blocked");
+  assert.equal(entry.title, "Blocked in traffic");
 });
 
 /* ---------- the legend draws the map's real marks, never a copy ---------- */
 
 test("the legend uses the real TestedMark component", () => {
   assert.match(LEGEND_SOURCE, /import \{ TestedMark \} from "\.\.\/cartographerBits"/);
-  assert.match(LEGEND_SOURCE, /<TestedMark \/>/);
+  assert.match(LEGEND_SOURCE, /<TestedMark size=\{12\} \/>/);
 });
 
 test("the legend's card borders are the classes the map paints (no drift)", () => {
@@ -169,7 +226,36 @@ test("the green check on cards and in the panel carries the legend's sentence as
   assert.equal(onCard.length, 2, "the single-row card and the multi-row card both pass the title");
   assert.match(PANEL_SOURCE, /<TestedMark size=\{11\} title=\{TESTED_LEGEND_NOTE\} \/>/);
   // And the legend's own check draws the bare mark (its sentence is the row text).
-  assert.match(LEGEND_SOURCE, /<TestedMark \/>/);
+  assert.match(LEGEND_SOURCE, /<TestedMark size=\{12\} \/>/);
+});
+
+test("the legend's own bar is a PARTIAL fill over a visible track (the map's bar)", () => {
+  // The map paints a neutral track with a primary fill sized by the share
+  // (`style={{ width: ... }}`). The legend keeps that shape but with a fixed
+  // partial width, so the sample can never be mistaken for a full bar and the
+  // fill is visible on both themes (track and fill are two distinct colours).
+  assert.match(MAP_SOURCE, /<span class="block h-full rounded bg-primary-400" style=\{\{ width: `\$\{line\.percent\}%` \}\} \/>/);
+  assert.match(LEGEND_SOURCE, /rounded bg-neutral-700/);
+  assert.match(LEGEND_SOURCE, /h-full w-\[38%\] rounded bg-primary-400/);
+});
+
+test("the legend panel and its header are opaque so the map never bleeds through", () => {
+  // The panel's class: the JSX `class="..."` that carries the panel's own
+  // `overflow-y-auto` (unique to it; the header has its own class).
+  const detailsClass = /class="([^"]*overflow-y-auto[^"]*)"/.exec(LEGEND_SOURCE)?.[1] ?? "";
+  assert.ok(detailsClass.length > 0);
+  assert.doesNotMatch(detailsClass, /bg-neutral-950\/\d+/, "the panel must be opaque, not translucent");
+  assert.match(detailsClass, /bg-neutral-950/);
+  // The header paints its own opaque background, has a bottom border and sits
+  // above the scrolled body so the title never collides with what passes under.
+  const summaryClass = /<summary class=\{`([^`]+)`\}/.exec(LEGEND_SOURCE)?.[1] ?? "";
+  assert.match(summaryClass, /sticky top-0/);
+  assert.match(summaryClass, /bg-neutral-950/);
+  assert.doesNotMatch(summaryClass, /bg-neutral-950\/\d+/);
+  assert.match(summaryClass, /border-b border-neutral-800/);
+  // Sections are separated by more space than the rows inside them.
+  assert.match(LEGEND_SOURCE, /class="space-y-5 px-2\.5/);
+  assert.match(LEGEND_SOURCE, /<ul class="space-y-1">/);
 });
 
 /* ---------- the legend never moves the map ---------- */

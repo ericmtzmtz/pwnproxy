@@ -6,6 +6,15 @@
  * chip border, the real card border), so a mark can never drift from its
  * explanation.
  *
+ * One concept is named ONCE. Each entry carries exactly one of:
+ * - `kind: "word"` — the sample IS the name the map prints (`Shadow`,
+ *   `Blocked in traffic`, `71 routes · 11 tested`): the note is only the
+ *   explanation and must not repeat the sample.
+ * - `kind: "mark"` — the sample is a graphic (a stripe, a line, a bar, the
+ *   check, the dash, a bordered card): a short bold `name` plus the note.
+ * Both share two columns of fixed width in `MapLegend.tsx`, so every note
+ * starts at the same x and a long sample can never widen its own row.
+ *
  * Every word here comes from the server's own rules, never from a guess:
  * - "tested" is an answered probe (any HTTP status) recorded by the scanner
  *   replayer, the Repeater engine or the Intruder engine
@@ -27,10 +36,11 @@ import { methodLabel, methodUnknownHint } from "./methodLabel.ts";
 
 /** One legend entry: an id, the mark it draws (a word the map prints too, or
  *  a named mark the renderer turns into the real symbol/class of the map) and
- *  the one plain sentence that explains it. */
+ *  the plain sentence that explains it. `name` is the short bold label a
+ *  graphic sample needs; a word sample carries its own name as `text`. */
 export type LegendEntry =
   | { id: string; kind: "word"; text: string; title?: string; note: string }
-  | { id: string; kind: "mark"; mark: LegendMark; note: string };
+  | { id: string; kind: "mark"; mark: LegendMark; name: string; note: string };
 
 /** Blocks of the legend, in reading order. */
 export interface LegendBlock {
@@ -65,12 +75,13 @@ export type LegendMark =
 export const TESTED_LEGEND_NOTE =
   "Tested — a pwnproxy tool sent this route a request and got an answer. It does not mean the route is safe or has no flaws.";
 
-/** The kinds, worded from the server's `route_kind` table. */
+/** The kinds, worded from the server's `route_kind` table. Each names its own
+ *  sample once: the sample is the word the map prints on the card. */
 export const KIND_NOTES = {
-  shadow: "Shadow: named in the JavaScript, but no response confirmed it.",
-  blocked: "Blocked in traffic: it exists, but every useful answer denied access.",
-  observed: "Observed: seen answering in the captured traffic.",
-  accessVaries: "Access varies: some requests got in and others were denied.",
+  shadow: "Named in the JavaScript, but no response confirmed it.",
+  blocked: "It exists, but every useful answer denied access.",
+  observed: "Seen answering in the captured traffic.",
+  accessVaries: "Some requests got in and others were denied.",
 } as const;
 
 /** A worked count line, computed with the map's own rule so the legend
@@ -86,31 +97,29 @@ export const LEGEND_BLOCKS: readonly LegendBlock[] = [
         id: "stripeHigh",
         kind: "mark",
         mark: "stripeHigh",
-        note: "Red left stripe: at least one route inside is high risk.",
+        name: "Red stripe",
+        note: "At least one route inside is high risk.",
       },
       {
         id: "stripeMedium",
         kind: "mark",
         mark: "stripeMedium",
-        note: "Yellow left stripe: the highest risk inside is medium.",
+        name: "Yellow stripe",
+        note: "The highest risk inside is medium.",
       },
       {
         id: "stripeNone",
         kind: "mark",
         mark: "stripeNone",
-        note: "Grey left stripe: nothing inside is high or medium risk.",
+        name: "Grey stripe",
+        note: "Nothing inside is high or medium risk.",
       },
       {
         id: "sessionStripe",
         kind: "mark",
         mark: "sessionStripe",
-        note: "Blue stripe: the session card, the top of the map.",
-      },
-      {
-        id: "tested",
-        kind: "mark",
-        mark: "tested",
-        note: TESTED_LEGEND_NOTE,
+        name: "Blue stripe",
+        note: "The session card, the top of the map.",
       },
     ],
   },
@@ -122,7 +131,8 @@ export const LEGEND_BLOCKS: readonly LegendBlock[] = [
         id: "methodChip",
         kind: "mark",
         mark: "methodChip",
-        note: "Method chip: the HTTP method of the call.",
+        name: "Method chip",
+        note: "The HTTP method of the call.",
       },
       {
         id: "methodUnknown",
@@ -135,25 +145,29 @@ export const LEGEND_BLOCKS: readonly LegendBlock[] = [
         id: "operationKey",
         kind: "mark",
         mark: "operationKey",
-        note: "Operation name: the call's name next to the method (a GraphQL or RPC operation).",
+        name: "Operation name",
+        note: "The call's name next to the method (a GraphQL or RPC operation).",
       },
       {
         id: "statusCode",
         kind: "mark",
         mark: "statusCode",
-        note: "Codes the captured traffic saw for this route (200, 401, 302…).",
+        name: "Status codes",
+        note: "What the captured traffic saw for this route (200, 401, 302…).",
       },
       {
         id: "jsOnly",
-        kind: "mark",
-        mark: "jsOnly",
-        note: "JS only: the JavaScript names it, but the captured traffic never answered it.",
+        kind: "word",
+        text: "JS only",
+        title: "Seen in the JavaScript, but the captured traffic never answered it.",
+        note: "The JavaScript names it, but the captured traffic never answered it.",
       },
       {
         id: "dash",
-        kind: "mark",
-        mark: "dash",
-        note: "Dash: no answer in the traffic and no JavaScript mention.",
+        kind: "word",
+        text: "—",
+        title: "No answer in the traffic and no JavaScript mention.",
+        note: "No answer in the traffic and no JavaScript mention.",
       },
       {
         id: "kindShadow",
@@ -165,8 +179,8 @@ export const LEGEND_BLOCKS: readonly LegendBlock[] = [
       {
         id: "kindBlocked",
         kind: "word",
-        text: "Blocked in traffic",
-        title: KIND_NOTES.blocked,
+        text: "Blocked",
+        title: "Blocked in traffic",
         note: KIND_NOTES.blocked,
       },
       {
@@ -190,16 +204,30 @@ export const LEGEND_BLOCKS: readonly LegendBlock[] = [
     heading: "Progress and tested",
     entries: [
       {
+        id: "tested",
+        kind: "mark",
+        mark: "tested",
+        name: "Green check",
+        /* The name is the graphic's own; the sentence is the shared one (and
+           the `title` of the check on cards). */
+        note: TESTED_LEGEND_NOTE,
+      },
+      {
         id: "testedBar",
         kind: "mark",
         mark: "testedBar",
-        note: "Thin bar under a card: the share of its routes that are tested. No bar when there is nothing to divide.",
+        name: "Tested bar",
+        note: "The share of the card's routes that are tested. No bar when there is nothing to divide.",
       },
       {
         id: "routeCounts",
         kind: "word",
-        text: `${SAMPLE.lead} · ${SAMPLE.tail ?? ""}`,
-        note: "The count line: routes on this card under the current filters, and how many of them are tested.",
+        /* The card prints «71 routes · 11 tested», too wide for the fixed
+           sample cell: the sample is the lead alone and the note says what
+           follows it. */
+        text: SAMPLE.lead,
+        title: `${SAMPLE.lead} · ${SAMPLE.tail ?? ""}`,
+        note: `The count line: ${SAMPLE.lead} on this card under the current filters, then ${SAMPLE.tail ?? ""}.`,
       },
       {
         id: "highCount",
@@ -217,19 +245,22 @@ export const LEGEND_BLOCKS: readonly LegendBlock[] = [
         id: "lineHierarchy",
         kind: "mark",
         mark: "lineHierarchy",
-        note: "Grey line: parent holds child.",
+        name: "Grey line",
+        note: "A parent card holds the child below.",
       },
       {
         id: "linePath",
         kind: "mark",
         mark: "linePath",
-        note: "Blue line: the path to the selected card.",
+        name: "Blue line",
+        note: "The path to the selected card.",
       },
       {
         id: "lineShared",
         kind: "mark",
         mark: "lineShared",
-        note: "Dashed blue line: shares an identifier with the card the chip names.",
+        name: "Dashed line",
+        note: "Shares an identifier with the card the chip names.",
       },
     ],
   },
@@ -241,30 +272,35 @@ export const LEGEND_BLOCKS: readonly LegendBlock[] = [
         id: "selected",
         kind: "mark",
         mark: "selected",
-        note: "Blue border: the selected card. Enter opens its details.",
+        name: "Selected",
+        note: "Blue border. Enter opens its details.",
       },
       {
         id: "focused",
         kind: "mark",
         mark: "focused",
-        note: "Blue outline around a card: the keyboard focus is on it.",
+        name: "Focused",
+        note: "Blue outline around the card: the keyboard focus is on it.",
       },
       {
         id: "discarded",
         kind: "mark",
         mark: "discarded",
-        note: "Dashed grey border and darker fill: discarded, hidden from the view.",
+        name: "Discarded",
+        note: "Dashed grey border and darker fill: hidden from the view.",
       },
       {
         id: "proposed",
         kind: "mark",
         mark: "proposed",
+        name: "Proposal",
         note: "Amber dashed border: a discarding proposal waits for review — nothing is hidden yet.",
       },
       {
         id: "hidden",
         kind: "mark",
         mark: "hidden",
+        name: "Hidden",
         note: "Dotted card: paths the filters hide; Show brings them back.",
       },
     ],
