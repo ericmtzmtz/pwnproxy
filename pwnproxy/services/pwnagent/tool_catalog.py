@@ -70,7 +70,7 @@ GROUPS: tuple[dict[str, str], ...] = (
 )
 
 #: Tools the loop controls itself: shown, but never a role permission.
-NON_CONFIGURABLE: frozenset[str] = frozenset({"finish_task"})
+NON_CONFIGURABLE: frozenset[str] = frozenset({"finish_task", "finish_review"})
 
 #: Effect of one tool, keyed by registry name. Order is the presentation order.
 #: Only tools that exist in the registry on this base are listed.
@@ -258,6 +258,18 @@ TOOL_TEXTS: dict[str, dict[str, str]] = {
     "finish_task": {
         "label": "Finish the task",
         "description": "Closes the task with its result.",
+        "group": "control",
+        "effect": "write",
+    },
+    "finish_review": {
+        "label": "Finish the review",
+        "description": "Closes a review with its verdict.",
+        "group": "control",
+        "effect": "write",
+    },
+    "propose_task": {
+        "label": "Suggest a task for another role",
+        "description": "Leaves a lead on the shared board for another role; a person or the orchestrator decides.",
         "group": "control",
         "effect": "write",
     },

@@ -28,7 +28,8 @@ from typing import Any
 from pwnproxy.ai.llm.models import LLMResponse
 from pwnproxy.services.hunt.sanitize import sanitize_text, sanitize_value
 from pwnproxy.services.hunt.service import HuntApprovalConflict
-from pwnproxy.services.pwnagent.config import resolve_max_steps
+from pwnproxy.services.pwnagent.brake import brake_status
+from pwnproxy.services.pwnagent.config import PwnAgentConfig, resolve_max_steps
 from pwnproxy.services.pwnagent.contracts import role_to_hunt_role
 from pwnproxy.services.pwnagent.loop import (
     LoopLimits,
@@ -44,10 +45,16 @@ from pwnproxy.services.pwnagent.orchestrator import (
     host_scope_refusal,
     run_orchestrator_turn,
 )
+from pwnproxy.services.pwnagent.proposals import WAITING_ACCOUNT, WAITING_APPROVAL, WAITING_QUESTION
 from pwnproxy.services.pwnagent.resume import APPROVAL_QUEUE_BUSY_SUMMARY, TaskToRun, scan_tasks_to_run
+from pwnproxy.services.pwnagent.review_dispatch import advance_reviews
 from pwnproxy.services.pwnagent.scan_accounting import ledger_for, scan_request_deltas
 from pwnproxy.services.pwnagent.service import PwnAgentService, PwnAgentTaskNotFound
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
+from pwnproxy.services.pwnagent.verification import (
+    TASK_KIND_REVIEW,
+    create_review_task,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -282,8 +289,64 @@ async def _apply_result(
     service = deps.pwnagent
     role = to_run.role
     outcome = result.outcome
+    is_review = str(task_item.get("kind") or "") == TASK_KIND_REVIEW
     if outcome is LoopOutcome.DONE:
-        await service.patch_task(to_run.task_id, status="done", summary=result.summary)
+        if result.verdict is not None or is_review:
+            # A review task closes with finish_review (design D5): verdict and
+            # reasons are stored in their own columns, never deduced from
+            # text. Its ``result`` is ALWAYS null (board contract section 1).
+            # A review whose loop ended with free text arrives here with
+            # ``verdict="inconclusive"`` (see ``loop``: the close has no
+            # verdict of its own, the text becomes the reasons).
+            await service.patch_task(
+                to_run.task_id,
+                status="done",
+                summary=result.summary,
+                verdict=result.verdict or "inconclusive",
+                verdict_reasons=result.verdict_reasons or result.summary,
+            )
+            await service.post_message(
+                run_id,
+                author_kind="agent",
+                author=role,
+                kind="text",
+                body=result.summary or "",
+                task_id=to_run.task_id,
+            )
+            return True
+        result_value = result.status
+        criteria_entries: list[dict[str, Any]] | None = None
+        if result.criteria is not None:
+            criteria_entries = [dict(entry) for entry in result.criteria]
+        # Lot 2 fix: a close in ``candidate`` names the hunt candidate it
+        # belongs to. The task's own ``candidate_id`` (set by the
+        # orchestrator's create_task) wins; otherwise ``finish_task``'s value
+        # is stored ONLY when that candidate exists in THIS run -- never
+        # another run's, and never a candidate that does not exist.
+        candidate_id = task_item.get("candidate_id")
+        if candidate_id is None and result.candidate_id is not None:
+            if await service.candidate_exists(run_id, result.candidate_id):
+                candidate_id = str(result.candidate_id)
+            else:
+                await service.post_message(
+                    run_id,
+                    author_kind="system",
+                    author="verification",
+                    kind="text",
+                    body=(
+                        f"finish_task named candidate {result.candidate_id}, which does not "
+                        "exist in this run; the task is left without a candidate link."
+                    ),
+                    task_id=to_run.task_id,
+                )
+        await service.patch_task(
+            to_run.task_id,
+            status="done",
+            summary=result.summary,
+            result=result_value,
+            criteria_result=criteria_entries,
+            candidate_id=candidate_id,
+        )
         await service.post_message(
             run_id,
             author_kind="agent",
@@ -292,9 +355,34 @@ async def _apply_result(
             body=result.summary or "",
             task_id=to_run.task_id,
         )
+        # Design D5 / tasks.md 2.6: the CODE creates the independent review
+        # task (always for a `candidate` close; for a `clean` close only when
+        # the task was created with review_requested). Never the model. A
+        # review row is itself `kind="review"` so this never recurses.
+        parent = (await service.get_task(to_run.task_id)).item
+        review_item, _created = await create_review_task(
+            service, parent_task=parent, agents=deps.agents
+        )
+        if review_item is not None and review_item.get("status") == "proposed":
+            await service.post_message(
+                run_id,
+                author_kind="system",
+                author="verification",
+                kind="text",
+                body=f"Review requested for task {to_run.task_id}",
+                task_id=review_item["id"],
+            )
         return True
     if outcome is LoopOutcome.BLOCKED:
-        await service.patch_task(to_run.task_id, status="blocked", summary=result.reason)
+        # Contract section 1: a task closed `blocked` records `result:
+        # "blocked"` in its own column (never deduced from the summary text).
+        # A review's ``result`` is ALWAYS null: it is not a specialist close.
+        await service.patch_task(
+            to_run.task_id,
+            status="blocked",
+            summary=result.reason,
+            result=None if is_review else "blocked",
+        )
         await service.post_message(
             run_id,
             author_kind="system",
@@ -337,9 +425,32 @@ async def _apply_result(
             },
             task_id=to_run.task_id,
         )
-        await service.patch_task(to_run.task_id, status="awaiting_human")
+        await service.patch_task(
+            to_run.task_id, status="awaiting_human", waiting_kind=WAITING_APPROVAL
+        )
         return False
     # NEEDS_HUMAN
+    # Board contract section 2: every wait carries its explicit kind on the
+    # task (``waiting_kind``: ``account`` for ``ask_human needs="account"``,
+    # ``question`` for a plain question), echoed in the question's payload
+    # for the account kind. Status stays ``awaiting_human``; the task is
+    # never discarded nor confirmed. One path for both kinds so a stale
+    # kind from an earlier wait can never survive.
+    wait_kind = getattr(result, "waiting_kind", None)
+    if wait_kind == WAITING_ACCOUNT:
+        await service.post_message(
+            run_id,
+            author_kind="agent",
+            author=role,
+            kind="question",
+            body=result.question or "",
+            payload={"waiting_kind": WAITING_ACCOUNT, "task_id": to_run.task_id},
+            task_id=to_run.task_id,
+        )
+        await service.patch_task(
+            to_run.task_id, status="awaiting_human", waiting_kind=WAITING_ACCOUNT
+        )
+        return False
     await service.post_message(
         run_id,
         author_kind="agent",
@@ -348,7 +459,9 @@ async def _apply_result(
         body=result.question or "",
         task_id=to_run.task_id,
     )
-    await service.patch_task(to_run.task_id, status="awaiting_human")
+    await service.patch_task(
+        to_run.task_id, status="awaiting_human", waiting_kind=WAITING_QUESTION
+    )
     return False
 
 
@@ -365,6 +478,7 @@ async def run_turn(
     external_provider: Callable[[], Mapping[str, ToolDefinition]] | None = None,
     turn_id: int | None = None,
     max_steps_by_role: Mapping[str, int] | None = None,
+    brake_config: PwnAgentConfig | None = None,
 ) -> TurnRunResult:
     """Run the orchestrator (unless skippable) and every task to resume.
 
@@ -390,6 +504,10 @@ async def run_turn(
             limit). A role present here gets that budget; every other role
             keeps ``limits.max_steps``. ``None`` (tests and callers without
             per-role budgets) keeps ``limits.max_steps`` for every role.
+        brake_config: The ``[pwnagent]`` limits the brake is measured against
+            before dispatching reviews (design D5: a braked run leaves a
+            review ``proposed`` until a person answers). ``None`` uses the
+            defaults.
     """
     service = deps.pwnagent
     cost = _CostAccumulator()
@@ -444,6 +562,35 @@ async def run_turn(
             if to_run.task_id not in seen_ids:
                 merged.append(to_run)
         scan = tuple(merged)
+
+    # Lot 2 review step (design D5): the CODE creates the missing reviews of
+    # finished work, requeues reviews blocked for a missing ``reviewer`` role
+    # and dispatches proposed reviews in the same turn -- run whether or not
+    # the orchestrator was skipped. Dispatching is skipped while the run is
+    # braked: a review stays ``proposed`` until a person answers the brake.
+    brake = await brake_status(service.engine, run_id, brake_config or PwnAgentConfig())
+    braked = brake.engaged or brake.due is not None
+    review_changes = await advance_reviews(service, run_id, agents=deps.agents, braked=braked)
+
+    if not skip_orchestrator or any(review_changes.values()):
+        # The orchestrator and/or the review step changed the board: re-scan,
+        # never reuse, carrying over a resume the first scan derived. Without
+        # a change the scan from the top still stands (and a second scan would
+        # re-apply its side effects).
+        rescan = await scan_tasks_to_run(service, deps.hunt, run_id=run_id)
+        first_by_id = {to_run.task_id: to_run for to_run in scan}
+        carried: list[TaskToRun] = []
+        carried_ids: set[str] = set()
+        for to_run in rescan:
+            previous = first_by_id.get(to_run.task_id)
+            if previous is not None and previous.resume is not None and to_run.resume is None:
+                to_run = TaskToRun(to_run.task_id, to_run.role, to_run.host, previous.resume)
+            carried.append(to_run)
+            carried_ids.add(to_run.task_id)
+        for to_run in scan:
+            if to_run.task_id not in carried_ids:
+                carried.append(to_run)
+        scan = tuple(carried)
 
     semaphore = asyncio.Semaphore(max(1, max_parallel_tasks))
     last_seen: dict[str, int] = {to_run.task_id: 0 for to_run in scan}

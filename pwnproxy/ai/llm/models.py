@@ -77,6 +77,9 @@ class LLMRequest(BaseModel):
     tools: list[LLMToolSpec] | None = None
     #: Time limit for this call, in seconds. ``None`` keeps the provider's own.
     timeout_s: float | None = None
+    #: Hunt run this call belongs to (pwnagent metrics per role, design D17).
+    #: For the usage ledger ONLY: no provider serializes it onto the wire.
+    run_id: str | None = None
 
     @model_validator(mode="after")
     def _reject_json_mode_with_tools(self) -> "LLMRequest":

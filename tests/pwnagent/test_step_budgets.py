@@ -873,6 +873,12 @@ class TestEvidenceHandoverUnit:
         assert "SECRETTOKEN123" not in block
 
 
+# The orchestrator's create_task requires 1..6 acceptance criteria (spec
+# agent-verification); these tests exercise evidence_task_ids, so a fixed
+# criterion list satisfies the other rule.
+ACCEPTANCE = [{"id": "c1", "text": "the target answers"}]
+
+
 async def _seed_task(service: PwnAgentService, run_id: str, **kwargs) -> dict:
     """Create a board task and return its item."""
     defaults = {"title": "t", "role": "api-audit", "created_by": "agent:orchestrator"}
@@ -905,16 +911,18 @@ class TestEvidenceTaskIdsOrchestrator:
                         [
                             {
                                 "action": "create_task", "role": "pentest-report", "title": "unknown",
-                                "host": "b.example.com",
+                                "host": "b.example.com", "acceptance": ACCEPTANCE,
                                 "evidence_task_ids": ["00000000-0000-0000-0000-000000000000"],
                             },
                             {
                                 "action": "create_task", "role": "web-vulns", "title": "foreign",
-                                "host": "c.example.com", "evidence_task_ids": [str(foreign["id"])],
+                                "host": "c.example.com", "acceptance": ACCEPTANCE,
+                                "evidence_task_ids": [str(foreign["id"])],
                             },
                             {
                                 "action": "create_task", "role": "api-audit", "title": "too many",
-                                "host": "d.example.com", "evidence_task_ids": too_many,
+                                "host": "d.example.com", "acceptance": ACCEPTANCE,
+                                "evidence_task_ids": too_many,
                             },
                         ]
                     )
@@ -952,6 +960,7 @@ class TestEvidenceTaskIdsOrchestrator:
                                     "role": "pentest-report",
                                     "title": "report it",
                                     "host": "b.example.com",
+                                    "acceptance": ACCEPTANCE,
                                     "evidence_task_ids": [str(first["id"])],
                                 }
                             ]

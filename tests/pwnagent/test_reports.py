@@ -880,9 +880,10 @@ class TestMissingReportTableIsTolerated:
         A legacy board still has the old ``hunt_tasks`` shape, so the additive
         migration production always runs (``PwnAgentStorage.create_table``)
         has to run here too, on top of that pre-existing table: it adds
-        ``evidence_task_ids`` and keeps the legacy row. Only after that is
-        ``hunt_reports`` dropped, to leave the scenario this test is about
-        ("no ``hunt_reports`` table") with a board that is otherwise current.
+        ``evidence_task_ids`` and the verification/collaboration columns (D4,
+        D5, D18) and keeps the legacy row. Only after that is ``hunt_reports``
+        dropped, to leave the scenario this test is about ("no
+        ``hunt_reports`` table") with a board that is otherwise current.
         """
         db = tmp_path / "legacy-board.db"
         connection = sqlite3.connect(db)
@@ -905,6 +906,13 @@ class TestMissingReportTableIsTolerated:
         connection.commit()
         connection.close()
         engine = create_async_engine(f"sqlite+aiosqlite:///{db.as_posix()}")
+        asyncio.run(PwnAgentStorage(engine).create_table())
+
+        async def _drop_reports() -> None:
+            async with engine.begin() as conn:
+                await conn.exec_driver_sql("DROP TABLE hunt_reports")
+
+        asyncio.run(_drop_reports())
         service = PwnAgentService(engine)
 
         async def _scenario() -> tuple[list[str], list[tuple], list[tuple], dict, dict]:

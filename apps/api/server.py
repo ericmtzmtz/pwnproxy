@@ -111,6 +111,10 @@ async def install_pwnagent_worker_wiring(
     from pwnproxy.services.agents.storage import AgentsStorage, default_agents_engine
     from pwnproxy.services.hunt.service import HuntService
     from pwnproxy.services.pwnagent.api_client import InProcessAgentApi
+    from pwnproxy.services.pwnagent.checkers import (
+        build_flow_id_checker,
+        build_role_checker,
+    )
     from pwnproxy.services.pwnagent.config import load_pwnagent_config
     from pwnproxy.services.pwnagent.external_config import load_external_config
     from pwnproxy.services.pwnagent.mcp_client import (
@@ -328,7 +332,10 @@ async def install_pwnagent_worker_wiring(
         findings_reader = FindingStorage(session_manager.get_scanner_engine())
         worker = PwnAgentWorker(
             service=PwnAgentService(
-                engine, on_change=make_pwnagent_on_change(hook_bus, session_name)
+                engine,
+                on_change=make_pwnagent_on_change(hook_bus, session_name),
+                flow_id_checker=build_flow_id_checker(session_manager),
+                role_checker=build_role_checker(agents_storage),
             ),
             hunt=hunt,
             agents=agents_storage,

@@ -2157,6 +2157,8 @@ never the token gate.
 | `POST /runs/{run_id}/stop` | — | `200 {cancelled_queued, flagged_running}` |
 | `POST /participants` | `{name}` | `201 {id, name, cap}` |
 | `GET /tools` | — | `200 {default_mode, modes, effects, groups, tools}` |
+| `GET /coverage?run_id=` | — | `200 {run_id, available, reason, hosts, gaps, gaps_total}` |
+| `GET /metrics?run_id=` | — | `200 {run_id, roles}` |
 
 Details that are part of the contract:
 
@@ -2295,8 +2297,9 @@ these `label`/`description` pairs, and a `group` with no tools is never publishe
 
 - `name` is the key that `PUT /api/v1/agents/{key}/tools` accepts.
 - `tools[].group` and `tools[].effect` are an `id` of `groups` and `effects`.
-- `configurable: false` (today only `finish_task`, which the specialist loop owns as a signal)
-  means a role's mode does not control it: the Web UI does not show it as a permission.
+- `configurable: false` (today `finish_task` and `finish_review`, both loop signals the
+  specialist loop owns) means a role's mode does not control it: the Web UI does not show it as
+  a permission.
 - `default_mode` is `deny`: a tool with no grant row for a role is off
   (`AgentsStorage.DEFAULT_TOOL_MODE`).
 - This catalog does not change the text the model receives: the specialist loop keeps its own
@@ -2375,6 +2378,75 @@ session switches or the API shuts down).
   transaction to `human_message` with the message's id as `trigger_ref` (so the person's request
   is not run as an automatic, untrusted turn and cancelled under a brake). Any other queued
   trigger (`task_result`, `kickoff`, `approval_decided`, `manual`) is returned as-is.
+
+### Run coverage: `GET /api/v1/pwnagent/coverage?run_id=`
+
+`200` with the run's host coverage (board contract section 4). Any token may read it; `run_id`
+follows the same rules as every other run-scoped read (omitted = the active run, `409` when
+there is none, `404` for an unknown one).
+
+```json
+{
+  "run_id": "r-1",
+  "available": true,
+  "reason": null,
+  "hosts": { "covered": 3, "total": 5, "percent": 60.0 },
+  "gaps": [{ "host": "api.shop.test", "reason": "No finished task" }],
+  "gaps_total": 2
+}
+```
+
+- A host counts as covered when it is in the map, inside the scope, not discarded, and has at
+  least one `work` task in `done`. It does not mean the host was fully tested: the label says
+  "hosts with finished work", never "safe" or "complete".
+- `gaps` carries up to 10 examples; `gaps_total`, all of them.
+- Without a map: `available: false`, `reason` says why, and `hosts`, `gaps` and `gaps_total`
+  are `null`. With a map but no hosts in scope: the same, with its own reason.
+
+### Metrics per role: `GET /api/v1/pwnagent/metrics?run_id=`
+
+`200` with, per role, the tasks it worked, its known cost, how many of its LLM calls had no
+price, the reviews of its tasks and the leads it proposed. Any token may read it; `run_id`
+follows the same rules as every other run-scoped read (omitted = the active run, `409` when
+there is none, `404` for an unknown one).
+
+```json
+{
+  "run_id": "r-1",
+  "roles": [
+    {
+      "role": "api-audit",
+      "tasks": { "total": 6, "open": 1, "candidate": 2, "clean": 1, "partial": 1, "blocked": 0, "discarded": 1, "unknown": 0 },
+      "cost": 0.42,
+      "cost_unknown_calls": 3,
+      "reviewed": 2,
+      "refuted": 1,
+      "refuted_percent": 50.0,
+      "proposals": { "proposed": 4, "approved": 2, "discarded": 1, "pending": 1, "useful": 1 }
+    }
+  ]
+}
+```
+
+- `tasks` counts by the role that **works** the task and never counts a `kind: "review"` row;
+  the seven categories are exclusive and sum to `total`. `unknown` are the tasks closed with no
+  `result` recorded (older rows).
+- `reviewed`/`refuted` belong to the **author** of the reviewed task, never to the `reviewer`
+  role, and only a closed review counts. With `reviewed: 0`, `refuted_percent` is `null`, not
+  `0`.
+- `proposals` belongs to the role that **proposed** the task: `approved` are the leads that were
+  ever dispatched; `useful`, the approved ones closed `candidate` whose review was not
+  `refuted`; `proposed = approved + discarded + pending`. It is always the five-counter object
+  (zeros when the role proposed none), never `null`.
+- `cost` is USD, summed from the `ai_usage` ledger rows stamped with **this** `run_id`; a priced
+  call adds to `cost`, a call that answered without a price adds one to `cost_unknown_calls`
+  (never `0` for a missing price). A call that never answered (an error or a rate-limit retry)
+  counts neither, matching `hunt_turns.cost_unknown_calls`; a timed-out call counts as unknown.
+  A role with work but no ledger row of this run (a run from before the ledger carried a run id)
+  answers `cost: null` and `cost_unknown_calls: null` — never `0`.
+- A role whose tasks were all worked by someone else (a pure proposer) appears with
+  `tasks.total: 0`. The orchestrator's own spend is on its own `orchestrator` role and is never
+  folded into a specialist.
 
 ### Live events: `pwnagent.*` channels and the `hunt:<session>` room
 

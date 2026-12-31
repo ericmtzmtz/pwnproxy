@@ -50,6 +50,7 @@ from pwnproxy.services.pwnagent.calc_tools import check_input_size
 from pwnproxy.services.pwnagent.response_excerpt import response_excerpt
 from pwnproxy.services.pwnagent.tool_contract import (
     AskHumanArgs,
+    FinishReviewArgs,
     FinishTaskArgs,
     RequestTarget,
     ToolContext,
@@ -563,6 +564,22 @@ def _project_discard_item(item: Any) -> Any:
     return item
 
 
+def _project_proposal(data: Any) -> Any:
+    """The board task a proposal created, projected to what the model needs.
+
+    A lead becomes a ``proposed`` task on the shared board; the specialist
+    gets its id/status/depth/role/host back (never the whole row) and the
+    board shows the full item through its own routes.
+    """
+    if not isinstance(data, dict):
+        return data
+    out: dict[str, Any] = {}
+    for key in ("id", "run_id", "title", "role", "status", "depth", "host"):
+        if key in data:
+            out[key] = data[key]
+    return out
+
+
 def _project_candidate(data: Any) -> Any:
     if not isinstance(data, dict):
         return data
@@ -743,9 +760,11 @@ class ProposeChainCandidateArgs(_Args):
 
 class UpdateChainCandidateArgs(_Args):
     candidate_id: int = Field(ge=1, description="Candidate id.")
-    status: Literal["proposed", "testing", "confirmed", "rejected"] = Field(description="New status.")
-    outcome_finding_id: str | None = Field(
-        default=None, max_length=128, description="Finding id when confirmed."
+    status: Literal["proposed", "testing", "rejected"] = Field(
+        description=(
+            "New status. Confirming a candidate is not a specialist action: it "
+            "belongs to the orchestrator with an upheld review or to a person."
+        )
     )
 
 
@@ -755,6 +774,46 @@ class TriageCandidateArgs(_Args):
     candidate_id: int = Field(ge=1, description="Candidate id to triage.")
     verdict: Literal["will_pay", "gray_area", "likely_na"] = Field(description="Triage verdict.")
     note: str | None = Field(default=None, max_length=4096, description="Triage reasoning, free text.")
+
+
+class ProposeTaskArgs(_Args):
+    """Arguments of ``propose_task`` (Lot 2b, task 2b.1).
+
+    A specialist leaves a lead for another role on the shared board: a
+    ``proposed`` task the orchestrator later dispatches, discards with a
+    reason or asks about. The origin task/run/depth are NOT arguments -- the
+    server takes them from the running loop's own task id (``ToolContext``).
+    """
+
+    suggested_role: str = Field(
+        min_length=1,
+        max_length=128,
+        description="Role key that should take the lead (e.g. api-audit, web-vulns).",
+    )
+    title: str = Field(min_length=1, max_length=300, description="Short title of the proposed task.")
+    reason: str = Field(
+        min_length=1,
+        max_length=500,
+        description="Why this lead deserves a task: what you observed.",
+    )
+    question: str | None = Field(
+        default=None,
+        max_length=2048,
+        description="The question the next specialist should answer.",
+    )
+    evidence_flow_ids: list[int] = Field(
+        default_factory=list,
+        max_length=20,
+        description=(
+            "Ids of captured flows (this session) that support the lead. They must exist "
+            "in this session; a missing id refuses the proposal."
+        ),
+    )
+    host: str | None = Field(
+        default=None,
+        max_length=1024,
+        description="Host the suggested task targets, when it has one (out-of-scope is refused at dispatch).",
+    )
 
 
 class AddFindingArgs(_Args):
@@ -1495,6 +1554,24 @@ def build_tool_registry(
             return _error(reply)
         return _ok(_project_discard_item(reply.data))
 
+    async def propose_task(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        args = ProposeTaskArgs.model_validate(model)
+        body: dict[str, Any] = {
+            "origin_task_id": ctx.task_id,
+            "suggested_role": args.suggested_role,
+            "title": args.title,
+            "reason": args.reason,
+            "evidence_flow_ids": args.evidence_flow_ids,
+        }
+        if args.question is not None:
+            body["question"] = args.question
+        if args.host is not None:
+            body["host"] = args.host
+        reply = await _call("POST", "/api/v1/pwnagent/board/proposals", json_body=body)
+        if _is_error(reply.status):
+            return _error(reply)
+        return _ok(_project_proposal(reply.data))
+
     async def propose_chain_candidate(ctx: ToolContext, model: BaseModel) -> ToolResult:
         args = ProposeChainCandidateArgs.model_validate(model)
         body = {
@@ -1514,8 +1591,6 @@ def build_tool_registry(
     async def update_chain_candidate(ctx: ToolContext, model: BaseModel) -> ToolResult:
         args = UpdateChainCandidateArgs.model_validate(model)
         body: dict[str, Any] = {"status": args.status}
-        if args.outcome_finding_id:
-            body["outcome_finding_id"] = args.outcome_finding_id
         reply = await _call(
             "PATCH",
             f"/api/v1/hunt/runs/{ctx.run_id}/candidates/{args.candidate_id}",
@@ -2040,6 +2115,13 @@ def build_tool_registry(
         _local("plugin_collection_list", "List one declared collection of a plugin.", PluginCollectionListArgs, plugin_collection_list),
         _local("list_discards", "List branch discards with statuses and counts.", ListDiscardsArgs, list_discards),
         _local("propose_discard", "Propose discarding a tree branch. A person confirms; nothing is hidden yet.", ProposeDiscardArgs, propose_discard),
+        _local(
+            "propose_task",
+            "Leave a lead on the shared board: a proposed task for another role with your "
+            "evidence flow ids. The orchestrator decides; nothing is dispatched.",
+            ProposeTaskArgs,
+            propose_task,
+        ),
         _local("propose_chain_candidate", "Propose a chained candidate in the current hunt run.", ProposeChainCandidateArgs, propose_chain_candidate),
         _local("update_chain_candidate", "Move a chain candidate to a new status.", UpdateChainCandidateArgs, update_chain_candidate),
         _local("triage_candidate", "Record the triage verdict of a chain candidate (annotation, no status change).", TriageCandidateArgs, triage_candidate),
@@ -2073,6 +2155,7 @@ def build_tool_registry(
         _local("compare_flows", "Compare two captured flows: status, headers, size, timing and JSON structure, credentials redacted.", CompareFlowsArgs, compare_flows),
         ToolDefinition(name="ask_human", description="Ask the human a question (loop signal).", tool_class="local", args_model=AskHumanArgs, handler=None),
         ToolDefinition(name="finish_task", description="Finish the task with a summary (loop signal).", tool_class="local", args_model=FinishTaskArgs, handler=None),
+        ToolDefinition(name="finish_review", description="Close a review task with its verdict and reasons (loop signal, design D5).", tool_class="local", args_model=FinishReviewArgs, handler=None),
         _request(
             "trigger_scan",
             "Scan a URL. Waits for completion unless wait_s runs out.",
@@ -2216,6 +2299,7 @@ __all__ = [
     "PluginCollectionListArgs",
     "ProposeChainCandidateArgs",
     "ProposeDiscardArgs",
+    "ProposeTaskArgs",
     "RepeaterSendArgs",
     "RequestCanaryArgs",
     "ReplayFlowArgs",

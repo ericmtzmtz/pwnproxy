@@ -152,6 +152,21 @@ class AgentVersionORM(AgentsBase):
     created_by: Mapped[str | None] = mapped_column(String(80), nullable=True, default=None)
 
 
+class AgentMetaORM(AgentsBase):
+    """Key/value metadata for the role catalog: ``agents_meta`` table (D16/2.4).
+
+    ``seed_version`` records which seed pack a database has already received,
+    so a NEW seed can be added to an existing database without touching any
+    role it already holds (design D16; tasks.md 2.4).
+    """
+
+    __tablename__ = "agents_meta"
+
+    key: Mapped[str] = mapped_column(String(60), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[str] = mapped_column(String(40), default=_utc_now_iso)
+
+
 @dataclass(frozen=True)
 class AgentRecord:
     """Read-model for one ``agents`` row."""
@@ -273,7 +288,7 @@ class AgentsStorage:
         return self._engine
 
     async def create_table(self) -> None:
-        """Create the four tables if they do not exist yet. Idempotent."""
+        """Create the tables if they do not exist yet. Idempotent."""
         if self._ready:
             return
         async with self._lock:
@@ -281,6 +296,28 @@ class AgentsStorage:
                 async with self._engine.begin() as conn:
                     await conn.run_sync(AgentsBase.metadata.create_all)
                 self._ready = True
+
+    # -- catalog metadata (agents_meta, tasks.md 2.4) --------------------
+
+    async def get_meta(self, key: str) -> str | None:
+        """Return the value stored under *key*, or ``None`` when unset."""
+        await self.create_table()
+        async with self._factory() as session:
+            row = await session.get(AgentMetaORM, key)
+            return row.value if row is not None else None
+
+    async def set_meta(self, key: str, value: str) -> None:
+        """Write *value* under *key* (upsert), with a fresh ``updated_at``."""
+        await self.create_table()
+        async with self._factory() as session:
+            row = await session.get(AgentMetaORM, key)
+            now = _utc_now_iso()
+            if row is None:
+                session.add(AgentMetaORM(key=key, value=value, updated_at=now))
+            else:
+                row.value = value
+                row.updated_at = now
+            await session.commit()
 
     # -- agents ---------------------------------------------------------
 

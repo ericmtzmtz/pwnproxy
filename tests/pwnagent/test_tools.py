@@ -1,4 +1,4 @@
-"""Tests for the 23-tool registry (Lote B2 + D18).
+"""Tests for the 23-tool registry (Lot B2 + D18).
 
 Expected values come from the real REST contracts (routers in
 ``pwnproxy/transport/rest`` and the MCP builders they freeze): method, route,
@@ -30,6 +30,7 @@ from pwnproxy.services.cartographer.storage import CartographerStorage
 from pwnproxy.services.pwnagent.api_client import ApiReply, InProcessAgentApi
 from pwnproxy.services.pwnagent.tool_contract import (
     AskHumanArgs,
+    FinishReviewArgs,
     FinishTaskArgs,
     ToolContext,
 )
@@ -38,6 +39,7 @@ from pwnproxy.services.pwnagent.tools import (
     ProposeChainCandidateArgs,
     RepeaterSendArgs,
     SetFindingCvssArgs,
+    UpdateChainCandidateArgs,
     build_tool_registry,
 )
 from pwnproxy.services.session.manager import ScopeConfig
@@ -102,7 +104,7 @@ class TestRegistryShape:
         # closed tools; the seeds list predates them (new tools are born deny
         # in the existing roles, D15), so the registry adds them here.
         assert set(registry) == set(LOCAL_TOOLS) | set(REQUEST_TOOLS) | {"transform_data", "compare_flows"}
-        assert len(registry) == 29
+        assert len(registry) == 31
         for name in (*LOCAL_TOOLS, "transform_data", "compare_flows"):
             assert registry[name].tool_class == "local", name
         for name in REQUEST_TOOLS:
@@ -114,6 +116,8 @@ class TestRegistryShape:
         assert registry["ask_human"].args_model is AskHumanArgs
         assert registry["finish_task"].handler is None
         assert registry["finish_task"].args_model is FinishTaskArgs
+        assert registry["finish_review"].handler is None
+        assert registry["finish_review"].args_model is FinishReviewArgs
 
     def test_every_tool_describes_itself_to_the_model(self):
         registry = build_tool_registry(FakeApi(), sleep=_no_sleep)
@@ -533,7 +537,7 @@ class TestLocalToolsFakeApi:
         assert result.ok is True
         assert api.calls[1][0] == "PATCH"
         assert api.calls[1][1] == "/api/v1/hunt/runs/run-1/candidates/11"
-        assert api.calls[1][3] == {"status": "testing"}  # no outcome_finding_id when unset
+        assert api.calls[1][3] == {"status": "testing"}  # only the status travels
 
     @pytest.mark.asyncio
     async def test_save_report_body_and_reply_projection(self):
@@ -659,23 +663,32 @@ class TestEvidenceGateTools:
         ]
         assert _json(result.content) == candidate
 
+    def test_specialist_cannot_confirm_a_candidate(self):
+        """Lot 2 fix (design D5): confirming belongs to the orchestrator with
+        an upheld review, or to a person -- a specialist's
+        ``update_chain_candidate`` no longer accepts ``confirmed``.
+
+        Replaces the old ``test_triage_candidate_gate_error_comes_back_as_result``
+        (the gate now lives behind the orchestrator's path; the specialist tool
+        cannot reach it at all).
+        """
+        with pytest.raises(ValidationError) as excinfo:
+            UpdateChainCandidateArgs(candidate_id=11, status="confirmed")
+        assert "confirmed" in str(excinfo.value)
+        assert UpdateChainCandidateArgs(candidate_id=11, status="testing").status == "testing"
+
     @pytest.mark.asyncio
-    async def test_triage_candidate_gate_error_comes_back_as_result(self):
-        api = FakeApi().queue(
-            "PATCH",
-            "/api/v1/hunt/runs/",
-            ApiReply(409, {"detail": "Cannot confirm candidate: triage_verdict is 'likely_na'; "
-                                     "only will_pay or gray_area may be confirmed"}),
-        )
+    async def test_update_chain_candidate_sends_only_the_status(self):
+        await_testing = {"id": 11, "status": "testing"}
+        api = FakeApi().queue("PATCH", "/api/v1/hunt/runs/run-1/candidates/11", ApiReply(200, await_testing))
         result = await _run(
-            _registry(api), "update_chain_candidate", candidate_id=11, status="confirmed"
+            _registry(api), "update_chain_candidate", candidate_id=11, status="testing"
         )
-        assert result.ok is False
-        assert _json(result.content) == {
-            "status": 409,
-            "detail": "Cannot confirm candidate: triage_verdict is 'likely_na'; "
-            "only will_pay or gray_area may be confirmed",
-        }
+        assert result.ok is True
+        assert api.calls == [
+            ("PATCH", "/api/v1/hunt/runs/run-1/candidates/11", None, {"status": "testing"})
+        ]
+        assert _json(result.content) == await_testing
 
     @pytest.mark.asyncio
     async def test_set_finding_cvss_patches_and_projects_the_assessment(self):

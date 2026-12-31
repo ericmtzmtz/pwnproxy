@@ -37,6 +37,20 @@ LAST_STEP_INSTRUCTION = (
     "report clean unless the task was really tested and nothing was found."
 )
 
+#: Last-step instruction of a ``kind = "review"`` task: the only close tool is
+#: ``finish_review``, so the work-task text (which names ``finish_task``) would
+#: offer a tool the loop never offers a review.
+LAST_STEP_INSTRUCTION_REVIEW = (
+    "This is your LAST step: no further tool calls are possible. You may only "
+    "call finish_review now. Give the verdict the evidence supports and the "
+    "reasons; use inconclusive when the evidence you saw does not settle it."
+)
+
+
+def last_step_instruction(*, is_review: bool = False) -> str:
+    """The last-step instruction for a work task or a review task."""
+    return LAST_STEP_INSTRUCTION_REVIEW if is_review else LAST_STEP_INSTRUCTION
+
 #: Opening of the forced ``partial`` summary when the model did not close on
 #: its last step.
 FORCED_PARTIAL_HEADER = (

@@ -63,8 +63,17 @@ from pwnproxy.services.hunt.service import HuntRunNotFound, HuntService
 from pwnproxy.services.pwnagent import lifecycle
 from pwnproxy.services.pwnagent.api_client import ApiReply
 from pwnproxy.services.pwnagent.brake import brake_status
+from pwnproxy.services.pwnagent.checkers import (
+    FlowIdChecker,
+    RoleChecker,
+    build_flow_id_checker,
+    build_role_checker,
+)
 from pwnproxy.services.pwnagent.config import load_pwnagent_config
 from pwnproxy.services.pwnagent.contracts import InvalidTaskTransition
+from pwnproxy.services.pwnagent.coverage import collect_coverage
+from pwnproxy.services.pwnagent.metrics import collect_role_metrics
+from pwnproxy.services.pwnagent.proposals import ProposalRefused
 from pwnproxy.services.pwnagent.service import (
     RUN_TERMINAL_DETAIL,
     ChangeKind,
@@ -78,6 +87,10 @@ from pwnproxy.services.pwnagent.service import (
 )
 from pwnproxy.services.pwnagent.tool_catalog import build_tool_catalog
 from pwnproxy.services.pwnagent.tools import build_tool_registry
+from pwnproxy.services.pwnagent.verification import (
+    AcceptanceError,
+    normalize_acceptance_texts,
+)
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.services.session.target_policy import (
     TARGET_SCOPE_OFF,
@@ -91,7 +104,10 @@ from pwnproxy.shared.bus.topics import (
     PWN_AGENT_TURN,
 )
 from pwnproxy.transport.rest.auth import require_scope
-from pwnproxy.transport.rest.cartographer import _resolve_session
+from pwnproxy.transport.rest.cartographer import (
+    _resolve_cartographer_storage,
+    _resolve_session,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +167,14 @@ class ChatCreateRequest(BaseModel):
 
 
 class BoardCreateRequest(BaseModel):
-    """Body of ``POST /board`` (D13). ``run_id`` omitted means the active run."""
+    """Body of ``POST /board`` (D13, board contract section 3).
+
+    ``run_id`` omitted means the active run. ``acceptance`` (optional here:
+    it is required only on the orchestrator's own ``create_task``) is up to
+    6 bare texts of at most 300 chars; the server assigns the ids ``c1..cN``.
+    ``review`` (default ``false``) asks for an independent review even when
+    the task closes ``clean``.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -162,28 +185,56 @@ class BoardCreateRequest(BaseModel):
     question: str | None = Field(default=None, max_length=2048)
     budget: int | None = Field(default=None, ge=0, le=1_000_000_000)
     priority: int = Field(default=50, ge=0)
+    acceptance: list[str] | None = Field(default=None, max_length=6)
+    review: bool = False
 
 
 class BoardPatchRequest(BaseModel):
-    """Body of ``PATCH /board/{task_id}`` (D13): status and/or priority.
+    """Body of ``PATCH /board/{task_id}`` (D13, board contract section 3).
 
     Vocabulary membership is checked here (``422``); whether the
     transition is legal for the task's current status is the service's
     job (``InvalidTaskTransition``, ``409``) -- the same division of
-    labor as hunt's candidates.
+    labor as hunt's candidates. ``reason`` (1..500 chars) only travels
+    with ``status: "discarded"``; optional for a person (contract section 3).
     """
 
     model_config = ConfigDict(extra="forbid")
 
     status: Literal["proposed", "in_progress", "awaiting_human", "blocked", "done", "discarded"] | None = None
     priority: int | None = Field(default=None, ge=0)
+    reason: str | None = Field(default=None, min_length=1, max_length=500)
 
     @model_validator(mode="after")
     def _check_something_to_patch(self) -> BoardPatchRequest:
         """An empty patch is a body error (``422``), not a no-op ``200``."""
         if self.status is None and self.priority is None:
             raise ValueError("at least one of status/priority is required")
+        if self.reason is not None and self.status != "discarded":
+            raise ValueError('reason is only accepted with status "discarded"')
         return self
+
+
+class ProposalCreateRequest(BaseModel):
+    """Body of ``POST /board/proposals`` (Lot 2b, task 2b.1).
+
+    A specialist leaves a lead for another role. The origin task, run and
+    depth are NOT in the body: the server takes the origin from ``origin_task``
+    (the loop's own task id) and its run, and derives depth from the origin
+    row -- a model can never claim a different origin. ``evidence_flow_ids``
+    are verified against the active session's captured flows; a missing id
+    refuses the whole proposal.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    origin_task_id: str = Field(min_length=1, max_length=128)
+    suggested_role: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=300)
+    reason: str = Field(min_length=1, max_length=500)
+    question: str | None = Field(default=None, max_length=2048)
+    evidence_flow_ids: list[int] = Field(default_factory=list, max_length=20)
+    host: str | None = Field(default=None, max_length=1024)
 
 
 class TurnCreateRequest(BaseModel):
@@ -301,12 +352,44 @@ def _resolve_pwnagent_context(request: Request) -> _PwnAgentContext:
         make_pwnagent_on_change(bus, session_name) if bus is not None else None
     )
     return _PwnAgentContext(
-        service=PwnAgentService(engine, on_change=on_change),
+        service=PwnAgentService(
+            engine,
+            on_change=on_change,
+            flow_id_checker=_flow_id_checker_for(mgr),
+            role_checker=_role_checker_for(request),
+        ),
         hunt=HuntService(engine),
         session_name=session_name,
         engine=engine,
         manager=mgr,
     )
+
+
+def _flow_id_checker_for(mgr: Any) -> FlowIdChecker | None:
+    """Evidence ids for a proposal (2b.1/2b.4): this session's captured flows.
+
+    Thin delegate to :func:`pwnproxy.services.pwnagent.checkers.build_flow_id_checker`,
+    shared with the worker wiring in ``apps/api/server.py`` so the REST and
+    the worker read the same traffic database the same way. ``None`` when the
+    session manager exposes no real traffic engine (route-level tests with a
+    stub manager): the service's own fallback applies.
+    """
+    return build_flow_id_checker(mgr)
+
+
+def _role_checker_for(request: Request) -> RoleChecker:
+    """Whether a suggested role exists and is enabled (task 2b.1).
+
+    Reads ``app.state.agents_storage`` (the wiring sets it), falling back to
+    the default agents database when the wiring has not run (route-level
+    tests). A read failure confirms nothing: the check fails closed.
+    """
+    storage = getattr(request.app.state, "agents_storage", None)
+    if storage is None:
+        from pwnproxy.services.agents.storage import AgentsStorage, default_agents_engine
+
+        storage = AgentsStorage(default_agents_engine())
+    return build_role_checker(storage)
 
 
 async def _participant_for_write(
@@ -795,6 +878,12 @@ async def create_board_task(
         run_id = body.run_id
     else:
         run_id, sweep_events = await _resolve_run(context, None)
+    normalized_acceptance = None
+    if body.acceptance is not None:
+        try:
+            normalized_acceptance = normalize_acceptance_texts(body.acceptance)
+        except AcceptanceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         change = await context.service.create_task(
             run_id,
@@ -805,6 +894,8 @@ async def create_board_task(
             question=body.question,
             budget=body.budget,
             priority=body.priority,
+            acceptance=normalized_acceptance,
+            review_requested=body.review,
         )
     except FieldTooLarge as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -831,7 +922,10 @@ async def patch_board_task(
     context = _resolve_pwnagent_context(request)
     try:
         change = await context.service.patch_task(
-            task_id, status=body.status, priority=body.priority
+            task_id,
+            status=body.status,
+            priority=body.priority,
+            discard_reason=body.reason,
         )
     except PwnAgentTaskNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -843,6 +937,119 @@ async def patch_board_task(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     _publish_hunt_events(request, session_id=context.session_name, events=change.events)
     return board_task_payload(change.item)
+
+
+@router.post("/board/proposals", status_code=201)
+async def create_board_proposal(
+    request: Request,
+    body: ProposalCreateRequest,
+    _shape: None = Depends(_prevalidated_body(ProposalCreateRequest)),
+):
+    """A specialist leaves a lead: a ``proposed`` task for another role (2b.1).
+
+    Deliberately NOT behind ``require_scope("full")``: this is the one write
+    a specialist tool performs, with its own ``agent`` token (the same
+    exception hunt's candidate routes carry). The server takes origin task,
+    run and depth from ``origin_task_id``; all server-enforced limits
+    (duplicates, depth, 5 per task, per-run cap, evidence ids, assignable
+    role) live in :meth:`PwnAgentService.propose_task` and answer ``409``
+    when a limit holds; nothing is written on a refusal.
+
+    A lead is never a dispatch and never a turn: it lands on the board as
+    ``proposed`` for the orchestrator to decide on the next ``task_result``.
+    """
+    context = _resolve_pwnagent_context(request)
+    try:
+        origin = (await context.service.get_task(body.origin_task_id)).item
+    except PwnAgentTaskNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    try:
+        change = await context.service.propose_task(
+            str(origin["run_id"]),
+            origin_task_id=body.origin_task_id,
+            suggested_role=body.suggested_role,
+            title=body.title,
+            reason=body.reason,
+            question=body.question,
+            evidence_flow_ids=body.evidence_flow_ids,
+            host=body.host,
+        )
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PwnAgentRunTerminal as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ProposalRefused as exc:
+        raise HTTPException(status_code=409, detail=exc.as_dict()) from exc
+    except FieldTooLarge as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _publish_hunt_events(request, session_id=context.session_name, events=change.events)
+    return change.item
+
+
+# ── Coverage (D6) ────────────────────────────────────────────────────────────
+
+
+@router.get("/coverage")
+async def get_coverage(
+    request: Request,
+    run_id: str | None = Query(default=None),
+):
+    """Server-computed coverage of a run (design D6, board contract section 4).
+
+    Any token may read it. ``run_id`` omitted = the active run; an unknown
+    ``run_id`` is ``404``. Without an application map the answer is
+    ``available: false`` with its reason and ``hosts``/``gaps``/``gaps_total``
+    at ``null`` -- never ``0 %``.
+    """
+    context = _resolve_pwnagent_context(request)
+    try:
+        resolved_id, events = await _resolve_run(context, run_id)
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    scope = getattr(context.manager, "scope", None) if context.manager is not None else None
+    scope_config = scope if isinstance(scope, ScopeConfig) else ScopeConfig()
+    try:
+        cartographer_storage, _session_name = _resolve_cartographer_storage(request)
+    except HTTPException:
+        # No cartographer engine/session: treat it as "no map" (no data),
+        # never as a 503 that would hide the run's coverage answer.
+        cartographer_storage = None
+    result = await collect_coverage(
+        context.service, cartographer_storage, scope_config, run_id=resolved_id
+    )
+    _publish_hunt_events(request, session_id=context.session_name, events=events)
+    return result
+
+
+# ── Metrics per role (D17) ────────────────────────────────────────────────────
+
+
+@router.get("/metrics")
+async def get_metrics(
+    request: Request,
+    run_id: str | None = Query(default=None),
+):
+    """Per-role metrics of a run (design D17, board contract section 5).
+
+    Any token may read it, like every other read route. ``run_id`` has the
+    same rules as ``/state`` and ``/coverage``: omitted means the active run
+    (``409`` when there is none), an unknown one is ``404``. A value that
+    cannot be computed is ``null``, never ``0`` (a role with no reviewed
+    task has ``refuted_percent: null``; a role with no ledger row of this
+    run has ``cost: null`` and ``cost_unknown_calls: null``).
+
+    The per-role cost is read from the usage ledger by run id (the id the
+    loop and the orchestrator stamp on every request); a ledger that cannot
+    be read is logged and answers null, never ``500``.
+    """
+    context = _resolve_pwnagent_context(request)
+    try:
+        resolved_id, events = await _resolve_run(context, run_id)
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    result = await collect_role_metrics(context.service, run_id=resolved_id)
+    _publish_hunt_events(request, session_id=context.session_name, events=events)
+    return result
 
 
 # ── Turns (D4) ───────────────────────────────────────────────────────────────

@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from pwnproxy.ai.llm.models import LLMRequest, LLMResponse, LLMToolSpec
 
@@ -210,9 +210,38 @@ def wire_alias(name: str) -> str:
 
 
 class AskHumanArgs(BaseModel):
-    """Arguments of ``ask_human``."""
+    """Arguments of ``ask_human``.
+
+    ``needs`` says what the wait is about (Lot 2b, task 2b.6): ``answer``
+    (default) is an ordinary question; ``account`` marks «needs your
+    account» -- the validation cannot continue until the person logs in with
+    a second account of their own. The board paints an ``awaiting_human``
+    task with ``waiting.kind = "account"`` and the task is never counted as
+    discarded nor as confirmed.
+    """
 
     question: str = Field(min_length=1, max_length=2000)
+    needs: Literal["answer", "account"] = Field(
+        default="answer",
+        description=(
+            "What the wait is about: 'answer' for a question, 'account' when the task "
+            "needs the person to log in with a second account of their own."
+        ),
+    )
+
+
+class CriteriaAnswerArgs(BaseModel):
+    """One ``criteria`` answer inside ``finish_task`` (design D4)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=120, description="Acceptance criterion id, as given to the task.")
+    met: Literal["yes", "no", "unknown"] = Field(description="Whether the criterion was met.")
+    evidence: str | None = Field(
+        default=None,
+        max_length=1200,
+        description="Flow id, finding id or URL supporting this answer. Required when met is yes.",
+    )
 
 
 class FinishTaskArgs(BaseModel):
@@ -230,6 +259,29 @@ class FinishTaskArgs(BaseModel):
         max_length=50,
         description="What was sent to the target, one short line per item.",
     )
+    criteria: list[CriteriaAnswerArgs] = Field(
+        default_factory=list,
+        max_length=6,
+        description=(
+            "One answer per acceptance criterion given to the task: met (yes|no|unknown) "
+            "and evidence. Required whenever the task carries acceptance criteria."
+        ),
+    )
+    candidate_id: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Chain candidate id returned by propose_chain_candidate. Only valid when "
+            "status is candidate."
+        ),
+    )
+
+
+class FinishReviewArgs(BaseModel):
+    """Arguments of ``finish_review`` (design D5): the reviewer's verdict."""
+
+    verdict: Literal["upheld", "refuted", "inconclusive"]
+    reasons: str = Field(min_length=1, max_length=8000)
 
 
 class AgentLLM(Protocol):

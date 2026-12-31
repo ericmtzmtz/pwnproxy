@@ -465,8 +465,29 @@ class TestPromptAndCallShape:
         finally:
             await env.close()
 
+    @pytest.mark.asyncio
+    async def test_rules_guidance_names_the_explorer_witness_tag(self, tmp_path):
+        """The orchestrator has to know how to create a read-only explorer:
+        the rules guidance names the exact ``expected`` value it must pass."""
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm = FakeLLMClient([_actions_payload([])])
+            await run_orchestrator_turn(
+                env.deps, llm, run_id=run_id, trigger="kickoff", trigger_ref=None, max_parallel_tasks=3
+            )
+            system = llm.calls[0].messages[0].content
+            assert ("pwnagent:explorer" in system, '"expected"' in system) == (True, True)
+        finally:
+            await env.close()
+
 
 # ── 3.2/3.3 actions: validation and execution ────────────────────────────────
+
+#: The one acceptance criterion every ``create_task`` action carries (design
+#: D5, tasks.md 2.2: the orchestrator must declare acceptance).
+_ACC = [{"id": "c1", "text": "the answer is recorded"}]
+
 
 def _llm_for(actions: list) -> tuple[FakeLLMClient, str]:
     reply = _actions_payload(actions)
@@ -542,6 +563,7 @@ class TestCreateTask:
                 [
                     {
                         "action": "create_task",
+                        "acceptance": _ACC,
                         "role": "api-audit",
                         "title": "audit the api",
                         "host": "api.example.com",
@@ -576,7 +598,7 @@ class TestCreateTask:
         try:
             run_id = await env.make_run()
             llm, reply = _llm_for(
-                [{"action": "create_task", "role": "web-vulns", "title": "scan", "dispatch": True}]
+                [{"action": "create_task", "acceptance": _ACC, "role": "web-vulns", "title": "scan", "dispatch": True}]
             )
             result = await _turn(env, llm, run_id)
             tasks = await _db_tasks(env, run_id)
@@ -596,9 +618,9 @@ class TestCreateTask:
             run_id = await env.make_run()
             llm, reply = _llm_for(
                 [
-                    {"action": "create_task", "role": "nope", "title": "a", "host": "a.example.com"},
-                    {"action": "create_task", "role": "disabled-role", "title": "b", "host": "b.example.com"},
-                    {"action": "create_task", "role": "orchestrator", "title": "c", "host": "c.example.com"},
+                    {"action": "create_task", "acceptance": _ACC, "role": "nope", "title": "a", "host": "a.example.com"},
+                    {"action": "create_task", "acceptance": _ACC, "role": "disabled-role", "title": "b", "host": "b.example.com"},
+                    {"action": "create_task", "acceptance": _ACC, "role": "orchestrator", "title": "c", "host": "c.example.com"},
                 ]
             )
             result = await _turn(env, llm, run_id)
@@ -620,7 +642,7 @@ class TestCreateTask:
         try:
             run_id = await env.make_run()
             llm, reply = _llm_for(
-                [{"action": "create_task", "role": "api-audit", "title": "x", "host": "evil.org"}]
+                [{"action": "create_task", "acceptance": _ACC, "role": "api-audit", "title": "x", "host": "evil.org"}]
             )
             result = await _turn(env, llm, run_id)
             assert result == _expected_result(
@@ -640,7 +662,7 @@ class TestCreateTask:
         try:
             run_id = await env.make_run()
             llm, reply = _llm_for(
-                [{"action": "create_task", "role": "api-audit", "title": "x", "budget": budget}]
+                [{"action": "create_task", "acceptance": _ACC, "role": "api-audit", "title": "x", "budget": budget}]
             )
             result = await _turn(env, llm, run_id)
             assert result == _expected_result(
@@ -660,14 +682,14 @@ class TestCreateTask:
             run_id = await env.make_run()
             llm, reply = _llm_for(
                 [
-                    {"action": "create_task", "role": "api-audit", "title": "t" * 301},
+                    {"action": "create_task", "acceptance": _ACC, "role": "api-audit", "title": "t" * 301},
                     {
-                        "action": "create_task",
+                        "action": "create_task", "acceptance": _ACC,
                         "role": "web-vulns",
                         "title": "ok title",
                         "question": "q" * 2049,
                     },
-                    {"action": "create_task", "role": "web-vulns", "title": "fine"},
+                    {"action": "create_task", "acceptance": _ACC, "role": "web-vulns", "title": "fine"},
                 ]
             )
             result = await _turn(env, llm, run_id)
@@ -692,7 +714,7 @@ class TestCreateTask:
             llm, reply = _llm_for(
                 [
                     {
-                        "action": "create_task",
+                        "action": "create_task", "acceptance": _ACC,
                         "role": "api-audit",
                         "title": "again",
                         "host": "https://API.example.com/some/path",
@@ -716,7 +738,7 @@ class TestCreateTask:
         try:
             run_id = await env.make_run()
             await _seed_task(env, run_id, role="web-vulns", host=None)
-            llm, reply = _llm_for([{"action": "create_task", "role": "web-vulns", "title": "again"}])
+            llm, reply = _llm_for([{"action": "create_task", "acceptance": _ACC, "role": "web-vulns", "title": "again"}])
             result = await _turn(env, llm, run_id)
             assert result.rejected == (RejectedAction(0, "create_task", "duplicate open task"),)
             assert len(await _db_tasks(env, run_id)) == 1
@@ -730,8 +752,8 @@ class TestCreateTask:
             run_id = await env.make_run()
             llm, reply = _llm_for(
                 [
-                    {"action": "create_task", "role": "api-audit", "title": "one", "host": "api.example.com"},
-                    {"action": "create_task", "role": "api-audit", "title": "two", "host": "api.example.com"},
+                    {"action": "create_task", "acceptance": _ACC, "role": "api-audit", "title": "one", "host": "api.example.com"},
+                    {"action": "create_task", "acceptance": _ACC, "role": "api-audit", "title": "two", "host": "api.example.com"},
                 ]
             )
             result = await _turn(env, llm, run_id)
@@ -751,7 +773,7 @@ class TestCreateTask:
             run_id = await env.make_run()
             llm, reply = _llm_for(
                 [
-                    {"action": "create_task", "role": role, "title": title, "host": host}
+                    {"action": "create_task", "acceptance": _ACC, "role": role, "title": title, "host": host}
                     for role, title, host in (
                         ("api-audit", "one", "a.example.com"),
                         ("api-audit", "two", "b.example.com"),
@@ -797,8 +819,8 @@ class TestCreateTask:
             run_id = await env.make_run()
             llm, reply = _llm_for(
                 [
-                    {"action": "create_task", "role": "api-audit", "title": "a", "priority": True},
-                    {"action": "create_task", "role": "api-audit", "title": "b", "dispatch": "yes"},
+                    {"action": "create_task", "acceptance": _ACC, "role": "api-audit", "title": "a", "priority": True},
+                    {"action": "create_task", "acceptance": _ACC, "role": "api-audit", "title": "b", "dispatch": "yes"},
                 ]
             )
             result = await _turn(env, llm, run_id)
@@ -919,7 +941,14 @@ class TestDispatchCloseAsk:
             llm, reply = _llm_for(
                 [
                     {"action": "close_task", "task_id": first["id"], "status": "done"},
-                    {"action": "close_task", "task_id": second["id"], "status": "discarded"},
+                    {
+                        "action": "close_task",
+                        "task_id": second["id"],
+                        "status": "discarded",
+                        # Board contract section 3: the orchestrator must give
+                        # a reason when discarding; the summary IS that reason.
+                        "summary": "no longer relevant",
+                    },
                 ]
             )
             result = await _turn(env, llm, run_id)
@@ -928,7 +957,11 @@ class TestDispatchCloseAsk:
                 applied=(AppliedAction(1, "close_task", second["id"]),),
                 rejected=(RejectedAction(0, "close_task", "illegal task transition"),),
             )
-            assert [(t["status"]) for t in await _db_tasks(env, run_id)] == ["proposed", "discarded"]
+            tasks = await _db_tasks(env, run_id)
+            assert [(t["status"], t["discard_reason"]) for t in tasks] == [
+                ("proposed", None),
+                ("discarded", "no longer relevant"),
+            ]
         finally:
             await env.close()
 
@@ -1138,7 +1171,7 @@ class TestInvalidItemsAndLogging:
             llm, reply = _llm_for(
                 [
                     {"action": "note", "text": "first"},
-                    {"action": "create_task", "title": "no role here"},
+                    {"action": "create_task", "acceptance": _ACC, "title": "no role here"},
                     {"action": "note", "text": "third"},
                 ]
             )
@@ -1433,7 +1466,7 @@ class TestPriorityRange:
             run_id = await env.make_run()
             llm, reply = _llm_for(
                 [
-                    {"action": "create_task", "role": "api-audit", "title": "x", "priority": priority},
+                    {"action": "create_task", "acceptance": _ACC, "role": "api-audit", "title": "x", "priority": priority},
                     {"action": "note", "text": "still here"},
                 ]
             )

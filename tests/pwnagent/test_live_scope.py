@@ -57,6 +57,9 @@ from pwnproxy.services.session.manager import ScopeConfig
 
 ROLE = "api-audit"
 
+#: Acceptance every create_task action carries (tasks.md 2.2: it is required).
+_ACC = [{"id": "c1", "text": "the answer is recorded"}]
+
 
 def _scope(**data) -> ScopeConfig:
     return ScopeConfig(data)
@@ -134,7 +137,7 @@ class TestCreateTaskHostGate:
     ):
         env = await _make_orchestrator_env(tmp_path, scope=_scope(**scope_data))
         try:
-            action = {"action": "create_task", "role": ROLE, "title": "x", "host": "api.example.com"}
+            action = {"action": "create_task", "acceptance": _ACC, "role": ROLE, "title": "x", "host": "api.example.com"}
             result, reply = await _orchestrator_turn(env, [action])
             assert result == _expected(
                 reply,
@@ -158,7 +161,7 @@ class TestCreateTaskHostGate:
             tmp_path, scope=_scope(enabled=True, in_scope=in_scope, out_of_scope=[])
         )
         try:
-            action = {"action": "create_task", "role": ROLE, "title": "x", "host": "api.example.com"}
+            action = {"action": "create_task", "acceptance": _ACC, "role": ROLE, "title": "x", "host": "api.example.com"}
             result, reply = await _orchestrator_turn(env, [action])
             tasks = await _db_tasks(env)
             assert result == _expected(reply, applied=(AppliedAction(0, "create_task", tasks[0]["id"]),))
@@ -171,7 +174,7 @@ class TestCreateTaskHostGate:
     async def test_hostless_task_is_allowed_with_the_scope_off(self, tmp_path):
         env = await _make_orchestrator_env(tmp_path, scope=_scope(enabled=False, in_scope=[]))
         try:
-            action = {"action": "create_task", "role": ROLE, "title": "read only"}
+            action = {"action": "create_task", "acceptance": _ACC, "role": ROLE, "title": "read only"}
             result, reply = await _orchestrator_turn(env, [action])
             tasks = await _db_tasks(env)
             assert result == _expected(reply, applied=(AppliedAction(0, "create_task", tasks[0]["id"]),))

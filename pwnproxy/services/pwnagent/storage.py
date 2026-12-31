@@ -110,6 +110,45 @@ class HuntTaskORM(PwnAgentBase):
     #: task-level field (survives a close, unlike ``agent_state``), read by
     #: the specialist's first prompt. ``None`` when no evidence was cited.
     evidence_task_ids: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    # -- Verification (D4, D5; board contract section 1) ---------------------
+    #: JSON list of 1..6 ``{"id", "text"}`` acceptance criteria (D4); ``None``
+    #: for a task created without them (human task, legacy row).
+    acceptance: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    #: JSON list ``[{"id", "met", "evidence"}]`` the specialist answered in
+    #: ``finish_task.criteria``; ``None`` until closed.
+    criteria_result: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    #: ``"work"`` (default) or ``"review"`` (D5, board contract). The SQL
+    #: server default keeps raw INSERTs of the old shape (and the additive
+    #: migration of an existing table) valid without the column.
+    kind: Mapped[str] = mapped_column(String(10), default="work", server_default="work")
+    #: Hunt candidate this task is tied to, or ``None``.
+    candidate_id: Mapped[str | None] = mapped_column(String(36), nullable=True, default=None)
+    #: ``1`` when the task asked to be reviewed even on a ``clean`` close (D5).
+    review_requested: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("0")
+    )
+    #: How the specialist closed it: ``candidate`` / ``clean`` / ``partial`` /
+    #: ``blocked``; ``None`` when open, a review, or not recorded (legacy).
+    result: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    #: Reviewer's verdict on a ``kind = "review"`` row (D5).
+    verdict: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    #: The reviewer's reasons text (D5); ``None`` until it closes.
+    verdict_reasons: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    # -- Collaboration (D18; board contract sections 1 and 2) ----------------
+    #: ``0`` with no origin (orchestrator/person task); a proposed task is its
+    #: origin's depth plus 1. Max 2 (D18).
+    depth: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    #: JSON ``{"by_role", "reason", "evidence": [{"type", "id"}]}`` of a task
+    #: proposed by a specialist; ``None`` for any other task.
+    proposal: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    #: Explicit waiting kind of an ``awaiting_human`` task (``account`` for
+    #: "needs your account", ``approval``); ``None`` reads as ``question``.
+    waiting_kind: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    #: The reason given when the task was discarded (board contract 1).
+    discard_reason: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    #: Server-recorded outcome of a proposal (task 2b.7), plain JSON
+    #: ``{"dispatched", "discarded", "discard_reason", "useful", "closed_result"}``.
+    proposal_decision: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
     __table_args__ = (Index("ix_hunt_tasks_run_id_status", "run_id", "status"),)
 

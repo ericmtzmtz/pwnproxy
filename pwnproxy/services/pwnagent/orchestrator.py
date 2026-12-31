@@ -57,6 +57,11 @@ from pwnproxy.services.pwnagent.service import (
 from pwnproxy.services.pwnagent.session_identity import identities_block
 from pwnproxy.services.pwnagent.task_variety import task_variety
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM
+from pwnproxy.services.pwnagent.verification import (
+    REVIEWER_ROLE,
+    AcceptanceError,
+    normalize_acceptance,
+)
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.findings.storage import is_confirmed_finding as _is_confirmed_finding
 
@@ -146,6 +151,9 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
             "priority",
             "dispatch",
             "evidence_task_ids",
+            "acceptance",
+            "review",
+            "candidate_id",
         }
     ),
     "dispatch_task": frozenset({"action", "task_id"}),
@@ -184,19 +192,28 @@ Reply with exactly one JSON object and nothing else:
 Each action is an object with an "action" field naming one of:
 
 - {"action": "create_task", "role": <role key, required>, "title": <required, \
-max 300 bytes>, "host": <optional>, "question": <optional, max 2048 bytes>, \
-"hypothesis": <optional, max 2048 bytes>, "request": <optional, max 2048 \
-bytes>, "expected": <optional, max 2048 bytes>, "budget": <optional integer \
-0..1000>, "priority": <optional integer 0..100; lower runs first>, \
-"dispatch": <optional true/false>, "evidence_task_ids": <optional list of \
-up to 10 earlier task ids of this run>} \
+max 300 bytes>, "acceptance": <required: 1 to 6 {"id": <string>, "text": \
+<string, max 300 chars>} criteria>, "host": <optional>, "question": \
+<optional, max 2048 bytes>, "hypothesis": <optional, max 2048 bytes>, \
+"request": <optional, max 2048 bytes>, "expected": <optional, max 2048 \
+bytes>, "budget": <optional integer 0..1000>, "priority": <optional integer \
+0..100; lower runs first>, "dispatch": <optional true/false>, "review": \
+<optional true/false>, "candidate_id": <optional integer: a chain \
+candidate of this run>, "evidence_task_ids": <optional list of up to 10 \
+earlier task ids of this run>} \
 -- creates a proposed task; with "dispatch": true the task also starts \
-running in this same turn. List in "evidence_task_ids" the earlier tasks \
-whose stored results this task builds on (validation, reporting): the \
-specialist's first prompt shows their title, role, status and stored \
-summary. Use it whenever a task depends on work another task already did \
-instead of repeating that work; ids must be tasks of this run that exist \
-right now.
+running in this same turn. "acceptance" is required: the specialist MUST \
+answer every criterion when closing with finish_task (met yes|no|unknown + \
+evidence). Criterion ids are 1 to 40 characters of [A-Za-z0-9_-]. "review": \
+true asks for an independent review when the task closes clean (a candidate \
+always gets one). "candidate_id" binds the task to a hunt chain candidate \
+already proposed in this run (an unknown id is rejected). The "reviewer" \
+role is not assignable here: reviews are created and dispatched by code. \
+List in "evidence_task_ids" the earlier tasks whose stored results this \
+task builds on (validation, reporting): the specialist's first prompt shows \
+their title, role, status and stored summary. Use it whenever a task \
+depends on work another task already did instead of repeating that work; \
+ids must be tasks of this run that exist right now.
 - {"action": "dispatch_task", "task_id": <required>} -- starts a proposed \
 task (full id or the 8-character prefix shown in the digest).
 - {"action": "ask_human", "question": <required>, "task_id": <optional>} -- \
@@ -208,9 +225,16 @@ posts a question to the human; with "task_id" that task starts waiting.
 -- shows a card to the human.
 - {"action": "update_candidate", "candidate_id": <required integer>, \
 "status": <required: "testing"|"confirmed"|"rejected">, \
-"outcome_finding_id": <optional>} -- changes a chain candidate's status.
+"outcome_finding_id": <optional>} -- changes a chain candidate's status. \
+"confirmed" needs an "upheld" review bound to that candidate: an independent \
+review of the task that closed it candidate, created and dispatched by code \
+when the task closes; the specialist closes with finish_task and names the \
+candidate's id returned by propose_chain_candidate. Only a person (the hunt \
+REST route) may confirm without that review.
 - {"action": "close_task", "task_id": <required>, "status": <required: \
-"done"|"discarded">, "summary": <optional, max 8192 bytes>} -- closes a task.
+"done"|"discarded">, "summary": <optional, max 8192 bytes>} -- closes a task. \
+With status "discarded" the "summary" IS the reason and is required: it is \
+stored as the task's discard_reason and shown on the board.
 - {"action": "note", "text": <required, max 8192 bytes>} -- posts a narration \
 message from you to the chat.
 - {"action": "suggest_stop", "reason": <required, max 2048 bytes>} -- tells \
@@ -277,6 +301,21 @@ whose URL, path, query or body changed answers `same_identity: null` \
 (`target_changed: true`) because the owner of the new target is unknown.
 - If you neither dispatch a task nor ask the human anything this turn, the \
 run simply waits for a person. Waiting is a valid answer.
+- A task created by a specialist's propose_task is a lead: it appears in \
+"tasks" as status "proposed" with a "proposal" object (who proposed it, its \
+reason and its evidence flow ids). You decide: dispatch it (it passes the \
+same scope gate as any task and gets one acceptance criterion derived from \
+its question), discard it with a reason (close_task status "discarded" with \
+the reason in "summary"), or ask the human about it. Never treat a lead as \
+already confirmed.
+- A task with "waiting": {"kind": "account", ...} is waiting for the person \
+to log in with their own account. It is NOT discarded: do not close it and \
+do not re-ask; wait for their reply.
+- For a read-only explorer task (one that only reads captured data -- flows, \
+the application map, findings -- and leaves leads for other specialists, \
+never touching the target), pass "expected": "pwnagent:explorer" when you \
+create it. That tag is the server's witness: it narrows the specialist's \
+tools to read-only ones and its prompt reads as a plain sentence.
 """
 
 
@@ -333,6 +372,11 @@ class OrchestratorDeps:
     #: hand-built deps in tests) means the digest carries no
     #: ``session_identities`` section at all.
     list_identities: Callable[[ScopeConfig], Awaitable[list[dict[str, Any]]]] | None = None
+    #: Coverage source (design D6): a callable returning the session's
+    #: cartographer storage (or ``None`` when there is no map). Absent on
+    #: hand-built deps in tests: the digest then carries no ``coverage``
+    #: section (additive, contract section 4).
+    get_cartographer: Callable[[], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -454,6 +498,10 @@ class DigestInputs:
     #: rendered by :func:`session_identity.identities_block`; ``()`` (the
     #: default) renders no ``session_identities`` key at all.
     identities: tuple[dict[str, Any], ...] = ()
+    #: Coverage of the run (design D6, board contract section 4), computed by
+    #: :func:`...coverage.compute_coverage` when the session has a map; ``None``
+    #: (default) renders no ``coverage`` section at all.
+    coverage: dict[str, Any] | None = None
 
 
 #: UTF-8 byte cap of ``run.goal`` in the digest. A longer goal is cut with a
@@ -592,6 +640,9 @@ async def collect_digest_inputs(
     identities = await _digest_identities(deps, scope=scope)
     goal_change = await deps.pwnagent.first_human_message(run_id)
     goal = str(goal_change.item["body"]) if goal_change is not None else None
+    coverage: dict[str, Any] | None = None
+    if deps.get_cartographer is not None:
+        coverage = await _collect_coverage(deps, run_id=run_id, tasks=tasks, scope=scope)
     return DigestInputs(
         run_id=run_id,
         run_status=str(run["status"]),
@@ -614,6 +665,43 @@ async def collect_digest_inputs(
         variety=task_variety(tasks),
         findings=findings,
         findings_total=findings_total,
+        coverage=coverage,
+    )
+
+
+async def _collect_coverage(
+    deps: OrchestratorDeps,
+    *,
+    run_id: str,
+    tasks: Sequence[dict[str, Any]],
+    scope: ScopeConfig,
+) -> dict[str, Any] | None:
+    """Coverage for the digest, or ``None`` when the map cannot be read.
+
+    Reuses :func:`pwnproxy.services.pwnagent.coverage.compute_coverage` over
+    the already-read tasks and the tree hosts of the session. Any failure to
+    read the map (no storage, no cartographer engine) is ``None``: the digest
+    simply carries no ``coverage`` section.
+    """
+    if deps.get_cartographer is None:
+        return None
+    storage = deps.get_cartographer()
+    if storage is None:
+        return None
+    from pwnproxy.services.pwnagent import coverage as coverage_module
+
+    try:
+        hosts = await coverage_module.read_map_hosts(storage)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "coverage: could not read the application map", exc_info=True
+        )
+        return None
+    return coverage_module.compute_coverage(
+        run_id=run_id,
+        hosts_in_map=hosts,
+        scope=scope,
+        done_work_hosts=coverage_module.done_work_hosts(tasks),
     )
 
 
@@ -1003,11 +1091,12 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     reaches that key.
 
     General trimming order: lessons, oldest messages down to the last 5,
-    oldest terminal tasks, task summaries (oldest first), candidates
-    (``proposed`` before ``testing``, oldest first), findings rows (least
-    important first), the remaining messages, open tasks of the lowest
-    priority (largest priority number; ties, the oldest), then half the
-    trigger text.
+    then the coverage ``gaps`` examples (newest dropped first; totals always
+    survive), oldest terminal tasks, task summaries (oldest first),
+    candidates (``proposed`` before ``testing``, oldest first), findings
+    rows (least important first), the remaining messages, open tasks of the
+    lowest priority (largest priority number; ties, the oldest), then half
+    the trigger text.
 
     Args:
         inputs: The raw reads from :func:`collect_digest_inputs`.
@@ -1030,6 +1119,46 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
         summary = task.get("summary")
         if summary:
             row["summary"] = _truncate(summary, _TASK_SUMMARY_MAX_CHARS)
+        # Lot 2 (board contract section 1): only the valued fields travel --
+        # a review task is marked, the close result and the bound candidate
+        # id show when set, and the computed ``review`` inverse when one exists.
+        if task.get("kind") == "review":
+            row["kind"] = "review"
+        if task.get("result"):
+            row["result"] = task["result"]
+        if task.get("candidate_id") is not None:
+            row["candidate_id"] = task["candidate_id"]
+        review = task.get("review")
+        if isinstance(review, dict):
+            row["review"] = {
+                "status": review.get("status"),
+                "verdict": review.get("verdict"),
+            }
+        # Lot 2b (task 2b.3): a lead proposed by a specialist carries who
+        # proposed it, its reason and its evidence flow ids, so the
+        # orchestrator can decide (dispatch / discard with a reason / ask).
+        proposal = task.get("proposal")
+        if isinstance(proposal, dict):
+            row["proposal"] = {
+                "by_role": proposal.get("by_role"),
+                "reason": _truncate(proposal.get("reason"), _TASK_SUMMARY_MAX_CHARS),
+                "evidence": proposal.get("evidence") or [],
+            }
+        depth = task.get("depth")
+        if isinstance(depth, int) and not isinstance(depth, bool) and depth > 0:
+            row["depth"] = depth
+        discard_reason = task.get("discard_reason")
+        if task.get("status") == "discarded" and discard_reason:
+            row["discard_reason"] = _truncate(discard_reason, _TASK_SUMMARY_MAX_CHARS)
+        # Task 2b.6: an awaiting_human task whose waiting is "needs your
+        # account" is surfaced to the orchestrator as its own kind, so it
+        # never treats it as discarded nor asks again.
+        waiting = task.get("waiting")
+        if task.get("status") == "awaiting_human" and isinstance(waiting, dict):
+            row["waiting"] = {
+                "kind": waiting.get("kind"),
+                "text": _truncate(waiting.get("text"), _MESSAGE_BODY_MAX_CHARS),
+            }
         task_rows.append(row)
 
     message_rows: list[dict[str, Any]] = []
@@ -1088,6 +1217,13 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     omitted_messages = 0
     omitted_tasks = 0
     omitted_candidates = 0
+    # A copy of the coverage object whose ``gaps`` list the trimming loop can
+    # shrink (the totals survive: only the list of examples shrinks).
+    coverage_row: dict[str, Any] | None = (
+        dict(inputs.coverage) if isinstance(inputs.coverage, dict) else None
+    )
+    if coverage_row is not None and isinstance(coverage_row.get("gaps"), list):
+        coverage_row["gaps"] = list(coverage_row["gaps"])
 
     lesson_rows: list[dict[str, Any]] = [
         {
@@ -1140,6 +1276,8 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
         }
         if inputs.capacity is not None:
             digest["capacity"] = inputs.capacity
+        if coverage_row is not None:
+            digest["coverage"] = coverage_row
         # D14/F11: rendered LAST (append order) and never trimmed: the
         # trimming loop stops before it reaches any key it does not pop.
         digest["variety"] = variety_row
@@ -1182,6 +1320,13 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
         if len(message_rows) > _DIGEST_PROTECTED_MESSAGES:
             message_rows.pop(0)
             omitted_messages += 1
+            continue
+        # Lot 2 fix (design D6): the coverage gaps are examples that shrink
+        # BEFORE any task or candidate row is lost -- the totals always
+        # survive either way, so drop gap examples first once the messages
+        # cannot shrink further.
+        if coverage_row is not None and isinstance(coverage_row.get("gaps"), list) and coverage_row["gaps"]:
+            coverage_row["gaps"] = coverage_row["gaps"][:-1]
             continue
         terminal_index = next(
             (i for i, row in enumerate(task_rows) if row["status"] in _TERMINAL_TASK_STATUSES), None
@@ -1605,9 +1750,24 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
     expected = _optional_string(item, "expected")
     priority = _priority_value(item)
     dispatch = _optional_bool(item, "dispatch")
+    review = _optional_bool(item, "review")
+    candidate_id = _optional_int(item, "candidate_id")
+    acceptance = item.get("acceptance")
+    if not isinstance(acceptance, list) or not acceptance:
+        raise _RejectAction("acceptance is required: 1 to 6 {id, text} criteria")
+    try:
+        normalized_acceptance = normalize_acceptance(acceptance)
+    except AcceptanceError as exc:
+        raise _RejectAction(f"invalid acceptance: {exc}") from None
     record = ctx.role_by_key.get(role)
     if record is None or role == _ORCHESTRATOR_KEY:
         raise _RejectAction("unknown or disabled role")
+    if role == REVIEWER_ROLE:
+        # Design D5: reviews are created and dispatched by code, never
+        # assigned by the orchestrator.
+        raise _RejectAction("role reviewer is not assignable: reviews are created by code")
+    if candidate_id is not None and all(c.get("id") != candidate_id for c in ctx.candidates):
+        raise _RejectAction("unknown candidate")
     normalized_host = _normalized_host(host)
     if host is not None and normalized_host is None:
         raise _RejectAction("invalid action: host must not be empty")
@@ -1644,9 +1804,16 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
             budget=budget,
             priority=priority if priority is not None else 50,
             evidence_task_ids=evidence_ids,
+            acceptance=normalized_acceptance,
+            review_requested=bool(review),
+            candidate_id=None if candidate_id is None else str(candidate_id),
         )
     except FieldTooLarge as exc:
         raise _RejectAction(f"field too large: {exc.field}") from None
+    except ValueError as exc:
+        # The service re-checks its own invariants (acceptance, kind,
+        # evidence_task_ids limits): surface them as a per-action rejection.
+        raise _RejectAction(f"invalid action: {exc}") from None
     except (PwnAgentRunTerminal, HuntRunTerminal):
         raise _RunClosed() from None
     task = dict(change.item)
@@ -1684,9 +1851,24 @@ async def _dispatch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) ->
     refusal = host_scope_refusal(ctx.deps.get_scope(), _normalized_host(task.get("host")))
     if refusal is not None:
         raise _RejectAction(host_rejection_reason("out of scope", refusal))
+    # Task 2b.3: a lead left by a specialist carries no acceptance criteria
+    # (the proposer cannot set them). Dispatching it derives ONE criterion
+    # from its own question (else its title), so the target specialist still
+    # answers a concrete criterion in finish_task. The lead's own acceptance
+    # is never mutated by the model, only by this server-side derivation.
+    derived_acceptance: list[dict[str, str]] | None = None
+    if task.get("proposal") is not None and not task.get("acceptance"):
+        source = str(task.get("question") or task.get("title") or "").strip()[:300]
+        if source:
+            derived_acceptance = [{"id": "c1", "text": source}]
     full_id = str(task["id"])
     try:
-        await ctx.deps.pwnagent.patch_task(full_id, status="in_progress")
+        if derived_acceptance is not None:
+            await ctx.deps.pwnagent.patch_task(
+                full_id, status="in_progress", acceptance=derived_acceptance
+            )
+        else:
+            await ctx.deps.pwnagent.patch_task(full_id, status="in_progress")
     except InvalidTaskTransition:
         raise _RejectAction("illegal task transition") from None
     except PwnAgentTaskNotFound:
@@ -1694,6 +1876,8 @@ async def _dispatch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) ->
     except (PwnAgentRunTerminal, HuntRunTerminal):
         raise _RunClosed() from None
     task["status"] = "in_progress"
+    if derived_acceptance is not None:
+        task["acceptance"] = derived_acceptance
     ctx.applied.append(AppliedAction(index=index, action="dispatch_task", ref=full_id))
     ctx.dispatched.append(full_id)
 
@@ -1796,6 +1980,28 @@ async def _update_candidate(ctx: _TurnContext, index: int, item: dict[str, Any])
         transition_candidate(str(candidate.get("status")), status)
     except InvalidCandidateTransition:
         raise _RejectAction("illegal candidate transition") from None
+    if status == "confirmed":
+        # Design D5 / spec "Confirmar exige una revisión sostenida": the
+        # orchestrator may only confirm a candidate with an `upheld` review of
+        # a task bound to that candidate_id. A person with a `full` token keeps
+        # the decision through the hunt REST route (which knows nothing of
+        # pwnagent tables) -- this gate is orchestrator-only.
+        # ``candidate_id`` on a task is the hunt integer stored as text
+        # (``hunt_tasks.candidate_id`` is ``String(36)``); compare as text.
+        bound = [
+            task
+            for task in ctx.tasks
+            if task.get("candidate_id") is not None
+            and str(task.get("candidate_id")) == str(candidate_id)
+            and task.get("kind") == "review"
+        ]
+        upheld = any(task.get("verdict") == "upheld" for task in bound)
+        if not upheld:
+            review_state = "refuted/inconclusive" if bound else "no review exists"
+            raise _RejectAction(
+                f"confirmation needs an upheld review for candidate {candidate_id} "
+                f"({review_state})"
+            )
     try:
         await ctx.deps.hunt.update_candidate(
             ctx.run_id, candidate_id, status=status, outcome_finding_id=outcome
@@ -1819,13 +2025,22 @@ async def _close_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> No
     status = _required_enum(item, "status", ("done", "discarded"))
     summary = _optional_string(item, "summary")
     _check_text_size("summary", summary)
+    if status == "discarded" and not (summary and summary.strip()):
+        # Board contract section 3 (Lot 2b): discarding with a reason is
+        # OBLIGATORY for the orchestrator; a person's PATCH keeps it optional.
+        raise _RejectAction("discarding a task requires a reason (summary)")
     task = _resolve_task(ctx.tasks, task_id)
     if task is None:
         raise _RejectAction("unknown task")
     _transition_or_reject(task.get("status"), TaskStatus(status))
     full_id = str(task["id"])
     try:
-        await ctx.deps.pwnagent.patch_task(full_id, status=status, summary=summary)
+        if status == "discarded":
+            await ctx.deps.pwnagent.patch_task(
+                full_id, status=status, summary=summary, discard_reason=summary
+            )
+        else:
+            await ctx.deps.pwnagent.patch_task(full_id, status=status, summary=summary)
     except InvalidTaskTransition:
         raise _RejectAction("illegal task transition") from None
     except PwnAgentTaskNotFound:
@@ -1837,6 +2052,8 @@ async def _close_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> No
     task["status"] = status
     if summary is not None:
         task["summary"] = summary
+    if status == "discarded":
+        task["discard_reason"] = summary
     ctx.applied.append(AppliedAction(index=index, action="close_task", ref=full_id))
 
 
@@ -1856,11 +2073,24 @@ async def _note(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
 
 async def _suggest_stop(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
     """Record the model's stop suggestion; the second consecutive one engages
-    the ``suggest_stop`` brake (D19, brake.py owns the mechanism and gate)."""
+    the ``suggest_stop`` brake (D19, brake.py owns the mechanism and gate).
+
+    Design D6 (tasks.md 2.8): the second consecutive suggestion carries the
+    run's coverage gaps in the question a person reads before deciding. The
+    gaps come from the same server-computed coverage as the digest; when the
+    session has no map, nothing is added (``"no data"``, never ``0 %``).
+    """
     reason = _required_string(item, "reason")
     _check_text_size("reason", reason)
+    gaps: list[dict[str, str]] | None = None
+    if ctx.deps.get_cartographer is not None:
+        coverage = await _collect_coverage(
+            ctx.deps, run_id=ctx.run_id, tasks=ctx.tasks, scope=ctx.deps.get_scope()
+        )
+        if coverage is not None and isinstance(coverage.get("gaps"), list):
+            gaps = [dict(gap) for gap in coverage["gaps"] if isinstance(gap, dict)]
     try:
-        result = await record_suggest_stop(ctx.deps.pwnagent, ctx.run_id, reason)
+        result = await record_suggest_stop(ctx.deps.pwnagent, ctx.run_id, reason, gaps=gaps)
     except FieldTooLarge as exc:
         raise _RejectAction(f"field too large: {exc.field}") from None
     except (PwnAgentRunTerminal, HuntRunTerminal):
@@ -1974,6 +2204,7 @@ async def run_orchestrator_turn(
             json_mode=True,
             max_tokens=8192,
             timeout_s=120,
+            run_id=run_id,
         )
 
     responses: list[LLMResponse] = []
