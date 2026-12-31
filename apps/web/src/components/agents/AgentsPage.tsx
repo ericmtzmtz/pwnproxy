@@ -13,6 +13,7 @@ import {
   activeBlockingRun,
   buildAgentsQuery,
   defaultViewForRun,
+  emptyRunsAction,
   errorMessage,
   isSystemEventType,
   isTerminalRunStatus,
@@ -404,7 +405,7 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
             </button>
           </div>
         ) : (
-          <EmptyRuns view={view} onNewRun={openNewRun} />
+          <EmptyRuns view={view} onNewRun={openNewRun} onOpenWorkspace={onOpenWorkspace} />
         )
       ) : (
         <div
@@ -465,20 +466,45 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
   );
 }
 
-function EmptyRuns({ view, onNewRun }: { view: AgentsView; onNewRun: () => void }) {
+function EmptyRuns({
+  view,
+  onNewRun,
+  onOpenWorkspace,
+}: {
+  view: AgentsView;
+  onNewRun: () => void;
+  onOpenWorkspace: () => void;
+}) {
+  const action = emptyRunsAction(view);
+  if (action === "open-workspace") {
+    // Activity is a read-only monitor: nothing to start here. The one next
+    // step is the Workspace, where a run begins (New run lives there).
+    return (
+      <div class="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-6">
+        <div class="max-w-md rounded-lg border border-dashed border-neutral-800 bg-neutral-900 px-5 py-6 text-center">
+          <h2 class="text-base font-semibold text-neutral-50">No activity to monitor yet</h2>
+          <p class="mt-1 text-sm text-neutral-400">
+            This view lists the events of a run. Open the Workspace to start a run and its
+            activity will appear here.
+          </p>
+          <button type="button" class={`${BTN} mt-4`} onClick={onOpenWorkspace}>
+            Open Workspace
+          </button>
+        </div>
+      </div>
+    );
+  }
   return (
     <div class="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-6">
-      <div class="max-w-md rounded-lg border border-neutral-800 bg-neutral-900 px-5 py-6 text-center">
+      <div class="max-w-md rounded-lg border border-dashed border-neutral-800 bg-neutral-900 px-5 py-6 text-center">
         <h2 class="text-base font-semibold text-neutral-50">No agent runs in this session yet</h2>
         <p class="mt-1 text-sm text-neutral-400">
           Start a run to open the Workspace: chat with the agent, follow its task board and approve
           its requests. External runs appear here for read-only monitoring.
         </p>
-        {view === "workspace" && (
-          <button type="button" class={`${BTN_PRIMARY} mt-4`} onClick={onNewRun}>
-            New run
-          </button>
-        )}
+        <button type="button" class={`${BTN_PRIMARY} mt-4`} onClick={onNewRun}>
+          New run
+        </button>
       </div>
     </div>
   );

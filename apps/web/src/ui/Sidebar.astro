@@ -46,6 +46,24 @@ function linkClass(href: string): string {
     <span id="sidebar-session-name" class="ml-auto max-w-[100px] truncate rounded bg-primary-800/40 px-1.5 py-0.5 text-[10px] font-medium text-primary-200" title="Session">--</span>
   </div>
 
+  <!-- Command palette trigger: one compact row, pinned above the scrolling
+       nav so it is always reachable without moving the list. -->
+  <div class="shrink-0 px-2 pt-1.5">
+    <button
+      id="sidebar-command-palette"
+      type="button"
+      aria-label="Search commands"
+      aria-haspopup="dialog"
+      aria-controls="command-palette"
+      aria-keyshortcuts="Control+K Meta+K"
+      class="flex w-full cursor-pointer items-center gap-2 rounded-md px-3 py-1.5 text-sm leading-5 font-medium text-neutral-400 transition-colors hover:bg-neutral-800 hover:text-neutral-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+    >
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4 shrink-0" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+      Search
+      <kbd class="ml-auto rounded border border-neutral-700 px-1 py-0.5 font-mono text-[10px] text-muted-500">Ctrl K</kbd>
+    </button>
+  </div>
+
   <nav aria-label="Primary" id="sidebar-nav" class="min-h-0 flex-1 overflow-y-auto px-2 py-2">
     <ul class="space-y-0.5">
       <li>
@@ -512,6 +530,10 @@ function linkClass(href: string): string {
       case "close-switch": closeModal($("modal-switch")); break;
       case "close-new": closeModal($("modal-new")); break;
       case "retry-list": void refreshSessionList(); break;
+      // Command palette trigger. The aside persists across client-side
+      // navigations, so the single delegated listener above covers this
+      // button; the palette island itself decides whether it may open.
+      case "open-palette": window.dispatchEvent(new Event("pwnproxy:command-palette")); break;
       case "open-sidebar":
       case "close-sidebar":
       case "none":

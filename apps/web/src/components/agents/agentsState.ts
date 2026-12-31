@@ -26,6 +26,20 @@ export function isTerminalRunStatus(status: string | null | undefined): boolean 
 }
 
 /**
+ * What the one next step of the Agents empty state is, per view.
+ *
+ * The Workspace is where a run begins: its next step is "new run". Activity
+ * is a read-only monitor: nothing is started from there, so its next step is
+ * to open the Workspace (where "New run" lives) - never a "New run" button in a
+ * read-only view.
+ */
+export type EmptyRunsAction = "new-run" | "open-workspace";
+
+export function emptyRunsAction(view: AgentsView): EmptyRunsAction {
+  return view === "activity" ? "open-workspace" : "new-run";
+}
+
+/**
  * Which status the Workspace should act on. A terminal status wins: if the
  * run list OR the live state says the run ended, the run is treated as
  * over even when the other source still shows a live status (a delayed

@@ -1,4 +1,5 @@
 import { Fragment } from "preact";
+import type { ComponentChildren } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { deleteFinding, deleteFindings, triageFeedback } from "@/api/findings/calls";
 import { createTab } from "@/api/repeater/calls";
@@ -14,6 +15,10 @@ interface FindingsTableProps {
   onDeleted?: (id: number) => void;
   /** What the empty box says: "none yet" and "none match" are different truths. */
   emptyMessage?: string;
+  /** One sentence on what to do about it, when there is a real next step. */
+  emptyHint?: string;
+  /** The one real next step of the empty box: Clear filters or Open Scanners. */
+  emptyAction?: ComponentChildren;
 }
 
 const severityColors: Record<string, string> = {
@@ -120,6 +125,8 @@ export function FindingsTable({
   findings,
   onDeleted,
   emptyMessage = "No findings",
+  emptyHint,
+  emptyAction,
 }: FindingsTableProps) {
   const [expanded, setExpanded] = useState<number | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
@@ -192,6 +199,8 @@ export function FindingsTable({
     return (
       <div class="flex flex-col items-center justify-center rounded-lg border border-dashed border-neutral-800 py-12 text-muted-600">
         <p class="text-sm text-neutral-400">{emptyMessage}</p>
+        {emptyHint && <p class="mt-1 text-xs text-muted-500">{emptyHint}</p>}
+        {emptyAction && <div class="mt-3">{emptyAction}</div>}
       </div>
     );
   }

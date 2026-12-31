@@ -122,6 +122,9 @@ export interface CartographerMapProps {
    *  along so a jump can still find the covered card or row when compression
    *  folded the requested node away as a card. */
   jumpRequest?: { seq: number; nodeId: string | null; discardId: number } | null;
+  /** The Map tab's no-run notice: opens the page's Run panel (it never starts
+   *  a run from here). Absent while a run is already in flight. */
+  onRun?: () => void;
 }
 
 const SESSION_ID = "__session";
@@ -223,7 +226,7 @@ function treeParams(filters: CartographerMapFilters, extra: Partial<Cartographer
   };
 }
 
-export function CartographerMap({ filters, refreshSignal, active, onToggleHidden, onDiscardedCount, onDiscardMutated, onDiscardBusy, foreignSessionSeq = 0, jumpRequest }: CartographerMapProps) {
+export function CartographerMap({ filters, refreshSignal, active, onToggleHidden, onDiscardedCount, onDiscardMutated, onDiscardBusy, foreignSessionSeq = 0, jumpRequest, onRun }: CartographerMapProps) {
   const [tree, setTree] = useState<CartographerTreeState>(() => emptyTreeState());
   const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const [heights, setHeights] = useState<ReadonlyMap<string, number>>(new Map());
@@ -2796,9 +2799,18 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
               </div>
             )}
             {tree.root && !tree.root.has_run && (
-              <p class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-300`} role="status">
-                No cartographer runs yet. Run the cartographer to see the route map.
-              </p>
+              <div class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-300`}>
+                <p role="status">No cartographer runs yet. Run the cartographer to see the route map.</p>
+                {onRun && (
+                  <button
+                    type="button"
+                    class="mt-2 rounded-md border border-neutral-700 px-3 py-1 text-[11px] font-medium text-neutral-200 transition-colors hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-200"
+                    onClick={onRun}
+                  >
+                    Run cartographer
+                  </button>
+                )}
+              </div>
             )}
             {hostEmptyNotice !== null && (
               <p class={`${canvasNoticeBox} border-neutral-700 bg-neutral-900 text-neutral-300`} role="status">
