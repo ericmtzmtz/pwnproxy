@@ -47,6 +47,7 @@ from pwnproxy.services.pwnagent.contracts import (
     TaskStatus,
     transition_task,
 )
+from pwnproxy.services.pwnagent.evidence_handover import MAX_EVIDENCE_TASKS
 from pwnproxy.services.pwnagent.memory import DIGEST_LIMIT, DIGEST_TEXT_CHARS
 from pwnproxy.services.pwnagent.service import (
     PwnAgentRunTerminal,
@@ -143,6 +144,7 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
             "budget",
             "priority",
             "dispatch",
+            "evidence_task_ids",
         }
     ),
     "dispatch_task": frozenset({"action", "task_id"}),
@@ -185,9 +187,15 @@ max 300 bytes>, "host": <optional>, "question": <optional, max 2048 bytes>, \
 "hypothesis": <optional, max 2048 bytes>, "request": <optional, max 2048 \
 bytes>, "expected": <optional, max 2048 bytes>, "budget": <optional integer \
 0..1000>, "priority": <optional integer 0..100; lower runs first>, \
-"dispatch": <optional true/false>} \
+"dispatch": <optional true/false>, "evidence_task_ids": <optional list of \
+up to 10 earlier task ids of this run>} \
 -- creates a proposed task; with "dispatch": true the task also starts \
-running in this same turn.
+running in this same turn. List in "evidence_task_ids" the earlier tasks \
+whose stored results this task builds on (validation, reporting): the \
+specialist's first prompt shows their title, role, status and stored \
+summary. Use it whenever a task depends on work another task already did \
+instead of repeating that work; ids must be tasks of this run that exist \
+right now.
 - {"action": "dispatch_task", "task_id": <required>} -- starts a proposed \
 task (full id or the 8-character prefix shown in the digest).
 - {"action": "ask_human", "question": <required>, "task_id": <optional>} -- \
@@ -297,6 +305,12 @@ class OrchestratorDeps:
     list_findings: (
         Callable[[int], Awaitable[tuple[list[dict[str, Any]], int]]] | None
     ) = None
+    #: Reader of the Cartographer map for a task's host (point 6): called
+    #: with the normalized host (or ``None``) and returns the envelope of
+    #: ``CartographerStorage.get_map`` (already host-filtered) or ``None``
+    #: when there is no map. ``None`` (tests, no cartographer) means no map
+    #: block in the specialist's first prompt.
+    get_cartographer_map: Callable[[str | None], Awaitable[dict[str, Any] | None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -1418,6 +1432,49 @@ def _check_text_size(field: str, value: str | None) -> None:
         raise _RejectAction(f"field too large: {field}")
 
 
+def _optional_str_list(item: dict[str, Any], name: str) -> list[str] | None:
+    """Optional list of non-empty strings (``evidence_task_ids``)."""
+    if name not in item or item[name] is None:
+        return None
+    value = item[name]
+    if not isinstance(value, list) or any(
+        not isinstance(entry, str) or not entry.strip() for entry in value
+    ):
+        raise _RejectAction(f"invalid action: {name} must be a list of task ids")
+    return [entry.strip() for entry in value]
+
+
+def _evidence_task_ids(
+    ctx: _TurnContext, item: dict[str, Any]
+) -> list[str] | None:
+    """Validate ``evidence_task_ids`` against THIS run's board.
+
+    Every id must resolve (full id or unique 8-char prefix, same rule as
+    every other task reference) to a task of this run that exists right now.
+    An unknown id, a task of another run (it can never be in the pool) or
+    more than :data:`~pwnproxy.services.pwnagent.evidence_handover.MAX_EVIDENCE_TASKS`
+    ids reject the whole action with a clear per-action reason.
+    """
+    ids = _optional_str_list(item, "evidence_task_ids")
+    if ids is None:
+        return None
+    if len(ids) > MAX_EVIDENCE_TASKS:
+        raise _RejectAction(
+            f"invalid action: evidence_task_ids allows at most {MAX_EVIDENCE_TASKS} task ids"
+        )
+    resolved: list[str] = []
+    for task_id in ids:
+        task = _resolve_task(ctx.tasks, task_id)
+        if task is None:
+            raise _RejectAction(
+                f"invalid action: evidence_task_ids cites an unknown task of this run ({task_id[:36]})"
+            )
+        full = str(task["id"])
+        if full not in resolved:
+            resolved.append(full)
+    return resolved
+
+
 def _resolve_task(tasks: Sequence[dict[str, Any]], task_id: str) -> dict[str, Any] | None:
     """Task of this run by full id or unique 8-char prefix, else ``None``.
 
@@ -1507,6 +1564,7 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
         ("expected", expected),
     ):
         _check_text_size(field_name, value)
+    evidence_ids = _evidence_task_ids(ctx, item)
     for task in ctx.tasks:
         if task.get("status") in _TERMINAL_TASK_STATUSES:
             continue
@@ -1526,6 +1584,7 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
             expected=expected,
             budget=budget,
             priority=priority if priority is not None else 50,
+            evidence_task_ids=evidence_ids,
         )
     except FieldTooLarge as exc:
         raise _RejectAction(f"field too large: {exc.field}") from None

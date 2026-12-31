@@ -218,6 +218,26 @@ class PwnAgentWorker:
     def _session_changed(self, session_name: str | None) -> bool:
         return self._session_manager.active_name != session_name
 
+    async def _cartographer_map(self, host: str | None) -> dict[str, Any] | None:
+        """Compact-source Cartographer map envelope for *host*, or ``None``.
+
+        Reads the same projection ``GET /api/v1/cartographer/map`` publishes
+        (``CartographerStorage.get_map``) from the session's cartographer
+        engine; no engine (or any read failure) is simply "no map".
+        """
+        getter = getattr(self._session_manager, "get_cartographer_engine", None)
+        engine = getter() if callable(getter) else None
+        if not isinstance(engine, AsyncEngine):
+            return None
+        try:
+            from pwnproxy.services.cartographer.storage import CartographerStorage
+
+            envelope = await CartographerStorage(engine).get_map(host=host, limit=60)
+        except Exception:
+            logger.warning("could not read the cartographer map for host %s", host, exc_info=True)
+            return None
+        return envelope if isinstance(envelope, dict) else None
+
     async def _idle_sleep(self) -> None:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._stop.wait(), timeout=self._poll_interval_s)
@@ -488,6 +508,11 @@ class PwnAgentWorker:
             lessons=self._lessons,
             get_session_name=lambda: self._session_manager.active_name,
             list_findings=self._list_findings,
+            get_cartographer_map=(
+                self._cartographer_map
+                if callable(getattr(self._session_manager, "get_cartographer_engine", None))
+                else None
+            ),
         )
         limits = LoopLimits(
             max_steps=self._config.max_steps,
@@ -504,6 +529,7 @@ class PwnAgentWorker:
                 max_parallel_tasks=self._config.max_parallel_tasks,
                 registry=self._registry,
                 turn_id=turn_id,
+                max_steps_by_role=dict(self._config.max_steps_by_role),
             )
         )
         cut: dict[str, tuple[str, str]] = {}

@@ -913,10 +913,16 @@ class TestNotificationDelivery:
     async def test_an_alert_is_delivered_while_a_turn_is_still_blocked(
         self, make_env, monkeypatch, tmp_path
     ):
-        """Point 2: a question born mid-turn is delivered while the turn blocks."""
+        """Point 2: a question born mid-turn is delivered while the turn blocks.
+
+        The alert is recorded through the production path for a question an
+        agent asks while it works (``PwnAgentService.post_message``), NOT by
+        closing the run: closing also requests cancellation of the live turns,
+        so a cancel observer could legitimately cut the blocked turn before the
+        final read and the "still blocked" assertion would say nothing.
+        """
         import httpx
 
-        from pwnproxy.services.pwnagent.hooks import pwnagent_on_close
         from pwnproxy.services.pwnagent.notifications import NotificationStorage
 
         await _NotifSetup(monkeypatch, tmp_path, subdir="config-midturn").configure()
@@ -948,12 +954,14 @@ class TestNotificationDelivery:
             await worker.start()
             await asyncio.wait_for(turn_blocked.wait(), timeout=10)
             # The turn is blocked INSIDE run(); an alert recorded now must still go.
-            from sqlalchemy.ext.asyncio import async_sessionmaker
-
-            factory = async_sessionmaker(env.engine, expire_on_commit=False)
-            async with factory() as session:
-                await pwnagent_on_close(session, env.run_id, "completed")
-                await session.commit()
+            await env.service.post_message(
+                env.run_id,
+                author_kind="agent",
+                author=ROLE,
+                kind="question",
+                body="does this thread hold a token?",
+                task_id=task_id,
+            )
 
             async def _sent_one() -> bool:
                 return _sent_count(sent) >= 1

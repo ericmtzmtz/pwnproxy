@@ -48,23 +48,44 @@ enrich_fp_threshold = 0.85
 # is optional; an invalid value (text, boolean, zero, negative, NaN, infinite)
 # is logged and that key alone falls back to the default shown here.
 #
-#   max_steps                  LLM steps one specialist loop may take (12).
+#   max_steps                  default LLM steps one specialist loop may take (20).
+#                              Never 0 (minimum 1); a role with a row in
+#                              [pwnagent.max_steps_by_role] uses that instead.
+#   max_steps_by_role          per-role step budgets, role key -> integer >= 0
+#                              (0 = no step limit for that role; the per-task
+#                              cost cap, request budget, scope and approvals
+#                              still apply). Built-in defaults: exploit-validator
+#                              0 (unlimited), pentest-discovery 30, api-audit 24,
+#                              web-vulns 24, auth-tester 24, pwnproxy 24,
+#                              chain-builder 20; any other role uses max_steps.
+#                              A row here overrides only that role; an invalid
+#                              entry is logged and that role alone keeps its
+#                              built-in default (or max_steps).
 #   max_cost_per_task_usd      USD cap for one specialist task (0.15).
 #   max_cost_per_turn_usd      USD cap for one whole turn (0.50).
 #   max_cost_per_run_usd       USD cap for one run; each human confirmation of
 #                              the cost brake opens another tranche (5.00).
 #   max_turns_without_human    automatic turns allowed since the last human
-#                              signal before the run brake engages (20).
+#                              signal before the run brake engages (200).
 #   turn_timeout_s             wall-clock cap for one turn, seconds (900).
 #   max_parallel_tasks         specialist loops per turn, 1..3 (3).
 [pwnagent]
-max_steps = 12
+max_steps = 20
 max_cost_per_task_usd = 0.15
 max_cost_per_turn_usd = 0.50
 max_cost_per_run_usd = 5.00
-max_turns_without_human = 20
+max_turns_without_human = 200
 turn_timeout_s = 900.0
 max_parallel_tasks = 3
+
+[pwnagent.max_steps_by_role]
+exploit-validator = 0
+pentest-discovery = 30
+api-audit = 24
+web-vulns = 24
+auth-tester = 24
+pwnproxy = 24
+chain-builder = 20
 
 # Which plugins are enabled. This is machine-wide, not per session: there is one
 # plugin loader per process.

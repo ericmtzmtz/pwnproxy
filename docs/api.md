@@ -2192,12 +2192,23 @@ Details that are part of the contract:
   patch is `422`; an illegal transition (or a terminal run) is `409`; an unknown task is `404`.
   A task row is `{id, run_id, title, role, role_version, host, question, hypothesis, request,
   expected, budget, status, priority, parent_id, created_by, created_at, updated_at, closed_at,
-  summary, summary_truncated, agent_state}`, plus `report_id` (the latest saved report of that
+  summary, summary_truncated, agent_state, evidence_task_ids}`, plus `report_id` (the latest saved report of that
   task, or `null`) from the saved-reports contract. **Every REST route that answers a board
   task — `GET /board`, `GET /board/{task_id}`, `POST /board` and `PATCH /board/{task_id}` —
   answers through one serializer and therefore the same shape**, `summary_truncated` included
   (`false` on the create and patch answers). The `pwnagent.board` WebSocket payload is
   unchanged.
+- **Step budget and evidence hand-over (orchestrator `create_task` action).** Each specialist
+  role gets its own step budget from `[pwnagent.max_steps_by_role]` (role key → integer `>= 0`,
+  `0` = no step limit; `[pwnagent] max_steps` is the default for roles with no row, 20). Built-in
+  defaults: `exploit-validator` 0, `pentest-discovery` 30, `api-audit` / `web-vulns` /
+  `auth-tester` / `pwnproxy` 24, `chain-builder` 20. Every limited role sees how many steps
+  remain on each model call; its last step offers only `finish_task`, and a model that still
+  does not finish is closed `partial` with its last text and the tools that ran. The
+  orchestrator's `create_task` action accepts optional `evidence_task_ids` (at most 10 ids of
+  earlier tasks of the same run; unknown or foreign ids reject that action), and the referenced
+  tasks' title, role, status and summary are given to the specialist in its first prompt as
+  untrusted data. See `config.example.toml` for every `[pwnagent]` key.
 - **`POST /turns`** enqueues a `manual` turn and is **idempotent**: if a `queued` turn already
   exists for the run, that same turn is returned (`202 {turn}`) instead of creating a second
   one. `409` only when the run is terminal or **braked** (cost/turns run brake engaged or due):

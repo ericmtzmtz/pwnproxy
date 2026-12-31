@@ -875,7 +875,15 @@ class TestMissingReportTableIsTolerated:
         ), result.stdout
 
     def test_reads_and_updates_work_when_hunt_reports_does_not_exist(self, tmp_path):
-        """A session database created before D13: no ``hunt_reports`` table."""
+        """A session database created before D13: no ``hunt_reports`` table.
+
+        A legacy board still has the old ``hunt_tasks`` shape, so the additive
+        migration production always runs (``PwnAgentStorage.create_table``)
+        has to run here too, on top of that pre-existing table: it adds
+        ``evidence_task_ids`` and keeps the legacy row. Only after that is
+        ``hunt_reports`` dropped, to leave the scenario this test is about
+        ("no ``hunt_reports`` table") with a board that is otherwise current.
+        """
         db = tmp_path / "legacy-board.db"
         connection = sqlite3.connect(db)
         connection.executescript(
@@ -898,10 +906,36 @@ class TestMissingReportTableIsTolerated:
         connection.close()
         engine = create_async_engine(f"sqlite+aiosqlite:///{db.as_posix()}")
         service = PwnAgentService(engine)
-        item = asyncio.run(service.get_task("legacy-board")).item
+
+        async def _scenario() -> tuple[list[str], list[tuple], list[tuple], dict, dict]:
+            # The real additive migration, on top of the pre-existing table.
+            await PwnAgentStorage(engine).create_table()
+            async with engine.begin() as conn:
+                result = await conn.exec_driver_sql(
+                    "SELECT name FROM pragma_table_info('hunt_tasks')"
+                )
+                columns = [row[0] for row in result.fetchall()]
+                result = await conn.exec_driver_sql(
+                    "SELECT id, run_id, status, summary, evidence_task_ids FROM hunt_tasks"
+                )
+                rows = [tuple(row) for row in result.fetchall()]
+                # Back to the scenario under test: this database has no
+                # hunt_reports table at all.
+                await conn.exec_driver_sql("DROP TABLE hunt_reports")
+                result = await conn.exec_driver_sql(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='hunt_reports'"
+                )
+                remaining = [tuple(row) for row in result.fetchall()]
+            item = (await service.get_task("legacy-board")).item
+            task = (await service.list_tasks("run-1")).item["tasks"][0]
+            return columns, rows, remaining, item, task
+
+        columns, rows, remaining, item, task = asyncio.run(_scenario())
+        assert "evidence_task_ids" in columns
+        assert rows == [("legacy-board", "run-1", "in_progress", "s", None)]
+        assert remaining == []
         assert item["report_id"] is None
-        change = asyncio.run(service.list_tasks("run-1"))
-        assert change.item["tasks"][0]["report_id"] is None
+        assert task["report_id"] is None
         asyncio.run(engine.dispose())
 
 
