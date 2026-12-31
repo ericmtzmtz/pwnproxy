@@ -70,6 +70,16 @@ _TOKEN_BODY_RE = re.compile(
     r"(?i)[a-z0-9][a-z0-9.\-]{0,252}(?::\d{1,5})?(?:/[^\s\"'<>]*)?"
 )
 _PREFIX_RUN_RE = re.compile(r"(?i)[a-z0-9:_@\-]+")
+#: A bracketed IPv6 literal, optionally followed by ``:port``
+#: (``[2001:db8::1]``, ``[2001:db8::1]:80``). The token scanner above cannot
+#: see these: its leading character class has no ``[`` or ``]``.
+_IPV6_TOKEN_RE = re.compile(r"(?i)\[[0-9a-f:.]{2,45}\](?::\d{1,5})?")
+#: Protocol-relative or UNC authority: ``//host/x`` and ``\\host\share``.
+#: Both are an authority form where a naive "last segment of a path" rule
+#: would drop the host as if it were a file name.
+_UNC_OR_SLASH_AUTHORITY_RE = re.compile(
+    r"(?i)(?:(?<=\s)|^)(?:/{2}(?=[a-z0-9\[@])|\\{2}(?=[a-z0-9\[@]))([a-z0-9\[][a-z0-9.\-:\[\]]{0,252})"
+)
 #: A prefix run or a single separator: the only places a match can begin. The
 #: body's first character is ``[a-z0-9]``, a subset of the prefix class, so a
 #: token never begins outside one of these.
@@ -212,16 +222,34 @@ def _iter_host_tokens(text: str) -> Iterator[tuple[int, int]]:
 
 
 def _is_ip_like(token: str) -> bool:
-    """Whether *token* is an IPv4/IPv6 literal (with an optional port)."""
-    candidate = token.strip("[]")
-    host, _, port = candidate.rpartition(":")
-    if port.isdigit() and host:
-        candidate = host.strip("[]")
-    try:
-        ipaddress.ip_address(candidate)
-    except ValueError:
+    """Whether *token* is an IPv4/IPv6 literal (with an optional port).
+
+    A bracketed literal (``[2001:db8::1]``, ``[2001:db8::1]:80``) is one;
+    splitting its port off by the last colon would break the address itself,
+    so the bracket closes the host first.
+    """
+    text = token.strip()
+    if not text:
         return False
-    return True
+    if text.startswith("["):
+        inner, bracket, _rest = text.partition("]")
+        if bracket:
+            candidate = inner[1:]
+            try:
+                ipaddress.ip_address(candidate)
+            except ValueError:
+                return False
+            return True
+    # Bare form: the whole token, or the part before a numeric :port.
+    for candidate_part in (text, text.rpartition(":")[0]):
+        if not candidate_part:
+            continue
+        try:
+            ipaddress.ip_address(candidate_part.strip("[]"))
+        except ValueError:
+            continue
+        return True
+    return False
 
 
 def _looks_like_filename(token: str, *, in_path: bool) -> bool:
@@ -250,12 +278,14 @@ def _token_host(token: str) -> tuple[str, str] | None:
     """``(host, port)`` of a bare token, or ``None`` when it names no host.
 
     The token reaches here already stripped of the leading run of a path (see
-    ``_HOST_TOKEN_RE``): a token that starts with ``/`` or ``\\`` is the last
-    segment of a path — a file name, never a host.
+    ``_HOST_TOKEN_GRAMMAR``): a token that starts with ``/`` or ``\\`` is the
+    last segment of a path — a file name, never a host. A leading ``//`` or
+    ``\\\\`` is an authority (``//host/x``, ``\\\\host\\share``) and DOES name
+    a host; those forms are handled by :func:`_authority_hosts`, not here.
     """
     if not token or len(token) > 253:
         return None
-    in_path = token[0] in "/\\"
+    in_path = token[0] in "/\\" and not token.startswith(("//", "\\\\"))
     head = token.lstrip("/\\").lstrip("@")
     if not head:
         return None
@@ -294,6 +324,49 @@ def _token_host(token: str) -> tuple[str, str] | None:
     return (normalized, port)
 
 
+def _authority_hosts(variant: str) -> list[str]:
+    """Hosts of authority forms that a path token would wrongly drop.
+
+    Three shapes carry a host but were invisible to the token scanner:
+
+    - protocol-relative ``//host/x`` (no scheme, so ``_AUTHORITY_RE`` misses it
+      and the leading ``/`` looked like a path);
+    - UNC ``\\\\host\\share`` (same leading ``\\`` trap);
+    - a bracketed IPv6 literal, optionally with a port
+      (``[2001:db8::1]``, ``[2001:db8::1]:80``): its ``[``/``]`` are outside
+      every token's character class.
+    """
+    out: list[str] = []
+    for match in _UNC_OR_SLASH_AUTHORITY_RE.finditer(variant):
+        raw = match.group(1)
+        host, _, port = raw.rpartition(":")
+        if not (port.isdigit() and host):
+            host, port = raw, ""
+        candidate = host.strip("[]")
+        if not candidate:
+            continue
+        if _is_ip_like(host if port else candidate) or _is_ip_like(candidate):
+            out.append((normalize_host(candidate) or candidate) + (":" + port if port else ""))
+            continue
+        if not port and _LABEL_RE.match(candidate.lower()):
+            continue
+        labels = candidate.lower().strip(".").split(".")
+        if len(labels) >= 2 and all(_LABEL_RE.match(label) for label in labels):
+            normalized = normalize_host(candidate)
+            if normalized and not _looks_like_filename(candidate, in_path=False):
+                out.append(normalized + (":" + port if port else ""))
+    for match in _IPV6_TOKEN_RE.finditer(variant):
+        token = match.group(0)
+        inner, bracket, port = token.partition("]")
+        candidate = inner.lstrip("[")
+        if port.startswith(":") and port[1:].isdigit():
+            if _is_ip_like(candidate):
+                out.append((normalize_host(candidate) or candidate.lower()) + port)
+        elif _is_ip_like(candidate):
+            out.append(normalize_host(candidate) or candidate.lower())
+    return out
+
+
 def _candidate_hosts(text: str) -> list[str]:
     """Every host-looking string in *text*, in appearance order, deduped."""
     seen: list[str] = []
@@ -303,9 +376,13 @@ def _candidate_hosts(text: str) -> list[str]:
             host = parsed.hostname or ""
             if host:
                 seen.append(host.lower())
+        seen.extend(_authority_hosts(variant))
         for start, end in _iter_host_tokens(variant):
             token = variant[start:end]
             if "://" in variant[max(0, start - 3) : start]:
+                continue
+            if token.startswith(("//", "\\\\")):
+                # An authority form: handled by ``_authority_hosts``.
                 continue
             found = _token_host(token)
             if found is None:
@@ -387,11 +464,87 @@ def is_target_name(scope: ScopeConfig, host: str) -> bool:
     return any(_host_matches_pattern(host, pattern) for pattern in _scope_hosts(scope))
 
 
+#: Characters that can be part of a host label. A scope name found inside the
+#: text must be bounded by something outside this set on both sides: that is
+#: the "label boundary" of the ``web_search`` rule.
+_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-_")
+
+
+def _pattern_literal_names(scope: ScopeConfig) -> list[str]:
+    """The literal names of a scope, written or not by a disabled scope.
+
+    The ``web_search`` rule looks for written names even when the scope is
+    OFF: an operator who typed ``*.example.test`` in the scope but turned the
+    gate off still had a target in mind, and a search provider must not learn
+    it. A pattern carrying a glob is reduced to its literal tail (``*.x`` ->
+    ``x``) so it can be searched for in free text.
+    """
+    names: list[str] = []
+    for pattern in (*getattr(scope, "in_scope", ()), *getattr(scope, "out_of_scope", ())):
+        host = _pattern_host(str(pattern))
+        if not host:
+            continue
+        host = host.split(":", 1)[0] if host.startswith("[") is False and ":" in host else host
+        candidate = host.strip().strip(".").lower()
+        if candidate.startswith("*."):
+            candidate = candidate[2:]
+        if candidate.startswith("*"):
+            candidate = candidate.lstrip("*").lstrip(".")
+        if candidate and candidate not in names:
+            names.append(candidate)
+    return names
+
+
+def _contains_name(text_lower: str, name: str) -> bool:
+    """Whether *text_lower* carries *name* on label boundaries.
+
+    Both sides of the match must be outside the label character set, so a name
+    glued into a longer label (``notapi.example.test`` for
+    ``api.example.test``) does not count while ``notes/api.example.test``,
+    ``?u=api.example.test`` and ``//api.example.test/x`` do. A subdomain
+    (``api.example.test`` for ``example.test``) counts too: the ``.`` before the
+    name is a label separator, not a label character. False positives here cost
+    little; a leak does not.
+    """
+    if not name:
+        return False
+    start = 0
+    while True:
+        index = text_lower.find(name, start)
+        if index == -1:
+            return False
+        before = text_lower[index - 1] if index > 0 else ""
+        after_index = index + len(name)
+        after = text_lower[after_index] if after_index < len(text_lower) else ""
+        if (not before or before not in _LABEL_CHARS) and (not after or after not in _LABEL_CHARS):
+            return True
+        start = index + 1
+
+
 def target_mention(scope: ScopeConfig, text: str) -> str:
-    """First host in *text* that names the target (for a refusal message)."""
+    """First host in *text* that names the target (for a refusal message).
+
+    Two passes, either one is enough:
+
+    1. tokenized hosts (:func:`_candidate_hosts`) that name the scope
+       (includes, apexes, excludes) — catches hosts that are not written
+       verbatim in a scope pattern (a subdomain of ``*.example.test``);
+    2. the scope's own written names searched in the whole decoded text, on
+       case and label boundaries — catches shapes a tokenizer splits or skips
+       (``notes/api.example.test``, ``https://x.test/?u=api.example.test``,
+       ``//api.example.test/x``), and works with the scope gate off.
+    """
     for host in _candidate_hosts(text):
         if is_target_name(scope, host):
             return host
+    names = _pattern_literal_names(scope)
+    if not names:
+        return ""
+    for variant in _decoded_variants(text):
+        lowered = variant.lower()
+        for name in names:
+            if _contains_name(lowered, name):
+                return name
     return ""
 
 
