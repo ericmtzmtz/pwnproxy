@@ -637,7 +637,7 @@ class TestOutbox:
     @pytest.mark.asyncio
     async def test_a_failed_channel_marks_failed_but_others_still_send(self, tmp_path):
         def handler(request: httpx.Request) -> httpx.Response:
-            if "api.telegram.org" in str(request.url):
+            if request.url.host == "api.telegram.org":
                 return httpx.Response(500)
             return httpx.Response(200, json={"ok": True})
 
@@ -879,8 +879,16 @@ class TestChannels:
             blob = "\n".join(r.getMessage() for r in caplog.records)
             for canary in CANARIES:
                 assert canary not in blob
-            # the httpx request line is still logged -- just redacted
-            assert "api.telegram.org" in blob or "bot" in blob
+            # the httpx request line is still logged -- just redacted: the telegram
+            # URL keeps its fixed host and the bot path folds to ``/bot[redacted]/``
+            # (never ``/bot<token>:…/``), and the discord webhook is wholly replaced.
+            httpx_lines = [
+                r.getMessage() for r in caplog.records if r.name == "httpx"
+            ]
+            assert httpx_lines == [
+                'HTTP Request: POST https://api.telegram.org/bot[redacted]/sendMessage "HTTP/1.1 200 OK"',
+                f'HTTP Request: POST {REDACTED} "HTTP/1.1 200 OK"',
+            ]
 
     @pytest.mark.asyncio
     async def test_the_log_never_shows_a_secret_on_error_or_exception(self, caplog):
@@ -889,7 +897,7 @@ class TestChannels:
             caplog.clear()
 
             def handler(request: httpx.Request) -> httpx.Response:
-                if "api.telegram.org" in str(request.url):
+                if request.url.host == "api.telegram.org":
                     raise httpx.ConnectError(f"failed to connect to {request.url}")
                 return httpx.Response(500)
 
@@ -929,7 +937,7 @@ class TestChannels:
             caplog.clear()
 
             def handler(request: httpx.Request) -> httpx.Response:
-                if "alert.example.test" in str(request.url):
+                if request.url.host == "alert.example.test":
                     raise httpx.ConnectError(f"failed to connect to {request.url}")
                 return httpx.Response(200, json={"ok": True})
 
