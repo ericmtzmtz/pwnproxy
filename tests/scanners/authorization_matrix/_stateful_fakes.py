@@ -25,6 +25,7 @@ import httpx
 
 from pwnproxy.plugins.core.session_reader import MappedEndpoint, MappedGhostField
 from pwnproxy.plugins.scanners.authorization_matrix.identities.models import TestIdentity, anonymous_identity
+from pwnproxy.services.session.scope_match import matches_in_scope, matches_out_of_scope
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.scan.params import InjectionPoint
 
@@ -129,6 +130,43 @@ WRITE_FLOW = flow(1, f"https://{HOST}/api/orders", method="POST", body='{"id": 4
 READ_FLOW = flow(2, f"https://{HOST}/api/orders/42")
 
 
+class FakeScope:
+    """A live ``ScopeConfig`` stand-in: ``target_blocked_reason`` only.
+
+    Implements the exact rule of ``ScopeConfig.target_blocked_reason`` over the
+    two pattern lists: scope off -> ``scope_off``, no include rules ->
+    ``scope_no_rules``, out of the lists -> ``out_of_scope``, otherwise ``None``.
+    The lists are read on every call, so a test can change the scope between two
+    sends (the probes judge right before each one).
+    """
+
+    def __init__(
+        self,
+        in_scope: Sequence[str] = (),
+        out_of_scope: Sequence[str] = (),
+        enabled: bool = True,
+    ) -> None:
+        self.in_scope = list(in_scope)
+        self.out_of_scope = list(out_of_scope)
+        self.enabled = enabled
+
+    def target_blocked_reason(self, url: str) -> str | None:
+        if not self.enabled:
+            return "scope_off"
+        if not self.in_scope:
+            return "scope_no_rules"
+        if matches_out_of_scope(self.out_of_scope, url):
+            return "out_of_scope"
+        if matches_in_scope(self.in_scope, url):
+            return None
+        return "out_of_scope"
+
+
+def default_scope(host: str = HOST) -> FakeScope:
+    """A scope that admits ``host`` (and nothing else): the usual test scope."""
+    return FakeScope(in_scope=[host])
+
+
 class FakeSessionReader:
     """The core's ``SessionReader`` protocol, answered from memory."""
 
@@ -138,16 +176,41 @@ class FakeSessionReader:
         ghosts: Sequence[MappedGhostField] = (),
         flows: Sequence[Flow] = (),
         has_session: bool = True,
+        scope: FakeScope | None = None,
     ) -> None:
         self._endpoints = list(endpoints)
         self._ghosts = list(ghosts)
         self._flows = list(flows)
         self._has_session = has_session
+        if scope is None:
+            scope = self._default_scope()
+        self.scope = scope
         self.endpoint_calls: list[dict[str, Any]] = []
+        self.scope_calls: list[str] = []
+
+    def _default_scope(self) -> FakeScope:
+        """The scope a real session would have: admit the host being probed.
+
+        A test whose traffic lives on the fake ``HOST`` (or on the real loopback
+        lab that replaces it) gets an include rule for that host; a test whose
+        only host is the undeclared one (``OUTSIDE_HOST``) keeps the usual
+        ``HOST`` rule, so the sacred-rule skip stays the reason nothing is sent.
+        """
+        hosts = {urlparse(row.url).hostname for row in self._flows}
+        hosts |= {row.write_host for row in self._ghosts} | {row.read_host for row in self._ghosts}
+        hosts.discard(None)
+        hosts.discard(OUTSIDE_HOST)
+        if "127.0.0.1" in hosts:
+            return FakeScope(in_scope=["127.0.0.1"])
+        return default_scope()
 
     @property
     def has_active_session(self) -> bool:
         return self._has_session
+
+    def target_blocked_reason(self, url: str) -> str | None:
+        self.scope_calls.append(url)
+        return self.scope.target_blocked_reason(url)
 
     @property
     def active_session_name(self) -> str | None:

@@ -14,6 +14,7 @@ actually used, because a refresh may have changed both.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from pwnproxy.plugins.scanners.authorization_matrix.errors import HostNotPermittedError
@@ -21,6 +22,7 @@ from pwnproxy.plugins.scanners.authorization_matrix.identities.models import Tes
 from pwnproxy.plugins.scanners.authorization_matrix.liveness import (
     FAILED,
     REFRESHED,
+    SCOPE_BLOCKED,
     IdentityLiveness,
 )
 from pwnproxy.plugins.scanners.authorization_matrix.replay.identity_replayer import point_for_flow
@@ -71,6 +73,7 @@ async def evaluate_cell(
     liveness: IdentityLiveness,
     timeout: float,
     refresh_timeout: float,
+    refusal: Callable[[str], str | None] | None = None,
 ) -> CellOutcome:
     """Evaluate one ``(flow, A->B)`` cell.
 
@@ -83,6 +86,8 @@ async def evaluate_cell(
         liveness: Per-session health of the identities (refresh and expiry).
         timeout: Timeout of one replay.
         refresh_timeout: Timeout of the refresh request.
+        refusal: Live scope verdict for a URL (``url -> reason | None``), asked
+            before a refresh is sent; ``None`` when no judge is wired.
 
     Returns:
         The outcome, including the identity and request that were used.
@@ -132,7 +137,18 @@ async def evaluate_cell(
         )
     refresh = "none"
     if snapshot.status in DENIED_STATUSES and not identity.is_anonymous and identity.has_refresh_recipe:
-        recovery = await liveness.recover(identity, replayer, timeout=refresh_timeout)
+        recovery = await liveness.recover(
+            identity, replayer, timeout=refresh_timeout, refusal=refusal
+        )
+        if recovery.reason == SCOPE_BLOCKED:
+            # The refresh URL was refused by the live scope: nothing was sent and
+            # the identity is NOT expired (a scope change is not a dead credential).
+            return CellOutcome(
+                verdict=CellVerdict(verdict=INCONCLUSIVE, kind="refresh-scope-blocked"),
+                identity=identity,
+                point=point,
+                snapshot=snapshot,
+            )
         if recovery.identity is not None:
             identity = recovery.identity
             point = point_for_flow(flow, identity)

@@ -18,7 +18,7 @@ the core's client, one refresh attempt per identity.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 from pwnproxy.plugins.scanners.authorization_matrix import PLUGIN_VERSION
 from pwnproxy.plugins.scanners.authorization_matrix.cells import evaluate_cell
@@ -68,6 +68,7 @@ class FindingReporter:
         liveness: IdentityLiveness,
         timeout: float = REPLAY_TIMEOUT,
         refresh_timeout: float = REFRESH_TIMEOUT,
+        refusal: Callable[[str], str | None] | None = None,
     ) -> None:
         self._session = session
         self._replayer = replayer
@@ -75,6 +76,7 @@ class FindingReporter:
         self._liveness = liveness
         self._timeout = timeout
         self._refresh_timeout = refresh_timeout
+        self._refusal = refusal
 
     async def evaluate(
         self, flow: Flow, plan: FlowPlan, attacker: TestIdentity
@@ -101,6 +103,7 @@ class FindingReporter:
             liveness=self._liveness,
             timeout=self._timeout,
             refresh_timeout=self._refresh_timeout,
+            refusal=self._refusal,
         )
         if outcome.refresh == REFRESHED:
             self._summary.refreshes += 1

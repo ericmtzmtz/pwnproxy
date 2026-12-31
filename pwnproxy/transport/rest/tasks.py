@@ -184,7 +184,17 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
     # The scope gate of one hop for scans the server marked ``enforce_scope``
     # (``agent`` token, task 0.2). Built only with the mark; without it the
     # runner keeps the historical ``follow_redirects=True`` behaviour.
-    scan_target_blocked = _scan_scope_judge(request) if config.get("enforce_scope") is True else None
+    enforce_scope = config.get("enforce_scope") is True
+    scan_target_blocked = _scan_scope_judge(request) if enforce_scope else None
+    # Same mark: plugins get a read-only session window so their own traffic
+    # (refresh recipes, replayed flows) is judged by the live scope (task 0.4).
+    # A marked scan with no session manager still gets a reader, which answers
+    # ``scope_off`` and fails closed instead of running without a judge.
+    scan_session_reader: Any = None
+    if enforce_scope:
+        from pwnproxy.plugins.core.session_reader import SessionReader
+
+        scan_session_reader = SessionReader(getattr(request.app.state, "session_manager", None))
 
     main_loader = getattr(request.app.state, "plugin_loader", None)
     scanners = config.get("scanners")
@@ -206,7 +216,12 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
     # (``pwnproxy start --oob-public-host`` and friends); the stages ask it for
     # their URLs, so the scan config carries no callback values.
     scanner_cfg = scan_config(detection_depth, evasion_level)
-    loader = await build_scan_loader(scanners, disabled_plugins=disabled, config=scanner_cfg)
+    loader = await build_scan_loader(
+        scanners,
+        disabled_plugins=disabled,
+        config=scanner_cfg,
+        session_reader=scan_session_reader,
+    )
 
     await store.update(task_id, status="running", total=1)
     url = config.get("url", "")

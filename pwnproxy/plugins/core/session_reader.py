@@ -116,6 +116,32 @@ class SessionReader:
     def __init__(self, session_manager: Any) -> None:
         self._session_manager = session_manager
 
+    def target_blocked_reason(self, url: str) -> str | None:
+        """Why ``url`` may not be a target of self-generated traffic, or ``None``.
+
+        The verdict of the **live** scope: the scope in force is read from the
+        session manager on every call (never a copy of the instance), and the
+        rule is the one every layer of the product uses,
+        ``ScopeConfig.target_blocked_reason`` (``scope_off``,
+        ``scope_no_rules``, ``out_of_scope`` or ``None``). ``is_in_scope`` is
+        never asked: with the scope off it accepts everything.
+
+        Fails closed: with no session manager, no scope in force, or a scope
+        that does not expose the rule, the answer is ``scope_off`` — nothing
+        is sent. The ``ScopeConfig`` object itself is never handed out.
+        """
+        get_scope = getattr(self._session_manager, "get_scope", None)
+        if not callable(get_scope):
+            return "scope_off"
+        scope = get_scope()
+        verdict = getattr(scope, "target_blocked_reason", None)
+        if not callable(verdict):
+            return "scope_off"
+        reason: object = verdict(url)
+        if reason is None or isinstance(reason, str):
+            return reason
+        return "scope_off"
+
     @property
     def has_active_session(self) -> bool:
         return bool(

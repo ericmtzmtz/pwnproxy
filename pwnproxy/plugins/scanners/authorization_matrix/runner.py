@@ -41,7 +41,7 @@ answers steps 7-8 ("what did this cell conclude, and is it a finding?").
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 from pwnproxy.plugins.scanners.authorization_matrix.gating import MethodGate
 from pwnproxy.plugins.scanners.authorization_matrix.liveness import IdentityLiveness
@@ -72,12 +72,14 @@ class MatrixRunner:
         replayer: RequestReplayer,
         timeout: float = REPLAY_TIMEOUT,
         refresh_timeout: float = REFRESH_TIMEOUT,
+        refusal: Callable[[str], str | None] | None = None,
     ) -> None:
         self._session = session
         self._replayer = replayer
         self._summary = MatrixSummary()
         self._gate = MethodGate()
         self._liveness = IdentityLiveness(store=session.identities)
+        self._refusal = refusal
         self._intake = FlowIntake(
             store=session.identities,
             summary=self._summary,
@@ -91,6 +93,7 @@ class MatrixRunner:
             liveness=self._liveness,
             timeout=timeout,
             refresh_timeout=refresh_timeout,
+            refusal=refusal,
         )
 
     @property
@@ -117,6 +120,11 @@ class MatrixRunner:
     def liveness(self) -> IdentityLiveness:
         """Health of this session's attacker identities (a write may revive one)."""
         return self._liveness
+
+    @property
+    def refusal(self) -> Callable[[str], str | None] | None:
+        """Live scope verdict for a URL (``url -> reason | None``), asked before a refresh."""
+        return self._refusal
 
     @property
     def last_skip_reason(self) -> str | None:
