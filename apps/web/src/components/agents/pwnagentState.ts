@@ -1,16 +1,14 @@
 /**
- * Pure presentation rules for the pwnagent chat/board view: how one
- * server message becomes plain text, which links a card carries, how
- * chat pages merge by cursor, and how turn costs add up. No DOM, no
- * network — the component only paints what these functions return, as
- * JSX text interpolation (see `pwnagentState.test.ts` for the markup
- * case: a body carrying HTML tags must survive as the exact same
- * characters, never parsed).
+ * Pure presentation rules for the pwnagent chat view: how one server message
+ * becomes plain text, which links a card carries, how chat pages merge by
+ * cursor, and how turns merge. No DOM, no network — the component only paints
+ * what these functions return, as JSX text interpolation (see
+ * `pwnagentState.test.ts` for the markup case: a body carrying HTML tags must
+ * survive as the exact same characters, never parsed).
  */
 import type {
   PwnAgentMessage,
   PwnAgentTask,
-  PwnAgentTaskStatus,
   PwnAgentTurn,
 } from "../../api/pwnagent/types.ts";
 import { isTerminalRunStatus } from "./agentsState.ts";
@@ -104,118 +102,4 @@ export function mergePwnAgentTurns(
   return [...byId.values()].sort((a, b) => a.id - b.id);
 }
 
-/** Board columns, in workflow order (D3 vocabulary). */
-export const BOARD_STATUS_ORDER: PwnAgentTaskStatus[] = [
-  "proposed",
-  "in_progress",
-  "awaiting_human",
-  "blocked",
-  "done",
-  "discarded",
-];
 
-export interface PwnAgentBoardColumn {
-  status: PwnAgentTaskStatus;
-  tasks: PwnAgentTask[];
-}
-
-/**
- * Group tasks per board status, in workflow order; inside a column,
- * most urgent first (lower `priority` value), then oldest first.
- * Tasks with an unknown status never enter a column.
- */
-export function groupPwnAgentTasksByStatus(tasks: PwnAgentTask[]): PwnAgentBoardColumn[] {
-  return BOARD_STATUS_ORDER.map((status) => ({
-    status,
-    tasks: tasks
-      .filter((task) => task.status === status)
-      .sort((a, b) => a.priority - b.priority || a.created_at.localeCompare(b.created_at)),
-  }));
-}
-
-/**
- * Board group order for the vertical board: what needs the human first,
- * then active work, then the backlog, then blocked; done and discarded
- * fold away behind one toggle.
- */
-export const BOARD_GROUP_ORDER: PwnAgentTaskStatus[] = [
-  "awaiting_human",
-  "in_progress",
-  "proposed",
-  "blocked",
-];
-
-/** Statuses shown folded behind the «Done / Discarded» toggle. */
-export const BOARD_FOLDED_ORDER: PwnAgentTaskStatus[] = ["done", "discarded"];
-
-export interface PwnAgentBoardSection {
-  status: PwnAgentTaskStatus;
-  tasks: PwnAgentTask[];
-}
-
-export interface PwnAgentBoardGroups {
-  /** Open groups, in board order; empty groups are omitted. */
-  open: PwnAgentBoardSection[];
-  /** Folded groups (done, discarded), in that order; empty ones omitted. */
-  folded: PwnAgentBoardSection[];
-  /** Total tasks behind the fold, for the toggle label. */
-  foldedCount: number;
-  /** True when no task lands in any board group. */
-  empty: boolean;
-}
-
-/**
- * Board layout for the vertical list: open groups in {@link BOARD_GROUP_ORDER}
- * (empty groups not shown), folded groups in {@link BOARD_FOLDED_ORDER},
- * and `empty` when only the single «No tasks yet» line should show.
- */
-export function groupPwnAgentTasksForBoard(tasks: PwnAgentTask[]): PwnAgentBoardGroups {
-  const byStatus = new Map(
-    groupPwnAgentTasksByStatus(tasks).map((column) => [column.status, column.tasks]),
-  );
-  const section = (status: PwnAgentTaskStatus): PwnAgentBoardSection => ({
-    status,
-    tasks: byStatus.get(status) ?? [],
-  });
-  const open = BOARD_GROUP_ORDER.map(section).filter((group) => group.tasks.length > 0);
-  const folded = BOARD_FOLDED_ORDER.map(section).filter((group) => group.tasks.length > 0);
-  const foldedCount = folded.reduce((sum, group) => sum + group.tasks.length, 0);
-  return { open, folded, foldedCount, empty: open.length === 0 && folded.length === 0 };
-}
-
-export interface PwnAgentRunCost {
-  /** Sum of the priced turns only. */
-  total: number;
-  /** LLM calls that reported no cost (`cost_unknown_calls` summed). */
-  unknownCalls: number;
-  /** True when any turn is unpriced or reported unpriced calls. */
-  incomplete: boolean;
-}
-
-/**
- * The server never aggregates a run's cost, so the page sums
- * `turn.cost` itself, ignoring `null`s — and says so when the sum is
- * only partial (an unpriced turn, or calls with no cost data).
- */
-export function summarizePwnAgentRunCost(turns: PwnAgentTurn[]): PwnAgentRunCost {
-  let total = 0;
-  let unknownCalls = 0;
-  let incomplete = false;
-  for (const turn of turns) {
-    if (turn.cost === null) {
-      incomplete = true;
-    } else {
-      total += turn.cost;
-    }
-    unknownCalls += turn.cost_unknown_calls;
-    if (turn.cost_unknown_calls > 0) incomplete = true;
-  }
-  return { total, unknownCalls, incomplete };
-}
-
-export function formatPwnAgentRunCost(turns: PwnAgentTurn[]): string {
-  const cost = summarizePwnAgentRunCost(turns);
-  const amount = `$${cost.total.toFixed(2)}`;
-  if (!cost.incomplete) return amount;
-  return `~${amount} (partial cost, ${cost.unknownCalls} calls with no data)`;
-}

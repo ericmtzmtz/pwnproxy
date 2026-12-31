@@ -12,6 +12,8 @@ import type { HuntEndpoint } from "../../api/hunt/types.ts";
 
 export type AgentsView = "workspace" | "activity";
 export type RunOrigin = "pwnagent" | "external" | "unknown";
+/** Central layout of the Workspace: Board (task by task) or Graph (who takes part). */
+export type AgentsLayout = "board" | "graph";
 
 /** Run statuses that never move again (D3): no writes, no relay. */
 const TERMINAL_RUN_STATUSES = new Set([
@@ -168,22 +170,32 @@ export function defaultViewForRun(origin: string | null | undefined): AgentsView
 export interface AgentsQuery {
   view: AgentsView | null;
   run: string | null;
+  /** Workspace central layout; null = default (board). */
+  layout: AgentsLayout | null;
 }
 
-/** Parse `?view=workspace|activity&run=<id>`; anything else is ignored. */
+/** Parse `?view=workspace|activity&layout=board|graph&run=<id>`; anything else is ignored. */
 export function parseAgentsQuery(search: string): AgentsQuery {
   const query = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   const viewRaw = query.get("view");
   const view: AgentsView | null =
     viewRaw === "workspace" || viewRaw === "activity" ? viewRaw : null;
+  const layoutRaw = query.get("layout");
+  const layout: AgentsLayout | null =
+    layoutRaw === "board" || layoutRaw === "graph" ? layoutRaw : null;
   const runRaw = (query.get("run") ?? "").trim();
-  return { view, run: runRaw ? runRaw : null };
+  return { view, run: runRaw ? runRaw : null, layout };
 }
 
 /** Build the Agents query string; empty values are omitted. */
-export function buildAgentsQuery(state: { view?: AgentsView | null; run?: string | null }): string {
+export function buildAgentsQuery(state: {
+  view?: AgentsView | null;
+  run?: string | null;
+  layout?: AgentsLayout | null;
+}): string {
   const query = new URLSearchParams();
   if (state.view) query.set("view", state.view);
+  if (state.layout) query.set("layout", state.layout);
   if (state.run) query.set("run", state.run);
   const qs = query.toString();
   return qs ? `?${qs}` : "";
@@ -193,16 +205,18 @@ export function buildAgentsQuery(state: { view?: AgentsView | null; run?: string
  * Next URL state for a navigation patch. Choosing a different run clears
  * the pinned view (`view: null`), so the new run opens in the view its
  * origin prefers; an explicit view in the patch always wins, and changing
- * only the view keeps the run.
+ * only the view keeps the run. `layout` is the Workspace's own choice and
+ * survives run and view changes (Back/Forward walks it like the rest).
  */
 export function nextAgentsQuery(
   current: AgentsQuery,
-  patch: { view?: AgentsView | null; run?: string | null },
+  patch: { view?: AgentsView | null; run?: string | null; layout?: AgentsLayout | null },
 ): AgentsQuery {
   const run = patch.run !== undefined ? patch.run : current.run;
   const runChanged = patch.run !== undefined && patch.run !== current.run;
   const view = patch.view !== undefined ? patch.view : runChanged ? null : current.view;
-  return { view, run };
+  const layout = patch.layout !== undefined ? patch.layout : current.layout;
+  return { view, run, layout };
 }
 
 interface RunLike {

@@ -35,9 +35,12 @@ const TOOL_MODE_CUE: Record<AgentToolMode, string> = {
   deny: "border-danger-800 bg-danger-900/20 text-danger-300",
 };
 
-/** The side panel: pinned to the right edge, full height (overrides the UA centering). */
+/**
+ * The side panel: pinned to the right edge, full height. Overrides the UA
+ * centering and the UA `max-height: calc(100% - 6px - 2em)` a `<dialog>` gets.
+ */
 const PANEL_CLS =
-  "fixed inset-y-0 right-0 left-auto m-0 h-full w-[480px] max-w-[calc(100%-2rem)] overflow-y-auto border-l border-neutral-800 bg-neutral-900 p-0 text-neutral-200 shadow-xl";
+  "fixed inset-y-0 right-0 left-auto m-0 h-full max-h-none w-[480px] max-w-[calc(100%-2rem)] overflow-y-auto border-l border-neutral-800 bg-neutral-900 p-0 text-neutral-200 shadow-xl";
 
 const FIELD_CLS =
   "mt-1 w-full rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 text-sm text-neutral-100 outline-none focus:border-primary-500";
@@ -147,7 +150,10 @@ export function RolesPage() {
         getAgent(key),
         listAgentVersions(key).catch(() => null),
       ]);
-      if (versionRes) setVersions(versionRes.data);
+      // The server answers oldest-first; render newest-first without mutating the response.
+      if (versionRes) {
+        setVersions([...versionRes.data].sort((a, b) => b.version - a.version));
+      }
       applyDetail(fresh);
     },
     [applyDetail],
@@ -539,7 +545,7 @@ export function RolesPage() {
                 <label class={FIELD_LABEL_CLS}>
                   Description
                   <textarea
-                    rows={2}
+                    rows={4}
                     value={description}
                     onInput={(e) => setDescription(e.currentTarget.value)}
                     class={FIELD_CLS}
@@ -554,7 +560,7 @@ export function RolesPage() {
                     class={`${FIELD_CLS} font-mono text-xs`}
                   />
                 </label>
-                <div class="grid gap-2 sm:grid-cols-2">
+                <div class="space-y-2">
                   <label class={FIELD_LABEL_CLS}>
                     Model pin
                     <input
@@ -565,7 +571,7 @@ export function RolesPage() {
                       class={FIELD_CLS}
                     />
                   </label>
-                  <label class="flex items-end gap-2 pb-1.5 text-xs font-medium text-neutral-300">
+                  <label class="flex items-center gap-2 pb-1.5 text-xs font-medium text-neutral-300">
                     <input
                       type="checkbox"
                       checked={enabled}

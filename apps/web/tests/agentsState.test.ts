@@ -210,15 +210,43 @@ test("parseAgentsQuery reads view and run, ignores anything else", () => {
   assert.deepEqual(parseAgentsQuery("?view=workspace&run=run-1"), {
     view: "workspace",
     run: "run-1",
+    layout: null,
   });
   assert.deepEqual(parseAgentsQuery("?run=run-9&view=activity"), {
     view: "activity",
     run: "run-9",
+    layout: null,
   });
-  assert.deepEqual(parseAgentsQuery("view=activity"), { view: "activity", run: null });
-  assert.deepEqual(parseAgentsQuery("?view=bogus&run="), { view: null, run: null });
-  assert.deepEqual(parseAgentsQuery("?run=%20run-3%20"), { view: null, run: "run-3" });
-  assert.deepEqual(parseAgentsQuery(""), { view: null, run: null });
+  assert.deepEqual(parseAgentsQuery("view=activity"), {
+    view: "activity",
+    run: null,
+    layout: null,
+  });
+  assert.deepEqual(parseAgentsQuery("?view=bogus&run="), { view: null, run: null, layout: null });
+  assert.deepEqual(parseAgentsQuery("?run=%20run-3%20"), {
+    view: null,
+    run: "run-3",
+    layout: null,
+  });
+  assert.deepEqual(parseAgentsQuery(""), { view: null, run: null, layout: null });
+});
+
+test("parseAgentsQuery reads layout: board or graph, anything else is the default", () => {
+  assert.deepEqual(parseAgentsQuery("?view=workspace&run=run-1&layout=graph"), {
+    view: "workspace",
+    run: "run-1",
+    layout: "graph",
+  });
+  assert.deepEqual(parseAgentsQuery("?layout=board&run=run-1"), {
+    view: null,
+    run: "run-1",
+    layout: "board",
+  });
+  assert.deepEqual(parseAgentsQuery("?layout=graph"), { view: null, run: null, layout: "graph" });
+  // Unknown or malformed layout never breaks the page: it is the default (board).
+  for (const bad of ["?layout=tree", "?layout=GRAPH", "?layout=", "?layout=gra ph"]) {
+    assert.deepEqual(parseAgentsQuery(bad), { view: null, run: null, layout: null }, bad);
+  }
 });
 
 test("buildAgentsQuery omits empty parts and round-trips", () => {
@@ -226,37 +254,73 @@ test("buildAgentsQuery omits empty parts and round-trips", () => {
   assert.equal(buildAgentsQuery({ view: "activity", run: null }), "?view=activity");
   assert.equal(buildAgentsQuery({ view: null, run: "run-1" }), "?run=run-1");
   assert.equal(buildAgentsQuery({}), "");
+  assert.equal(buildAgentsQuery({ view: "workspace", run: "run-1", layout: "graph" }), "?view=workspace&layout=graph&run=run-1");
+  assert.equal(buildAgentsQuery({ layout: "board", run: "run-1" }), "?layout=board&run=run-1");
   assert.deepEqual(parseAgentsQuery(buildAgentsQuery({ view: "activity", run: "run-7" })), {
     view: "activity",
     run: "run-7",
+    layout: null,
   });
+  assert.deepEqual(
+    parseAgentsQuery(buildAgentsQuery({ view: "workspace", run: "run-7", layout: "graph" })),
+    { view: "workspace", run: "run-7", layout: "graph" },
+  );
 });
 
 test("nextAgentsQuery: choosing another run drops the pinned view so the origin decides", () => {
   // Pinned on Workspace, then picking an external run: the view resets.
-  assert.deepEqual(nextAgentsQuery({ view: "workspace", run: "run-a" }, { run: "run-b" }), {
+  assert.deepEqual(nextAgentsQuery({ view: "workspace", run: "run-a", layout: null }, { run: "run-b" }), {
     view: null,
     run: "run-b",
+    layout: null,
   });
   // Same run again keeps the view I chose.
-  assert.deepEqual(nextAgentsQuery({ view: "activity", run: "run-a" }, { run: "run-a" }), {
-    view: "activity",
-    run: "run-a",
-  });
+  assert.deepEqual(
+    nextAgentsQuery({ view: "activity", run: "run-a", layout: null }, { run: "run-a" }),
+    { view: "activity", run: "run-a", layout: null },
+  );
   // Switching the tab only keeps the run.
-  assert.deepEqual(nextAgentsQuery({ view: "activity", run: "run-a" }, { view: "workspace" }), {
-    view: "workspace",
-    run: "run-a",
-  });
+  assert.deepEqual(
+    nextAgentsQuery({ view: "activity", run: "run-a", layout: null }, { view: "workspace" }),
+    { view: "workspace", run: "run-a", layout: null },
+  );
   // An explicit view in the same patch always wins.
   assert.deepEqual(
-    nextAgentsQuery({ view: "workspace", run: "run-a" }, { run: "run-b", view: "activity" }),
-    { view: "activity", run: "run-b" },
+    nextAgentsQuery({ view: "workspace", run: "run-a", layout: null }, { run: "run-b", view: "activity" }),
+    { view: "activity", run: "run-b", layout: null },
   );
-  assert.deepEqual(nextAgentsQuery({ view: null, run: null }, { run: "run-a" }), {
+  assert.deepEqual(nextAgentsQuery({ view: null, run: null, layout: null }, { run: "run-a" }), {
     view: null,
     run: "run-a",
+    layout: null,
   });
+});
+
+test("nextAgentsQuery: the layout is the Workspace's own choice and survives run and view changes", () => {
+  // Board -> Graph sets the layout and keeps everything else.
+  assert.deepEqual(
+    nextAgentsQuery({ view: "workspace", run: "run-a", layout: "board" }, { layout: "graph" }),
+    { view: "workspace", run: "run-a", layout: "graph" },
+  );
+  // Picking another run resets the view but not the layout.
+  assert.deepEqual(
+    nextAgentsQuery({ view: "workspace", run: "run-a", layout: "graph" }, { run: "run-b" }),
+    { view: null, run: "run-b", layout: "graph" },
+  );
+  // Switching to Activity and back keeps the layout.
+  assert.deepEqual(
+    nextAgentsQuery({ view: "activity", run: "run-a", layout: "graph" }, { view: "workspace" }),
+    { view: "workspace", run: "run-a", layout: "graph" },
+  );
+  // A patch with no layout keeps the current one; an explicit null clears it.
+  assert.deepEqual(
+    nextAgentsQuery({ view: "workspace", run: "run-a", layout: "graph" }, { view: "activity" }),
+    { view: "activity", run: "run-a", layout: "graph" },
+  );
+  assert.deepEqual(
+    nextAgentsQuery({ view: "workspace", run: "run-a", layout: "graph" }, { layout: null }),
+    { view: "workspace", run: "run-a", layout: null },
+  );
 });
 
 test("decideCursorStep: only a consecutive id moves the cursor; a hole keeps it and asks for catch-up", () => {

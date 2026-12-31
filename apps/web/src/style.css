@@ -169,11 +169,20 @@
   --shadow-xl: 0 20px 25px -5px light-dark(rgba(15, 23, 42, 0.10), rgba(0, 0, 0, 0.4)), 0 10px 10px light-dark(rgba(15, 23, 42, 0.05), rgba(0, 0, 0, 0.3));
 
   --animate-pulse-slow: pulse-slow 3s ease-in-out infinite;
+  --animate-rail-flow: rail-flow 1.6s ease-in-out infinite;
 }
 
 @keyframes pulse-slow {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.5; }
+}
+
+/* Active segment of a Graph rail: a quiet breath of opacity, never a flash.
+   Only lit segments carry the class, and motion-safe: keeps it off for
+   prefers-reduced-motion. */
+@keyframes rail-flow {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
 }
 
 /* Loading spinner */

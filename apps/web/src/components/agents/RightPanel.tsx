@@ -1,0 +1,250 @@
+/** @jsxImportSource preact */
+import type { PwnAgentParticipant } from "@/api/pwnagent/types";
+import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
+import { BTN, CHIP_CLS } from "./agentsUi";
+import { taskStateOf } from "./boardModel";
+import {
+  createdByLabel,
+  participantCapLabel,
+  triggerLabel,
+  turnStateLabel,
+} from "./agentsState";
+
+export interface TurnDetail {
+  turns: import("@/api/pwnagent/types").PwnAgentTurn[];
+  participants: PwnAgentParticipant[];
+  canAddParticipant: boolean;
+  addingParticipant: boolean;
+  onAddParticipant: (name: string) => Promise<string | null>;
+  newParticipantName: string;
+  onNewParticipantName: (value: string) => void;
+}
+
+export interface ParticipantsTurnsProps {
+  turns: TurnDetail["turns"];
+  participants: PwnAgentParticipant[];
+  canAddParticipant: boolean;
+  addingParticipant: boolean;
+  onAddParticipant: (name: string) => Promise<string | null>;
+  newParticipantName: string;
+  onNewParticipantName: (value: string) => void;
+}
+
+/**
+ * Participants and turns list (the old «Participants & Turns» side panel
+ * content), now shown inside the right panel: the strip's Detail opens it
+ * when no task is selected.
+ */
+export function ParticipantsTurns({
+  turns,
+  participants,
+  canAddParticipant,
+  addingParticipant,
+  onAddParticipant,
+  newParticipantName,
+  onNewParticipantName,
+}: ParticipantsTurnsProps) {
+  const submit = async (event: Event): Promise<void> => {
+    event.preventDefault();
+    const name = newParticipantName.trim();
+    if (!name || addingParticipant) return;
+    const error = await onAddParticipant(name);
+    if (error === null) onNewParticipantName("");
+  };
+  return (
+    <div class="min-h-0 flex-1 overflow-y-auto p-3">
+      <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Participants</h3>
+      {participants.length === 0 ? (
+        <p class="mt-1 text-xs text-neutral-400">No participants yet.</p>
+      ) : (
+        <ul class="mt-1 space-y-1 text-xs text-neutral-200">
+          {participants.map((participant) => (
+            <li key={participant.id} class="break-words">
+              <span class="font-medium">{participant.name}</span> ·{" "}
+              {participantCapLabel(participant.cap)}
+              <span class="text-neutral-400">
+                {" "}
+                · joined {formatTimestamp(participant.joined_at)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {canAddParticipant && (
+        <form onSubmit={submit} class="mt-2 flex gap-2">
+          <label class="sr-only" for="agents-participant-name-detail">
+            New participant name
+          </label>
+          <input
+            id="agents-participant-name-detail"
+            type="text"
+            required
+            maxLength={120}
+            placeholder="New participant name"
+            value={newParticipantName}
+            onInput={(event) => onNewParticipantName(event.currentTarget.value)}
+            class="min-w-0 flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1 text-xs text-neutral-100 outline-none focus:border-primary-500"
+          />
+          <button type="submit" class={BTN} disabled={addingParticipant}>
+            {addingParticipant ? "Adding…" : "Add"}
+          </button>
+        </form>
+      )}
+      <h3 class="mt-4 text-[11px] font-semibold uppercase tracking-wider text-muted-500">Turns</h3>
+      {turns.length === 0 ? (
+        <p class="mt-1 text-xs text-neutral-400">No turns yet.</p>
+      ) : (
+        <ul class="mt-1 space-y-1.5">
+          {[...turns].reverse().map((turn) => (
+            <li
+              key={turn.id}
+              class="break-words rounded-md border border-neutral-800 px-2.5 py-1.5 text-[11px] text-neutral-300"
+            >
+              <span class="font-medium text-neutral-100">#{turn.id}</span>{" "}
+              {turnStateLabel(turn.state)} · {triggerLabel(turn.trigger)}
+              {turn.cost !== null ? ` · $${turn.cost.toFixed(2)}` : " · No cost data"}
+              {turn.cost_unknown_calls > 0 && ` · ${turn.cost_unknown_calls} unpriced calls`}
+              {turn.model && ` · ${turn.model}`}
+              {turn.error && <span class="mt-0.5 block break-words text-danger-300">{turn.error}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+export interface TaskDetailProps {
+  task: import("@/api/pwnagent/types").PwnAgentTask;
+  canEditBoard: boolean;
+  /** Ring of the task's area (for the chip). */
+  areaLabel: string;
+  specialist: string;
+  onPatchStatus: (task: import("@/api/pwnagent/types").PwnAgentTask, status: string) => void;
+  moveOptions: ReadonlyArray<{ status: string; label: string }>;
+  /** Which central layout is on screen: the other one is one click away. */
+  layout: "board" | "graph";
+  /** Switch layout keeping the selection, bringing the task's node into view. */
+  onShowIn: (layout: "board" | "graph") => void;
+}
+
+/** Detail of the selected task, shown in the right panel instead of the chat. */
+export function TaskDetail({
+  task,
+  canEditBoard,
+  areaLabel,
+  specialist,
+  onPatchStatus,
+  moveOptions,
+  layout,
+  onShowIn,
+}: TaskDetailProps) {
+  // Known statuses in words; an unknown one shows the server's own text as is.
+  const state = taskStateOf(task.status).label;
+  const facts: Array<[string, string]> = [
+    ["State", state],
+    ["Specialist", specialist],
+    ["Area", areaLabel],
+    ["Host", task.host || "No host"],
+    ["Priority", String(task.priority)],
+    ["Created", formatDateTimeShort(task.created_at)],
+    ["Proposed by", createdByLabel(task.created_by)],
+    [
+      "Budget",
+      task.budget === null ? "No budget" : `${task.budget} requests`,
+    ],
+  ];
+  return (
+    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div class="min-h-0 flex-1 space-y-4 overflow-y-auto p-3 text-xs">
+        <button type="button" class={BTN} onClick={() => onShowIn(layout === "board" ? "graph" : "board")}>
+          {layout === "board" ? "Show in graph" : "Show in board"}
+        </button>
+        <section aria-label="Task">
+          <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Task</h3>
+          <p class="mt-1.5 break-words text-sm font-medium text-neutral-50">{task.title}</p>
+          <dl class="mt-1.5 space-y-1">
+            {facts.map(([label, value]) => (
+              <div key={label} class="flex gap-2">
+                <dt class="w-20 flex-none text-muted-500">{label}</dt>
+                <dd class="min-w-0 flex-1 break-words text-neutral-100">{value}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+        {task.question && (
+          <section aria-label="Question">
+            <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Question</h3>
+            <p class="mt-1.5 whitespace-pre-wrap break-words rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-neutral-100">
+              {task.question}
+            </p>
+          </section>
+        )}
+        {task.hypothesis && (
+          <section aria-label="Hypothesis">
+            <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Hypothesis</h3>
+            <p class="mt-1.5 whitespace-pre-wrap break-words rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-neutral-100">
+              {task.hypothesis}
+            </p>
+          </section>
+        )}
+        {task.request && (
+          <section aria-label="Request">
+            <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Request</h3>
+            <p class="mt-1.5 whitespace-pre-wrap break-words rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-neutral-100">
+              {task.request}
+            </p>
+          </section>
+        )}
+        {task.expected && (
+          <section aria-label="Expected">
+            <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Expected</h3>
+            <p class="mt-1.5 whitespace-pre-wrap break-words rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-neutral-100">
+              {task.expected}
+            </p>
+          </section>
+        )}
+        {task.summary && (
+          <section aria-label="Result">
+            <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Result</h3>
+            <p class="mt-1.5 whitespace-pre-wrap break-words rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-neutral-100">
+              {task.summary}
+            </p>
+          </section>
+        )}
+        <section aria-label="Move task">
+          <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">State</h3>
+          {canEditBoard ? (
+            <label class="mt-1.5 flex items-center gap-2 text-neutral-300">
+              Move to
+              <select
+                id={`agents-task-move-${task.id}`}
+                name={`agents-task-move-${task.id}`}
+                aria-label={`Move task ${task.title} to a new status`}
+                value={task.status}
+                onInput={(event) =>
+                  onPatchStatus(task, event.currentTarget.value)
+                }
+                class="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 outline-none focus:border-primary-500"
+              >
+                {moveOptions.map((option) => (
+                  <option key={option.status} value={option.status}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : (
+            <p class="mt-1.5 text-neutral-400">{state} — read-only in this run.</p>
+          )}
+        </section>
+        <p class="flex flex-wrap gap-1.5">
+          <span class={CHIP_CLS}>#{task.id.slice(0, 8)}</span>
+          {task.closed_at && (
+            <span class={CHIP_CLS}>Closed {formatDateTimeShort(task.closed_at)}</span>
+          )}
+        </p>
+      </div>
+    </div>
+  );
+}
