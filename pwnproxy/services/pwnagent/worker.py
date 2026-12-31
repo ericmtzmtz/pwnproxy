@@ -46,6 +46,7 @@ from pwnproxy.services.pwnagent.metering import MeteredLLM, TurnCostCapReached
 from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps
 from pwnproxy.services.pwnagent.resume import latest_approval_question
 from pwnproxy.services.pwnagent.service import PwnAgentRunTerminal, PwnAgentService
+from pwnproxy.services.pwnagent.session_identity import captured_identities_for_session
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
 from pwnproxy.services.pwnagent.turn import TurnRunResult, run_turn
 from pwnproxy.services.pwnagent.turn_lock import TurnLock, build_turn_lock
@@ -499,6 +500,11 @@ class PwnAgentWorker:
         cleanup (release, system message, finish) has already happened.
         """
         metered = MeteredLLM(self._llm, cap_usd=self._config.max_cost_per_turn_usd)
+
+        async def _list_identities(scope: Any) -> list[dict[str, Any]]:
+            """Captured session identity labels per in-scope origin (digest)."""
+            return await captured_identities_for_session(self._session_manager, scope)
+
         deps = OrchestratorDeps(
             pwnagent=self._service,
             hunt=self._hunt,
@@ -513,6 +519,7 @@ class PwnAgentWorker:
                 if callable(getattr(self._session_manager, "get_cartographer_engine", None))
                 else None
             ),
+            list_identities=_list_identities,
         )
         limits = LoopLimits(
             max_steps=self._config.max_steps,

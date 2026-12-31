@@ -177,6 +177,9 @@ class TestLocalToolsFakeApi:
                     "content_type": "application/json",
                     "response_length": 9,
                     "timestamp": "2026-12-29T00:00:00+00:00",
+                    # Additive (31-dic-2026): the projection carries the
+                    # session identity label; null here (no JWT in the cookie).
+                    "session_identity": None,
                 }
             ],
             "returned": 1,

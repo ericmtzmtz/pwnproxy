@@ -17,6 +17,23 @@ Two additions on top (F9/F10, 31-dic-2026):
   headers of another flow of the same origin, without ever showing the
   values to the model.
 
+**Session identity** (31-dic-2026): the template and the flow whose session is
+actually sent are labelled from their request headers (``template_identity``,
+``used_identity``, ``same_identity``; labels only, never a credential).
+``same_identity`` is only meaningful when the template was sent unchanged: a
+replay that changed the URL/path/query or the body reports ``target_changed``
+true and ``same_identity`` ``None`` (the owner of the new target is unknown;
+a changed path with the owner's own session is a valid cross-user test). When
+the template sends ``Authorization`` and the chosen ``session_flow_id`` does not
+(a login request: its token lives in the response body), the route answers
+``422`` before sending and names the later same-origin flow that carries that
+token, if one exists. The token is never extracted from the login body and sent.
+
+**Anonymous control** (31-dic-2026): ``without_session`` removes
+``Authorization``, ``Proxy-Authorization`` and ``Cookie``; the task result
+carries ``session_sent``, the canonical ``body_sha256`` of the full response
+body and ``request_sha256`` (method + full URL + body, never a header).
+
 Lives in a sibling module on purpose: ``repeater.py`` is already over the
 file-size budget, and this endpoint needs its own request model and its own
 mutation pipeline.
@@ -34,6 +51,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
+from pwnproxy.services.pwnagent.anonymous_control import body_sha256, request_sha256
+from pwnproxy.services.pwnagent.session_identity import (
+    flow_carries_token,
+    flow_identity,
+    has_authorization,
+    response_token_subjects,
+    same_identity,
+)
 from pwnproxy.services.repeater.engine import RepeaterEngine
 from pwnproxy.services.repeater.integration import (
     BINARY_BODY_BASE64_HEADER,
@@ -61,6 +86,11 @@ _RECOMPUTED_HEADERS = ("host", "content-length")
 #: Request headers whose value is a session credential (F10): the only ones
 #: ``session_flow_id`` borrows from the other flow, compared case-insensitively.
 _SESSION_HEADERS = ("cookie", "authorization")
+
+#: Headers removed by ``without_session`` (anonymous control, 31-dic-2026):
+#: the two of :data:`_SESSION_HEADERS` plus the proxy credential, which also
+#: identifies a user upstream. Lower case, compared case-insensitively.
+_ANONYMOUS_REMOVED_HEADERS = ("cookie", "authorization", "proxy-authorization")
 
 #: Characters of ``url_sent`` kept in the replay task's params (F9): the URL
 #: is stored without its query string (never a secret) and cut to this length.
@@ -98,6 +128,13 @@ class ReplayFlowRequest(BaseModel):
     #: declared ``Content-Length`` travel as written; the default ``False``
     #: keeps today's behaviour of dropping it so httpx recomputes it.
     keep_content_length: bool = False
+    #: Anonymous control (31-dic-2026): send the template with **no** session
+    #: -- ``Authorization``, ``Proxy-Authorization`` and ``Cookie`` are removed
+    #: -- so a validator can compare the same request with and without a
+    #: session. Mutually exclusive with ``session_flow_id`` and with a
+    #: ``header_overrides`` entry supplying any of those three headers (``422``
+    #: before sending). Scope, Host and approval rules run first, unchanged.
+    without_session: bool = False
 
 
 class ReplayFlowResponse(BaseModel):
@@ -113,6 +150,40 @@ class ReplayFlowResponse(BaseModel):
     #: ``flow_id``, or ``session_flow_id`` when that was given). A flow id,
     #: never a secret value.
     session_flow_id: int
+    #: Session identity (label only) of the template flow and of the flow whose
+    #: session was actually sent; both ``None`` for an opaque session.
+    template_identity: dict[str, Any] | None = None
+    used_identity: dict[str, Any] | None = None
+    #: ``True``/``False`` when both labels name a user and the template was
+    #: sent **unchanged** (``target_changed`` false), ``None`` when unknown or
+    #: when the target changed. ``True`` means the owner's own session was sent
+    #: to the owner's own resource, so the answer proves nothing about another
+    #: user's access. With a changed URL/path/query or a replaced/patched body
+    #: the target is not the template's resource: the template identity says
+    #: nothing about who owns it, so the answer is ``None`` (an IDOR that
+    #: overrides the path to the other user's object while keeping the owner's
+    #: own session is a valid cross-user test).
+    same_identity: bool | None = None
+    #: Whether the request really went out with a session (an ``Authorization``
+    #: or ``Cookie`` header present in the headers actually sent). A replay
+    #: with ``without_session`` answers ``False``; its identity labels are
+    #: ``None`` and ``same_identity`` is ``None``.
+    session_sent: bool = True
+    #: Whether the replay changed what it targets: the final URL (query
+    #: included) differs from the template's, or the body was replaced or
+    #: patched. ``same_identity`` is only meaningful when this is ``False``.
+    target_changed: bool = False
+    #: SHA-256 of the **full** response body before truncation, over a
+    #: canonical form when it is valid JSON (sorted keys, no extra whitespace),
+    #: so two replays of the same answer compare equal regardless of key order
+    #: or truncation. ``None`` when the body could not be hashed.
+    body_sha256: str | None = None
+    #: SHA-256 of the request actually sent: method + full final URL + body,
+    #: never a header. The access and anonymous replays of one finding must
+    #: carry the same hash (same method, full URL query included, same body),
+    #: so comparing ``url_sent`` (query stripped) alone can never let two
+    #: different ``?id=`` replays pass as one request.
+    request_sha256: str | None = None
 
 
 def _resolve_url(flow_url: str, url: str | None, path: str | None) -> str:
@@ -251,6 +322,77 @@ def _session_headers_of(flow: FlowRecord) -> dict[str, str]:
     }
 
 
+#: Sentence of the 422 refusal when the template carries ``Authorization`` and
+#: the chosen ``session_flow_id`` does not (a login request: its token is in
+#: the response body). The actionable half is appended by the caller.
+_LOGIN_SESSION_REFUSAL = (
+    "session_flow_id {session_id} has no Authorization header: flow {session_id} is "
+    "not a usable session for a template that sends Authorization. If it is a login "
+    "request, its token is in the response body, not in the request; use a later "
+    "flow of that user as session_flow_id (a flow that really carries the session)"
+)
+
+
+def _looks_like_login(flow: FlowRecord) -> bool:
+    """Whether *flow* is a login request (its response body carries a JWT).
+
+    A login carries no ``Authorization`` in its request -- the token it grants
+    is in the response body. That is what makes the login-specific refusal
+    actionable ("its token is in the response body; use a later flow"); a flow
+    that is simply public (no credentials anywhere, no token in its response)
+    keeps the generic "carries no Cookie or Authorization" message.
+    """
+    return bool(response_token_subjects(flow.response_body))
+
+
+def _login_refusal_detail(
+    *, session_flow_id: int, session_flow: FlowRecord, later_flow_id: int | None
+) -> str:
+    """Actionable 422 text, naming the next flow by id; never a token."""
+    text_value = _LOGIN_SESSION_REFUSAL.format(session_id=session_flow_id)
+    if later_flow_id is not None:
+        text_value += (
+            f" (a later flow of that user exists on the same origin: flow "
+            f"{later_flow_id})"
+        )
+    return text_value
+
+
+async def _next_session_flow_id(
+    session: AsyncSession,
+    *,
+    login_flow: FlowRecord,
+    now: float | None = None,
+) -> int | None:
+    """Id of the newest same-origin flow that carries the login's token.
+
+    Reads the login RESPONSE body (where the token is), then scans the same
+    origin's flows above the login's id for a request whose ``Authorization``
+    holds exactly that token. Returns the id only: the token is never returned
+    to the caller and never echoed.
+    """
+    tokens = response_token_subjects(login_flow.response_body, now=now)
+    if not tokens:
+        return None
+    login_url = login_flow.url or ""
+    # Column-only: only the three fields needed to test the token (never the
+    # bodies, which can be megabytes each on a 500-row scan).
+    candidates = await session.execute(
+        select(FlowRecord.id, FlowRecord.url, FlowRecord.request_headers)
+        .where(FlowRecord.id > login_flow.id)
+        .order_by(FlowRecord.id.desc())
+        .limit(500)
+    )
+    login_origin = _origin_key(login_url)
+    for row_id, row_url, headers in candidates.all():
+        if _origin_key(row_url or "") != login_origin:
+            continue
+        for _key, token in tokens:
+            if flow_carries_token(headers or {}, token):
+                return int(row_id)
+    return None
+
+
 def _replace_session_headers(headers: dict[str, str], source: FlowRecord) -> None:
     """Drop the template's ``Cookie``/``Authorization`` and put *source*'s in.
 
@@ -260,6 +402,21 @@ def _replace_session_headers(headers: dict[str, str], source: FlowRecord) -> Non
     for name in [key for key in headers if key.lower() in _SESSION_HEADERS]:
         del headers[name]
     headers.update(_session_headers_of(source))
+
+
+def _template_body_text(original_body: bytes | None) -> str | None:
+    """The template's request body as UTF-8 text, or ``None`` when absent/binary.
+
+    Used only to tell whether a replay replaced the body: a binary template
+    body that cannot be decoded to the text the caller sent is treated as
+    changed (a replacement was supplied) rather than compared lossily.
+    """
+    if not original_body:
+        return None
+    try:
+        return original_body.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def _resolve_body(
@@ -380,6 +537,36 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
     # verdict runs before any credential is touched) and its values stay in
     # ``headers``: they are never echoed, logged or put in the task params.
     session_source = flow
+    override_session_headers = [
+        name
+        for name, value in (payload.header_overrides or {}).items()
+        if name.lower() in _ANONYMOUS_REMOVED_HEADERS and value is not None
+    ]
+    # Anonymous control (31-dic-2026): ``without_session`` removes every
+    # session credential from the template. It cannot be combined with a flow
+    # that supplies one or with an override that puts one back: the request
+    # would carry a session while the caller believes it is anonymous, which is
+    # exactly the comparison this flag exists to make honest. Refused before
+    # anything is created or sent, and after the scope/Host gate above (an
+    # out-of-scope URL still gets its own refusal first).
+    if payload.without_session:
+        if payload.session_flow_id is not None:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "without_session cannot be combined with session_flow_id: an "
+                    "anonymous control must not borrow a session"
+                ),
+            )
+        if override_session_headers:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "without_session cannot be combined with a header_overrides entry "
+                    f"for {', '.join(sorted(override_session_headers))}: the anonymous "
+                    "control must not send a session"
+                ),
+            )
     if payload.session_flow_id is not None and payload.session_flow_id != payload.flow_id:
         async with factory() as session:  # type: ignore[union-attr]
             other = await session.execute(
@@ -397,7 +584,36 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
                     "as the URL being sent"
                 ),
             )
-        if not _session_headers_of(session_source):
+        # Session identity (31-dic-2026): the template sends Authorization and
+        # the chosen session flow carries none (a login request: its token is
+        # in the response body). Sending it would swap the template's session
+        # for cookies only and read the resulting 401 as an expired session, so
+        # it is refused before anything is created or sent -- unless
+        # header_overrides supplies an Authorization itself. Checked before the
+        # generic "no Cookie or Authorization" refusal so the actionable
+        # message (and the later flow of that user, when one exists) is what
+        # the model reads.
+        override_supplies_auth = any(
+            name.lower() == "authorization" and value is not None
+            for name, value in (payload.header_overrides or {}).items()
+        )
+        if (
+            not override_supplies_auth
+            and has_authorization(flow.request_headers)
+            and not has_authorization(session_source.request_headers)
+            and _looks_like_login(session_source)
+        ):
+            async with factory() as session:  # type: ignore[union-attr]
+                later_id = await _next_session_flow_id(session, login_flow=session_source)
+            raise HTTPException(
+                status_code=422,
+                detail=_login_refusal_detail(
+                    session_flow_id=int(payload.session_flow_id or 0),
+                    session_flow=session_source,
+                    later_flow_id=later_id,
+                ),
+            )
+        if not _session_headers_of(session_source) and not override_supplies_auth:
             raise HTTPException(
                 status_code=422,
                 detail="session_flow_id flow carries no Cookie or Authorization to send",
@@ -415,9 +631,50 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
                         del headers[key]
                 else:
                     _set_header(headers, name, value)
+    if payload.without_session:
+        # Anonymous control: every session credential leaves the template, in
+        # any casing (a proxy credential too, which also identifies a user).
+        for name in [key for key in headers if key.lower() in _ANONYMOUS_REMOVED_HEADERS]:
+            del headers[name]
     body_text, json_patched = _resolve_body(payload, flow.request_body)
     if json_patched:
         _set_header(headers, "Content-Type", "application/json")
+
+    # ``target_changed``: did the replay change what it targets? A changed final
+    # URL (query included) or a replaced/patched body means the template's
+    # session identity says nothing about who owns that resource -- an IDOR that
+    # overrides the path to the other user's object keeps the owner's own
+    # session and is still a valid cross-user test.
+    target_changed = (
+        url_sent != flow.url
+        or payload.json_patch is not None
+        or (payload.body is not None and payload.body != _template_body_text(flow.request_body))
+    )
+
+    # Labels only (never a secret): they make a cross-user test done with the
+    # owner's own session visible in the answer and in the task result. An
+    # anonymous control sent no session at all, so its ``used_identity`` and
+    # ``same_identity`` are ``None`` (there is no identity to compare against).
+    # With a changed target the same comparison is meaningless too: the owner
+    # of the new target is unknown, so ``same_identity`` is ``None``.
+    template_identity = flow_identity(flow)
+    if payload.without_session:
+        used_identity = None
+        identities_same: bool | None = None
+    else:
+        used_identity = (
+            flow_identity(session_source) if session_source is not flow else template_identity
+        )
+        identities_same = None if target_changed else same_identity(template_identity, used_identity)
+    # ``session_sent`` is read from the headers really sent, never assumed: an
+    # anonymous control is False even if the template had a Cookie removed; a
+    # normal replay is True when an ``Authorization`` or ``Cookie`` survived
+    # (an override that deleted them makes it False).
+    session_sent = any(key.lower() in _SESSION_HEADERS for key in headers)
+    # Anonymous control: hash of the request actually sent (method + full URL
+    # + body, never a header), so the access and anonymous replays of one
+    # finding can be proven to be the same request server-side.
+    request_hash = request_sha256(method_sent, url_sent, body_text)
 
     session_mgr = getattr(request.app.state, "session_manager", None)
     session_name = session_mgr.active_name if session_mgr else ""
@@ -466,11 +723,24 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
         )
         elapsed = (time.monotonic() - start) * 1000
         resp_text = resp.text or ""
+        # Anonymous control (31-dic-2026): hash of the FULL body before
+        # truncation, canonical for JSON, so the access and anonymous replays
+        # can be compared server-side.
+        response_hash = body_sha256(resp_text)
         result_dict = {
             "status_code": resp.status_code,
             "headers": dict(resp.headers),
             "body": resp_text[:MAX_RESPONSE_BODY],
             "duration_ms": round(elapsed, 1),
+            # Labels only: a cross-user test sent with the owner's own session
+            # shows up here (same_identity true) instead of reading as access.
+            "template_identity": template_identity,
+            "used_identity": used_identity,
+            "same_identity": identities_same,
+            "session_sent": session_sent,
+            "target_changed": target_changed,
+            "body_sha256": response_hash,
+            "request_sha256": request_hash,
         }
         await store.update(task_id, status="completed", progress=1, result=result_dict)
         return ReplayFlowResponse(
@@ -483,6 +753,13 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
             url_sent=url_sent,
             method_sent=method_sent,
             session_flow_id=int(task_params["session_flow_id"]),
+            template_identity=template_identity,
+            used_identity=used_identity,
+            same_identity=identities_same,
+            session_sent=session_sent,
+            target_changed=target_changed,
+            body_sha256=response_hash,
+            request_sha256=request_hash,
         )
     except Exception as e:
         elapsed = (time.monotonic() - start) * 1000
@@ -492,6 +769,13 @@ async def replay_flow(request: Request, payload: ReplayFlowRequest):
             "body": "",
             "duration_ms": round(elapsed, 1),
             "error": str(e),
+            "template_identity": template_identity,
+            "used_identity": used_identity,
+            "same_identity": identities_same,
+            "session_sent": session_sent,
+            "target_changed": target_changed,
+            "body_sha256": None,
+            "request_sha256": request_hash,
         }
         await store.update(task_id, status="completed", progress=1, result=error_result)
         raise HTTPException(status_code=500, detail=str(e)) from e

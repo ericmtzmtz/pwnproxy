@@ -1338,3 +1338,102 @@ class TestColdStart:
             await _wait_until(lambda: _turn_state(env, follow_id, "done"))
         finally:
             await worker.stop()
+
+
+class TestIdentityReaderWiring:
+    @pytest.mark.asyncio
+    async def test_worker_passes_list_identities_reading_through_the_session_manager(
+        self, make_env, monkeypatch, tmp_path
+    ):
+        """Item 3 (31-dic-2026): no process-wide reader.
+
+        The worker passes ``list_identities`` explicitly in its
+        ``OrchestratorDeps``, closing over its live session manager: the
+        closure reads the flows table of ``get_traffic_engine()`` and returns
+        the per-origin session identity rows, filtered by the live scope.
+        """
+        import base64
+        import hashlib
+        import hmac
+        import json
+        from datetime import datetime
+
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        from pwnproxy.shared.db import Base as CoreBase
+        from pwnproxy.shared.db import FlowRecord
+
+        def _b64url(raw: bytes) -> str:
+            return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+        def make_token(claims: dict) -> str:
+            header = _b64url(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+            payload = _b64url(json.dumps(claims, separators=(",", ":")).encode())
+            sig = _b64url(hmac.new(b"s", f"{header}.{payload}".encode(), hashlib.sha256).digest())
+            return f"{header}.{payload}.{sig}"
+
+        token = make_token({"id": 26, "email": "juice-user@juice.com", "exp": 2_000_000_000})
+        traffic = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'traffic.db').as_posix()}"
+        )
+        async with traffic.begin() as conn:
+            await conn.run_sync(CoreBase.metadata.create_all)
+        factory = async_sessionmaker(traffic, expire_on_commit=False)
+        async with factory() as session:
+            session.add(
+                FlowRecord(
+                    method="GET",
+                    url="http://example.com/rest/basket/6",
+                    status_code=200,
+                    request_headers={"Authorization": f"Bearer {token}"},
+                    response_headers={},
+                    timestamp=datetime.utcnow(),
+                )
+            )
+            await session.commit()
+
+        class _TrafficManager(FakeSessionManager):
+            def __init__(self, engine, traffic_engine) -> None:
+                super().__init__(engine)
+                self._traffic = traffic_engine
+
+            def get_traffic_engine(self):
+                return self._traffic
+
+        _install_fake_loop(monkeypatch)
+        env = await make_env()
+        env.session_manager = _TrafficManager(env.engine, traffic)
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+
+        captured: list = []
+
+        async def fake_orch(deps, llm, *, run_id, trigger, trigger_ref, max_parallel_tasks):
+            captured.append(deps)
+            return OrchestratorTurnResult(
+                applied=(), rejected=(), dispatched_task_ids=(), responses=(),
+                failed=False, error=None,
+            )
+
+        monkeypatch.setattr(turn_module, "run_orchestrator_turn", fake_orch)
+        worker = _make_worker(env)
+        turn_id = await _enqueue(env, "kickoff")
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, turn_id, "done"))
+        finally:
+            await worker.stop()
+
+        assert len(captured) == 1
+        deps = captured[0]
+        assert deps.list_identities is not None
+        scope = ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []})
+        rows = await deps.list_identities(scope)
+        assert [(r["origin"], r["label"], r["latest_flow_id"]) for r in rows] == [
+            ("http://example.com:80", "juice-user@juice.com", 1)
+        ]
+        # Out of scope -> nothing listed.
+        assert await deps.list_identities(
+            ScopeConfig({"enabled": True, "in_scope": ["other.invalid"], "out_of_scope": []})
+        ) == []
+        await traffic.dispose()
