@@ -50,11 +50,21 @@ from pwnproxy.services.pwnagent.contracts import (
 from pwnproxy.services.pwnagent.evidence_handover import MAX_EVIDENCE_TASKS
 from pwnproxy.services.pwnagent.memory import DIGEST_LIMIT, DIGEST_TEXT_CHARS
 from pwnproxy.services.pwnagent.service import (
+    PwnAgentLineReopenConflict,
     PwnAgentRunTerminal,
     PwnAgentService,
     PwnAgentTaskNotFound,
 )
 from pwnproxy.services.pwnagent.session_identity import identities_block
+from pwnproxy.services.pwnagent.task_lines import (
+    LineState,
+    creation_verdict,
+    line_key_digest,
+    line_of,
+    line_states,
+    reopen_verdict,
+)
+from pwnproxy.services.pwnagent.task_lines import digest_section as lines_digest_section
 from pwnproxy.services.pwnagent.task_variety import task_variety
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM
 from pwnproxy.services.pwnagent.verification import (
@@ -154,6 +164,7 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
             "acceptance",
             "review",
             "candidate_id",
+            "reopen_evidence_task_ids",
         }
     ),
     "dispatch_task": frozenset({"action", "task_id"}),
@@ -357,6 +368,11 @@ class OrchestratorDeps:
     list_findings: (
         Callable[[int], Awaitable[tuple[list[dict[str, Any]], int]]] | None
     ) = None
+    #: Reader of the session's findings WITH timestamps for the repeat
+    #: cutoff (D11): :meth:`FindingStorage.evidence_rows` is the production
+    #: value. ``None`` falls back to :attr:`list_findings` (the cutoff then
+    #: can confirm a line but cannot date a finding inside a task's window).
+    list_finding_evidence: Callable[[int], Awaitable[list[dict[str, Any]]]] | None = None
     #: Reader of the Cartographer map for a task's host (point 6): called
     #: with the normalized host (or ``None``) and returns the envelope of
     #: ``CartographerStorage.get_map`` (already host-filtered) or ``None``
@@ -502,6 +518,16 @@ class DigestInputs:
     #: :func:`...coverage.compute_coverage` when the session has a map; ``None``
     #: (default) renders no ``coverage`` section at all.
     coverage: dict[str, Any] | None = None
+    #: Accepted line reopens (D11): rows of ``hunt_line_reopens`` as
+    #: ``{line_key, reopened_at, ...}``. ``()`` (hand-built inputs) renders
+    #: no ``lines`` key unless lines are closed from the tasks themselves.
+    line_reopens: tuple[dict[str, Any], ...] = ()
+    #: Dated findings for the repeat cutoff (D11): same columns as
+    #: ``findings`` plus ``timestamp``/``last_seen`` (the reader is
+    #: ``deps.list_finding_evidence``). ``None`` (hand-built inputs, or no
+    #: evidence reader) means ``findings``: a line can still be confirmed
+    #: but a finding cannot be dated inside a task's window.
+    finding_evidence: tuple[dict[str, Any], ...] | None = None
 
 
 #: UTF-8 byte cap of ``run.goal`` in the digest. A longer goal is cut with a
@@ -637,12 +663,14 @@ async def collect_digest_inputs(
                 break
     lessons = await _digest_lessons(deps, run_id=run_id, scope=scope)
     findings, findings_total = await _digest_findings(deps)
+    finding_evidence = await _line_findings(deps) if deps.list_finding_evidence else None
     identities = await _digest_identities(deps, scope=scope)
     goal_change = await deps.pwnagent.first_human_message(run_id)
     goal = str(goal_change.item["body"]) if goal_change is not None else None
     coverage: dict[str, Any] | None = None
     if deps.get_cartographer is not None:
         coverage = await _collect_coverage(deps, run_id=run_id, tasks=tasks, scope=scope)
+    line_reopens = tuple(await deps.pwnagent.list_line_reopens(run_id))
     return DigestInputs(
         run_id=run_id,
         run_status=str(run["status"]),
@@ -666,6 +694,8 @@ async def collect_digest_inputs(
         findings=findings,
         findings_total=findings_total,
         coverage=coverage,
+        line_reopens=line_reopens,
+        finding_evidence=finding_evidence,
     )
 
 
@@ -1090,11 +1120,15 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     ``variety`` is never part of the trimming loop: the loop stops before it
     reaches that key.
 
-    General trimming order: lessons, oldest messages down to the last 5,
-    then the coverage ``gaps`` examples (newest dropped first; totals always
-    survive), oldest terminal tasks, task summaries (oldest first),
-    candidates (``proposed`` before ``testing``, oldest first), findings
-    rows (least important first), the remaining messages, open tasks of the
+    General trimming order (the byte cap holds with every additive section
+    rendered together: ``coverage``, ``session_identities`` and ``lines``):
+    lessons, oldest messages down to the last 5, then the coverage ``gaps``
+    examples (newest dropped first; totals always survive), oldest terminal
+    tasks, task summaries (oldest first), candidates (``proposed`` before
+    ``testing``, oldest first), session identity items (last dropped,
+    counted in ``omitted``; the fence note never goes), closed lines of the
+    ``lines`` section (last dropped, counted in ``omitted``), findings rows
+    (least important first), the remaining messages, open tasks of the
     lowest priority (largest priority number; ties, the oldest), then half
     the trigger text.
 
@@ -1211,9 +1245,49 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
         inputs.findings, inputs.findings_total
     )
     identity_block = identities_block(inputs.identities)
+    # Shrinkable copies for the trimming loop (coverage, identities and the
+    # ``lines`` section are additive sections: the byte cap must hold with all
+    # of them rendered together, not only for the classic ones).
+    identity_row: dict[str, Any] | None = (
+        {**identity_block, "items": list(identity_block.get("items") or [])}
+        if identity_block is not None
+        else None
+    )
     variety_row = (
         inputs.variety if inputs.variety is not None else task_variety(inputs.tasks)
     )
+    # D11 repeat cutoff: the bounded ``lines`` section, only rendered when at
+    # least one line is closed (exhausted or confirmed). Computed with the
+    # same task_lines functions the creation guard uses; the line text is
+    # sanitized and cut there (routes are target-controlled text).
+    stored_reopen = {
+        str(row.get("line_key") or ""): str(row.get("reopened_at") or "")
+        for row in inputs.line_reopens
+        if row.get("line_key")
+    }
+    reopened_map: dict[tuple[str, str, str, str], str] = {}
+    for task in inputs.tasks:
+        key = line_of(task)
+        if key is None or key in reopened_map:
+            continue
+        stamp = stored_reopen.get(_line_key_stored(key))
+        if stamp is not None:
+            reopened_map[key] = stamp
+    lines_states = line_states(
+        inputs.tasks,
+        findings=inputs.finding_evidence if inputs.finding_evidence is not None else inputs.findings,
+        candidates=inputs.candidates,
+        reopened_lines=reopened_map,
+    )
+    lines_row = (
+        lines_digest_section(lines_states)
+        if any(state.closed for state in lines_states.values())
+        else None
+    )
+    if lines_row is not None:
+        lines_row = {"closed": list(lines_row.get("closed") or []), **(
+            {"omitted": lines_row["omitted"]} if "omitted" in lines_row else {}
+        )}
     omitted_messages = 0
     omitted_tasks = 0
     omitted_candidates = 0
@@ -1292,11 +1366,16 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
             # Rendered only when there is something to say: the hand-built
             # inputs of the older tests carry none and keep their exact keys.
             digest["lessons"] = {"untrusted_data": lesson_note, "items": lesson_rows}
-        if identity_block is not None:
+        if identity_row is not None and identity_row.get("items"):
             # Session identity labels (31-dic-2026): rendered only when the
             # session carries at least one; same rule as lessons, hand-built
-            # inputs keep their exact keys.
-            digest["session_identities"] = identity_block
+            # inputs keep their exact keys. The trimming loop may drop items
+            # (never the fence note) when the byte cap is tight.
+            digest["session_identities"] = identity_row
+        if lines_row is not None:
+            # Rendered only when a line is closed: hand-built inputs and
+            # runs without repeated lines keep their exact keys.
+            digest["lines"] = lines_row
         if omitted_messages:
             digest["omitted_messages"] = omitted_messages
         if omitted_tasks:
@@ -1351,6 +1430,23 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
         if candidate_index is not None:
             candidate_rows.pop(candidate_index)
             omitted_candidates += 1
+            continue
+        # Lot 6: session identities (drop the last item, counted in
+        # ``omitted``) and the ``lines`` section (drop the last closed line,
+        # counted in ``omitted``). They shrink before any finding row is lost:
+        # they are cosmetic and the rest of the digest states the same facts.
+        if identity_row is not None and identity_row.get("items"):
+            identity_row["items"].pop()
+            omitted = int(identity_row.get("omitted") or 0) + 1
+            identity_row["omitted"] = omitted
+            if not identity_row["items"]:
+                identity_row = None
+            continue
+        if lines_row is not None and lines_row.get("closed"):
+            lines_row["closed"].pop()
+            lines_row["omitted"] = int(lines_row.get("omitted") or 0) + 1
+            if not lines_row["closed"]:
+                lines_row = None
             continue
         # Findings (F8) go after old messages, terminal tasks, task summaries
         # and candidates, and just before the remaining messages: the
@@ -1740,6 +1836,140 @@ def _transition_or_reject(current: Any, new_status: TaskStatus) -> None:
         raise _RejectAction("illegal task transition") from None
 
 
+async def _line_findings(
+    deps: OrchestratorDeps, *, limit: int = 1000
+) -> tuple[dict[str, Any], ...]:
+    """Session findings for the repeat cutoff (D11), or ``()`` without a reader.
+
+    Prefers ``deps.list_finding_evidence`` (``FindingStorage.evidence_rows``:
+    the digest columns plus ``timestamp``/``last_seen``, so a finding can be
+    dated inside a task's window); falls back to ``deps.list_findings`` (the
+    digest reader: enough to confirm a line, not to date it). A failure is
+    logged and swallowed: the cutoff is a guard, never a reason to fail the
+    turn.
+    """
+    if deps.list_finding_evidence is not None:
+        try:
+            rows = await deps.list_finding_evidence(limit)
+        except Exception:
+            logger.warning("finding evidence read for the line cutoff failed", exc_info=True)
+            return ()
+        return tuple(row for row in rows if isinstance(row, dict))
+    if deps.list_findings is None:
+        return ()
+    try:
+        rows, _total = await deps.list_findings(limit)
+    except Exception:
+        logger.warning("finding read for the line cutoff failed", exc_info=True)
+        return ()
+    return tuple(row for row in rows if isinstance(row, dict))
+
+
+def _line_key_stored(key: tuple[str, str, str, str]) -> str:
+    """The ``hunt_line_reopens.line_key`` form of a normalized line key.
+
+    The uncut canonical SHA-256 of the normalized components
+    (:func:`task_lines.line_key_digest`): two long routes that collide after
+    the 120-character display cut keep distinct stored keys, and the row
+    never carries target-controlled text.
+    """
+    return line_key_digest(key)
+
+
+async def _reopened_map(
+    ctx: _TurnContext, *, findings: Sequence[dict[str, Any]], candidates: Sequence[dict[str, Any]]
+) -> tuple[dict[tuple[str, str, str, str], str], dict[tuple[str, str, str, str], LineState]]:
+    """Stored reopens (line key -> ``reopened_at``) and the derived states."""
+    reopen_rows = await ctx.deps.pwnagent.list_line_reopens(ctx.run_id)
+    stored = {str(row.get("line_key") or ""): str(row.get("reopened_at") or "") for row in reopen_rows}
+    reopened: dict[tuple[str, str, str, str], str] = {}
+    for task in ctx.tasks:
+        key = line_of(task)
+        if key is None:
+            continue
+        stamp = stored.get(_line_key_stored(key))
+        if stamp is not None and key not in reopened:
+            reopened[key] = stamp
+    states = line_states(
+        ctx.tasks,
+        findings=findings,
+        candidates=candidates,
+        reopened_lines=reopened,
+    )
+    return reopened, states
+
+
+async def _line_cutoff_check(
+    ctx: _TurnContext,
+    *,
+    role: str,
+    title: str,
+    host: str | None,
+    hypothesis: str | None,
+    request: str | None,
+    expected: str | None,
+    exclude_task_id: str | None = None,
+) -> tuple[bool, str | None, Any, dict[tuple[str, str, str, str], str], dict[tuple[str, str, str, str], LineState]]:
+    """The D11 repeat-cutoff verdict for one task about to run (shared).
+
+    ONE check used both when the orchestrator creates a task
+    (:func:`_create_task`) and when it dispatches a ``proposed`` task that
+    came from a specialist's ``propose_task`` lead (:func:`_dispatch_task`,
+    which bypasses ``_create_task``). ``exclude_task_id`` drops the task
+    itself from the counting tasks when the check runs at dispatch time: a
+    task the starting rule already accepted (at creation, or with an accepted
+    reopen) is never refused just by its own existence.
+
+    Returns ``(allowed, refusal, key, reopened_map, states)``. ``key`` is the
+    task's line (``None`` when undetermined: never blocked). ``reopened_map``
+    and ``states`` are derived from the full task list (a stored reopen is
+    found even when the excluded task is the only one on its line).
+    """
+    candidates = ctx.candidates
+    findings = await _line_findings(ctx.deps)
+    reopened_map, states = await _reopened_map(ctx, findings=findings, candidates=candidates)
+    counting = [task for task in ctx.tasks if str(task.get("id")) != exclude_task_id]
+    if exclude_task_id is not None:
+        states = line_states(
+            counting, findings=findings, candidates=candidates, reopened_lines=reopened_map
+        )
+    key = line_of(
+        {
+            "title": title,
+            "hypothesis": hypothesis,
+            "request": request,
+            "expected": expected,
+            "host": host,
+            "role": role,
+        }
+    )
+    if key is None:
+        return True, None, None, reopened_map, states
+    allowed, reason, _key = creation_verdict(
+        counting,
+        role=role,
+        title=title,
+        host=host,
+        hypothesis=hypothesis,
+        request=request,
+        expected=expected,
+        findings=findings,
+        candidates=candidates,
+        reopened_lines=reopened_map,
+    )
+    return allowed, reason, key, reopened_map, states
+
+
+def _is_human_task(task: dict[str, Any]) -> bool:
+    """Whether a task row was created by a person (never cut off, never blocked).
+
+    A person's row carries the participant id as ``created_by``; agent rows
+    carry the fixed ``agent:orchestrator`` / ``agent:proposal`` tags.
+    """
+    created_by = str(task.get("created_by") or "")
+    return not created_by.startswith("agent:")
+
+
 async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
     role = _required_string(item, "role")
     title = _required_string(item, "title")
@@ -1789,6 +2019,77 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
             continue
         if task.get("role") == role and _normalized_host(task.get("host")) == normalized_host:
             raise _RejectAction("duplicate open task")
+    # D11 repeat cutoff: the ONE decision (task_lines.creation_verdict), the
+    # same used by the digest row and by the dispatch of a specialist's lead
+    # (:func:`_dispatch_task`). A human task never reaches this action
+    # (only the orchestrator creates through here); an undetermined line is
+    # never blocked. An exhausted line may only pass when the orchestrator
+    # reopens it ONCE with evidence later than the exhaustion (validated by
+    # the server, never by the model's text). Findings and states are read
+    # from the run's rows (ctx.tasks carries this turn's earlier creations).
+    allowed, verdict_reason, candidate_key, reopened_map, states = await _line_cutoff_check(
+        ctx,
+        role=role,
+        title=title,
+        host=host,
+        hypothesis=hypothesis,
+        request=request_text,
+        expected=expected,
+    )
+    reopen_ids = _optional_str_list(item, "reopen_evidence_task_ids")
+    reopen_key_to_store: str | None = None
+    reopen_ids_to_store: list[str] = []
+    if candidate_key is not None:
+        state = states.get(candidate_key)
+        if state is not None and state.exhausted and not state.reopened and reopen_ids is not None:
+            reopen_full_ids: list[str] = []
+            for task_id in reopen_ids:
+                if len(reopen_full_ids) >= MAX_EVIDENCE_TASKS:
+                    raise _RejectAction(
+                        "line exhausted: reopen_evidence_task_ids allows at most "
+                        f"{MAX_EVIDENCE_TASKS} task ids"
+                    )
+                cited = _resolve_task(ctx.tasks, task_id)
+                if cited is None:
+                    raise _RejectAction(
+                        "line exhausted: reopen cites an unknown task of this run "
+                        f"({task_id[:36]})"
+                    )
+                full = str(cited["id"])
+                if full not in reopen_full_ids:
+                    reopen_full_ids.append(full)
+            reopen_ids = reopen_full_ids
+            findings = await _line_findings(ctx.deps)
+            allowed_reopen, reopen_reason = reopen_verdict(
+                state,
+                citing_task_ids=reopen_ids,
+                run_tasks=ctx.tasks,
+                run_findings=findings,
+                run_candidates=ctx.candidates,
+            )
+            if not allowed_reopen:
+                raise _RejectAction(f"line exhausted: {reopen_reason}")
+            # The reopen is accepted: the line gets one fresh 3-task
+            # allowance counting tasks created after the reopen stamp (the
+            # service writes the stamp in the same transaction as the task).
+            reopened_for_verdict = dict(reopened_map)
+            reopened_for_verdict[candidate_key] = utc_now_iso()
+            allowed, verdict_reason, _key = creation_verdict(
+                ctx.tasks,
+                role=role,
+                title=title,
+                host=host,
+                hypothesis=hypothesis,
+                request=request_text,
+                expected=expected,
+                findings=findings,
+                candidates=ctx.candidates,
+                reopened_lines=reopened_for_verdict,
+            )
+            reopen_key_to_store = _line_key_stored(candidate_key)
+            reopen_ids_to_store = list(reopen_ids)
+    if not allowed:
+        raise _RejectAction(verdict_reason or "line refused")
     try:
         change = await ctx.deps.pwnagent.create_task(
             ctx.run_id,
@@ -1807,9 +2108,13 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
             acceptance=normalized_acceptance,
             review_requested=bool(review),
             candidate_id=None if candidate_id is None else str(candidate_id),
+            reopen_line_key=reopen_key_to_store,
+            reopen_evidence_task_ids=reopen_ids_to_store or None,
         )
     except FieldTooLarge as exc:
         raise _RejectAction(f"field too large: {exc.field}") from None
+    except PwnAgentLineReopenConflict:
+        raise _RejectAction("line exhausted: the line was already reopened once") from None
     except ValueError as exc:
         # The service re-checks its own invariants (acceptance, kind,
         # evidence_task_ids limits): surface them as a per-action rejection.
@@ -1851,6 +2156,31 @@ async def _dispatch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) ->
     refusal = host_scope_refusal(ctx.deps.get_scope(), _normalized_host(task.get("host")))
     if refusal is not None:
         raise _RejectAction(host_rejection_reason("out of scope", refusal))
+    # D11 repeat cutoff: a ``propose_task`` lead is a proposed task created by
+    # a specialist (never through ``_create_task``), so the dispatch is where
+    # the cutoff sees it. Same ONE decision, with the task itself excluded
+    # from the counting rows: a task the orchestrator created after the
+    # check accepted it (or with an accepted reopen) stays dispatchable. A
+    # person's task is never blocked.
+    if not _is_human_task(task):
+        allowed, verdict_reason, _key, _reopened, _states = await _line_cutoff_check(
+            ctx,
+            role=str(task.get("role") or ""),
+            title=str(task.get("title") or ""),
+            host=task.get("host"),
+            hypothesis=task.get("hypothesis"),
+            request=task.get("request"),
+            expected=task.get("expected"),
+            exclude_task_id=str(task["id"]),
+        )
+        if not allowed:
+            lead = task.get("proposal") is not None
+            hint = (
+                " Discard this lead with close_task status=discarded and a reason instead."
+                if lead
+                else " Discard it with close_task status=discarded and a reason instead."
+            )
+            raise _RejectAction(f"{verdict_reason or 'line refused'}.{hint}")
     # Task 2b.3: a lead left by a specialist carries no acceptance criteria
     # (the proposer cannot set them). Dispatching it derives ONE criterion
     # from its own question (else its title), so the target specialist still

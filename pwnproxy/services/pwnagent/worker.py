@@ -122,6 +122,11 @@ class PwnAgentWorker:
             returning ``(rows, total)``: ``FindingStorage.digest_rows`` is
             the production value. ``None`` (the default) means the digest
             carries no findings.
+        list_finding_evidence: Reader of the session's findings WITH their
+            timestamps for the repeat cutoff (D11)::meth:`FindingStorage
+            .evidence_rows` is the production value. ``None`` falls back to
+            ``list_findings`` (the cutoff then cannot date a finding inside a
+            task's window).
     """
 
     def __init__(
@@ -143,12 +148,14 @@ class PwnAgentWorker:
         get_policies: Callable[[], Awaitable[list[Any]]] | None = None,
         lessons: Any = None,
         list_findings: Callable[[int], Awaitable[tuple[list[dict[str, Any]], int]]] | None = None,
+        list_finding_evidence: Callable[[int], Awaitable[list[dict[str, Any]]]] | None = None,
     ) -> None:
         self._service = service
         self._hunt = hunt
         self._agents = agents
         self._lessons = lessons
         self._list_findings = list_findings
+        self._list_finding_evidence = list_finding_evidence
         self._get_scope = get_scope
         self._llm = llm
         self._config = config
@@ -531,6 +538,7 @@ class PwnAgentWorker:
             lessons=self._lessons,
             get_session_name=lambda: self._session_manager.active_name,
             list_findings=self._list_findings,
+            list_finding_evidence=self._list_finding_evidence,
             get_cartographer_map=(
                 self._cartographer_map
                 if callable(getattr(self._session_manager, "get_cartographer_engine", None))

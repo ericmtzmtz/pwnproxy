@@ -240,6 +240,7 @@ from pwnproxy.services.pwnagent.contracts import (
     transition_task,
 )
 from pwnproxy.services.pwnagent.storage import (
+    HuntLineReopenORM,
     HuntMessageORM,
     HuntParticipantORM,
     HuntTaskORM,
@@ -340,6 +341,15 @@ class PwnAgentMessageNotFound(LookupError):
 
 class PwnAgentParticipantConflict(Exception):
     """A participant with this name already exists (409)."""
+
+
+class PwnAgentLineReopenConflict(Exception):
+    """The investigation line was already reopened once (design D11, 409).
+
+    Raised by :meth:`PwnAgentService.create_task` when a reopen row for the
+    same ``(run_id, line_key)`` collides on its unique index: D11 allows one
+    reopen per line.
+    """
 
 
 class PwnAgentRunTerminal(Exception):
@@ -1232,6 +1242,8 @@ class PwnAgentService:
         kind: str = "work",
         candidate_id: str | None = None,
         blocked_summary: str | None = None,
+        reopen_line_key: str | None = None,
+        reopen_evidence_task_ids: Sequence[str] | None = None,
     ) -> PwnAgentChange:
         """Propose a new work-board task, ``status: proposed`` (D3, D5 ``create_task``).
 
@@ -1254,6 +1266,13 @@ class PwnAgentService:
         orchestrator checks the same thing before calling, and the review
         layer copies the parent's ids, so no caller can bypass the rule.
 
+        ``reopen_line_key``/``reopen_evidence_task_ids`` (design D11) record
+        one reopen of an exhausted investigation line in the SAME transaction
+        as the task: the caller has already validated the reopen
+        (:func:`task_lines.reopen_verdict`). The unique ``(run_id, line_key)``
+        index makes a second reopen of the same line an ``IntegrityError``,
+        surfaced as :class:`PwnAgentLineReopenConflict`.
+
         Raises:
             FieldTooLarge: Any text field exceeds its D3 byte cap.
             ValueError: ``acceptance`` is not a valid criteria list, or
@@ -1262,6 +1281,7 @@ class PwnAgentService:
                 an id that is not a task of this run).
             HuntRunNotFound: Unknown run id (404).
             PwnAgentRunTerminal: The run is already terminal (D17, 409).
+            PwnAgentLineReopenConflict: The line was already reopened once.
         """
         sanitized_title = sanitize_text(title)
         _check_field_size("title", sanitized_title)
@@ -1327,7 +1347,27 @@ class PwnAgentService:
         )
         async with self._factory() as session:
             session.add(row)
-            await session.commit()
+            if reopen_line_key is not None:
+                # D11 reopen: one row per line per run, written in the same
+                # transaction as the task that used it. The unique index
+                # makes a second reopen an IntegrityError, never a race.
+                session.add(
+                    HuntLineReopenORM(
+                        run_id=run_id,
+                        line_key=reopen_line_key,
+                        evidence_task_ids=json.dumps(
+                            list(reopen_evidence_task_ids or ())
+                        ),
+                        reopened_at=now,
+                    )
+                )
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                raise PwnAgentLineReopenConflict(
+                    "the line was already reopened once"
+                ) from None
         events = await self._emit_hunt_event(
             run_id,
             # create_task is always an orchestrator action (D5); created_by
@@ -1966,6 +2006,34 @@ class PwnAgentService:
             [_task_item(row, report_id=reports.get(row.id)) for row in rows]
         )
         return PwnAgentChange(item={"tasks": items})
+
+    async def list_line_reopens(self, run_id: str) -> list[dict[str, Any]]:
+        """The run's accepted line reopens (design D11), oldest first.
+
+        A read used by the repeat cutoff (``task_lines``) to know which
+        exhausted lines were already reopened once. Each row is
+        ``{run_id, line_key, evidence_task_ids, reopened_at}``; a session
+        database from before the table existed answers ``[]`` (a missing
+        table does not break the board, same tolerance as ``hunt_reports``).
+        """
+        async with self._factory() as session:
+            query = select(HuntLineReopenORM).where(HuntLineReopenORM.run_id == run_id)
+            query = query.order_by(HuntLineReopenORM.id.asc())
+            try:
+                result = await session.execute(query)
+            except OperationalError:
+                logger.debug("hunt_line_reopens not readable yet", exc_info=True)
+                return []
+            rows = list(result.scalars().all())
+        return [
+            {
+                "run_id": row.run_id,
+                "line_key": row.line_key,
+                "evidence_task_ids": _loads(row.evidence_task_ids, []),
+                "reopened_at": row.reopened_at,
+            }
+            for row in rows
+        ]
 
     async def release_tasks(self, run_id: str) -> tuple[PwnAgentChange, ...]:
         """Return *run_id*'s ``in_progress`` tasks to ``proposed`` (D4 cut-turn cleanup).
