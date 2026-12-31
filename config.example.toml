@@ -116,14 +116,38 @@ max_parallel_tasks = 3
 # Each provider lives in its own sub-section ([ai.ollama], [ai.openai],
 # [ai.anthropic]) with model / base_url / reasoning_effort keys.
 #
-# input_price_per_mtok / output_price_per_mtok: what the configured model
-# costs, in USD per million tokens. They price a call (LLMResponse.cost_usd,
-# and the cost_usd column of the ai_usage ledger) ONLY when the provider
-# reports no cost of its own — OpenRouter's usage.cost always wins, an
-# Ollama call is always 0.0 — and only when the requested model is the one
-# configured above. Set BOTH keys or NEITHER: a single one is a config
-# error, as are negative, infinite or NaN values. Left unset, the cost of a
-# call is simply unknown (NULL), never read as free.
+# Where a call's cost comes from (LLMResponse.cost_usd, and the cost_usd
+# column of the ai_usage ledger), in this order — sources are never mixed
+# within one call:
+#   1. the cost the provider reports in its own response: OpenRouter's
+#      usage.cost (plus the BYOK upstream charge when present) always wins;
+#      an Ollama call is always 0.0;
+#   2. otherwise the price the backend publishes for the EXACT model
+#      requested, read from GET {base_url}/models (Wafer's wafer.pricing in
+#      USD, OpenRouter's per-token pricing strings). This is what keeps
+#      costs right without editing this file when rates change, and it also
+#      prices a model the config never names (a role pinned to another model
+#      of the same provider);
+#   3. otherwise the keys below, as a FALLBACK for providers that publish no
+#      prices;
+#   4. otherwise unknown (NULL), never read as free.
+#
+# input_price_per_mtok / output_price_per_mtok (fallback): what the
+# configured model costs, in USD per million tokens. They only apply when
+# neither the response nor the provider's catalogue gives a price, and only
+# when the requested model is the one configured above. Set BOTH keys or
+# NEITHER: a single one is a config error, as are negative, infinite or NaN
+# values.
+#
+# cached_input_price_per_mtok (fallback): optional, what the configured model
+# charges for prompt tokens served from its cache (OpenAI's
+# usage.prompt_tokens_details.cached_tokens, DeepSeek's
+# usage.prompt_cache_hit_tokens). It requires the other two prices and has
+# the same validation; 0 is a valid price. When left unset — here or in the
+# provider's catalogue — cached prompt tokens are charged at the full input
+# price, so a call is never priced lower than its prompt tokens cost.
+#
 # [ai.openai]
 # input_price_per_mtok = 0.15
 # output_price_per_mtok = 0.60
+# cached_input_price_per_mtok = 0.075

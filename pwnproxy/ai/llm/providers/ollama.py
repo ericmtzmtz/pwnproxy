@@ -120,6 +120,7 @@ class OllamaProvider(Provider):
         reasoning_effort: str | None = None,
         input_price_per_mtok: float | None = None,
         output_price_per_mtok: float | None = None,
+        cached_input_price_per_mtok: float | None = None,
     ):
         # Every ``Provider.__init__`` parameter must be accepted here too:
         # ``build_providers`` passes them all by keyword (see ai.md trap).
@@ -131,6 +132,7 @@ class OllamaProvider(Provider):
             reasoning_effort=reasoning_effort,
             input_price_per_mtok=input_price_per_mtok,
             output_price_per_mtok=output_price_per_mtok,
+            cached_input_price_per_mtok=cached_input_price_per_mtok,
         )
 
     async def generate(self, request: LLMRequest, http: httpx.AsyncClient) -> LLMResponse:

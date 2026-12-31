@@ -101,8 +101,14 @@ class LLMResponse(BaseModel):
     text: str
     provider: str
     model: str
+    #: Total prompt tokens the backend billed (cached and fresh together).
     input_tokens: int = 0
     output_tokens: int = 0
+    #: Part of ``input_tokens`` the backend served from its prompt cache.
+    #: ``input_tokens`` keeps its meaning (the whole prompt), so token
+    #: counters do not change; this only splits the input for pricing.
+    #: Zero when the provider reports no cached tokens.
+    cached_input_tokens: int = 0
     latency_ms: int = 0
     #: Wire-level stop signal, normalized to ``"length"`` when the answer died
     #: at the output-token cap (Anthropic's ``max_tokens`` maps to it) and to

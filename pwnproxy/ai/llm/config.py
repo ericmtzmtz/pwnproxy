@@ -87,6 +87,12 @@ class ProviderSettings(BaseModel):
     input_price_per_mtok: float | None = None
     #: USD charged per million output tokens; see ``input_price_per_mtok``.
     output_price_per_mtok: float | None = None
+    #: USD charged per million cached input tokens (prompt tokens the backend
+    #: served from its cache, usually cheaper than fresh input). Optional: it
+    #: requires ``input_price_per_mtok`` and ``output_price_per_mtok`` (which
+    #: must still be set together), and ``None`` means cached tokens are priced
+    #: at the full input price — never understated. Zero is a valid price.
+    cached_input_price_per_mtok: float | None = None
 
     @model_validator(mode="after")
     def _normalize_reasoning_effort(self) -> "ProviderSettings":
@@ -103,10 +109,19 @@ class ProviderSettings(BaseModel):
         One price on its own would silently price half a call at zero, so
         it is a config error, as are negative, infinite and NaN values
         (pydantic lets those floats through by default). Zero is allowed:
-        it is an explicit "this model costs nothing" statement.
+        it is an explicit "this model costs nothing" statement. The optional
+        ``cached_input_price_per_mtok`` follows the same finite, non-negative
+        rule and only makes sense next to the other two, so it is rejected
+        on its own.
         """
         in_price = self.input_price_per_mtok
         out_price = self.output_price_per_mtok
+        cached_price = self.cached_input_price_per_mtok
+        if cached_price is not None and (in_price is None or out_price is None):
+            raise LLMConfigError(
+                "cached_input_price_per_mtok requires input_price_per_mtok and "
+                "output_price_per_mtok (USD per million tokens); both must be set"
+            )
         if (in_price is None) != (out_price is None):
             only = "input_price_per_mtok" if in_price is not None else "output_price_per_mtok"
             raise LLMConfigError(
@@ -116,6 +131,7 @@ class ProviderSettings(BaseModel):
         for field, value in (
             ("input_price_per_mtok", in_price),
             ("output_price_per_mtok", out_price),
+            ("cached_input_price_per_mtok", cached_price),
         ):
             if value is not None and (not math.isfinite(value) or value < 0):
                 raise LLMConfigError(
@@ -168,6 +184,7 @@ def load_llm_config(config_dir: Path | None = None) -> LLMSettings:
             reasoning_effort=_section(data, "ollama").get("reasoning_effort"),
             input_price_per_mtok=_section(data, "ollama").get("input_price_per_mtok"),
             output_price_per_mtok=_section(data, "ollama").get("output_price_per_mtok"),
+            cached_input_price_per_mtok=_section(data, "ollama").get("cached_input_price_per_mtok"),
         ),
         openai=ProviderSettings(
             model=(_section(data, "openai").get("model") or "gpt-4o-mini"),
@@ -176,6 +193,7 @@ def load_llm_config(config_dir: Path | None = None) -> LLMSettings:
             reasoning_effort=_section(data, "openai").get("reasoning_effort"),
             input_price_per_mtok=_section(data, "openai").get("input_price_per_mtok"),
             output_price_per_mtok=_section(data, "openai").get("output_price_per_mtok"),
+            cached_input_price_per_mtok=_section(data, "openai").get("cached_input_price_per_mtok"),
         ),
         anthropic=ProviderSettings(
             model=(_section(data, "anthropic").get("model") or "claude-3-5-haiku-latest"),
@@ -184,6 +202,7 @@ def load_llm_config(config_dir: Path | None = None) -> LLMSettings:
             reasoning_effort=_section(data, "anthropic").get("reasoning_effort"),
             input_price_per_mtok=_section(data, "anthropic").get("input_price_per_mtok"),
             output_price_per_mtok=_section(data, "anthropic").get("output_price_per_mtok"),
+            cached_input_price_per_mtok=_section(data, "anthropic").get("cached_input_price_per_mtok"),
         ),
     )
     settings.validate_providers()

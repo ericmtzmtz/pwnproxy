@@ -13,12 +13,14 @@ another.
 """
 import copy
 import json
+import math
 from typing import ClassVar
 
 import httpx
 
 from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse, LLMToolCall
+from pwnproxy.ai.llm.pricing import ModelPrice, PriceSource
 from pwnproxy.ai.llm.providers.base import (
     Provider,
     function_tool_specs,
@@ -55,6 +57,45 @@ def _openrouter_cost(usage: dict) -> float | None:
             if upstream is not None:
                 cost += upstream
     return cost
+
+
+def _usable_token_count(raw: object) -> int | None:
+    """Return *raw* as a non-negative whole token count, or ``None``.
+
+    A token count arriving from the wire must be a real JSON number
+    (``int``/``float``, never ``bool``), finite and non-negative; anything
+    else — missing, negative, boolean, text, malformed container — is not a
+    usable count.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return None
+    count = int(raw)
+    return count if count >= 0 else None
+
+
+def _cached_prompt_tokens(usage: dict, prompt_tokens: int) -> int:
+    """Prompt tokens the backend served from its cache, or ``0``.
+
+    OpenAI-format backends report the cache hit under
+    ``usage.prompt_tokens_details.cached_tokens`` (and the total in
+    ``prompt_tokens`` includes them). DeepSeek spells the same figure
+    ``prompt_cache_hit_tokens`` at the top level, read only when the OpenAI
+    field carries nothing usable. Any value that is not a real, non-negative
+    JSON number (missing, negative, boolean, text, malformed container)
+    reads as ``0``, and the result is capped at the prompt total: cached
+    tokens are a subset of the prompt, never more.
+    """
+    details = usage.get("prompt_tokens_details")
+    cached = _usable_token_count(
+        details.get("cached_tokens") if isinstance(details, dict) else None
+    )
+    if cached is None:
+        cached = _usable_token_count(usage.get("prompt_cache_hit_tokens"))
+    if cached is None:
+        return 0
+    return min(cached, max(prompt_tokens, 0))
 
 
 def _render_message(
@@ -163,9 +204,60 @@ class OpenAIProvider(Provider):
     name: ClassVar[str] = "openai"
     default_model: ClassVar[str] = "gpt-4o-mini"
 
+    def __init__(
+        self,
+        model: str | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        timeout_s: float = 30.0,
+        reasoning_effort: str | None = None,
+        input_price_per_mtok: float | None = None,
+        output_price_per_mtok: float | None = None,
+        cached_input_price_per_mtok: float | None = None,
+        price_source: PriceSource | None = None,
+    ) -> None:
+        # ``price_source`` reads the prices the backend publishes for the
+        # requested model (``GET {base_url}/models``) and is the FIRST price
+        # source of a call; the configured ``*_price_per_mtok`` keys stay as
+        # the fallback. ``None`` (direct construction in unit tests) disables
+        # the lookup entirely, so a test whose MockTransport only answers
+        # chat completions is never sent an extra GET.
+        super().__init__(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            timeout_s=timeout_s,
+            reasoning_effort=reasoning_effort,
+            input_price_per_mtok=input_price_per_mtok,
+            output_price_per_mtok=output_price_per_mtok,
+            cached_input_price_per_mtok=cached_input_price_per_mtok,
+        )
+        self.price_source = price_source
+
     @property
     def default_base_url(self) -> str:
         return "https://api.openai.com/v1"
+
+    def _api_price(
+        self, price: ModelPrice, *, input_tokens: int, output_tokens: int, cached_input_tokens: int
+    ) -> float:
+        """Price a call from one published price, never mixing sources.
+
+        Input and output always come from *price*. Cached tokens use the
+        published cached rate; when the provider publishes none they pay the
+        full published input price (never understated). With no published
+        cached rate the whole prompt is billed at the input price, which is
+        exactly what ``Provider._configured_cost`` computes when this price
+        is passed to it.
+        """
+        cached_rate = (
+            price.cached_input if price.cached_input is not None else price.input
+        )
+        cached = min(max(cached_input_tokens, 0), max(input_tokens, 0))
+        fresh = input_tokens - cached
+        return (
+            fresh * price.input + cached * cached_rate + output_tokens * price.output
+        ) / 1_000_000
 
     async def generate(self, request: LLMRequest, http: httpx.AsyncClient) -> LLMResponse:
         # ``request.model`` may carry a ``#effort`` suffix in code; the request
@@ -206,14 +298,37 @@ class OpenAIProvider(Provider):
         usage = data.get("usage") or {}
         input_tokens = int(usage.get("prompt_tokens") or 0)
         output_tokens = int(usage.get("completion_tokens") or 0)
-        # Cost order: OpenRouter's own accounting when this endpoint is
-        # OpenRouter; otherwise (or when it reported nothing usable) the
-        # configured per-token prices, which only apply to the configured
-        # model; otherwise unknown (None), never a guessed zero.
+        cached_input_tokens = _cached_prompt_tokens(usage, input_tokens)
+        # Cost order, never mixing sources within one call:
+        # 1. the cost the provider reports in the response (OpenRouter's
+        #    ``usage.cost``, BYOK upstream charge included) always wins;
+        # 2. otherwise the price the backend publishes for the EXACT model
+        #    requested (``GET {base_url}/models``), so a model other than the
+        #    configured one is still priced and config.toml need not follow
+        #    rate changes;
+        # 3. otherwise the configured per-token prices, which only apply to
+        #    the configured model;
+        # 4. otherwise unknown (``None``), never a guessed zero.
+        # Cached prompt tokens are part of ``input_tokens``; the pricing
+        # splits them out (published cached rate, else full input rate).
         cost_usd = _openrouter_cost(usage) if _is_openrouter(self.base_url) else None
+        if cost_usd is None and self.price_source is not None:
+            api_price = await self.price_source.price_for(
+                self.base_url, payload_model, api_key=self.api_key, http=http
+            )
+            if api_price is not None:
+                cost_usd = self._api_price(
+                    api_price,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cached_input_tokens=cached_input_tokens,
+                )
         if cost_usd is None:
             cost_usd = self._configured_cost(
-                input_tokens=input_tokens, output_tokens=output_tokens, model=payload_model
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                model=payload_model,
+                cached_input_tokens=cached_input_tokens,
             )
         return LLMResponse(
             text=message.get("text") or message.get("content") or "",
@@ -221,6 +336,7 @@ class OpenAIProvider(Provider):
             model=data.get("model", payload["model"]),
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
             latency_ms=getattr(self, "last_latency_ms", 0),
             # OpenAI already spells the tool-call stop "tool_calls" natively —
             # no normalization needed, unlike Anthropic/Ollama.
