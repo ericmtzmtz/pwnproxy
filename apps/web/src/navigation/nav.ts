@@ -73,6 +73,59 @@ export function activeHrefFor(current: string): string | null {
   return null;
 }
 
+/**
+ * Same as {@link activeHrefFor}, from a browser pathname: a trailing slash
+ * (`/scope/`, which static hosts may serve) still maps to its section.
+ */
+export function activeHrefForPath(pathname: string): string | null {
+  const trimmed = pathname.replace(/\/+$/, "") || "/";
+  return activeHrefFor(trimmed);
+}
+
+/**
+ * Sidebar link classes. The server render (Sidebar.astro) and the runtime
+ * highlight that runs on client-side navigations both build their rows here,
+ * so the two can never drift apart.
+ */
+export const NAV_LINK_CLASSES =
+  "flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm leading-5 font-medium transition-colors";
+export const NAV_LINK_ACTIVE_CLASSES = "bg-primary-800/40 text-primary-200";
+export const NAV_LINK_IDLE_CLASSES = "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200";
+
+export function navLinkClass(active: boolean): string {
+  return `${NAV_LINK_CLASSES} ${active ? NAV_LINK_ACTIVE_CLASSES : NAV_LINK_IDLE_CLASSES}`;
+}
+
+/** Minimal shape of an anchor for the runtime highlight (a DOM anchor fits it). */
+export interface NavLinkElement {
+  getAttribute(name: string): string | null;
+  setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
+  className: string;
+}
+
+/**
+ * Make the sidebar link list reflect `activeHref`: exactly the matching link
+ * carries `aria-current="page"` and the active row classes; every other link
+ * loses both. Idempotent: a link already in the wanted state is left alone,
+ * so re-running it after a swap (or twice on the same page) changes nothing.
+ */
+export function applyNavHighlight(
+  links: Iterable<{ href: string | null; link: NavLinkElement }>,
+  activeHref: string | null,
+): void {
+  for (const { href, link } of links) {
+    const active = activeHref !== null && href === activeHref;
+    if (active) {
+      if (link.getAttribute("aria-current") !== "page") link.setAttribute("aria-current", "page");
+    } else if (link.getAttribute("aria-current") !== null) {
+      link.removeAttribute("aria-current");
+    }
+    const wanted = navLinkClass(active);
+    if (link.className !== wanted) link.className = wanted;
+  }
+}
+
 export function isActiveItem(item: NavItem, current: string): boolean {
   return activeHrefFor(current) === item.href;
 }

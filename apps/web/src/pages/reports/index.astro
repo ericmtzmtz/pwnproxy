@@ -47,16 +47,24 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
   import { el, svgIcon } from "@/utils/dom";
   import { formatTimestamp } from "@/utils/formatTimestamp";
   import { createLatestGuard } from "@/utils/latestOnly";
+  import { mountPage } from "@/navigation/routerPage";
   import { failureDetail } from "@/utils/sourceResult";
   import { pageRange, pageRangeLabel } from "@/utils/pagination";
   import type { PageRange } from "@/utils/pagination";
   import type { Finding } from "@/api/findings/types";
+
+  // Module scripts run once per document under the ClientRouter: DOM lookups,
+  // listeners and in-flight loads belong to this initializer, which runs on
+  // each astro:page-load where the page exists and stops on astro:before-swap.
+  mountPage(() => {
+  if (!document.getElementById("findings-content")) return;
 
   const findingsDiv = document.getElementById("findings-content") as HTMLDivElement;
   const summaryDiv = document.getElementById("findings-summary");
   const pagerDiv = document.getElementById("findings-pager");
   const filtersDiv = document.getElementById("scanner-filters");
   const filtersError = document.getElementById("filters-error");
+  let disposed = false;
 
   const PER_PAGE = 50;
   let scanner = "all";
@@ -218,6 +226,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
     if (!filtersDiv) return;
     try {
       const summary = await getStatsSummary();
+      if (disposed) return;
       const buttons = scannerFilters(summary.findings_by_scanner).map((f) => {
         const button = el("button", f.scanner === scanner ? FILTER_ACTIVE : FILTER_IDLE, `${f.label} (${f.count})`);
         button.type = "button";
@@ -227,10 +236,11 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
       });
       filtersDiv.replaceChildren(...buttons);
     } catch (err) {
+      if (disposed) return;
       const detail = failureDetail(err);
       showFiltersError(`Scanner counts unavailable — ${detail}. Showing all findings.`);
     } finally {
-      filtersDiv.setAttribute("aria-busy", "false");
+      if (!disposed) filtersDiv.setAttribute("aria-busy", "false");
     }
   }
 
@@ -259,7 +269,7 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
         scanner === "all"
           ? await listFindings(page, PER_PAGE)
           : await listFindingsByScanner(scanner, page, PER_PAGE);
-      if (!guard.isCurrent(ticket)) return;
+      if (disposed || !guard.isCurrent(ticket)) return;
 
       const range = pageRange(page, PER_PAGE, data.total);
       if (range.page !== page) {
@@ -276,13 +286,17 @@ import { ReportGenerator } from "@/components/reports/ReportGenerator";
       findingsDiv.replaceChildren(findingsTable(data.items));
       renderPager(range);
     } catch (err) {
-      if (!guard.isCurrent(ticket)) return;
+      if (disposed || !guard.isCurrent(ticket)) return;
       renderError(failureDetail(err));
     } finally {
-      if (guard.isCurrent(ticket)) findingsDiv.setAttribute("aria-busy", "false");
+      if (!disposed && guard.isCurrent(ticket)) findingsDiv.setAttribute("aria-busy", "false");
     }
   }
 
   void loadFindings();
   void loadFilters();
+  return () => {
+    disposed = true;
+  };
+  });
 </script>

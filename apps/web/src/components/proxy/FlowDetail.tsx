@@ -2,6 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { getFlow, deleteFlow, outscopeFlow } from "@/api/traffic/calls";
 import { createTab } from "@/api/repeater/calls";
 import { buildScanTargetQuery } from "@/utils/scanTarget";
+import { goTo } from "@/navigation/goTo";
 import type { FlowRecord } from "@/api/traffic/types";
 import { listComments, createComment, updateComment, deleteComment } from "@/api/comments/calls";
 import type { Comment } from "@/api/comments/types";
@@ -250,12 +251,12 @@ export function FlowDetail({ flowId, onDeleted, onSendToRepeater }: FlowDetailPr
 
   const handleSendToScanner = () => {
     if (!flow) return;
-    window.location.href = buildScanTargetQuery({
+    goTo(buildScanTargetQuery({
       method: flow.method,
       url: flow.url,
       headers: flow.request_headers || {},
       body: flow.request_body,
-    });
+    }));
   };
 
   if (loading) return <p class="text-xs text-muted-500">Loading…</p>;

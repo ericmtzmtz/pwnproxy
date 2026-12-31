@@ -1,5 +1,6 @@
 ---
 import "@/style.css";
+import { ClientRouter } from "astro:transitions";
 import Sidebar from "@/ui/Sidebar.astro";
 import { NotificationLayer } from "@/components/notification/NotificationLayer";
 import { TokenGate } from "@/components/session/TokenGate";
@@ -51,7 +52,7 @@ const { title, page, fullBleed = false } = Astro.props;
         var hash = window.location.hash || "";
         var match = /(?:^#|&)token=([^&]*)/.exec(hash);
         if (match) {
-          history.replaceState(null, "", window.location.pathname + window.location.search);
+          history.replaceState(history.state, "", window.location.pathname + window.location.search);
           var token = "";
           try {
             token = decodeURIComponent(match[1]).trim();
@@ -88,14 +89,17 @@ const { title, page, fullBleed = false } = Astro.props;
         }
       }
     </script>
+    <ClientRouter />
   </head>
   <body class="flex h-dvh overflow-hidden bg-neutral-950 text-neutral-100">
+    <!-- The sidebar persists across client-side navigations: its list, scroll
+         offset, session name, modals and theme control stay mounted. -->
     <Sidebar current={page} open={false} />
 
     <!-- Backdrop for mobile -->
     <div id="backdrop" class="fixed inset-0 z-30 hidden bg-black/50 max-lg:data-[open=true]:block" />
 
-    <main class="flex min-w-0 flex-1 flex-col overflow-hidden">
+    <main tabindex="-1" class="flex min-w-0 flex-1 flex-col overflow-hidden">
       <!-- Top bar with hamburger -->
       <header class="flex h-12 items-center gap-3 border-b border-neutral-800 bg-neutral-900 px-4 lg:hidden">
         <button id="menu-btn" class="inline-flex h-8 w-8 items-center justify-center rounded-md text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200">
@@ -104,48 +108,94 @@ const { title, page, fullBleed = false } = Astro.props;
         <span class="text-sm font-bold text-neutral-50">pwnproxy</span>
       </header>
 
-      <div class={fullBleed ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "flex-1 overflow-y-auto p-6"}>
+      <div id="content-scroll" class={fullBleed ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "flex-1 overflow-y-auto p-6"}>
         <slot />
       </div>
     </main>
-    <NotificationLayer client:load />
+    <!-- One WebSocket and toast stack for the whole document: it persists, so
+         live toasts survive section changes and never open a second socket. -->
+    <NotificationLayer client:load transition:persist="notification-layer" />
+    <!-- Not persisted on purpose: its whole state derives from localStorage,
+         and each page must re-arm the gate before anything behind it shows. -->
     <TokenGate client:load />
   </body>
 </html>
 
 <script>
-  const sidebar = document.getElementById("sidebar") as HTMLElement;
-  const backdrop = document.getElementById("backdrop") as HTMLElement;
-  const menuBtn = document.getElementById("menu-btn") as HTMLButtonElement;
+  import { installDocumentGuards } from "@/navigation/documentGuards";
+  import { installContentScroll } from "@/navigation/contentScroll";
+  import { mountPage } from "@/navigation/routerPage";
 
-  function openSidebar() {
-    sidebar.dataset.open = "true";
-    if (backdrop) {
-      backdrop.dataset.open = "true";
-      backdrop.classList.remove("hidden");
-    }
-  }
+  installDocumentGuards();
+  installContentScroll();
+
+  // The sidebar persists across navigations, so this element and its listeners
+  // are taken once here; the per-page elements (menu button, backdrop) are
+  // re-bound on every `astro:page-load` through mountPage below.
+  const sidebar = document.getElementById("sidebar");
 
   function closeSidebar() {
+    if (!sidebar) return;
     sidebar.dataset.open = "false";
+    const backdrop = document.getElementById("backdrop");
     if (backdrop) {
       backdrop.dataset.open = "false";
       backdrop.classList.add("hidden");
     }
   }
 
-  menuBtn?.addEventListener("click", openSidebar);
-  backdrop?.addEventListener("click", closeSidebar);
+  function openSidebar() {
+    if (!sidebar) return;
+    sidebar.dataset.open = "true";
+    const backdrop = document.getElementById("backdrop");
+    if (backdrop) {
+      backdrop.dataset.open = "true";
+      backdrop.classList.remove("hidden");
+    }
+  }
 
-  // Close sidebar on nav link click (mobile)
-  sidebar.querySelectorAll("a").forEach((a) => {
-    a.addEventListener("click", () => {
-      if (window.innerWidth < 1024) closeSidebar();
-    });
+  // Close the mobile drawer when a nav link inside the persisted sidebar is
+  // clicked (delegated once: the links never leave the document).
+  sidebar?.addEventListener("click", (event) => {
+    const target = event.target as Element | null;
+    if (!target || !target.closest("a")) return;
+    if (window.innerWidth < 1024) closeSidebar();
   });
 
-  // Close on Escape
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && sidebar.dataset.open === "true") closeSidebar();
+  // Escape closes the drawer: a document-level listener registered once.
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && sidebar?.dataset.open === "true") closeSidebar();
+  });
+
+  let hasNavigated = false;
+  document.addEventListener("astro:before-preparation", () => {
+    hasNavigated = true;
+  });
+
+  mountPage(() => {
+    const menuBtn = document.getElementById("menu-btn");
+    const backdrop = document.getElementById("backdrop");
+
+    const onMenuClick = () => openSidebar();
+    const onBackdropClick = () => closeSidebar();
+    menuBtn?.addEventListener("click", onMenuClick);
+    backdrop?.addEventListener("click", onBackdropClick);
+
+    // A navigation from a toast, goTo() or the back button starts with the
+    // drawer closed, exactly like a fresh page load.
+    closeSidebar();
+
+    // Keyboard and screen-reader users land on the new content; the router
+    // announces the new route in its own live region. A fresh document load
+    // keeps the browser's own focus handling.
+    if (hasNavigated) {
+      const main = document.querySelector<HTMLElement>("main");
+      main?.focus({ preventScroll: true });
+    }
+
+    return () => {
+      menuBtn?.removeEventListener("click", onMenuClick);
+      backdrop?.removeEventListener("click", onBackdropClick);
+    };
   });
 </script>

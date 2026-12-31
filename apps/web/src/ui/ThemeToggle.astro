@@ -54,10 +54,13 @@ const options = [
       .forEach((radio) => { radio.checked = radio.value === pref; });
   }
 
-  let stored: ReturnType<typeof readStoredTheme> = "system";
-  try { stored = readStoredTheme(window.localStorage); } catch { stored = "system"; }
-  apply(stored);
+  function storedPreference() {
+    try { return readStoredTheme(window.localStorage); } catch { return "system"; }
+  }
+  apply(storedPreference());
 
+  // Inside the persisted sidebar: the radios never leave the document, so
+  // their listeners are bound once here.
   document.querySelectorAll<HTMLInputElement>('input[name="pwnproxy-theme"]').forEach((radio) => {
     radio.addEventListener("change", () => {
       if (!radio.checked) return;
@@ -65,7 +68,13 @@ const options = [
       apply(radio.value);
     });
   });
+  // The window survives navigations; storage events are heard once.
   window.addEventListener("storage", (event) => {
     if (event.key === THEME_STORAGE_KEY) apply(event.newValue);
   });
+  // The ClientRouter swaps <head> on every navigation, so the server's
+  // `content="light dark"` meta comes back. Re-apply the stored preference in
+  // `astro:after-swap` (before the new frame is painted) so a light theme
+  // never flashes dark and the meta always mirrors localStorage.
+  document.addEventListener("astro:after-swap", () => apply(storedPreference()));
 </script>

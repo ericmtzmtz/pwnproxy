@@ -83,9 +83,22 @@ export function useWebSocket({
   }, [url, reconnectDelay, maxReconnectDelay]);
 
   const disconnect = useCallback(() => {
-    if (timerRef.current) clearTimeout(timerRef.current);
-    wsRef.current?.close();
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    const ws = wsRef.current;
     wsRef.current = null;
+    if (ws) {
+      // Detach the handlers before closing: the socket's own `onclose` would
+      // otherwise schedule a reconnect after an intentional close (for
+      // example when the island unmounts on a client-side navigation).
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.close();
+    }
     setConnected(false);
   }, []);
 
