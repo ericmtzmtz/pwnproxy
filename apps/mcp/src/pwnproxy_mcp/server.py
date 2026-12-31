@@ -92,6 +92,7 @@ from .instructions import MCP_INSTRUCTIONS
 from .intruder_tools import register_intruder_tools
 from .plugin_tools import register_plugin_tools
 from .proxy_tools import register_proxy_tools
+from .pwnagent_tools import register_pwnagent_tools
 from .raw_tools import register_raw_tools
 from .repeater_tools import register_repeater_tools
 from .scan_tools import build_scan_params, register_scan_tools
@@ -222,6 +223,9 @@ def _register_tools(mcp):
     register_scan_tools(mcp, get_client=get_client, _ok=_ok)
     register_cartographer_tools(mcp, get_client=get_client, _ok=_ok)
     register_hunt_tools(mcp, get_client=get_client, _ok=_ok)
+    # ``pwnagent_tools``: five tools over /pwnagent (state/chat/board/coverage
+    # read-only + the one external message write). No kick/answer/decide/stop.
+    register_pwnagent_tools(mcp, get_client=get_client, _ok=_ok)
 
     @mcp.tool()
     async def health_check() -> str:
