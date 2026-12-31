@@ -9,7 +9,7 @@ matches through the path or the query string.
 
 from urllib.parse import urlparse
 
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.sql.elements import ColumnElement
 
 from pwnproxy.shared.db import FlowRecord
@@ -31,17 +31,28 @@ def _escape_like(value: str) -> str:
     )
 
 
+#: Allowed hundreds digit for the ``status_class`` filter.
+STATUS_CLASSES = (2, 3, 4, 5)
+
+
 def build_flow_filters(
     *,
     host: str | None = None,
     path_contains: str | None = None,
     method: str | None = None,
     status_code: int | None = None,
+    q: str | None = None,
+    status_class: int | None = None,
 ) -> list[ColumnElement]:
     """Return the SQL conditions for the optional search filters (AND-ed).
 
     Every filter is optional; an empty result means "no filtering", which
     keeps ``since_id``/``limit``/``offset`` behaving exactly as before.
+
+    ``q`` is a case-insensitive substring of the whole URL (host, path or
+    query); ``status_class`` is the hundreds digit (2, 3, 4 or 5) and keeps
+    only flows whose status is in that band. Wildcards in ``q`` match
+    themselves, like every other substring filter here.
     """
     filters: list[ColumnElement] = []
     if host:
@@ -59,10 +70,21 @@ def build_flow_filters(
         )
     if path_contains:
         filters.append(FlowRecord.url.ilike(f"%{_escape_like(path_contains)}%", escape=LIKE_ESCAPE))
+    if q:
+        filters.append(FlowRecord.url.ilike(f"%{_escape_like(q)}%", escape=LIKE_ESCAPE))
     if method:
         filters.append(func.upper(FlowRecord.method) == method.upper())
     if status_code is not None:
         filters.append(FlowRecord.status_code == status_code)
+    if status_class is not None:
+        if status_class not in STATUS_CLASSES:
+            raise ValueError(f"status_class must be one of {STATUS_CLASSES}")
+        filters.append(
+            and_(
+                FlowRecord.status_code >= status_class * 100,
+                FlowRecord.status_code < status_class * 100 + 100,
+            )
+        )
     return filters
 
 
