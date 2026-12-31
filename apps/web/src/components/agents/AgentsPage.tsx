@@ -187,7 +187,11 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
       queryRef.current = next;
       setQuery(next);
       const target = `${window.location.pathname}${buildAgentsQuery(next)}${window.location.hash}`;
-      window.history.pushState({}, "", target);
+      // Spread the ClientRouter's history state (index, sequence, scroll):
+      // a bare `{}` leaves the entry without its index, and back/forward then
+      // breaks the router. Keeping the index makes the entry a router entry
+      // too, so Back/Forward across views still swaps pages and re-reads `?view`.
+      window.history.pushState({ ...(window.history.state ?? {}) }, "", target);
     },
     [],
   );
@@ -215,7 +219,12 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
     })}`;
     const current = `${window.location.pathname}${window.location.search}`;
     if (expected !== current) {
-      window.history.replaceState({}, "", `${expected}${window.location.hash}`);
+      // Preserve the router's history state; see the push above.
+      window.history.replaceState(
+        { ...(window.history.state ?? {}) },
+        "",
+        `${expected}${window.location.hash}`,
+      );
     }
   }, [hydrated, runsLoading, query.view, selectedRunId]);
 

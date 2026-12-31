@@ -12,6 +12,7 @@ import { RepeaterHistory } from "./RepeaterHistory";
 import { CommandPalette } from "./CommandPalette";
 import type { PaletteCommand } from "./CommandPalette";
 import { copyCurlToClipboard } from "./copyCurlToClipboard";
+import { createSaveQueue } from "./saveQueue";
 
 interface TabWithResp {
   meta: RepeaterTab;
@@ -163,9 +164,32 @@ export function RepeaterPage() {
     } catch { /* ignore */ }
   }
 
+  // Debounced saves: the latest raw_request per tab, sent 800 ms after the
+  // last keystroke (see saveQueue.ts for the pending-value rules).
+  const saveQueue = useRef(createSaveQueue());
+  const saveTimers = useRef<Record<number, ReturnType<typeof setTimeout>>>({});
+
+  function scheduleSave(id: number, val: string) {
+    const queue = saveQueue.current;
+    const token = queue.schedule(id, val);
+    if (saveTimers.current[id]) clearTimeout(saveTimers.current[id]);
+    saveTimers.current[id] = setTimeout(async () => {
+      delete saveTimers.current[id];
+      const save = queue.claim(id, token);
+      if (!save) return;
+      try { await updateTab(save.id, { raw_request: save.value }); } catch { /* silent */ }
+    }, 800);
+  }
+
   async function closeTab(id: number, e: MouseEvent) {
     e.stopPropagation();
     if (tabs.length <= 1) return;
+    // A closed tab's pending value is dropped, never flushed on leave.
+    saveQueue.current.cancel(id);
+    if (saveTimers.current[id]) {
+      clearTimeout(saveTimers.current[id]);
+      delete saveTimers.current[id];
+    }
     try { await deleteTab(id); } catch { /* ignore */ }
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.meta.id === id);
@@ -178,16 +202,29 @@ export function RepeaterPage() {
     });
   }
 
-  const saveTimers = useRef<Record<number, ReturnType<typeof setTimeout>>>({});
+  // Leaving the page unmounts the island: the timers stop, but whatever is
+  // still pending is sent once with its last value - typing and changing
+  // section right away must not lose the edit. Nothing here touches state
+  // after unmount.
+  useEffect(() => {
+    const timers = saveTimers.current;
+    const queue = saveQueue.current;
+    return () => {
+      for (const [id, timer] of Object.entries(timers)) {
+        clearTimeout(timer);
+        delete timers[Number(id)];
+      }
+      for (const save of queue.drain()) {
+        void updateTab(save.id, { raw_request: save.value }).catch(() => { /* silent */ });
+      }
+    };
+  }, []);
 
   function updateRequest(id: number, val: string) {
     setTabs((prev) =>
       prev.map((t) => (t.meta.id === id ? { ...t, meta: { ...t.meta, raw_request: val }, modified: true } : t)),
     );
-    if (saveTimers.current[id]) clearTimeout(saveTimers.current[id]);
-    saveTimers.current[id] = setTimeout(async () => {
-      try { await updateTab(id, { raw_request: val }); } catch { /* silent */ }
-    }, 800);
+    scheduleSave(id, val);
   }
 
   async function renameTab(id: number, name: string) {

@@ -193,6 +193,24 @@ test("menu rows stay compact enough to fit the list in a short window", () => {
   assert.match(css, /#sidebar-nav\s*\{[^}]*scrollbar-gutter:\s*stable/);
 });
 
+test("module script keeps the persisted nav scroll across a client-side swap", () => {
+  const moduleStart = sidebar.indexOf("<script>", sidebar.indexOf("</aside>"));
+  assert.ok(moduleStart > -1, "Sidebar.astro has its module script");
+  const moduleScript = sidebar.slice(moduleStart, sidebar.indexOf("</script>", moduleStart));
+  // The aside is moved into the new body during the swap, which resets the nav
+  // to the top: take the offset before the swap and put it back after it.
+  const before = moduleScript.indexOf('document.addEventListener("astro:before-swap"');
+  const after = moduleScript.indexOf('document.addEventListener("astro:after-swap"');
+  const pageLoad = moduleScript.indexOf('document.addEventListener("astro:page-load"');
+  assert.ok(before > -1 && after > before, "saves before the swap and restores after it");
+  assert.ok(pageLoad > after, "the page-load hook runs after the restore hook is installed");
+  assert.ok(moduleScript.includes("nav.scrollTop = clampScrollTop(savedNavScroll, max)"));
+  assert.ok(moduleScript.includes("syncActiveLink();"));
+  assert.ok(moduleScript.includes("refreshBadgeWhenSessionReady();"));
+  // The module hook must be registered once, not per page-load.
+  assert.equal(moduleScript.split('document.addEventListener("astro:page-load"').length - 1, 1);
+});
+
 test("styles enable cross-document view transitions, a still sidebar and reduced-motion opt-out", () => {
   assert.match(css, /@view-transition\s*\{\s*navigation:\s*auto;\s*\}/);
   assert.match(css, /#sidebar\s*\{[^}]*view-transition-name:\s*sidebar/);

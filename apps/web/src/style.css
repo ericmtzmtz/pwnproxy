@@ -295,14 +295,12 @@ dialog::backdrop { background: light-dark(rgba(15, 23, 42, 0.45), rgba(0, 0, 0, 
    The sandbox attribute itself is untouched. */
 .target-frame { color-scheme: only light; background: var(--color-target-canvas); }
 
-/* Cross-document view transitions: each section is its own HTML document, so
-   every click used to show a blank frame while the next one loaded. With the
-   opt-in below the browser keeps the old snapshot painted until the new page
-   is ready and cross-fades the content in 100 ms (Firefox, which has no
-   cross-document transitions yet, simply navigates as before). The sidebar
-   gets its own view-transition-name: it is taken out of the root snapshot and
-   painted untouched, so the list stays exactly where it was. Reduced motion
-   turns the whole thing off. */
+/* View transitions: the ClientRouter swaps section content in the same
+   document, and the sidebar (transition:persist) is taken out of the root
+   snapshot by its own view-transition-name, so only the content cross-fades in
+   100 ms. The cross-document opt-in below still covers full document loads
+   (reloads, session switches, typed URLs), which keep the same look; reduced
+   motion turns both the cross-document and the same-document animations off. */
 @view-transition {
   navigation: auto;
 }
@@ -319,6 +317,18 @@ dialog::backdrop { background: light-dark(rgba(15, 23, 42, 0.45), rgba(0, 0, 0, 
    list never blurs, only the active-link highlight changes. */
 ::view-transition-old(sidebar),
 ::view-transition-new(sidebar) { animation-duration: 0s; }
+/* Same-document transitions honour reduced motion too: no fades at all. */
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-image-pair(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+/* main receives focus after a client-side navigation (tabindex="-1"); it is
+   not an interactive control, so no focus ring on it. */
+main:focus { outline: none; }
 
 /* Reserve the nav's scrollbar track so showing or hiding it (compact list
    vs. a short window) never shifts the labels sideways. */

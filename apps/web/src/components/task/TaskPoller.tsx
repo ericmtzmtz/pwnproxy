@@ -59,9 +59,11 @@ export function TaskPoller({ taskId, onComplete }: TaskPollerProps) {
 
   useEffect(() => {
     let active = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
     calledRef.current = false;
 
     const tick = async () => {
+      if (!active) return;
       try {
         const t = await pollTask(taskId);
         if (!active) return;
@@ -82,13 +84,17 @@ export function TaskPoller({ taskId, onComplete }: TaskPollerProps) {
           }
         }
       } catch {
-        if (active) setTimeout(tick, 1000);
+        if (active) retryTimer = setTimeout(tick, 1000);
       }
     };
 
     tick();
     const interval = setInterval(tick, 1000);
-    return () => { active = false; clearInterval(interval); };
+    return () => {
+      active = false;
+      if (retryTimer !== null) clearTimeout(retryTimer);
+      clearInterval(interval);
+    };
   }, [taskId]);
 
   if (!task) {

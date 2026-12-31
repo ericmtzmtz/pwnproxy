@@ -206,7 +206,9 @@ export function readScanTargetFromCurrentLocation(): ReadScanTargetResult {
       p.delete("seed");
       const qs = p.toString();
       const clean = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
-      window.history.replaceState(null, "", clean);
+      // Keep the ClientRouter's history state (index, sequence, scroll) so
+      // back/forward still sees this entry as the router's own.
+      window.history.replaceState(window.history.state, "", clean);
     } catch {
       // Never block rendering over URL cosmetics.
     }

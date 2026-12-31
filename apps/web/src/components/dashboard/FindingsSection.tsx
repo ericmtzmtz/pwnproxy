@@ -25,7 +25,9 @@ function writeParams(severity: string | null, verdict: string | null, page: numb
   if (page > 1) p.set("page", String(page));
   const qs = p.toString();
   const url = qs ? `${location.pathname}?${qs}` : location.pathname;
-  history.replaceState(null, "", url);
+  // Keep the ClientRouter's history state (index, sequence, scroll): replacing
+  // it with null would make the router ignore the entry on back/forward.
+  history.replaceState(history.state, "", url);
 }
 
 const VERDICT_OPTIONS = [

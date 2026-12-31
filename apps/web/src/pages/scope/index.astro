@@ -123,7 +123,14 @@ import Card from "@/ui/Card.astro";
   import { getScope, updateScope } from "@/api/scope/calls";
   import type { ScopeConfig } from "@/api/scope/calls";
   import { el } from "@/utils/dom";
+  import { mountPage } from "@/navigation/routerPage";
   import { failureDetail } from "@/utils/sourceResult";
+
+  // Module scripts run once per document under the ClientRouter: the page's
+  // DOM, listeners and in-flight loads belong to this initializer, which runs
+  // on each astro:page-load where the page exists and stops on astro:before-swap.
+  mountPage(() => {
+  if (!document.getElementById("scope-status-bar")) return;
 
   let scope: ScopeConfig = {
     in_scope: [],
@@ -136,6 +143,8 @@ import Card from "@/ui/Card.astro";
   let loaded = false;
   /** A save is in flight; the toggle does not take a second click. */
   let saving = false;
+  /** Set by the cleanup: a late response must not render into the next page. */
+  let disposed = false;
 
   const errorBox = document.getElementById("scope-error");
   const includeList = document.getElementById("include-list") as HTMLDivElement;
@@ -202,12 +211,14 @@ import Card from "@/ui/Card.astro";
     setControlsEnabled(false);
     try {
       scope = await getScope();
+      if (disposed) return false;
       loaded = true;
       setControlsEnabled(true);
       if (!options.keepError) clearError();
       renderAll();
       return true;
     } catch (err) {
+      if (disposed) return false;
       loaded = false;
       renderLoadFailure(failureDetail(err));
       return false;
@@ -217,9 +228,11 @@ import Card from "@/ui/Card.astro";
   async function saveScope(action: string): Promise<boolean> {
     try {
       await updateScope(scope);
+      if (disposed) return false;
       clearError();
       return true;
     } catch (err: unknown) {
+      if (disposed) return false;
       const message = err instanceof Error ? err.message : "Failed to update scope";
       window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
         detail: { title: "Scope not saved", message, severity: "error" },
@@ -276,6 +289,7 @@ import Card from "@/ui/Card.astro";
     scope.enabled = next;
     renderScopeStatus();
     const ok = await saveScope(next ? "Turning the scope on" : "Turning the scope off");
+    if (disposed) return;
     saving = false;
     if (!loaded) return;
     renderScopeStatus();
@@ -445,4 +459,8 @@ import Card from "@/ui/Card.astro";
   });
 
   void loadScope();
+  return () => {
+    disposed = true;
+  };
+  });
 </script>

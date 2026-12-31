@@ -1,6 +1,15 @@
 ---
 import ThemeToggle from "@/ui/ThemeToggle.astro";
-import { DASHBOARD_ITEM, NAV_GROUPS, NAV_ITEMS, activeHrefFor, groupHeadingId } from "@/navigation/nav.ts";
+import {
+  DASHBOARD_ITEM,
+  NAV_GROUPS,
+  NAV_ITEMS,
+  NAV_LINK_ACTIVE_CLASSES,
+  NAV_LINK_CLASSES,
+  NAV_LINK_IDLE_CLASSES,
+  activeHrefFor,
+  groupHeadingId,
+} from "@/navigation/nav.ts";
 import NavIcon from "@/ui/NavIcon.astro";
 
 export interface Props {
@@ -13,12 +22,12 @@ const activeHref = activeHrefFor(current);
 const settings = NAV_ITEMS.find((item) => item.href === "/settings")!;
 
 function linkClass(href: string): string {
-  // Compact rows (py-1.5 + leading-5 = 32px tall, above the 28px target) so
-  // the whole list fits the viewport without scrolling on a 900px window.
-  return `flex items-center gap-2.5 rounded-md px-3 py-1.5 text-sm leading-5 font-medium transition-colors ${
-    activeHref === href
-      ? "bg-primary-800/40 text-primary-200"
-      : "text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200"
+  // Compact text-sm rows (py-1.5 + leading-5 = 32px tall, above the 28px
+  // target) so the whole list fits the viewport without scrolling on a 900px
+  // window. The class strings live in nav.ts next to the runtime highlight
+  // that re-applies them after client-side navigations.
+  return `${NAV_LINK_CLASSES} ${
+    activeHref === href ? NAV_LINK_ACTIVE_CLASSES : NAV_LINK_IDLE_CLASSES
   }`;
 }
 ---
@@ -26,6 +35,7 @@ function linkClass(href: string): string {
 <aside
   id="sidebar"
   data-open={open}
+  transition:persist="sidebar"
   class="flex h-full flex-col border-r border-neutral-800 bg-neutral-900 transition-transform duration-200 max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:data-[open=false]:-translate-x-full lg:relative"
 >
   <div class="flex shrink-0 items-center gap-2 border-b border-neutral-800 px-4 py-3">
@@ -101,10 +111,12 @@ function linkClass(href: string): string {
 </aside>
 
 <script is:inline>
-  // Sidebar scroll memory. Each section is its own HTML document, so the nav
-  // would otherwise start at the top on every click. This inline script runs
-  // before first paint: it restores the saved offset, then nudges the nav
-  // just enough to keep the current link fully visible.
+  // Sidebar scroll memory. A full document load (reload, typed URL) would
+  // otherwise start the nav at the top. This inline script runs before first
+  // paint: it restores the saved offset, then nudges the nav just enough to
+  // keep the current link fully visible. Client-side navigations keep the
+  // persisted sidebar as it is; the module below re-syncs the active link on
+  // every `astro:page-load`.
   // It sits AFTER </aside> on purpose: the nav is a flex child of the
   // sidebar, and its height only settles once the footer below it is parsed.
   // Read any earlier, the nav measures taller than it ends up (measured
@@ -195,8 +207,12 @@ function linkClass(href: string): string {
   import { API_BASE } from "@/core";
   import { apiFetch } from "@/api/client";
   import { getStatus } from "@/api/interceptor/calls";
-  import { updateInterceptorBadge } from "@/navigation/nav";
+  import { activeHrefForPath, applyNavHighlight, updateInterceptorBadge } from "@/navigation/nav";
+  import { SIDEBAR_REVEAL_MARGIN, clampScrollTop, revealScrollTop } from "@/navigation/sidebarScroll";
 
+  // The sidebar persists across client-side navigations (see the aside's
+  // `transition:persist`), so its module runs once and every element below
+  // stays in the document: listeners are bound once and never duplicated.
   const nameEl = document.getElementById("sidebar-session-name");
   const toggleBtn = document.getElementById("sidebar-sessions-toggle");
   const sessionsPop = document.getElementById("sidebar-sessions-pop");
@@ -251,6 +267,8 @@ function linkClass(href: string): string {
       body: JSON.stringify({ action: "load", name }),
     });
     localStorage.setItem("session-active", name);
+    // A real document reload on purpose: every island must fetch its data
+    // again for the new session, so this stays outside the ClientRouter.
     window.location.reload();
   }
 
@@ -261,6 +279,7 @@ function linkClass(href: string): string {
       body: JSON.stringify({ action: "create", name: name.trim() }),
     });
     localStorage.setItem("session-active", name.trim());
+    // Real reload on purpose, same reason as loadSession().
     window.location.reload();
   }
 
@@ -288,15 +307,18 @@ function linkClass(href: string): string {
       .then((status) => updateInterceptorBadge(badge, status.pending_count))
       .catch(() => updateInterceptorBadge(badge, null));
   }
-  if (document.documentElement.classList.contains("needs-session")) {
-    new MutationObserver((_, observer) => {
+  function refreshBadgeWhenSessionReady(): void {
+    if (!document.documentElement.classList.contains("needs-session")) {
+      refreshInterceptorBadge();
+      return;
+    }
+    const observer = new MutationObserver((_, obs) => {
       if (!document.documentElement.classList.contains("needs-session")) {
-        observer.disconnect();
+        obs.disconnect();
         refreshInterceptorBadge();
       }
-    }).observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
-  } else {
-    refreshInterceptorBadge();
+    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
   }
 
   /* ── Switch modal ── */
@@ -354,5 +376,66 @@ function linkClass(href: string): string {
   newClose?.addEventListener("click", () => closeModal(newModal));
   newModal?.addEventListener("click", (e) => {
     if (e.target === newModal) closeModal(newModal);
+  });
+
+  /* ── Active link after client-side navigations ── */
+  // The aside is persisted, so its markup keeps the previous page's
+  // aria-current and active classes until this runs on every astro:page-load.
+  // The router never knows the route list: the href rule lives in nav.ts, the
+  // same one the server render uses.
+  function revealActiveLink(nav: HTMLElement): void {
+    const active = nav.querySelector<HTMLElement>('a[aria-current="page"]');
+    if (!active) return;
+    const navRect = nav.getBoundingClientRect();
+    const linkRect = active.getBoundingClientRect();
+    const itemTop = linkRect.top - navRect.top + nav.scrollTop;
+    nav.scrollTop = revealScrollTop({
+      scrollTop: nav.scrollTop,
+      clientHeight: nav.clientHeight,
+      scrollHeight: nav.scrollHeight,
+      itemTop,
+      itemHeight: linkRect.height,
+      margin: SIDEBAR_REVEAL_MARGIN,
+    });
+  }
+
+  // The persisted aside is lifted out of <body> and moved into the new one
+  // during the swap, and a moved scroll container comes back at the top. Save
+  // the nav offset before the swap and put it back in `astro:after-swap` -
+  // inside the view transition's update step, before the new sidebar snapshot
+  // is taken - so the list never paints at the top and then jumps. The active
+  // link is revealed afterwards on `astro:page-load` if it is out of view.
+  let savedNavScroll: number | null = null;
+  document.addEventListener("astro:before-swap", () => {
+    const nav = document.getElementById("sidebar-nav");
+    savedNavScroll = nav ? nav.scrollTop : null;
+  });
+  document.addEventListener("astro:after-swap", () => {
+    if (savedNavScroll === null) return;
+    const nav = document.getElementById("sidebar-nav");
+    if (nav) {
+      const max = nav.scrollHeight - nav.clientHeight;
+      nav.scrollTop = clampScrollTop(savedNavScroll, max);
+    }
+    savedNavScroll = null;
+  });
+
+  function syncActiveLink(): void {
+    const activeHref = activeHrefForPath(window.location.pathname);
+    const links = Array.from(document.querySelectorAll<HTMLAnchorElement>("#sidebar a[href]"));
+    applyNavHighlight(
+      links.map((link) => ({ href: link.getAttribute("href"), link })),
+      activeHref,
+    );
+    const nav = document.getElementById("sidebar-nav");
+    if (nav) revealActiveLink(nav);
+  }
+
+  // Document-level listener, registered once per document (not persisted
+  // state): every page-load, including the first, re-syncs the highlight and
+  // refreshes the interceptor badge once - same as a full page load did.
+  document.addEventListener("astro:page-load", () => {
+    syncActiveLink();
+    refreshBadgeWhenSessionReady();
   });
 </script>
