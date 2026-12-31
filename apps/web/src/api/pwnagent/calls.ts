@@ -9,6 +9,7 @@ import type {
   PwnAgentState,
   PwnAgentStopResponse,
   PwnAgentTask,
+  PwnAgentTaskResponse,
   PwnAgentTaskStatus,
   PwnAgentTurn,
   PwnAgentTurnsResponse,
@@ -16,6 +17,16 @@ import type {
 
 /** Cooperative attribution header (D10): optional on every write. */
 const PARTICIPANT_HEADER = "X-PwnAgent-Participant";
+
+/** One failed pwnagent call: the message is for people, `status` is for rules. */
+export class PwnAgentRequestError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "PwnAgentRequestError";
+    this.status = status;
+  }
+}
 
 async function errorDetail(res: Response): Promise<string> {
   const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
@@ -34,13 +45,13 @@ async function errorDetail(res: Response): Promise<string> {
 
 async function getJson<T>(path: string): Promise<T> {
   const res = await apiFetch(`${API_BASE}${path}`);
-  if (!res.ok) throw new Error(await errorDetail(res));
+  if (!res.ok) throw new PwnAgentRequestError(await errorDetail(res), res.status);
   return res.json() as Promise<T>;
 }
 
 async function sendJson<T>(path: string, init: RequestInit): Promise<T> {
   const res = await apiFetch(`${API_BASE}${path}`, init);
-  if (!res.ok) throw new Error(await errorDetail(res));
+  if (!res.ok) throw new PwnAgentRequestError(await errorDetail(res), res.status);
   return res.json() as Promise<T>;
 }
 
@@ -101,12 +112,34 @@ export async function postPwnAgentChat(
   });
 }
 
+/**
+ * `GET /pwnagent/board`: with `summary=preview` each task's `summary` is cut
+ * to its first 300 characters and `summary_truncated` says so (contract v1,
+ * `docs/api.md`). The board page asks for the preview; the whole task comes
+ * from `getPwnAgentTask` when one is opened.
+ */
 export async function listPwnAgentBoard(
-  params: { runId?: string; status?: string } = {},
+  params: { runId?: string; status?: string; summary?: "preview" } = {},
 ): Promise<PwnAgentBoardResponse> {
   return getJson<PwnAgentBoardResponse>(
-    withParams("/pwnagent/board", { run_id: params.runId, status: params.status }),
+    withParams("/pwnagent/board", {
+      run_id: params.runId,
+      status: params.status,
+      summary: params.summary,
+    }),
   );
+}
+
+/**
+ * `GET /pwnagent/board/{task_id}`: one task with its whole summary. `404`
+ * (a `PwnAgentRequestError` with `status: 404`) when the task does not exist
+ * in the active session.
+ */
+export async function getPwnAgentTask(taskId: string): Promise<PwnAgentTask> {
+  const res = await getJson<PwnAgentTaskResponse>(
+    `/pwnagent/board/${encodeURIComponent(taskId)}`,
+  );
+  return res.data;
 }
 
 export async function createPwnAgentTask(

@@ -10,6 +10,7 @@
  */
 
 import { reconcileList } from "./pwnagentState.ts";
+import { settleTaskOverPreview } from "./summaryPreview.ts";
 import { wantCovers, type LoadWant } from "./workspaceLoad.ts";
 
 /* ------------------------------------------------------------------------- */
@@ -63,21 +64,33 @@ function compareIds(a: string | number, b: string | number): number {
  *   from the answer that was never seen live during the read is gone.
  * - Unchanged rows keep their old object; an unchanged list keeps the old
  *   array.
+ * - `settle(previousRow, row)` (optional, for the board source) has the last
+ *   word on each row: a preview answer never replaces a complete row for the
+ *   same result (`settleTaskOverPreview`), and the complete row stays.
  */
 export function applyReadWithLive<T>(
   previous: ReadonlyArray<T>,
   answer: ReadonlyArray<T>,
   marks: LiveMarks<T>,
   idOf: (row: T) => string | number,
+  settle?: (previousRow: T, answerRow: T) => T,
 ): T[] {
-  if (marks.size === 0) return reconcileList(previous, answer, idOf);
+  if (marks.size === 0 && settle === undefined) return reconcileList(previous, answer, idOf);
+  const previousById = new Map<string | number, T>();
+  for (const row of previous) previousById.set(idOf(row), row);
   const inAnswer = new Set<string | number>();
   const merged: T[] = [];
   for (const row of answer) {
     const id = idOf(row);
     inAnswer.add(id);
     const live = marks.get(id);
-    merged.push(live !== undefined ? live : row);
+    const old = previousById.get(id);
+    // A row merged live during the read is newer than the answer, EXCEPT a
+    // preview answer of a row we already hold complete for the same result
+    // (see `settleTaskOverPreview`): a relay must not pull an open task back
+    // to the cut text.
+    const candidate = live !== undefined ? live : row;
+    merged.push(settle !== undefined && old !== undefined ? settle(old, candidate) : candidate);
   }
   let extra = false;
   for (const [id, row] of marks.entries()) {

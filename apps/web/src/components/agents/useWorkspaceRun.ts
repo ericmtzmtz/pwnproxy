@@ -22,6 +22,7 @@ import {
   reconcileHuntApprovals,
   sameJsonValue,
 } from "./pwnagentState";
+import { settleTaskOverPreview, settleWholeTask } from "./summaryPreview";
 import {
   APPROVALS_WANT,
   FULL_WANT,
@@ -100,6 +101,13 @@ export interface WorkspaceRunState {
   applyMessage: (message: PwnAgentMessage) => void;
   applyTurn: (turn: PwnAgentTurn) => void;
   applyTask: (task: PwnAgentTask) => void;
+  /**
+   * Settle a task fetched complete through `GET /board/{task_id}` into the
+   * same board the preview list feeds. Only merges into the row of the task
+   * that is there; a task the preview list never carried is not added (the
+   * board stays the preview list's list).
+   */
+  applyTaskDetail: (task: PwnAgentTask) => void;
 }
 
 function sessionMatches(msg: WsMessage, data: Record<string, unknown>, sessionName: string): boolean {
@@ -126,7 +134,12 @@ function sessionMatches(msg: WsMessage, data: Record<string, unknown>, sessionNa
  * are the signal). A system `hunt.event` also re-reads state and approvals.
  * The full read (state + board + turns + approvals + chat catch-up) happens on
  * mount, on a reconnect, on the 30 s relay and after a person's own action
- * (`refresh`). The scheduler runs at most ONE read at a time with at most one
+ * (`refresh`). The board read asks `summary=preview` (contract v1): each row
+ * carries a 300-character `summary` and `summary_truncated`. A live
+ * `pwnagent.board` notice carries the whole row and replaces the preview, and
+ * a relay's preview never downgrades a row already held complete for the same
+ * result (`settleTaskOverPreview`); the opened task's whole text is read
+ * through `applyTaskDetail`. The scheduler runs at most ONE read at a time with at most one
  * pending that starts when the current one ends; a notice arriving during a
  * read is never lost. Cheap notices wait up to 1 s so a burst becomes a single
  * read.
@@ -320,7 +333,9 @@ export function useWorkspaceRun(opts: UseWorkspaceRunOptions): WorkspaceRunState
         const [stateR, approvalsR, boardR, turnsR] = await Promise.allSettled([
           want.state ? getPwnAgentState(snapshot) : Promise.resolve(null),
           want.approvals ? listHuntApprovals(snapshot) : Promise.resolve(null),
-          want.board ? listPwnAgentBoard({ runId: snapshot }) : Promise.resolve(null),
+          want.board
+            ? listPwnAgentBoard({ runId: snapshot, summary: "preview" })
+            : Promise.resolve(null),
           want.turns ? listPwnAgentTurns(snapshot) : Promise.resolve(null),
         ]);
         if (!live()) return;
@@ -361,11 +376,14 @@ export function useWorkspaceRun(opts: UseWorkspaceRunOptions): WorkspaceRunState
             const boardRes = boardR.value;
             // Rows merged live during the read win over the answer; a live row
             // the answer does not carry is kept; the rest follows the answer.
+            // A preview answer never replaces a row already held complete for
+            // the same result (`settleTaskOverPreview`).
             const next = applyReadWithLive(
               tasksRef.current,
               boardRes.data,
               liveTasksRef.current,
               (t) => t.id,
+              settleTaskOverPreview,
             );
             tasksRef.current = next;
             setTasks(next);
@@ -634,6 +652,28 @@ export function useWorkspaceRun(opts: UseWorkspaceRunOptions): WorkspaceRunState
     setTasks(next);
   }, []);
 
+  /**
+   * A task read complete from `GET /board/{task_id}`: it is newer than any
+   * preview list already on the wire, so it is marked live (a read in flight
+   * cannot put the cut text back) and merged over the row of the same id.
+   * A task the board does not carry is not added: the board on screen stays
+   * the preview list's list. The row is the whole task the panel shows, so
+   * the detail replaces it (`settleTaskOverPreview`, never downgraded by a
+   * later preview of the same result).
+   */
+  const applyTaskDetail = useCallback((task: PwnAgentTask): void => {
+    const held = tasksRef.current.find((row) => row.id === task.id);
+    if (held === undefined) return;
+    // A live notice that landed while this read was on the wire may be NEWER
+    // than the answer: the newer update stamp wins (a late read never puts an
+    // older whole row back over a fresher one).
+    const settled = settleWholeTask(held, task);
+    liveTasksRef.current.mark(task.id, settled);
+    const next = mergePwnAgentTasks(tasksRef.current, [settled]);
+    tasksRef.current = next;
+    setTasks(next);
+  }, []);
+
   return {
     state,
     messages,
@@ -649,5 +689,6 @@ export function useWorkspaceRun(opts: UseWorkspaceRunOptions): WorkspaceRunState
     applyMessage,
     applyTurn,
     applyTask,
+    applyTaskDetail,
   };
 }

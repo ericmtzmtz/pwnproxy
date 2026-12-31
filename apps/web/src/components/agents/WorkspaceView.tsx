@@ -63,6 +63,7 @@ import {
   specialistName,
   type RoleNameMap,
 } from "./boardModel";
+import { useTaskDetail } from "./useTaskDetail";
 import { useWorkspaceRun, type RegisterWsHandler } from "./useWorkspaceRun";
 
 /** Board (task by task) or Graph (who takes part, what came from what). */
@@ -376,6 +377,16 @@ export function WorkspaceView({
     () => ws.tasks.find((task) => task.id === selectedTaskId) ?? null,
     [ws.tasks, selectedTaskId],
   );
+  // Whole task of the opened one when the board row is a 300-character
+  // preview (`summary_truncated`, contract v1): the preview paints at once
+  // and the detail replaces it. A complete row asks nothing.
+  const taskDetail = useTaskDetail({
+    sessionName,
+    runId,
+    taskId: selectedTaskId,
+    task: selectedTask,
+    onWholeTask: ws.applyTaskDetail,
+  });
   // Compact run state for the page header (word + tone + detail + metrics):
   // derived here because this view owns tasks, turns, approvals and the
   // request count; sent up once per change of the DATA. No clock here: the
@@ -1290,6 +1301,8 @@ export function WorkspaceView({
                         onLayoutChange(next);
                         setRevealSelection((n) => n + 1);
                       }}
+                      detailLoad={taskDetail.state}
+                      onRetryDetail={taskDetail.retry}
                     />
                   )}
                   {!selectedTask && peopleOpen && (

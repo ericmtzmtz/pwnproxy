@@ -90,6 +90,12 @@ export interface PwnAgentTask {
   updated_at: string;
   closed_at: string | null;
   summary: string | null;
+  /**
+   * True only when the `summary` above is a preview cut at 300 characters
+   * (`GET /board?summary=preview`). Absent means complete: a `pwnagent.board`
+   * WebSocket row never carries this field and is always the whole task.
+   */
+  summary_truncated?: boolean;
   agent_state: unknown;
   /**
    * Latest saved report of this task (D13), or null. Absent on older servers:
@@ -130,6 +136,11 @@ export interface PwnAgentPostChatResponse {
 
 export interface PwnAgentBoardResponse {
   data: PwnAgentTask[];
+}
+
+/** Answer of `GET /pwnagent/board/{task_id}`: the same task, complete. */
+export interface PwnAgentTaskResponse {
+  data: PwnAgentTask;
 }
 
 export interface PwnAgentTurnsResponse {
