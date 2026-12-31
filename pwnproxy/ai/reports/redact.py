@@ -10,8 +10,12 @@ What is covered:
 
 * session cookie values whose name is a known session cookie, anywhere (a
   ``Cookie:`` line, a shell snippet, JSON);
-* any compact JWT (``eyJ...`` header and payload, optional third segment) as
-  a standalone token, even outside a header (``token eyJ...``, a bare value);
+* any compact JWT/JWE (an ``eyJ...`` header segment, then a non-empty payload
+  segment, then any further segments -- a signature, a JOSE ``kid`` segment,
+  a five-segment JWE) as a dot-run token, even outside a header
+  (``token eyJ...``, a bare value, a sentence ending in a period). A token
+  glued to a word or punctuation (``x_eyJ...``, ``-eyJ...``, ```_eyJ..._```) is
+  redacted whole, prefix included: leaking is worse than redacting too much;
 * ``Authorization``/``Proxy-Authorization`` header values (line, quoted
   ``-H``, JSON member);
 * a bare ``token=value`` pair in a cookie, query string or body (``_token``
@@ -19,7 +23,8 @@ What is covered:
   ``key=value`` pairs (password, secret, api_key, ...).
 
 Every pattern is linear in the length of the text (disjoint prefixes or
-bounded classes, no nested quantifiers).
+bounded classes, no nested quantifiers); the JWT/JWE pass is one greedy
+dot/word run judged by splitting it on dots, never a lookbehind chain.
 """
 from __future__ import annotations
 
@@ -94,23 +99,17 @@ _SECRET_PAIR_RE = re.compile(
     r"(?P<value>[^&\s;\"']+)"
 )
 
-# A compact JWT standing alone in the text (``token eyJ...``, a bare value, a
-# header value not caught by the lines above). A JSON-object header starts with
-# the base64url of ``{`` (``eyJ``) and its payload is at least one character;
-# the third segment is optional and may be empty (an ``alg: none`` token ends
-# in a dot). The boundaries keep it to a whole token and the disjoint first-dot
-# classes keep the match linear.
+# A compact JWT/JWE standing alone in the text (``token eyJ...``, a bare value,
+# a header value not caught by the lines above).
 #
-# The optional leading segment is a JOSE key id: a token quoted as
-# ``<kid>.<header>.<payload>.<signature>`` is redacted whole when the ``kid``
-# segment is present (and no repo text is ``something.eyJ...`` that should
-# survive, while a token that starts with ``eyJ`` where a boundary cannot apply
-# -- e.g. ``x_eyJ...`` -- is not matched).
-_JWT_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_.-])[A-Za-z0-9_-]+\.)?"
-    r"(?<![A-Za-z0-9_.-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?"
-    r"(?![A-Za-z0-9_.-])"
-)
+# The pattern matches one whole, plain run of dot/word characters and the
+# decision is made in :func:`_redact_dot_run` by splitting that run on dots. It
+# is a single greedy class with no optional prefix and no lookbehind (the
+# earlier lookbehind-prefixed pattern was flagged as polynomial-ReDoS and
+# rejected a sentence period or a JOSE ``kid`` segment right next to the
+# token), so the work is linear in the run length and there is nothing for a
+# backtracking engine to do.
+_DOT_RUN_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 def _redact_match(match: re.Match[str]) -> str:
@@ -158,6 +157,65 @@ def _redact_auth_header(match: re.Match[str]) -> str:
     )
 
 
+def _redact_dot_run(match: re.Match[str]) -> str:
+    """Replace a dot/word run that is (or holds) a JWT/JWE token with [redacted].
+
+    The run is split on ``.`` and it is a token when some segment is followed
+    by a non-empty segment AND either
+
+    * that segment starts with ``eyJ`` (base64url of a JOSE header's ``{``) and
+      has at least one more character, or
+    * it CONTAINS ``eyJ`` anywhere ("a word or punctuation glued to the header":
+      ``x_eyJheader``, ``-eyJheader``, ``token_eyJheader``) followed by at
+      least ten more characters in that same segment.
+
+    The WHOLE run is then replaced by the marker, so a leading JOSE ``kid``
+    segment, a five-segment JWE and a token glued to Markdown emphasis
+    (``_<JWT>_``) are covered and no byte of the token survives. A run whose
+    only ``eyJ`` is short (``eyJabc``, ``x_eyJabc.def``) or that has no such
+    segment at all (``eyJ``, ``1.2.3``, a hostname, a file name) is returned
+    unchanged: the ten-character tail keeps a stray ``eyJ`` substring from
+    turning ordinary text into a token.
+
+    Trailing dots: a run that ends in exactly ONE dot and has three or more
+    non-empty segments gets that dot back after the marker as sentence
+    punctuation (``the token is [redacted].``); every other shape -- an
+    ellipsis after a token and a two-segment ``alg: none`` token ending in a
+    dot -- is replaced INCLUDING its dots, as the previous pattern did.
+    """
+    run = match.group(0)
+    segments = run.split(".")
+    if not _is_token_run(segments):
+        return run
+    non_empty = [segment for segment in segments if segment]
+    dots = len(run) - len(run.rstrip("."))
+    if dots == 1 and len(non_empty) >= 3:
+        return MARKER + "."
+    return MARKER
+
+
+#: Minimum characters after ``eyJ`` inside one segment for a glued prefix
+#: (``x_eyJheader``, ``token_eyJheader``) to count as a token header.
+_GLUED_HEADER_TAIL = 10
+
+
+def _is_token_run(segments: list[str]) -> bool:
+    """Whether a dot-split run is (or holds) a JWT/JWE token.
+
+    See :func:`_redact_dot_run`: a segment followed by a non-empty segment and
+    either starting with ``eyJ`` (+1 char) or containing ``eyJ`` (+10 chars).
+    """
+    for index, segment in enumerate(segments):
+        if index + 1 >= len(segments) or segments[index + 1] == "":
+            continue
+        if segment.startswith("eyJ") and len(segment) > 3:
+            return True
+        position = segment.find("eyJ")
+        if position >= 0 and len(segment) - position - 3 >= _GLUED_HEADER_TAIL:
+            return True
+    return False
+
+
 def _redact_whole_value(match: re.Match[str]) -> str:
     """Rebuild the match replacing the WHOLE ``value`` (header/JSON string).
 
@@ -188,7 +246,7 @@ def redact_secrets(text: str) -> str:
     out = _AUTH_HEADER_RE.sub(_redact_auth_header, out)
     out = _JSON_SECRET_RE.sub(_redact_whole_value, out)
     out = _SECRET_PAIR_RE.sub(_redact_match, out)
-    return _JWT_RE.sub(MARKER, out)
+    return _DOT_RUN_RE.sub(_redact_dot_run, out)
 
 
 def redact_request_data(rd: Any) -> Any:
