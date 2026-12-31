@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -66,7 +67,29 @@ async def create_task(request: Request, body: TaskCreateRequest):
     verdict) before the row exists, and a ``scan`` task passes the one of
     ``POST /scan`` (target and ``Host`` of ``config["headers"]``); other types
     keep their behaviour.
+
+    A ``scan`` task gets the ``enforce_scope`` mark the runner reads to judge
+    every redirect hop: ``True`` with an ``agent`` token, absent otherwise.
+    Whatever the client sent under that key is discarded first (any value,
+    any token) and the config is copied, never mutated — the stored row
+    carries exactly what the server decided.
     """
+    config = dict(body.config)
+    if body.type == "scan":
+        from pwnproxy.transport.rest.plugins import enforce_scan_scope, is_agent_scope
+
+        # The mark belongs to the server: a client value is dropped before the
+        # scope decision so it can neither disable the gate (agent + False)
+        # nor enable it on a full token (full + True).
+        config.pop("enforce_scope", None)
+        headers = config.get("headers")
+        enforce_scan_scope(
+            request,
+            str(config.get("url", "")),
+            headers if isinstance(headers, dict) else None,
+        )
+        if is_agent_scope(request):
+            config["enforce_scope"] = True
     if body.type == "intruder":
         from pwnproxy.services.intruder.generator import (
             WordlistPathError,
@@ -74,27 +97,18 @@ async def create_task(request: Request, body: TaskCreateRequest):
         )
         from pwnproxy.transport.rest.intruder import enforce_intruder_scope
 
-        enforce_intruder_scope(request, str(body.config.get("raw_request", "")))
+        enforce_intruder_scope(request, str(config.get("raw_request", "")))
         try:
-            resolve_wordlist_path(str(body.config.get("wordlist_path", "")))
+            resolve_wordlist_path(str(config.get("wordlist_path", "")))
         except WordlistPathError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if body.type == "scan":
-        from pwnproxy.transport.rest.plugins import enforce_scan_scope
-
-        headers = body.config.get("headers")
-        enforce_scan_scope(
-            request,
-            str(body.config.get("url", "")),
-            headers if isinstance(headers, dict) else None,
-        )
     store = _get_store(request)
     session_mgr = getattr(request.app.state, "session_manager", None)
     session_name = session_mgr.active_name if session_mgr else ""
 
-    task_id = await store.create(body.type, body.config, session_name=session_name)
+    task_id = await store.create(body.type, config, session_name=session_name)
 
-    coro = _launch_task_runner(body.type, body.config, task_id, store, request)
+    coro = _launch_task_runner(body.type, config, task_id, store, request)
     store.track(task_id, coro)
 
     return TaskCreateResponse(task_id=task_id)
@@ -123,11 +137,54 @@ async def _launch_task_runner(
         await store.update(task_id, status="failed", error=str(e))
 
 
+def _scan_scope_judge(
+    request: Request,
+) -> Callable[[str, str | None], Awaitable[str | None]]:
+    """The per-hop scope verdict of a server-marked scan (task 0.2).
+
+    Reads the live scope on every call (turning the scope off or editing it
+    between the task row and its runner blocks the next hop), and refuses a
+    hop whose URL is link-local — the literal-IP or DNS-resolved range where
+    cloud metadata services live, the same check the pre-launch guard runs on
+    the initial URL. A redirect used to be the way around that guard: a scan
+    marked ``enforce_scope`` reuses :func:`_target_is_link_local` (blocking
+    DNS, moved off the event loop) with the reason ``link_local``.
+
+    Without a session manager carrying a real ``ScopeConfig`` the verdict
+    fails closed (``scope_off``), like the pre-launch gate.
+    """
+    from pwnproxy.services.session.host_judgment import judge_host_header
+    from pwnproxy.services.session.manager import ScopeConfig
+    from pwnproxy.transport.rest.plugins import _dns_domain
+
+    def _judge_target(url: str, host_header: str | None) -> str | None:
+        sm = getattr(request.app.state, "session_manager", None)
+        scope = getattr(sm, "scope", None) if sm is not None else None
+        if not isinstance(scope, ScopeConfig):
+            return "scope_off"
+        return judge_host_header(scope, url, host_header, _dns_domain())
+
+    async def _target_blocked(url: str, host_header: str | None) -> str | None:
+        # Blocking DNS belongs in a thread, never on the event loop.
+        from pwnproxy.transport.rest.plugins import _target_is_link_local
+
+        if await asyncio.to_thread(_target_is_link_local, url):
+            return "link_local"
+        return _judge_target(url, host_header)
+
+    return _target_blocked
+
+
 async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Request) -> None:
     from pwnproxy.plugins.core.catalog import build_scan_loader, scan_config
     from pwnproxy.services.cartographer.route_tests import flush_pending_route_tests
     from pwnproxy.services.findings.engine import ExportEngine
     from pwnproxy.services.scan.runner import scan_target
+
+    # The scope gate of one hop for scans the server marked ``enforce_scope``
+    # (``agent`` token, task 0.2). Built only with the mark; without it the
+    # runner keeps the historical ``follow_redirects=True`` behaviour.
+    scan_target_blocked = _scan_scope_judge(request) if config.get("enforce_scope") is True else None
 
     main_loader = getattr(request.app.state, "plugin_loader", None)
     scanners = config.get("scanners")
@@ -194,6 +251,9 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
     # Per-scanner coverage, filled in place by scan_target (read + reset of
     # the loaders' accumulators happens exactly once per scan).
     coverage: dict[str, dict] = {}
+    # Filled in place when the scope gate refused a redirect hop (only with
+    # the server's ``enforce_scope`` mark): ``{"url", "reason"}``.
+    blocked_redirect: dict[str, str] = {}
     try:
         findings = await scan_target(
             loader, url, 60,
@@ -202,6 +262,8 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
             body=body,
             coverage_out=coverage,
             db_path=log_db_path,
+            target_blocked=scan_target_blocked,
+            blocked_redirect_out=blocked_redirect,
         )
     finally:
         try:
@@ -239,11 +301,20 @@ async def _run_scan(config: dict, task_id: str, store: TaskStore, request: Reque
     # clients reload the map on the terminal event. The flush never raises —
     # a database that refuses a write keeps its annotations for the next one.
     await flush_pending_route_tests()
+    result_summary: dict[str, Any] = {
+        "findings": result_data,
+        "count": len(result_data),
+        "coverage": coverage,
+    }
+    # Only present when a redirect hop was refused; the result of every
+    # other scan is unchanged.
+    if blocked_redirect:
+        result_summary["blocked_redirect"] = blocked_redirect
     await store.update(
         task_id,
         status="completed" if not any(f.get("severity") == "error" for f in result_data) else "failed",
         progress=1,
-        result={"findings": result_data, "count": len(result_data), "coverage": coverage},
+        result=result_summary,
     )
     hook_bus = request.app.state.hook_bus
     if hook_bus:

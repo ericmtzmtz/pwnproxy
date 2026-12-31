@@ -221,6 +221,190 @@ class TestScanHostGateRefusals:
         assert await store.count(task_type="scan") == 0
 
 
+class TestScanHostGateRefusalsCaseInsensitive:
+    """Task 0.2 (hole in 0.1): every casing of ``Host`` is judged, all values.
+
+    JSON keys are arbitrary strings: ``host``, ``Host`` and ``HOST`` are three
+    distinct keys of the same object, and httpx puts every one of them on the
+    wire. The gate must judge every value, whatever its casing, and the
+    refusal must name the value that failed.
+    """
+
+    @pytest.mark.asyncio
+    async def test_agent_uppercase_host_key_is_refused_before_the_task_row(self, store):
+        """RED before the case-insensitive lookup: ``HOST`` skipped the gate."""
+        scope = _scope(True, ["127.0.0.1:*"])
+        with pytest.raises(HTTPException) as exc:
+            await plugins_rest.launch_scan(
+                request=_request(store, scope, "agent"),
+                url=TARGET,
+                headers='{"HOST": "evil.example"}',
+            )
+        assert exc.value.status_code == 422
+        assert exc.value.detail == _detail(TARGET_OUT_OF_SCOPE, ["http://evil.example/"])
+        assert await store.count(task_type="scan") == 0
+
+    @pytest.mark.asyncio
+    async def test_agent_mixed_case_host_key_is_refused(self, store):
+        scope = _scope(True, ["127.0.0.1:*"])
+        with pytest.raises(HTTPException) as exc:
+            await plugins_rest.launch_scan(
+                request=_request(store, scope, "agent"),
+                url=TARGET,
+                headers='{"HoSt": "evil.example"}',
+            )
+        assert exc.value.status_code == 422
+        assert exc.value.detail == _detail(TARGET_OUT_OF_SCOPE, ["http://evil.example/"])
+        assert await store.count(task_type="scan") == 0
+
+    @pytest.mark.asyncio
+    async def test_agent_host_and_Host_together_judge_both_and_name_the_bad_one(self, store):
+        """Two keys, one in scope and one foreign: the foreign one is refused."""
+        scope = _scope(True, ["127.0.0.1:*"])
+        with pytest.raises(HTTPException) as exc:
+            await plugins_rest.launch_scan(
+                request=_request(store, scope, "agent"),
+                url=TARGET,
+                headers='{"host": "127.0.0.1:9", "Host": "evil.example"}',
+            )
+        assert exc.value.status_code == 422
+        assert exc.value.detail == _detail(TARGET_OUT_OF_SCOPE, ["http://evil.example/"])
+        assert await store.count(task_type="scan") == 0
+
+    @pytest.mark.asyncio
+    async def test_agent_host_and_Host_together_foreign_first_still_names_it(self, store):
+        """Order in the JSON object does not matter: the foreign value is named."""
+        scope = _scope(True, ["127.0.0.1:*"])
+        with pytest.raises(HTTPException) as exc:
+            await plugins_rest.launch_scan(
+                request=_request(store, scope, "agent"),
+                url=TARGET,
+                headers='{"Host": "evil.example", "host": "127.0.0.1:9"}',
+            )
+        assert exc.value.status_code == 422
+        assert exc.value.detail == _detail(TARGET_OUT_OF_SCOPE, ["http://evil.example/"])
+        assert await store.count(task_type="scan") == 0
+
+    @pytest.mark.asyncio
+    async def test_agent_host_and_Host_both_in_scope_is_allowed(self, store):
+        scope = _scope(True, ["127.0.0.1:*", "app.acme.example"])
+        response, task = await _launch(
+            store,
+            scope,
+            "agent",
+            url=TARGET,
+            headers='{"host": "127.0.0.1:9", "Host": "app.acme.example"}',
+        )
+        assert (response["status"], task["status"]) == ("running", "completed")
+        assert task["config"]["headers"] == {
+            "host": "127.0.0.1:9",
+            "Host": "app.acme.example",
+        }
+
+    @pytest.mark.asyncio
+    async def test_agent_HOST_key_is_refused_over_tasks_route_too(self, store):
+        """``POST /tasks`` (scan) gives the same case-insensitive verdict."""
+        from pwnproxy.shared.schemas import TaskCreateRequest
+        from pwnproxy.transport.rest.tasks import create_task
+
+        scope = _scope(True, ["127.0.0.1:*"])
+        request = _request(store, scope, "agent")
+        body = TaskCreateRequest(
+            type="scan", config={"url": TARGET, "headers": {"HOST": "evil.example"}}
+        )
+        with pytest.raises(HTTPException) as exc:
+            await create_task(request, body)
+        assert exc.value.status_code == 422
+        assert exc.value.detail == _detail(TARGET_OUT_OF_SCOPE, ["http://evil.example/"])
+        assert await store.count(task_type="scan") == 0
+
+    def test_a_single_host_goes_out_on_the_wire(self):
+        """``scan_target`` sends exactly one ``Host`` header.
+
+        The derived ``{"host": <url host>}`` lost to the client's key only by
+        luck: ``update`` kept both flavours and httpx sent both headers. The
+        regression is the duplicate on the wire, so the test reads the bytes
+        the server actually received.
+        """
+        from pwnproxy.services.scan.runner import scan_target
+
+        from .test_scan_redirect_scope import _ok, _Server
+
+        class _Loader:
+            async def run_scan(self, flow):
+                return []
+
+            def collect_coverage(self):
+                return {}
+
+        with _Server({"/x": _ok()}) as server:
+            asyncio.run(
+                scan_target(
+                    _Loader(),
+                    f"{server.url}/x",
+                    10,
+                    extra_headers={"Host": "app.acme.example"},
+                )
+            )
+            received = server.received
+            raw = server.raw_heads
+        assert len(received) == 1
+        host_headers = [
+            (key, value) for key, value in received[0][2] if key.lower() == "host"
+        ]
+        # Exactly one Host header on the wire, the client's — not the derived
+        # lowercase ``host`` next to it.
+        assert host_headers == [("Host", "app.acme.example")]
+        host_lines = [line for line in raw[0].splitlines() if line.lower().startswith("host:")]
+        assert host_lines == ["Host: app.acme.example"]
+
+    def test_a_lowercase_host_key_also_goes_out_once(self):
+        """The other casing: ``{"host": ...}`` from the client, same single header."""
+        from pwnproxy.services.scan.runner import scan_target
+
+        from .test_scan_redirect_scope import _ok, _Server
+
+        class _Loader:
+            async def run_scan(self, flow):
+                return []
+
+            def collect_coverage(self):
+                return {}
+
+        with _Server({"/x": _ok()}) as server:
+            asyncio.run(
+                scan_target(
+                    _Loader(),
+                    f"{server.url}/x",
+                    10,
+                    extra_headers={"host": "app.acme.example"},
+                )
+            )
+            raw = server.raw_heads
+        host_lines = [line for line in raw[0].splitlines() if line.lower().startswith("host:")]
+        assert host_lines == ["host: app.acme.example"]
+
+    def test_without_a_client_host_the_derived_host_is_used(self):
+        from pwnproxy.services.scan.runner import scan_target
+
+        from .test_scan_redirect_scope import _ok, _Server
+
+        class _Loader:
+            async def run_scan(self, flow):
+                return []
+
+            def collect_coverage(self):
+                return {}
+
+        with _Server({"/x": _ok()}) as server:
+            asyncio.run(scan_target(_Loader(), f"{server.url}/x", 10))
+            raw = server.raw_heads
+        host_lines = [line for line in raw[0].splitlines() if line.lower().startswith("host:")]
+        # The derived key is the historical lowercase ``host``, carrying the
+        # URL hostname, and it goes out once.
+        assert host_lines == ["host: 127.0.0.1"]
+
+
 class TestScanHostGateAllows:
     @pytest.mark.asyncio
     async def test_agent_live_canary_host_is_allowed_and_keeps_the_original_url(self, store):

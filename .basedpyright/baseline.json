@@ -2942,16 +2942,6 @@
                 }
             }
         ],
-        "./pwnproxy/transport/rest/plugins.py": [
-            {
-                "code": "reportArgumentType",
-                "range": {
-                    "startColumn": 8,
-                    "endColumn": 25,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./pwnproxy/transport/rest/reports.py": [
             {
                 "code": "reportGeneralTypeIssues",

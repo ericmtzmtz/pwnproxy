@@ -202,6 +202,28 @@ def _scope_of(request: Request) -> str | None:
     return getattr(request.state, "scope", None)
 
 
+def is_agent_scope(request: Request) -> bool:
+    """Whether the request carries an ``agent`` token (the only strict scope)."""
+    return _scope_of(request) == SCOPE_AGENT
+
+
+def _host_values(headers: dict[str, str] | None) -> list[str]:
+    """Every value of a ``Host`` header in *headers*, whatever its casing.
+
+    JSON keys are arbitrary strings: ``host``, ``Host`` and ``HOST`` are three
+    distinct keys. Each one is a value the request could carry, so all of
+    them are returned (insertion order); an empty or whitespace-only value is
+    kept out — it names no host to judge.
+    """
+    if not headers:
+        return []
+    return [
+        value
+        for key, value in headers.items()
+        if key.lower() == "host" and isinstance(value, str) and value.strip()
+    ]
+
+
 def _dns_domain() -> str:
     """Domain of the running DNS callback server, or the default fallback.
 
@@ -230,6 +252,11 @@ def enforce_scan_scope(
     of the jobs: the ordinary verdict on *url*, then the ``Host`` verdict of
     :func:`~pwnproxy.services.session.host_judgment.judge_host_header`.
 
+    *headers* keys are matched case-insensitively: ``host``, ``Host``,
+    ``HOST`` all name the same request header, and when several of them are
+    present **every** value is judged (the first refusal wins, naming the
+    value that failed) — judging one would leave the others on the wire.
+
     Args:
         request: FastAPI request (reads ``session_manager`` / ``hook_bus``).
         url: The scan's target URL.
@@ -238,8 +265,8 @@ def enforce_scan_scope(
 
     Raises:
         HTTPException: ``409`` when the global gate is closed (or the live
-            scope cannot be read), ``422`` when the URL or the ``Host`` is out
-            of scope, both with the shared ``TargetBlockedDetail``.
+            scope cannot be read), ``422`` when the URL or any ``Host`` value
+            is out of scope, both with the shared ``TargetBlockedDetail``.
     """
     if _scope_of(request) != SCOPE_AGENT:
         return
@@ -248,15 +275,15 @@ def enforce_scan_scope(
         logger.warning("scan refused: session scope unavailable")
         _raise_target_blocked(request, "scan", "scope_off", [])
         return
-    pair = headers or {}
-    host_header = pair.get("host") or pair.get("Host")
-    reason = judge_host_header(scope, url, host_header, _dns_domain())
-    if reason is None:
-        return
-    blocked: list[str] = []
-    if reason == TARGET_OUT_OF_SCOPE:
-        blocked = _offending_url(scope, url, host_header)
-    _raise_target_blocked(request, "scan", reason, blocked)
+    host_values = _host_values(headers)
+    for host_header in host_values or [None]:
+        reason = judge_host_header(scope, url, host_header, _dns_domain())
+        if reason is None:
+            continue
+        blocked: list[str] = []
+        if reason == TARGET_OUT_OF_SCOPE:
+            blocked = _offending_url(scope, url, host_header)
+        _raise_target_blocked(request, "scan", reason, blocked)
 
 
 def _offending_url(scope: ScopeConfig, url: str, host_header: str | None) -> list[str]:
@@ -409,6 +436,10 @@ async def launch_scan(
     ``TargetBlockedDetail`` before any task row exists. A ``Host`` that is a
     live OOB DNS canary (``<token>.<dns domain>`` minted via
     ``POST /api/v1/oob/canary``) is allowed. A ``full`` token stays exempt.
+
+    An ``agent`` token's task carries the server-set ``enforce_scope`` mark in
+    its config: the runner then judges every redirect hop against the live
+    scope and stops before the first one out of scope (task 0.2).
     """
     _enforce_agent_link_local_target(request, url)
 
@@ -430,7 +461,7 @@ async def launch_scan(
             detail=f"evasion_level must be one of: {', '.join(valid_levels)}",
         )
 
-    config = {
+    config: dict[str, Any] = {
         "url": url,
         "scanners": scanners,
         "detection_depth": detection_depth,
@@ -459,6 +490,10 @@ async def launch_scan(
     # Scope gate last, before the task row: the refusal must know the parsed
     # Host header and must leave no row behind.
     enforce_scan_scope(request, url, parsed_headers)
+    if is_agent_scope(request):
+        # The mark that makes the runner judge every redirect hop. Set only
+        # here (and in ``create_task``), never from a client value.
+        config["enforce_scope"] = True
     task_id = await store.create("scan", config, session_name=session_name)
 
     from pwnproxy.transport.rest.tasks import _launch_task_runner
