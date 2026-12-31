@@ -14,14 +14,26 @@ restricted to the ``full`` token through ``Depends(require_scope("full"))``: it
 decides where blind-vulnerability callbacks are delivered, so an ``agent``
 token must not be able to point it at a host we do not control (the callback
 would go to a third party instead of our canary log).
+
+``POST /oob/canary`` mints a fresh OOB canary for a caller that needs a
+callback value (both token scopes, like the status read: an ``agent`` that is
+allowed to test a Host header must be able to ask for one; the value it gets
+is ours, never a third party's). The ``dns`` channel value
+(``<token>.<dns domain>``) is also what the scope gate accepts as a ``Host``
+header while the token is live — see
+:func:`~pwnproxy.services.session.host_judgment.judge_host_header`. The
+``http`` channel puts the token in the path, not in the host, so it does
+**not** participate in that host exception.
 """
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from pwnproxy.shared import dns_server as dns_server_module
 from pwnproxy.shared import http_server as http_server_module
+from pwnproxy.shared.canary import get_registry
 from pwnproxy.shared.http_server import check_public_address
 from pwnproxy.transport.rest.auth import require_scope
 
@@ -64,6 +76,36 @@ class PublicAddressRequest(BaseModel):
     host: str | None = None
     port: int | None = None
     scheme: str = "http"
+
+
+class OobCanaryRequest(BaseModel):
+    """Request of ``POST /oob/canary``."""
+
+    model_config = ConfigDict(extra="allow")
+
+    scan_id: str = Field(min_length=1)
+    channel: Literal["http", "dns"] = "dns"
+    ttl_s: float | None = None
+
+
+class OobCanaryResponse(BaseModel):
+    """One freshly minted canary: the exact value to embed in the payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+    token: str
+    scan_id: str
+    channel: str
+    value: str = Field(
+        description=(
+            "The exact callback value: '<token>.<dns domain>' for the dns "
+            "channel (also accepted as a Host header while the token is live), "
+            "the callback URL for the http channel."
+        )
+    )
+    expires_at: float = Field(
+        description="Epoch seconds when the canary stops being accepted as a Host."
+    )
 
 
 def _http_status(server: http_server_module.HTTPCallbackServer | None) -> dict:
@@ -157,3 +199,50 @@ async def put_public_address(body: PublicAddressRequest):
     )
     logger.info("OOB public address set to %s (scheme=%s)", advertised, body.scheme)
     return _http_status(server)
+
+
+@router.post("/oob/canary", response_model=OobCanaryResponse)
+async def create_oob_canary(body: OobCanaryRequest):
+    """Mint a fresh OOB canary and return the exact value to embed.
+
+    Both token scopes may call this (no extra ``require_scope``, same as the
+    status read): an ``agent`` allowed to test a ``Host`` header needs a value
+    that calls back to our own log, never a third party. ``503`` when the
+    requested channel's callback server is not running.
+
+    Channel ``dns`` (default): the value is ``<token>.<dns domain>`` — and
+    exactly that string is accepted as a ``Host`` header by the scope gate
+    while the token is live (see
+    :func:`~pwnproxy.services.session.host_judgment.judge_host_header`).
+    Channel ``http``: the value is the callback URL, with the token in the
+    **path** — that channel does **not** participate in the host exception.
+
+    ``ttl_s`` is clamped by the registry to ``[CANARY_MIN_TTL_S,
+    CANARY_MAX_TTL_S]``; ``expires_at`` reflects the clamped value that
+    actually applies (never the raw request).
+    """
+    if body.channel == "dns":
+        server = dns_server_module._server
+        if server is None or not server.is_running:
+            raise HTTPException(
+                status_code=503,
+                detail="Start pwnproxy and its OOB DNS callback server first",
+            )
+        canary = get_registry().create(body.scan_id, ttl_s=body.ttl_s or 300.0)
+        value = f"{canary.token}.{server.domain}"
+    else:
+        http_server = http_server_module._server
+        if http_server is None or not http_server.is_running:
+            raise HTTPException(
+                status_code=503,
+                detail="Start pwnproxy and its OOB HTTP callback server first",
+            )
+        canary = get_registry().create(body.scan_id, ttl_s=body.ttl_s or 300.0)
+        value = http_server.get_callback_url(canary.token)
+    return {
+        "token": canary.token,
+        "scan_id": canary.scan_id,
+        "channel": body.channel,
+        "value": value,
+        "expires_at": canary.created_at + canary.ttl_s,
+    }

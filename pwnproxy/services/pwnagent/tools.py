@@ -534,6 +534,22 @@ class GetScopeArgs(_Args):
     """No arguments: the scope is the active session's own."""
 
 
+class RequestCanaryArgs(_Args):
+    """Arguments of ``request_canary``: which channel, and how long it lives.
+
+    The ``scan_id`` is never an argument: the tool builds it from the run and
+    task the loop knows, so the model cannot pick another caller's id.
+    """
+
+    channel: Literal["http", "dns"] = Field(
+        default="dns",
+        description="dns yields '<token>.<dns domain>' (valid as a Host header); http yields a callback URL.",
+    )
+    ttl_s: int | None = Field(
+        default=None, ge=1, description="Requested lifetime in seconds (clamped server-side to 10..600)."
+    )
+
+
 class GetTaskArgs(_Args):
     task_id: str = Field(min_length=1, max_length=128, description="Task id to read.")
 
@@ -731,7 +747,7 @@ def build_tool_registry(
     poll_s: float = 1.0,
     sleep: _Sleep = asyncio.sleep,
 ) -> dict[str, ToolDefinition]:
-    """Build the 23 specialist tools over ``api``.
+    """Build the 24 specialist tools over ``api``.
 
     Args:
         api: The API client every tool calls (routes under ``/api/v1``).
@@ -742,8 +758,10 @@ def build_tool_registry(
     Returns:
         ``{name: ToolDefinition}`` with the 16 local and 5 request tools of
         D6 plus the 2 D18 local tools (``triage_candidate``,
-        ``set_finding_cvss``), in the D6 order. ``ask_human``/``finish_task``
-        carry no handler: the loop owns those two signals.
+        ``set_finding_cvss``) and ``request_canary`` (OOB canary for a
+        Host-header test, task 0.3a of ``pwnagent-framework-gaps``), in the
+        D6 order. ``ask_human``/``finish_task`` carry no handler: the loop
+        owns those two signals.
     """
 
     async def _call(
@@ -1004,6 +1022,38 @@ def build_tool_registry(
                     "enabled",
                     "active_scan_allowed",
                     "active_scan_blocked_reason",
+                ),
+            )
+        )
+
+    async def request_canary(ctx: ToolContext, model: BaseModel) -> ToolResult:
+        """Mint a fresh OOB canary and return the exact value to embed.
+
+        The ``scan_id`` comes from the loop's own context (run id + task id),
+        never from the model. The answer carries the ``value`` (the exact text
+        to use as a ``Host`` header for the ``dns`` channel) and ``expires_at``,
+        plus the channel and token, so a model can quote them in its evidence.
+        """
+        args = RequestCanaryArgs.model_validate(model)
+        body: dict[str, Any] = {
+            "scan_id": f"pwnagent:{ctx.run_id}:{ctx.task_id}",
+            "channel": args.channel,
+        }
+        if args.ttl_s is not None:
+            body["ttl_s"] = args.ttl_s
+        reply = await _call("POST", "/api/v1/oob/canary", json_body=body)
+        if _is_error(reply.status):
+            return _error(reply)
+        data = reply.data if isinstance(reply.data, dict) else {}
+        return _ok(
+            _pick(
+                data,
+                (
+                    "token",
+                    "scan_id",
+                    "channel",
+                    "value",
+                    "expires_at",
                 ),
             )
         )
@@ -1353,6 +1403,7 @@ def build_tool_registry(
         _local("get_scan_results", "Scan status, findings and per-scanner coverage.", GetScanResultsArgs, get_scan_results),
         _local("get_task", "Read a background task by id (scan, cartographer, plugin action).", GetTaskArgs, get_task),
         _local("get_scope", "Read the active session scope and whether active work is allowed.", GetScopeArgs, get_scope),
+        _local("request_canary", "Mint a fresh OOB canary (DNS channel) to safely test a Host-header value that calls back to us, never to a third party.", RequestCanaryArgs, request_canary),
         _local("plugin_collection_list", "List one declared collection of a plugin.", PluginCollectionListArgs, plugin_collection_list),
         _local("list_discards", "List branch discards with statuses and counts.", ListDiscardsArgs, list_discards),
         _local("propose_discard", "Propose discarding a tree branch. A person confirms; nothing is hidden yet.", ProposeDiscardArgs, propose_discard),
@@ -1389,6 +1440,7 @@ __all__ = [
     "ProposeChainCandidateArgs",
     "ProposeDiscardArgs",
     "RepeaterSendArgs",
+    "RequestCanaryArgs",
     "ReplayFlowArgs",
     "RunCartographerArgs",
     "SearchFlowsArgs",

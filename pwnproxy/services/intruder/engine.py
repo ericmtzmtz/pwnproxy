@@ -46,7 +46,7 @@ class IntruderEngine:
         request_generator: AsyncIterator[tuple[str, str]],
         total: int,
         marked_request: str | None = None,
-        target_allowed: Callable[[str], bool] | None = None,
+        target_allowed: Callable[[str, str | None], bool] | None = None,
     ) -> AsyncIterator[IntruderResult]:
         """Execute fuzzing requests, yielding results as they complete.
 
@@ -62,14 +62,15 @@ class IntruderEngine:
                 response; the recorded status is the last one that arrived.
                 Without it nothing is recorded.
             target_allowed: optional per-payload gate. When given, it is
-                called with the exact URL string about to be handed to the
-                HTTP client, immediately before that send. A ``False``
-                verdict (or an exception) skips the network for that
-                payload: the result carries ``status_code=0`` and the
-                blocked-target error, counts as no answer for route-test
-                recording, and does not stop the remaining payloads.
-                ``None`` disables the check (library use without a session
-                scope).
+                called immediately before that send with the exact URL
+                string about to be handed to the HTTP client and the literal
+                ``Host`` header of that rendered request (``None`` when the
+                request carries none). A ``False`` verdict (or an exception)
+                skips the network for that payload: the result carries
+                ``status_code=0`` and the blocked-target error, counts as no
+                answer for route-test recording, and does not stop the
+                remaining payloads. ``None`` disables the check (library use
+                without a session scope).
         """
         self._request_id = 0
         # Generators built by parse_markers publish whether a §marker§ fuzzes
@@ -105,11 +106,15 @@ class IntruderEngine:
                     )
                     if target_allowed is not None:
                         # The gate sees the very URL string the client is
-                        # about to receive: a payload that rewrote the host
-                        # (injected header, absolute-form target, ...) is
-                        # judged on where the request would really go.
+                        # about to receive and the Host header of the rendered
+                        # request: a payload that rewrote the host (injected
+                        # header, absolute-form target, ...) is judged on
+                        # where the request would really go and on the host
+                        # it claims.
                         try:
-                            allowed = bool(target_allowed(parsed["url"]))
+                            allowed = bool(
+                                target_allowed(parsed["url"], _host_header(parsed))
+                            )
                         except Exception:
                             allowed = False
                         if not allowed:
@@ -266,6 +271,21 @@ def _rewrite_content_length(raw: str, length: int) -> str:
 
 
 _BLANK_LINE_RE = re.compile(r"(?:\r?\n){2}")
+
+
+def _host_header(parsed: dict) -> str | None:
+    """The literal ``Host`` value of a parsed request, or ``None``.
+
+    Case-insensitive lookup (HTTP header names are): the engine's parser
+    keeps the key as written, and a payload may well have injected
+    ``host:`` in lower case. The value is returned verbatim for the scope
+    gate to judge.
+    """
+    headers = parsed.get("headers") or {}
+    for key, value in headers.items():
+        if key.lower() == "host":
+            return str(value)
+    return None
 
 
 def _parse_raw_from_template(raw: str) -> dict:

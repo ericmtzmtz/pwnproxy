@@ -58,7 +58,9 @@ async def create_task(request: Request, body: TaskCreateRequest):
 
     An ``intruder`` task passes the same strict scope gate as
     ``POST /intruder/run`` (same shared function, same ``409``/``422``
-    verdict) before the row exists; other types keep their behaviour.
+    verdict) before the row exists, and a ``scan`` task passes the one of
+    ``POST /scan`` (target and ``Host`` of ``config["headers"]``); other types
+    keep their behaviour.
     """
     if body.type == "intruder":
         from pwnproxy.services.intruder.generator import (
@@ -72,6 +74,15 @@ async def create_task(request: Request, body: TaskCreateRequest):
             resolve_wordlist_path(str(body.config.get("wordlist_path", "")))
         except WordlistPathError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.type == "scan":
+        from pwnproxy.transport.rest.plugins import enforce_scan_scope
+
+        headers = body.config.get("headers")
+        enforce_scan_scope(
+            request,
+            str(body.config.get("url", "")),
+            headers if isinstance(headers, dict) else None,
+        )
     store = _get_store(request)
     session_mgr = getattr(request.app.state, "session_manager", None)
     session_name = session_mgr.active_name if session_mgr else ""
@@ -271,21 +282,26 @@ async def _run_intruder(config: dict, task_id: str, store: TaskStore, request: R
         resolve_wordlist_path,
     )
     from pwnproxy.services.intruder.parser import parse_markers
+    from pwnproxy.services.session.host_judgment import judge_host_header
     from pwnproxy.services.session.manager import ScopeConfig
+    from pwnproxy.transport.rest.plugins import _dns_domain
 
-    def _target_allowed(url: str) -> bool:
-        """Live-scope verdict for one rendered payload URL, read at send time.
+    def _target_allowed(url: str, host_header: str | None = None) -> bool:
+        """Live-scope verdict for one rendered payload, read at send time.
 
         The session manager and its scope are re-read on every payload, so
         turning the scope off, editing it or switching sessions mid-attack
-        blocks whatever is still pending. Without a manager carrying a real
-        ``ScopeConfig`` nothing is allowed.
+        blocks whatever is still pending. Both the rendered URL and the
+        literal ``Host`` header of that payload go through
+        :func:`~pwnproxy.services.session.host_judgment.judge_host_header`
+        (a live OOB DNS canary ``Host`` is allowed). Without a manager
+        carrying a real ``ScopeConfig`` nothing is allowed.
         """
         sm = getattr(request.app.state, "session_manager", None)
         scope = getattr(sm, "scope", None) if sm is not None else None
         if not isinstance(scope, ScopeConfig):
             return False
-        return scope.target_blocked_reason(url) is None
+        return judge_host_header(scope, url, host_header, _dns_domain()) is None
 
     engine = getattr(request.app.state, "intruder_engine", None)
     if engine is None:
