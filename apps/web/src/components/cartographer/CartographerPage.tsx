@@ -1371,6 +1371,9 @@ export function CartographerPage() {
             foreignSessionSeq={foreignSessionSeq}
             jumpRequest={jumpRequest}
             onRun={running ? undefined : () => runDialogRef.current?.showModal()}
+            onCaptured={() => {
+              void refreshMap(true);
+            }}
           />
         </div>
 
@@ -1434,6 +1437,11 @@ export function CartographerPage() {
                   testedOnlyFilter={
                     !appliedFilters.risk && !appliedFilters.host && !appliedFilters.kind && !appliedFilters.category
                   }
+                  onCaptured={() => {
+                    // A capture changed a row: reload keeping the filters and
+                    // the reader's place (same as an event reload).
+                    void refreshMap(true);
+                  }}
                 />
               )}
               {tab === "websockets" && <WebSocketsSection entries={map.websockets} />}

@@ -8,6 +8,8 @@
  * discarded gets nothing.
  */
 import type { ComponentChildren } from "preact";
+import { useState } from "preact/hooks";
+import { CaptureFlowDialog } from "../CaptureFlowDialog";
 import type {
   CartographerConnectionSide,
   CartographerTreeEndpoint,
@@ -328,10 +330,12 @@ function RouteRow({
   row,
   selected,
   onPick,
+  onCapture,
 }: {
   row: PanelRow;
   selected: boolean;
   onPick: (row: PanelRow) => void;
+  onCapture: (row: PanelRow) => void;
 }) {
   const full = rowIsFull(row) ? row : null;
   const unavailable = full ? targetUnavailableMessage(full) : "Full route details are not available";
@@ -466,6 +470,15 @@ function RouteRow({
         >
           Scan
         </button>
+        <button
+          type="button"
+          class={actionCls}
+          disabled={!canAct}
+          title={unavailable ?? "Send one request and capture the answer"}
+          onClick={() => full && onCapture(full)}
+        >
+          Capture flow
+        </button>
       </p>
       {!canAct && unavailable && <p class="mt-1 text-[11px] text-warning-300">{unavailable}</p>}
     </div>
@@ -496,6 +509,8 @@ export interface RoutePanelProps {
    *  covers … and everything under it: N routes.») painted above the block,
    *  which then acts on the covering item. */
   coverageNote?: string | null;
+  /** A capture landed: reload the map keeping selection, zoom and filters. */
+  onCaptured?: () => void;
 }
 
 export function RoutePanel({
@@ -509,7 +524,9 @@ export function RoutePanel({
   discardApi,
   wholeBranch = null,
   coverageNote = null,
+  onCaptured,
 }: RoutePanelProps) {
+  const [captureEntry, setCaptureEntry] = useState<CartographerTreeEndpointFull | null>(null);
   // The complete read returns every row of the owner branch: narrow it to
   // the chosen card before painting or acting, and fall back to the card's
   // compact rows when no complete row of this card came back. Title and
@@ -564,7 +581,15 @@ export function RoutePanel({
 
       <div class="mt-3 space-y-2">
         {rows.map((row, index) => (
-          <RouteRow key={`${row.method}:${row.operation_key}:${index}`} row={row} selected={isSelected(row)} onPick={pick} />
+          <RouteRow
+            key={`${row.method}:${row.operation_key}:${index}`}
+            row={row}
+            selected={isSelected(row)}
+            onPick={pick}
+            onCapture={(picked) => {
+              if (rowIsFull(picked)) setCaptureEntry(picked);
+            }}
+          />
         ))}
         {rows.length === 0 && !fullLoading && <p class="text-xs text-muted-500">This route has no rows in the current view.</p>}
       </div>
@@ -600,6 +625,14 @@ export function RoutePanel({
           )}
           <DiscardControls api={discardApi} label={pathTemplate} />
         </>
+      )}
+
+      {captureEntry && (
+        <CaptureFlowDialog
+          entry={captureEntry}
+          onCaptured={() => onCaptured?.()}
+          onClose={() => setCaptureEntry(null)}
+        />
       )}
     </div>
   );

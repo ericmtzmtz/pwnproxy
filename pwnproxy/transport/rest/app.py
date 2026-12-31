@@ -10,6 +10,7 @@ from pwnproxy.transport.rest import (
     agents,
     auth,
     cartographer,
+    cartographer_capture,
     cartographer_discards,
     crawler,
     docs,
@@ -111,6 +112,7 @@ app.include_router(reports)
 app.include_router(crawler)
 app.include_router(cartographer)
 app.include_router(cartographer_discards)
+app.include_router(cartographer_capture)
 app.include_router(hunt)
 app.include_router(pwnagent)
 app.include_router(agents)

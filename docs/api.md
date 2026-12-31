@@ -1691,6 +1691,76 @@ Every committed mutation publishes `cartographer.discards_changed` on the bus,
 `{session_id, id, status, counts, timestamp}` (no host, no path), relayed by `/ws/events` for the
 Web UI to refresh the map.
 
+### Capture flow (`POST /cartographer/capture`, `GET /cartographer/capture-session`)
+
+The Cartographer's "Capture flow" action: send ONE request for one persisted endpoint row, store
+the request/response pair as a normal flow, and recompute the row's `kind`/`evidence`/`risk` with
+the same table a run uses (`route_evidence`). Both routes require the `full` token (an `agent`
+token gets `403`).
+
+`GET /api/v1/cartographer/capture-session?url=<absolute-url>` answers whether the EXACT origin of
+`url` (scheme, host and port all equal — never a subdomain, another port or userinfo) has a
+captured flow carrying `Cookie` or `Authorization`:
+
+```json
+{"available": true, "flow_id": 42, "captured_at": "2026-12-29T10:00:00+00:00",
+ "header_names": ["Cookie", "Authorization"]}
+```
+
+Only the header NAMES, the flow id and its date travel. The values are read server-side and never
+reach the browser, the response, the logs or the task result. With no usable flow the answer is
+`{"available": false}`. A malformed `url` (bad IPv6 brackets, a port outside 0-65535, an unfilled
+`{placeholder}`) is `422`; no active session is `409`; no engine is `503`.
+
+`POST /api/v1/cartographer/capture` body:
+
+```json
+{
+  "row_method": "GET", "row_host": "shop.example.test",
+  "row_path_template": "/api/users/{id}", "row_operation_key": "",
+  "method": "GET", "url": "http://shop.example.test/api/users/7",
+  "headers": {}, "body": null, "use_captured_session": false
+}
+```
+
+- The row is named by the identity the map publishes (its method, host, path template and operation
+  key — the map rows carry no database id); a row no run holds is `404`.
+- `method`/`url`/`headers`/`body` are the request actually sent (the person may edit them). The
+  method must be one of `GET, HEAD, OPTIONS, POST, PUT, PATCH, DELETE`; `url` must be absolute
+  http(s); no header carries CR/LF; and the path may not hold a `{...}` placeholder anywhere
+  (whole segment, partial like `/x/{id}.json`, or percent-encoded `/x/%7Bid%7D`) — all `422`.
+- `use_captured_session: true` copies the `Cookie`/`Authorization` of the newest captured flow of
+  the ORIGIN OF THE SENT URL (values read server-side; a header of that name typed in `headers`
+  wins). Since the payload never carries those values, they are redacted in the reply.
+- The strict target-policy gate runs on the FINAL URL **and** on the `Host` header, for every
+  token (`409`/`422` with the shared `TargetBlockedDetail`; the Host verdict judges
+  `<scheme>://<Host><path>`, and only a live OOB DNS canary is allowed to differ).
+- The send goes through `RepeaterEngine` (no redirects followed: a `3xx` is stored as-is, and the
+  engine records the probe as a `repeater` tested-route mark). A request with no answer is `502`
+  and stores nothing.
+- The flow is stored as a normal `FlowRecord`; the body is capped at 1 MiB with
+  `request_body_truncated`/`response_body_truncated` set truthfully. Only `flow_stored` is
+  published: a capture never triggers an automatic scan.
+- The row is updated only when the sent request still names it: the capture asks the same matcher
+  a run uses (`route_match.match_routes`, comparing the row's mention with the sent flow's
+  concrete route from its authority, normalized path, operation key and method) — a `UNKNOWN`/`GET`
+  mention joins a concrete flow and takes its method, while a row with traffic evidence keeps its
+  method (another method makes a new row, it never renames). The rows are re-read inside the write
+  transaction (two overlapping captures keep each other's statuses) and the answer's
+  `observed_statuses`/`kind`/`evidence` are the newest run's row AFTER the update. When the URL
+  does not fit the row as typed (`route_updated: false`), the answer is the row's stored values
+  untouched (never another URL's status disguised as this row's) and `status_code` is the send's
+  own answer.
+
+```json
+{"flow_id": 43, "status_code": 200, "elapsed_ms": 182.4,
+ "kind": "observed", "evidence": "confirmed", "observed_statuses": [200],
+ "used_session": true, "route_updated": true}
+```
+
+The UI opens the result with a link to `/proxy/?flow=<flow_id>` and a plain-words verdict; a
+`401`/`403` tells the operator a `full` token is needed.
+
 ## Directory bruteforce
 
 Same target policy as the crawler: `POST /api/v1/bruteforce/start` answers `409` (gate closed) or `422`
