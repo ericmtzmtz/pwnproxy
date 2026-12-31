@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -9,7 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.shared.db import FlowCommentORM, FlowRecord
-from pwnproxy.transport.rest.flow_filters import build_flow_filters, host_matches
+from pwnproxy.transport.rest.flow_filters import (
+    STATUS_CLASSES,
+    build_flow_filters,
+    host_matches,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["traffic"])
 
@@ -116,13 +120,33 @@ async def list_flows(
     path_contains: str | None = Query(None, description="Case-insensitive path/query substring (e.g. /api/sandbox)"),
     method: str | None = Query(None, description="Exact HTTP method, case-insensitive (e.g. POST)"),
     status_code: int | None = Query(None, description="Exact response status code (e.g. 401)"),
+    q: str | None = Query(
+        None, description="Case-insensitive substring of the whole URL (host, path or query)"
+    ),
+    status_class: Annotated[
+        int | None, Query(description="Status band: 2, 3, 4 or 5 (hundreds digit)")
+    ] = None,
+    before_id: int | None = Query(
+        None, ge=0, description="Return only flows with id < before_id (older page)"
+    ),
 ):
+    if status_class is not None and status_class not in STATUS_CLASSES:
+        raise HTTPException(status_code=422, detail="status_class must be 2, 3, 4 or 5")
+    if since_id is not None and before_id is not None:
+        raise HTTPException(
+            status_code=422, detail="since_id and before_id cannot be combined"
+        )
     engine = request.app.state.session_manager.get_traffic_engine()
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with factory() as session:
         stmt = select(FlowRecord)
         filters = build_flow_filters(
-            host=host, path_contains=path_contains, method=method, status_code=status_code
+            host=host,
+            path_contains=path_contains,
+            method=method,
+            status_code=status_code,
+            q=q,
+            status_class=status_class,
         )
         if filters:
             stmt = stmt.where(*filters)
@@ -132,14 +156,16 @@ async def list_flows(
             # IN (...) (SQLite caps IN at 32,766 parameters and 42M-flow
             # sessions must not load the table into RAM). Page by cursor
             # (id < last_id) over bounded batches until offset+limit
-            # hostname-verified survivors are collected.
+            # hostname-verified survivors are collected. ``before_id`` starts
+            # the same walk below an id, so "older" pages stay contiguous.
             batch_size = max((offset + limit) * 3, 250)
             survivors: list[FlowRecord] = []
             last_id: int | None = None
             while len(survivors) < offset + limit:
                 page = stmt
-                if last_id is not None:
-                    page = page.where(FlowRecord.id < last_id)
+                cursor = last_id if last_id is not None else before_id
+                if cursor is not None:
+                    page = page.where(FlowRecord.id < cursor)
                 batch = (
                     await session.execute(page.order_by(FlowRecord.id.desc()).limit(batch_size))
                 ).scalars().all()
@@ -158,8 +184,11 @@ async def list_flows(
             if host:
                 flows = [f for f in flows if host_matches(f.url, host)]
         else:
+            page_stmt = stmt
+            if before_id is not None:
+                page_stmt = page_stmt.where(FlowRecord.id < before_id)
             result = await session.execute(
-                stmt.order_by(FlowRecord.id.desc()).limit(limit).offset(offset)
+                page_stmt.order_by(FlowRecord.id.desc()).limit(limit).offset(offset)
             )
             flows = result.scalars().all()
         if not flows:

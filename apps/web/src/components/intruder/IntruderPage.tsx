@@ -5,6 +5,7 @@ import type { IntruderResult, WordlistEntry } from "@/api/intruder/types";
 import { listTasks, pollTask, cancelTask, deleteTask } from "@/api/task/calls";
 import { intruderResults } from "@/api/task/result";
 import type { TaskStatus, TaskSummary } from "@/api/task/types";
+import { readIntruderSeed } from "@/components/proxy/flowActions";
 
 const POLL_INTERVAL = 1500;
 
@@ -120,6 +121,27 @@ export function IntruderPage() {
           });
       })
       .catch(() => {});
+  }, []);
+
+  // A request handed over from the Proxy page ("Send to Intruder"): the raw
+  // request travels in sessionStorage under `?seed=<id>` — never in the URL
+  // itself — and is read and retired exactly once on arrival. It only fills
+  // the editor; nothing is run until the person fills a wordlist and starts.
+  useEffect(() => {
+    const seed = new URLSearchParams(window.location.search).get("seed");
+    if (!seed) return;
+    const rawRequest = readIntruderSeed(seed);
+    if (rawRequest !== null) {
+      setRawRequest(rawRequest);
+      setSelectedId(null);
+      setShowConfig(true);
+    }
+    // Drop the seed id from the address bar so a reload does not look for it.
+    // Keep the ClientRouter history state (index, scroll) instead of
+    // clobbering it with {}: the router walks its own entries by that state.
+    const url = new URL(window.location.href);
+    url.searchParams.delete("seed");
+    window.history.replaceState({ ...(window.history.state ?? {}) }, "", `${url.pathname}${url.search}`);
   }, []);
 
   useEffect(() => {

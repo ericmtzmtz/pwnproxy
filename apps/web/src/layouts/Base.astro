@@ -89,6 +89,58 @@ const { title, page, fullBleed = false } = Astro.props;
         }
       }
     </script>
+    <script is:inline>
+      // Same-view history guard, registered BEFORE the ClientRouter module so
+      // it runs first. The Proxy page keeps its view in the query string and
+      // restores it in its own popstate listener; a router swap on that same
+      // popstate would remount the island and drop the loaded pages and the
+      // scroll. Swallow the traversal when it stays inside the same view.
+      // Mirrors VIEW_QUERY_KEYS in src/navigation/sameView.ts (kept in sync by
+      // tests/sameView.test.ts): "<pathname>": "<comma separated keys>".
+      (function () {
+        var VIEW_KEYS = { "/proxy": "q,method,status_class,status,host,flow" };
+        function norm(p) {
+          var t = p.replace(/\/+$/, "");
+          return t === "" ? "/" : t;
+        }
+        var last = new URL(location.href);
+        function sameView(from, to) {
+          var keys = VIEW_KEYS[norm(to.pathname)];
+          if (!keys) return false;
+          if (norm(from.pathname) !== norm(to.pathname)) return false;
+          var owned = {};
+          keys.split(",").forEach(function (k) { owned[k.trim()] = true; });
+          var A = new URLSearchParams(from.search), B = new URLSearchParams(to.search);
+          var seen = {};
+          var all = [];
+          A.forEach(function (_, k) { if (!seen[k]) { seen[k] = 1; all.push(k); } });
+          B.forEach(function (_, k) { if (!seen[k]) { seen[k] = 1; all.push(k); } });
+          for (var i = 0; i < all.length; i++) {
+            if (owned[all[i]]) continue;
+            if (A.get(all[i]) !== B.get(all[i])) return false;
+          }
+          return true;
+        }
+        window.addEventListener("popstate", function (event) {
+          var to = new URL(location.href);
+          var from = last;
+          last = to;
+          if (sameView(from, to)) {
+            // The router's handler was registered after this one, so stopping
+            // immediate propagation keeps it from swapping the page. It also
+            // silences the page listeners added later, so tell the page about
+            // the traversal with an event of our own.
+            event.stopImmediatePropagation();
+            window.dispatchEvent(new Event("pwnproxy:sameview-popstate"));
+          }
+        });
+        // The page's own pushState/replaceState never pass through popstate;
+        // refresh the remembered URL when the router swaps in a new page.
+        document.addEventListener("astro:after-swap", function () {
+          last = new URL(location.href);
+        });
+      })();
+    </script>
     <ClientRouter />
   </head>
   <body class="flex h-dvh overflow-hidden bg-neutral-950 text-neutral-100">

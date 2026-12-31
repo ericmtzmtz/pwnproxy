@@ -1,63 +1,44 @@
-import { useState } from "preact/hooks";
-import { FlowDetail } from "./FlowDetail";
+/** @jsxImportSource preact */
+import { memo } from "preact/compat";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import type { FlowRecord } from "@/api/traffic/types";
 
-interface FlowRequestData {
-  method: string;
-  url: string;
-  headers: Record<string, string>;
-  body: string | null;
-}
-
-function buildRawRequest(data: FlowRequestData): string {
-  const lines: string[] = [];
-  const urlObj = new URL(data.url);
-  // Absolute-form target: keeps the scheme so the Repeater does not fall back to http.
-  lines.push(`${data.method} ${data.url} HTTP/1.1`);
-  lines.push(`Host: ${urlObj.host}`);
-  
-  for (const [key, value] of Object.entries(data.headers)) {
-    if (key.toLowerCase() !== "host") {
-      lines.push(`${key}: ${value}`);
-    }
-  }
-  
-  lines.push("");
-  
-  if (data.body) {
-    lines.push(data.body);
-  }
-  
-  return lines.join("\n");
-}
-
-function toast(severity: "success" | "error", message: string) {
-  const title = severity === "success" ? "Done" : "Error";
-  window.dispatchEvent(new CustomEvent("pwnproxy-toast", { detail: { title, message, severity } }));
-}
-
 interface FlowRowProps {
   flow: FlowRecord;
+  selected: boolean;
+  /** 1-based position in the visible list, for the accessibility label. */
+  position: number;
+  /** Findings matching this flow (from the page's Map), shown as a badge. */
   findingCount: number;
-  onDeleted?: (id: number) => void;
+  onOpen: (flow: FlowRecord) => void;
+  /** Open the row action menu at viewport coordinates (⋯ button or right-click). */
+  onMenu: (flow: FlowRecord, x: number, y: number) => void;
+  /**
+   * Whether this row is the Tab stop of the list (roving tabindex). It is
+   * ONLY the tab stop: moving the DOM focus is done by whoever navigates
+   * (arrow keys, closing the detail, after a delete), never by a render
+   * effect — a row that takes focus whenever it becomes the stop would
+   * steal it from the search box while the person types.
+   */
+  tabStop: boolean;
+  onFocus: (flow: FlowRecord) => void;
 }
 
 const methodColors: Record<string, string> = {
-  GET: "text-green-400",
-  POST: "text-blue-400",
-  PUT: "text-orange-400",
-  PATCH: "text-orange-400",
-  DELETE: "text-red-400",
+  GET: "text-success-400",
+  POST: "text-primary-400",
+  PUT: "text-warning-400",
+  PATCH: "text-warning-400",
+  DELETE: "text-danger-400",
   HEAD: "text-neutral-400",
   OPTIONS: "text-neutral-400",
 };
 
 const statusColors: Record<string, string> = {
-  "2": "text-green-400",
-  "3": "text-blue-400",
-  "4": "text-yellow-400",
-  "5": "text-red-400",
+  "2": "text-success-400",
+  "3": "text-primary-400",
+  "4": "text-warning-400",
+  "5": "text-danger-400",
 };
 
 function statusColor(code: number | null): string {
@@ -66,57 +47,118 @@ function statusColor(code: number | null): string {
   return statusColors[prefix] ?? "text-neutral-400";
 }
 
-function truncateUrl(url: string, max = 60): string {
-  if (url.length <= max) return url;
-  return url.slice(0, max) + "…";
-}
+/**
+ * One row of the traffic table. Wrapped in `memo`: with 2000 rows loaded, a
+ * focus move (arrow keys) changes `focused` on two rows only — without the
+ * memo every row re-rendered and the move took ~475 ms.
+ */
+export const FlowRow = memo(function FlowRow({
+  flow,
+  selected,
+  position,
+  findingCount,
+  onOpen,
+  onMenu,
+  tabStop,
+  onFocus,
+}: FlowRowProps) {
+  const openMenuFromButton = (event: MouseEvent) => {
+    event.stopPropagation();
+    const button = event.currentTarget as HTMLButtonElement;
+    const rect = button.getBoundingClientRect();
+    onMenu(flow, rect.left, rect.bottom + 4);
+  };
 
-export function FlowRow({ flow, findingCount, onDeleted }: FlowRowProps) {
-  const [expanded, setExpanded] = useState(false);
+  const handleContextMenu = (event: MouseEvent) => {
+    event.preventDefault();
+    onMenu(flow, event.clientX, event.clientY);
+  };
+
+  const statusText = flow.error ? "failed" : flow.status_code === null ? "no response" : String(flow.status_code);
 
   return (
-    <>
-      <tr
-        onClick={() => setExpanded(!expanded)}
-        class="cursor-pointer border-b border-neutral-800 bg-neutral-950 hover:bg-neutral-900/50"
-      >
-        <td class="px-3 py-2 text-xs text-muted-500">{flow.id}</td>
-        <td class={`px-3 py-2 text-xs font-semibold ${methodColors[flow.method] ?? "text-neutral-300"}`}>
-          {flow.method}
-        </td>
-        <td class="max-w-[400px] truncate px-3 py-2 text-xs text-neutral-300" title={flow.url}>
-          {truncateUrl(flow.url)}
-        </td>
-        <td class={`px-3 py-2 text-xs font-semibold ${statusColor(flow.status_code)}`}>
-          {flow.status_code ?? "—"}
-        </td>
-        <td class="whitespace-nowrap px-3 py-2 text-xs text-muted-500" title={formatTimestamp(flow.timestamp)}>
-          {formatDateTimeShort(flow.timestamp)}
-        </td>
-        <td class="px-3 py-2 text-xs">
-          <span class="inline-flex items-center gap-1">
-            {findingCount > 0 ? (
-              <span class="inline-flex items-center gap-1 rounded-full bg-red-900/40 px-2 py-0.5 text-[11px] font-semibold text-red-400">
-                🛡 {findingCount}
-              </span>
-            ) : (
-              <span class="text-muted-600">—</span>
-            )}
-            {(flow.comment_count ?? 0) > 0 && (
-              <span class="inline-flex items-center gap-1 rounded-full bg-blue-900/40 px-2 py-0.5 text-[11px] font-semibold text-blue-400">
-                💬 {flow.comment_count}
-              </span>
-            )}
+    <tr
+      // Roving tabindex: the focused row is the Tab stop; when nothing is
+      // focused the first row (the selected one) is the stop, set by the
+      // table. Only the ⋯ of the tab stop's row sits in the tab order so
+      // 100 rows are not 100 extra stops.
+      tabIndex={tabStop ? 0 : -1}
+      aria-selected={selected}
+      aria-label={`${flow.method} ${flow.url} ${statusText}`}
+      data-flow-id={flow.id}
+      onClick={() => onOpen(flow)}
+      onContextMenu={handleContextMenu}
+      onFocus={() => onFocus(flow)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onOpen(flow);
+        }
+      }}
+      class={`cursor-pointer whitespace-nowrap border-b border-neutral-800 outline-none transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary-400 ${
+        selected ? "bg-primary-900/30" : "hover:bg-neutral-800/40"
+      }`}
+    >
+      <td class="px-2 py-1.5 text-xs text-muted-500 tabular-nums">{position}</td>
+      <td class="px-2 py-1.5 text-xs text-muted-500 tabular-nums">{flow.id}</td>
+      <td class={`px-2 py-1.5 text-xs font-semibold ${methodColors[flow.method] ?? "text-neutral-300"}`}>
+        {flow.method}
+      </td>
+      <td class="max-w-0 truncate px-2 py-1.5 text-xs text-neutral-200" title={flow.url}>
+        {flow.url}
+      </td>
+      <td class={`px-2 py-1.5 text-xs font-semibold tabular-nums ${statusColor(flow.status_code)}`}>
+        {flow.status_code ?? "—"}
+      </td>
+      <td class="px-2 py-1.5 text-xs text-muted-500 tabular-nums" title={formatTimestamp(flow.timestamp)}>
+        {formatDateTimeShort(flow.timestamp)}
+      </td>
+      <td class="px-2 py-1.5 text-xs tabular-nums text-muted-500">
+        {flow.duration_ms != null ? `${Math.round(flow.duration_ms)} ms` : "—"}
+      </td>
+      <td class="px-2 py-1.5 text-xs">
+        {findingCount > 0 ? (
+          <span class="inline-flex items-center gap-1 rounded-full bg-danger-900/40 px-2 py-0.5 text-[11px] font-semibold text-danger-300">
+            <span aria-hidden="true">🛡</span>
+            <span class="sr-only">Findings: </span>
+            {findingCount}
           </span>
-        </td>
-      </tr>
-      {expanded && (
-        <tr class="border-b border-neutral-800">
-          <td colspan={6} class="bg-neutral-900 px-6 py-4">
-            <FlowDetail flowId={flow.id} onDeleted={onDeleted} />
-          </td>
-        </tr>
-      )}
-    </>
+        ) : (
+          <span class="text-muted-600">—</span>
+        )}
+      </td>
+      <td class="px-2 py-1.5 text-xs">
+        <span class="inline-flex items-center gap-1">
+          {(flow.comment_count ?? 0) > 0 && (
+            <span class="inline-flex items-center gap-1 rounded-full bg-primary-900/40 px-2 py-0.5 text-[11px] font-semibold text-primary-300">
+              {flow.comment_count} notes
+            </span>
+          )}
+          {flow.error && (
+            <span class="inline-flex items-center gap-1 rounded-full bg-danger-900/40 px-2 py-0.5 text-[11px] font-semibold text-danger-300">
+              error
+            </span>
+          )}
+        </span>
+      </td>
+      <td class="px-1 py-1.5 text-right">
+        <button
+          type="button"
+          // Only the tab stop's row keeps its ⋯ button in the tab order.
+          tabIndex={tabStop ? 0 : -1}
+          aria-label={`Actions for flow ${flow.id}`}
+          aria-haspopup="menu"
+          onClick={openMenuFromButton}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.stopPropagation();
+            }
+          }}
+          class="cursor-pointer rounded px-2 py-0.5 text-sm leading-none text-muted-500 hover:bg-neutral-800 hover:text-neutral-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+        >
+          ⋯
+        </button>
+      </td>
+    </tr>
   );
-}
+});
