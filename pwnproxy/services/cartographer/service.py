@@ -339,6 +339,15 @@ def _build_endpoint_rewrites_cpu(
     return rewrites
 
 
+#: Progress callback of :meth:`CartographerService.run`: ``(percent, total,
+#: phase, current, total_items, cached)``. ``percent`` is the overall bar
+#: position; ``current``/``total_items``/``cached`` are what the CURRENT phase
+#: can really count (``None`` when it counts nothing — never fabricated).
+ProgressCallback = Callable[
+    [int, int, str, "int | None", "int | None", "int | None"], Awaitable[None]
+]
+
+
 @dataclass
 class CartographerRunConfig:
     """Per-run knobs of :meth:`CartographerService.run` (all opt-in)."""
@@ -535,6 +544,7 @@ class CartographerService:
         self,
         bundle_sources: list[tuple[str, str]],
         is_cancelled: Callable[[], bool] | None,
+        on_bundle_done: Callable[[int, int, int], Awaitable[None]] | None = None,
     ) -> tuple[
         list[EndpointEntry],
         list[WebSocketRouteEntry],
@@ -548,6 +558,11 @@ class CartographerService:
         Cooperative cancellation is checked before every bundle and the event
         loop is yielded between bundles, so concurrent coroutines (health
         checks, WebSocket relays, task runners) keep making progress.
+
+        ``on_bundle_done(bundles_done, bundles_total, bundles_from_cache)`` is
+        awaited after EVERY bundle (cached or sliced): the caller turns those
+        counters into the 30 → 70 bar movement. It never changes what the
+        slicing produces.
         """
         endpoints: list[EndpointEntry] = []
         websockets: list[WebSocketRouteEntry] = []
@@ -555,6 +570,7 @@ class CartographerService:
         slices: list[SliceRecord] = []
         bundles_scanned = 0
         bundles_from_cache = 0
+        bundles_total = len(bundle_sources)
         local_cache: dict[str, dict[str, Any]] = {}
 
         for source_text, source_asset in bundle_sources:
@@ -604,17 +620,22 @@ class CartographerService:
                         end_offset=int(raw.get("end_offset", 0)),
                     )
                 )
+            if on_bundle_done is not None:
+                await on_bundle_done(bundles_scanned, bundles_total, bundles_from_cache)
 
         return endpoints, websockets, boundaries, slices, bundles_scanned, bundles_from_cache
 
     @staticmethod
     async def _progress(
-        progress_cb: Callable[[int, int, str], Awaitable[None]] | None,
+        progress_cb: ProgressCallback | None,
         value: int,
         phase: str,
+        current: int | None = None,
+        total: int | None = None,
+        cached: int | None = None,
     ) -> None:
         if progress_cb is not None:
-            await progress_cb(value, 100, phase)
+            await progress_cb(value, 100, phase, current, total, cached)
 
     # -- public API ---------------------------------------------------------------
 
@@ -623,7 +644,7 @@ class CartographerService:
         config: CartographerRunConfig | None = None,
         *,
         task_id: str | None = None,
-        progress_cb: Callable[[int, int, str], Awaitable[None]] | None = None,
+        progress_cb: ProgressCallback | None = None,
         is_cancelled: Callable[[], bool] | None = None,
     ) -> CartographerRunSummary:
         """Execute one full run and persist it atomically.
@@ -654,16 +675,37 @@ class CartographerService:
 
         static_fetched = 0
         if config.fetch_static_assets:
+            await self._progress(progress_cb, 22, "static_assets")
             static_fetched, bundle_sources = await self._fetch_static_assets(
                 manifest, bundle_sources, config, flows
             )
 
-        await self._progress(progress_cb, 30, "slicing")
+        await self._progress(
+            progress_cb, 30, "slicing", current=0, total=len(bundle_sources), cached=0
+        )
+
+        # The slicing bar position moves 30 → 70 as bundles finish, strictly
+        # monotonic: floor(30 + 40 * done / total). With done == total the
+        # floor is exactly 70 (the value ``routes`` reports right after), so
+        # the bar never steps back. ``cached`` is the count of bundles answered
+        # from cache (per-run local cache included), never fabricated.
+        async def _on_bundle_done(done: int, total: int, cached: int) -> None:
+            if total <= 0:
+                return
+            position = 30 + (40 * done) // total
+            await self._progress(
+                progress_cb, position, "slicing", current=done, total=total, cached=cached
+            )
+
         endpoints, websockets, boundaries, slices, bundles_scanned, bundles_from_cache = (
-            await self._slice_bundles(bundle_sources, is_cancelled)
+            await self._slice_bundles(bundle_sources, is_cancelled, _on_bundle_done)
         )
 
         if config.extension_dir:
+            # Optional step between slicing and routing: it stays at the bar
+            # position slicing already reached (70) so the bar never steps
+            # back before ``routes`` reports its own 70.
+            await self._progress(progress_cb, 70, "extension")
             scan_result = await asyncio.to_thread(scan_extension_dir, config.extension_dir)
             endpoints.extend(scan_result.endpoints)
             websockets.extend(scan_result.websockets)
@@ -713,6 +755,11 @@ class CartographerService:
         # persisted, so the map never claims a run that did not finish.
         if is_cancelled is not None and is_cancelled():
             raise asyncio.CancelledError()
+
+        # ``saving`` covers everything from here to the persisted run: the
+        # write-back of the session rows and ``save_run`` itself (which used
+        # to run with no phase announced). Reported BEFORE rewriting starts.
+        await self._progress(progress_cb, 85, "saving")
 
         # Write-back: resolve host + classify EVERY persisted endpoint row
         # of the session with this run's context. CPU-bound (thousands of
@@ -802,7 +849,10 @@ class CartographerService:
                     "cartographer node-label pass failed; persisted run kept",
                     exc_info=True,
                 )
-        await self._progress(progress_cb, 100, "persisted")
+        # The run is stored: the last report keeps the phase vocabulary
+        # (``saving`` is the step that just finished; there is no ``persisted``
+        # phase value — the task row itself moves to ``completed`` right after).
+        await self._progress(progress_cb, 100, "saving")
 
         if self._hook_bus is not None:
             self._hook_bus.publish(

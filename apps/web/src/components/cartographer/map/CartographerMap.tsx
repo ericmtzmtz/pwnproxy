@@ -2848,8 +2848,14 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
               (bottom-left), zoom (bottom-right). They overlay the canvas
               only; the tree stays mounted underneath. */}
           <div
-            class="absolute left-3 top-3 z-20 flex items-center gap-2"
-            style={{ maxWidth: showPanel ? "calc(100% - 340px - 24px)" : "calc(100% - 24px)" }}
+            class="absolute left-3 z-20 flex items-center gap-2"
+            style={{
+              // Sit BELOW the page's overlay stack (run strip / run notice):
+              // `--carto-overlay-h` is its measured height, so the breadcrumb
+              // and search are never covered while a run is followed.
+              top: "calc(0.75rem + var(--carto-overlay-h, 0px))",
+              maxWidth: showPanel ? "calc(100% - 340px - 24px)" : "calc(100% - 24px)",
+            }}
           >
             <nav aria-label="Breadcrumb" class="flex min-w-0 items-center gap-0.5 overflow-hidden whitespace-nowrap rounded-md border border-neutral-800 bg-neutral-900/90 px-1.5 py-1">
               <button

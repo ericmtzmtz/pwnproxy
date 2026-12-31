@@ -74,6 +74,12 @@ class TaskStore:
         self._engine = engine
         self._session_factory: async_sessionmaker[AsyncSession] | None = None
         self._running_tasks: dict[str, asyncio.Task] = {}
+        # Live progress detail of the tasks RUNNING in this process (phase and
+        # counters; see :meth:`set_progress_detail`). It is never persisted:
+        # the API reads it from here, and every terminal transition or removal
+        # of the task drops its entry, so the dict only ever holds tasks alive
+        # in this process and cannot grow.
+        self._progress_detail: dict[str, dict[str, Any]] = {}
 
     async def init(self) -> None:
         was_uninitialized = self._session_factory is None
@@ -101,6 +107,8 @@ class TaskStore:
             if rows:
                 await s.commit()
                 logger.info("TaskStore: swept %d orphaned task(s) as failed", len(rows))
+        # A fresh store has no live task of this process: nothing to keep.
+        self._progress_detail.clear()
 
     async def cancel_all(self) -> None:
         """Cancel every live task of this store and mark their records.
@@ -139,7 +147,9 @@ class TaskStore:
                     logger.warning(
                         "TaskStore: cancelled task raised during cleanup: %r", exc
                     )
-        if not runners or self._session_factory is None:
+        if self._session_factory is None or not runners:
+            # No runner of this store is alive any more: no detail can be live.
+            self._progress_detail.clear()
             return
         async with self._session_factory() as s:
             for task_id, _runner in runners:
@@ -149,6 +159,8 @@ class TaskStore:
                 record.status = "cancelled"
                 record.completed_at = datetime.now(UTC).isoformat()
             await s.commit()
+        # Every runner of this store is gone now: nothing can be "live".
+        self._progress_detail.clear()
 
     async def dispose(self) -> None:
         """Cancel live tasks and release the engine (session switch/shutdown).
@@ -211,6 +223,7 @@ class TaskStore:
                 record.status = new_status
                 if _task_is_terminal(new_status):
                     record.completed_at = datetime.now(UTC).isoformat()
+                    self._progress_detail.pop(task_id, None)
             if progress is not None:
                 record.progress = progress
             if total is not None:
@@ -220,6 +233,60 @@ class TaskStore:
             if error is not None:
                 record.error = error
             await s.commit()
+
+    def set_progress_detail(
+        self,
+        task_id: str,
+        phase: str,
+        current: int | None = None,
+        total: int | None = None,
+        cached: int | None = None,
+    ) -> None:
+        """Record the LIVE progress detail of a running task (in memory only).
+
+        ``phase`` is one of the cartographer's phase names (``catalog``,
+        ``manifest``, ``static_assets``, ``slicing``, ``extension``,
+        ``routes``, ``semantic``, ``saving``, ``node_labels``); the counters
+        are whatever that phase can really count (``None`` when it counts
+        nothing). No URL, host or file name ever goes in here: the detail is
+        handed to every client polling the task.
+
+        The detail lives in this store's memory — no column, no migration — so
+        it is ``None`` for a task owned by another process, and it is dropped
+        on every terminal transition or removal of the task (see
+        :meth:`_live_detail_for`). The caller throttles the WRITE side; this
+        method is cheap enough to call on every bundle.
+        """
+        self._progress_detail[task_id] = {
+            "phase": phase,
+            "current": current,
+            "total": total,
+            "cached": cached,
+        }
+
+    def progress_detail(self, task_id: str) -> dict[str, Any] | None:
+        """The live progress detail of ``task_id``, or ``None`` when absent.
+
+        Only a task still running in this process has a detail: terminal
+        transitions and :meth:`delete` drop it, so a completed, failed or
+        cancelled row — and every row of another process — answers ``None``
+        through :meth:`get` / :meth:`list` (see :meth:`_live_detail_for`).
+        """
+        detail = self._progress_detail.get(task_id)
+        return dict(detail) if detail is not None else None
+
+    def _live_detail_for(self, record: TaskRecord) -> dict[str, Any] | None:
+        """The live detail of ``record``, ONLY while its status is not terminal.
+
+        The single gate every read goes through: a terminal task (completed,
+        failed, cancelled — including a row marked ``failed`` as stale by
+        :meth:`get`/:meth:`list`) never carries a live detail, and its leftover
+        entry in the live map is dropped here as well.
+        """
+        if _task_is_terminal(record.status):
+            self._progress_detail.pop(record.id, None)
+            return None
+        return self.progress_detail(record.id)
 
     async def get(self, task_id: str) -> dict[str, Any] | None:
         async with self._session_factory() as s:
@@ -233,7 +300,8 @@ class TaskStore:
                     record.completed_at = datetime.now(UTC).isoformat()
                     record.error = "Stale — task timed out"
                     await s.commit()
-            return self._record_to_dict(record)
+                    self._progress_detail.pop(record.id, None)
+            return self._record_to_dict(record, self._live_detail_for(record))
 
     async def list(
         self,
@@ -268,7 +336,11 @@ class TaskStore:
                         stale_tasks.append(r)
             if stale_tasks:
                 await s.commit()
-            return [self._record_to_dict(r) for r in rows]
+                for stale in stale_tasks:
+                    self._progress_detail.pop(stale.id, None)
+            return [
+                self._record_to_dict(r, self._live_detail_for(r)) for r in rows
+            ]
 
     async def count(self, task_type: str | None = None, session_name: str = "") -> int:
         """Number of tasks of this store (``session_name``: informational, never filters).
@@ -320,6 +392,7 @@ class TaskStore:
             record.status = "cancelled"
             record.completed_at = datetime.now(UTC).isoformat()
             await s.commit()
+        self._progress_detail.pop(task_id, None)
         runner = self._running_tasks.pop(task_id, None)
         if runner is not None and not runner.done():
             runner.cancel()
@@ -338,12 +411,16 @@ class TaskStore:
         if self._session_factory is None:
             await self.init()
         logger.info("DELETE task %s from %s", task_id, self._engine.url)
+        # The row is about to go (or is already gone): its live detail goes
+        # with it, whether or not a row was actually deleted.
+        self._progress_detail.pop(task_id, None)
         async with self._session_factory() as s:
             stmt = sa_delete(TaskRecord).where(TaskRecord.id == task_id)
             result = await s.execute(stmt)
             await s.commit()
             deleted = result.rowcount > 0
             logger.info("DELETE task %s deleted=%s rowcount=%d", task_id, deleted, result.rowcount)
+        self._progress_detail.pop(task_id, None)
         runner = self._running_tasks.pop(task_id, None)
         if runner and not runner.done():
             runner.cancel()
@@ -353,13 +430,16 @@ class TaskStore:
         self._running_tasks[task_id] = asyncio.create_task(coro)
 
     @staticmethod
-    def _record_to_dict(r: TaskRecord) -> dict[str, Any]:
+    def _record_to_dict(
+        r: TaskRecord, progress_detail: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         return {
             "id": r.id,
             "type": r.type,
             "status": r.status,
             "progress": r.progress,
             "total": r.total,
+            "progress_detail": progress_detail,
             "config": json.loads(r.config) if isinstance(r.config, str) else (r.config or {}),
             "result": json.loads(r.result) if r.result and isinstance(r.result, str) else r.result,
             "error": r.error,

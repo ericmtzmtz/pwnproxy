@@ -2,9 +2,33 @@ import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
 import type { TaskListDetailResponse, TaskListResponse, TaskStatus } from "./types";
 
+/**
+ * Error of a task call that keeps the HTTP status: the run feedback needs to
+ * tell a 404 (the task is gone for good) from a dropped connection (retry).
+ */
+export class TaskHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "TaskHttpError";
+    this.status = status;
+  }
+}
+
 export async function pollTask(taskId: string): Promise<TaskStatus> {
   const res = await apiFetch(`${API_BASE}/tasks/${taskId}`);
-  if (!res.ok) throw new Error(`Task ${taskId} not found`);
+  if (!res.ok) {
+    // The server's own `detail` when there is one: the run feedback shows it
+    // verbatim for a 403/4xx instead of a made-up "not found".
+    let detail = "";
+    try {
+      const body = (await res.json()) as { detail?: unknown };
+      if (typeof body.detail === "string") detail = body.detail.trim();
+    } catch {
+      detail = "";
+    }
+    throw new TaskHttpError(res.status, detail || `Task ${taskId} not found`);
+  }
   return res.json();
 }
 
