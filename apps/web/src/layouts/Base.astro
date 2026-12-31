@@ -157,7 +157,14 @@ const { title, page, fullBleed = false } = Astro.props;
     <main tabindex="-1" class="flex min-w-0 flex-1 flex-col overflow-hidden">
       <!-- Top bar with hamburger -->
       <header class="flex h-12 items-center gap-3 border-b border-neutral-800 bg-neutral-900 px-4 lg:hidden">
-        <button id="menu-btn" class="inline-flex h-8 w-8 items-center justify-center rounded-md text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200">
+        <button
+          id="menu-btn"
+          type="button"
+          aria-label="Open navigation menu"
+          aria-controls="sidebar"
+          aria-expanded="false"
+          class="inline-flex h-8 w-8 items-center justify-center rounded-md text-neutral-400 hover:bg-neutral-800 hover:text-neutral-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+        >
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-5 w-5"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></svg>
         </button>
         <span class="text-sm font-bold text-neutral-50">pwnproxy</span>
@@ -183,6 +190,7 @@ const { title, page, fullBleed = false } = Astro.props;
   import { installDocumentGuards } from "@/navigation/documentGuards";
   import { installContentScroll } from "@/navigation/contentScroll";
   import { clickAction } from "@/navigation/delegatedClick";
+  import { drawerState } from "@/navigation/drawer";
   import { mountPage } from "@/navigation/routerPage";
 
   installDocumentGuards();
@@ -196,7 +204,81 @@ const { title, page, fullBleed = false } = Astro.props;
   // first navigation).
   const sidebarEl = (): HTMLElement | null => document.getElementById("sidebar");
 
-  function closeSidebar() {
+  // Below `lg` the sidebar is an off-canvas drawer over the page, so it has to
+  // behave like a modal: the rest of the document goes inert, the panel names
+  // itself as a dialog and focus moves into it. At `lg` and up it is just the
+  // sidebar again — no role, no aria-modal, nothing inert.
+  // `matchMedia` mirrors the CSS breakpoint (Tailwind `lg` = 64rem) so the two
+  // never disagree. Which side of the drawer's state is modal, which side is
+  // `inert` and which side goes `inert` lives in `drawerState` (pure, tested).
+  const DRAWER_QUERY = "(max-width: 63.99rem)";
+  const isDrawer = (): boolean => window.matchMedia(DRAWER_QUERY).matches;
+
+  /** Everything the drawer overlays: siblings of the sidebar that are not
+   *  the backdrop itself (a backdrop is the drawer's own dim layer). */
+  function setBackgroundInert(inert: boolean): void {
+    const sidebar = sidebarEl();
+    if (!sidebar) return;
+    for (const el of Array.from(document.body.children)) {
+      if (el === sidebar || el.id === "backdrop") continue;
+      if (el instanceof HTMLElement) el.inert = inert;
+    }
+  }
+
+  /** Marks the panel as the modal dialog it currently is (or is not). */
+  function syncDrawerRole(modal: boolean): void {
+    const sidebar = sidebarEl();
+    if (!sidebar) return;
+    if (modal) {
+      sidebar.setAttribute("role", "dialog");
+      sidebar.setAttribute("aria-modal", "true");
+      sidebar.setAttribute("aria-label", "Navigation");
+    } else {
+      sidebar.removeAttribute("role");
+      sidebar.removeAttribute("aria-modal");
+      sidebar.removeAttribute("aria-label");
+    }
+  }
+
+  /**
+   * Applies the drawer's whole state (role, the panel's own `inert`, the
+   * background's `inert`) for the current viewport and whether it is open.
+   * Called after every state change: open, close, breakpoint crossing, page
+   * load. The booleans come from the pure `drawerState`.
+   *
+   * Ordering inside the caller matters and is documented at each call: when
+   * opening, `inert` is cleared BEFORE focusing the panel; when closing, the
+   * background's `inert` is cleared BEFORE handing focus back to the
+   * hamburger (focusing an element inside an `inert` subtree is a no-op).
+   */
+  function syncDrawer(): void {
+    const sidebar = sidebarEl();
+    if (!sidebar) return;
+    const state = drawerState({
+      narrow: isDrawer(),
+      open: sidebar.dataset.open === "true",
+    });
+    sidebar.inert = state.sidebarInert;
+    setBackgroundInert(state.backgroundInert);
+    syncDrawerRole(state.modal);
+  }
+
+  /** First focusable control inside the drawer (the Search button). */
+  function focusInsideDrawer(): void {
+    const sidebar = sidebarEl();
+    if (!sidebar) return;
+    const first = sidebar.querySelector<HTMLElement>(
+      'a[href], button:not([disabled]), input, select, textarea, [tabindex]:not([tabindex="-1"])',
+    );
+    (first ?? sidebar).focus({ preventScroll: true });
+  }
+
+  /** The hamburger's own state, mirrored for assistive tech. */
+  function setMenuButtonExpanded(expanded: boolean): void {
+    document.getElementById("menu-btn")?.setAttribute("aria-expanded", String(expanded));
+  }
+
+  function closeSidebar(): void {
     const sidebar = sidebarEl();
     if (!sidebar) return;
     sidebar.dataset.open = "false";
@@ -205,9 +287,12 @@ const { title, page, fullBleed = false } = Astro.props;
       backdrop.dataset.open = "false";
       backdrop.classList.add("hidden");
     }
+    setMenuButtonExpanded(false);
+    // Clears the background's inert and (narrow) marks the panel inert.
+    syncDrawer();
   }
 
-  function openSidebar() {
+  function openSidebar(): void {
     const sidebar = sidebarEl();
     if (!sidebar) return;
     sidebar.dataset.open = "true";
@@ -216,6 +301,25 @@ const { title, page, fullBleed = false } = Astro.props;
       backdrop.dataset.open = "true";
       backdrop.classList.remove("hidden");
     }
+    setMenuButtonExpanded(true);
+    // Clears the panel's own inert and marks the background inert, BEFORE
+    // focus moves inside the panel (an inert subtree cannot take focus).
+    syncDrawer();
+    focusInsideDrawer();
+  }
+
+  /** Puts focus back on the hamburger (the control that opened the drawer). */
+  function returnFocusToMenuButton(): void {
+    const menuBtn = document.getElementById("menu-btn");
+    menuBtn?.focus({ preventScroll: true });
+  }
+
+  // Closing the drawer hands focus back to the trigger, unless focus is
+  // already somewhere sensible (e.g. the user clicked a nav link and the router
+  // focuses <main> after the swap).
+  function closeSidebarAndRestoreFocus(): void {
+    closeSidebar();
+    returnFocusToMenuButton();
   }
 
   // Close the mobile drawer when a nav link inside the persisted sidebar is
@@ -223,12 +327,126 @@ const { title, page, fullBleed = false } = Astro.props;
   sidebarEl()?.addEventListener("click", (event) => {
     const target = event.target as Element | null;
     if (!target || !target.closest("a")) return;
-    if (window.innerWidth < 1024) closeSidebar();
+    if (isDrawer()) closeSidebar();
   });
 
-  // Escape closes the drawer: a document-level listener registered once.
+  // Escape closes the drawer and hands focus back to the hamburger: a
+  // document-level listener registered once. The palette and the session
+  // modals stop propagation of their own Escape, and closing the drawer first
+  // is what keeps one stroke from closing two layers anyway (a closed drawer
+  // is not open, so this handler is a no-op while a modal is up).
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && sidebarEl()?.dataset.open === "true") closeSidebar();
+    if (event.key === "Escape" && sidebarEl()?.dataset.open === "true") {
+      closeSidebarAndRestoreFocus();
+    }
+  });
+
+  // Below `lg`, opening the palette or a session modal FROM the drawer must
+  // first close the drawer: the modal has to be reachable (its node is a body
+  // sibling, so it is inert while the drawer is open) and the palette's
+  // "another modal is open" gate (`modalGate.ts`, which reads role="dialog" /
+  // aria-modal) must not see the drawer any more. Sidebar's own delegated
+  // click listener — registered before this module runs — opens the modal or
+  // dispatches the palette event, so the close has to happen in the CAPTURE
+  // phase, before any bubble listener runs. It does not touch focus: the
+  // control that is about to open takes it.
+  document.addEventListener(
+    "click",
+    (event) => {
+      const action = clickAction(event.target as Element | null);
+      if (action !== "open-palette" && action !== "open-switch" && action !== "open-new") return;
+      const sidebar = sidebarEl();
+      if (sidebar?.dataset.open !== "true") return;
+      if (!isDrawer()) return;
+      closeSidebar();
+    },
+    true,
+  );
+
+  // Ctrl+K / Cmd+K with the drawer open: the drawer is a modal for the
+  // palette's gate, so the palette would refuse to open. Close the drawer
+  // first (capture, before the palette's own keydown listener) and let the
+  // palette's guard decide on a page that is no longer behind a modal.
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      if (event.key.toLowerCase() !== "k") return;
+      const sidebar = sidebarEl();
+      if (sidebar?.dataset.open !== "true") return;
+      if (!isDrawer()) return;
+      closeSidebar();
+    },
+    true,
+  );
+
+  /**
+   * After a dialog/palette closes under `lg` the focus must not be left on a
+   * sidebar control (the panel is inert now) or on `<body>`: hand it to the
+   * hamburger. On a wide viewport nothing changes.
+   */
+  function restoreDrawerFocusAfterOverlay(): void {
+    if (!isDrawer()) return;
+    const sidebar = sidebarEl();
+    if (sidebar?.dataset.open === "true") return;
+    const active = document.activeElement;
+    const landedInSidebar = sidebar !== null && active !== null && sidebar.contains(active);
+    // A session modal is closed by toggling the Tailwind `hidden` class (not
+    // the attribute), so at the moment the event fires the focus is often
+    // still on the input inside that now-hidden panel: the browser only drops
+    // it afterwards. `checkVisibility()` is the browser's own answer for "can
+    // this element be seen" — treat a hidden focus holder the same as `<body>`
+    // or the focus would end up on the document instead of the hamburger.
+    const hiddenFocus = active !== null && active.checkVisibility() === false;
+    if (landedInSidebar || hiddenFocus || active === null || active === document.body) {
+      returnFocusToMenuButton();
+    }
+  }
+
+  // A `<dialog>` fires `close` on itself (it does not bubble); a capturing
+  // document listener still sees it. The palette is that dialog.
+  document.addEventListener(
+    "close",
+    (event) => {
+      if ((event.target as Element | null)?.id !== "command-palette") return;
+      restoreDrawerFocusAfterOverlay();
+    },
+    true,
+  );
+
+  // The session modals are plain divs toggled by `hidden`, so their close is
+  // announced on the document by Sidebar.astro through this custom event (on
+  // the closing call only). Same rule as the palette's.
+  document.addEventListener("pwnproxy:session-modal-closed", () => {
+    restoreDrawerFocusAfterOverlay();
+  });
+
+  // If the window grows past the drawer breakpoint while it is open, the
+  // sidebar is the normal sidebar again: drop the modal state instead of
+  // leaving the page inert behind a visible sidebar. Going the other way, a
+  // closed sidebar under `lg` must become inert (its controls are off-screen)
+  // — `syncDrawer` covers both directions with the same `drawerState`.
+  const drawerMedia = window.matchMedia(DRAWER_QUERY);
+  const onDrawerBreakpoint = (): void => {
+    const sidebar = sidebarEl();
+    if (!sidebar) return;
+    if (!isDrawer() && sidebar.dataset.open === "true") {
+      // Reuse the normal close: it drops the backdrop, the hamburger's
+      // aria-expanded and re-syncs the state for the wide viewport.
+      closeSidebar();
+      return;
+    }
+    syncDrawer();
+  };
+  drawerMedia.addEventListener("change", onDrawerBreakpoint);
+
+  // The drawer's state depends on the viewport at every page load (the
+  // sidebar node is persisted, so the router rebuilds neither it nor its
+  // attributes). `mountPage` already runs `closeSidebar` on the first load
+  // too, which syncs; this covers a page-load without a swap as well.
+  document.addEventListener("astro:page-load", () => {
+    if (sidebarEl()?.dataset.open !== "true") closeSidebar();
+    else syncDrawer();
   });
 
   // The menu button and the backdrop are swapped in with every page, so one
@@ -239,7 +457,11 @@ const { title, page, fullBleed = false } = Astro.props;
   document.addEventListener("click", (event) => {
     const action = clickAction(event.target as Element | null);
     if (action === "open-sidebar") openSidebar();
-    else if (action === "close-sidebar") closeSidebar();
+    // Dismissing through the dim layer is the keyboard-equivalent of Escape
+    // for a pointer user: the focus was inside the drawer and that surface is
+    // gone, so hand it back to the hamburger rather than leave it stranded
+    // on a hidden element.
+    else if (action === "close-sidebar") closeSidebarAndRestoreFocus();
   });
 
   let hasNavigated = false;

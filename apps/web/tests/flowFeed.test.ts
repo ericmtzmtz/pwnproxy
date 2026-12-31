@@ -10,6 +10,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   FLOW_PAGE_SIZE,
@@ -320,6 +321,19 @@ test("disposing the queue cancels the pending flush and ignores later pushes", (
   queue.push(2);
   clock.tick();
   assert.deepEqual(flushes, []);
+});
+
+test("the 'N new' pill sits below the sticky thead, never on a column title", () => {
+  // It is `absolute` over the table wrapper; the sticky <thead> is 28px tall
+  // (py-1.5 + text-[11px] measured in Chrome). Centered horizontally, `top-2`
+  // landed on the URL column, which absorbs the slack and puts its centre over
+  // the Status column's title. `top-10` (40px) clears the header with ~12px to
+  // spare and overlaps the first row only, which the click discards.
+  const source = readFileSync(new URL("../src/components/proxy/FlowTable.tsx", import.meta.url), "utf8");
+  const pill = source.slice(source.indexOf("pendingNew > 0 &&"));
+  assert.match(pill, /class="absolute left-1\/2 top-10 z-20/);
+  assert.doesNotMatch(pill, /top-2\b/, "top-2 is inside the thead height");
+  assert.match(source, /<thead class="sticky top-0 z-10/);
 });
 
 test("countFresh counts only ids not already loaded, and a repeated id once", () => {

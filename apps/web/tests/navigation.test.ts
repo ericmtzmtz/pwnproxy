@@ -20,6 +20,7 @@ import {
   updateInterceptorBadge,
 } from "../src/navigation/nav.ts";
 import { NAV_ICONS } from "../src/navigation/icons.ts";
+import { drawerState } from "../src/navigation/drawer.ts";
 
 const sidebar = readFileSync(new URL("../src/ui/Sidebar.astro", import.meta.url), "utf8");
 
@@ -122,8 +123,122 @@ test("the hamburger and the backdrop are decided by the same clickAction", () =>
   const body = base.slice(moduleStart);
   assert.match(body, /import \{ clickAction \} from "@\/navigation\/delegatedClick"/);
   assert.match(body, /if \(action === "open-sidebar"\) openSidebar\(\);/);
-  assert.match(body, /else if \(action === "close-sidebar"\) closeSidebar\(\);/);
-  assert.doesNotMatch(body, /\(event\.target as Element \| null\)\?\.id/);
+  // The backdrop close restores focus to the hamburger: the drawer is a modal
+  // below `lg`, so dismissing it by pointer has to return focus to its
+  // trigger, exactly like Escape does (closeSidebarAndRestoreFocus calls
+  // closeSidebar under the hood).
+  assert.match(body, /else if \(action === "close-sidebar"\) closeSidebarAndRestoreFocus\(\);/);
+  assert.match(body, /function closeSidebarAndRestoreFocus\(\): void \{\s*closeSidebar\(\);\s*returnFocusToMenuButton\(\);/);
+  // The click decision goes through `clickAction`, never a raw target id. (The
+  // `close` listener for the palette does compare `event.target.id`, which is
+  // a different question — which dialog closed — so scope this check to the
+  // delegated click listeners.)
+  const clickBlocks = [...body.matchAll(/document\.addEventListener\(\s*"click",[\s\S]*?\n  \);/g)].map((m) => m[0]);
+  assert.ok(clickBlocks.length >= 1);
+  for (const block of clickBlocks) {
+    assert.doesNotMatch(block, /\(event\.target as Element \| null\)\?\.id/, "no raw target id in a click listener");
+  }
+});
+
+test("drawerState: exact booleans for all four narrow x open combinations", () => {
+  // Contract (Eric, 31-dic-2026):
+  //  - narrow + open  : the panel IS the modal dialog; the page behind is inert.
+  //  - narrow + closed: no role (the palette's modal gate reads role="dialog");
+  //    the panel is off-screen and must be inert so Tab cannot reach it.
+  //  - wide (either)  : plain sidebar — no role, nothing inert on either side.
+  assert.deepEqual(drawerState({ narrow: true, open: true }), { modal: true, sidebarInert: false, backgroundInert: true });
+  assert.deepEqual(drawerState({ narrow: true, open: false }), { modal: false, sidebarInert: true, backgroundInert: false });
+  assert.deepEqual(drawerState({ narrow: false, open: true }), { modal: false, sidebarInert: false, backgroundInert: false });
+  assert.deepEqual(drawerState({ narrow: false, open: false }), { modal: false, sidebarInert: false, backgroundInert: false });
+});
+
+test("the narrow-viewport drawer applies drawerState: role only when modal, inert both ways", () => {
+  const base = readFileSync(new URL("../src/layouts/Base.astro", import.meta.url), "utf8");
+  const moduleStart = base.indexOf("<script>", base.indexOf("</html>"));
+  const body = base.slice(moduleStart);
+
+  // The hamburger names itself and states what it controls.
+  assert.match(base, /id="menu-btn"[\s\S]*aria-label="Open navigation menu"[\s\S]*aria-controls="sidebar"[\s\S]*aria-expanded="false"/);
+  assert.match(body, /setMenuButtonExpanded\(true\)/);
+  assert.match(body, /setMenuButtonExpanded\(false\)/);
+
+  // The pure module decides; the DOM half just applies its three booleans.
+  assert.match(body, /import \{ drawerState \} from "@\/navigation\/drawer"/);
+  assert.match(body, /const state = drawerState\(\{\s*narrow: isDrawer\(\),\s*open: sidebar\.dataset\.open === "true",?\s*\}\)/);
+  assert.match(body, /sidebar\.inert = state\.sidebarInert/);
+  assert.match(body, /setBackgroundInert\(state\.backgroundInert\)/);
+  assert.match(body, /syncDrawerRole\(state\.modal\)/);
+
+  // The role lives inside `syncDrawerRole(modal)`: only the `modal` branch
+  // writes role/aria-modal/aria-label, and the other removes them.
+  assert.match(body, /if \(modal\) \{\s*sidebar\.setAttribute\("role", "dialog"\)/);
+  assert.match(body, /sidebar\.removeAttribute\("role"\)/);
+  assert.match(body, /sidebar\.removeAttribute\("aria-modal"\)/);
+  assert.doesNotMatch(body, /isDrawer\(\)\) \{\s*sidebar\.setAttribute\("role", "dialog"\)/, "no role by width alone");
+
+  // The background's inert never touches the sidebar or its own backdrop.
+  assert.match(body, /if \(el === sidebar \|\| el\.id === "backdrop"\) continue;/);
+  assert.match(body, /el\.inert = inert/);
+
+  // Ordering: `openSidebar` syncs (which clears the panel's inert) BEFORE
+  // moving focus inside; `closeSidebar` syncs (background inert cleared)
+  // BEFORE `closeSidebarAndRestoreFocus` focuses the hamburger.
+  const openAt = body.indexOf("function openSidebar()");
+  const openBody = body.slice(openAt, body.indexOf("function returnFocusToMenuButton()"));
+  assert.ok(openBody.indexOf("syncDrawer();") < openBody.indexOf("focusInsideDrawer();"), "sync before focus inside");
+  assert.match(body, /function closeSidebarAndRestoreFocus\(\): void \{\s*closeSidebar\(\);\s*returnFocusToMenuButton\(\);/);
+  const closeBody = body.slice(body.indexOf("function closeSidebar()"), body.indexOf("function openSidebar()"));
+  assert.ok(closeBody.indexOf("syncDrawer();") >= 0, "closeSidebar syncs the state");
+
+  // Escape closes the drawer and returns the focus to the hamburger.
+  assert.match(body, /if \(event\.key === "Escape" && sidebarEl\(\)\?\.dataset\.open === "true"\)/);
+  assert.match(body, /menuBtn\?\.focus\(\{ preventScroll: true \}\)/);
+});
+
+test("the drawer closes BEFORE the overlay it opens (palette / session modal) and the breakpoint reuses closeSidebar", () => {
+  const base = readFileSync(new URL("../src/layouts/Base.astro", import.meta.url), "utf8");
+  const moduleStart = base.indexOf("<script>", base.indexOf("</html>"));
+  const body = base.slice(moduleStart);
+
+  // Capture-phase click: runs before Sidebar's own delegated opener, which
+  // module was registered first. Closes the drawer for the three outgoing
+  // controls, and only for them (the plain Sessions popover toggle keeps it).
+  const captureClickAt = body.search(/document\.addEventListener\(\r?\n\s*"click",/);
+  assert.ok(captureClickAt > 0, "a capture-phase click listener exists");
+  const captureClick = body.slice(captureClickAt, body.indexOf("// Ctrl+K / Cmd+K with the drawer open"));
+  assert.match(captureClick, /if \(action !== "open-palette" && action !== "open-switch" && action !== "open-new"\) return;/);
+  assert.match(captureClick, /closeSidebar\(\);/);
+  assert.match(captureClick, /,\s*true,?\s*\);/);
+  // It must not steal the focus the modal/palette is about to take.
+  assert.doesNotMatch(captureClick, /returnFocusToMenuButton/);
+
+  // Ctrl+K under lg with the drawer open: same capture-phase close, before
+  // the palette's own keydown listener evaluates the modal gate.
+  const ctrlKAt = body.indexOf("// Ctrl+K / Cmd+K with the drawer open");
+  const ctrlK = body.slice(ctrlKAt, body.indexOf("function restoreDrawerFocusAfterOverlay"));
+  assert.match(ctrlK, /event\.key\.toLowerCase\(\) !== "k"/);
+  assert.match(ctrlK, /closeSidebar\(\);/);
+  assert.match(ctrlK, /,\s*true,?\s*\);/);
+
+  // After the overlay closes under lg, the focus never stays on a sidebar
+  // control (inert) or on <body>: it goes to the hamburger. Both the palette
+  // (`close` on the dialog, captured) and the session modals (the document
+  // event Sidebar dispatches) share the same rule.
+  assert.match(body, /function restoreDrawerFocusAfterOverlay\(\)/);
+  assert.match(body, /const hiddenFocus = active !== null && active\.checkVisibility\(\) === false;/);
+  assert.match(body, /if \(landedInSidebar \|\| hiddenFocus \|\| active === null \|\| active === document\.body\)/);
+  assert.match(body, /pwnproxy:session-modal-closed/);
+  assert.match(body, /\(event\.target as Element \| null\)\?\.id !== "command-palette"/);
+
+  // The breakpoint crossing reuses `closeSidebar` instead of duplicating it,
+  // and covers the narrow direction through `syncDrawer`.
+  const breakAt = body.indexOf("const onDrawerBreakpoint");
+  const breakBody = body.slice(breakAt, body.indexOf("drawerMedia.addEventListener"));
+  assert.match(breakBody, /closeSidebar\(\);\s*return;/);
+  assert.match(breakBody, /syncDrawer\(\);/);
+  assert.doesNotMatch(breakBody, /dataset\.open = "false"/, "no duplicated body");
+  // No stale/confusing comment about matchMedia's change event.
+  assert.doesNotMatch(body, /A resize cannot fire a document resize event/);
 });
 
 test("badges: 0 hidden, 1 and many exact", () => {

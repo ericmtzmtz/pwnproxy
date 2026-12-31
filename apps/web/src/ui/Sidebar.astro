@@ -261,10 +261,17 @@ function linkClass(href: string): string {
   /**
    * Closes a session modal and hands focus back to the Sessions trigger (the
    * control that opened it), so keyboard users never lose their place.
+   *
+   * Under `lg` the trigger lives in the sidebar, which is `inert` while the
+   * drawer is closed (it is off-screen): focusing it would be a no-op. The
+   * document event lets Base.astro hand the focus to the hamburger instead
+   * (its `restoreDrawerFocusAfterOverlay`); on a wide viewport nothing
+   * changes.
    */
   function closeModal(el: HTMLElement | null): void {
     el?.classList.add("hidden");
     if (el) toggleBtn()?.focus();
+    document.dispatchEvent(new Event("pwnproxy:session-modal-closed"));
   }
 
   function isOpen(el: HTMLElement | null): boolean {

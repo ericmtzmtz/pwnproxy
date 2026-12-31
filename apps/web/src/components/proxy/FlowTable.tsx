@@ -180,10 +180,15 @@ export function FlowTable({
   return (
     <div class="relative flex min-h-0 flex-1 flex-col rounded-lg border border-neutral-800">
       {pendingNew > 0 && (
+        // Floats just BELOW the sticky <thead> (measured 28px) so it never
+        // covers a column title — centered horizontally it landed on
+        // "Status" (the URL column absorbs the slack and moves its centre).
+        // `top-10` (40px) clears the header with ~12px to spare and overlaps
+        // the first row only, which the click immediately discards.
         <button
           type="button"
           onClick={onShowNew}
-          class="absolute left-1/2 top-2 z-20 -translate-x-1/2 cursor-pointer rounded-full bg-solid px-3 py-1 text-xs font-medium text-on-solid shadow-md hover:bg-solid-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+          class="absolute left-1/2 top-10 z-20 -translate-x-1/2 cursor-pointer rounded-full bg-solid px-3 py-1 text-xs font-medium text-on-solid shadow-md hover:bg-solid-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
         >
           {pendingNew} new — show
         </button>
