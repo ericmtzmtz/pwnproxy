@@ -17,10 +17,21 @@ from pwnproxy.plugins.core.loader import (
     PluginNotFoundError,
     PluginUnavailableError,
 )
+from pwnproxy.services.session.host_judgment import (
+    DEFAULT_DNS_DOMAIN,
+    judge_host_header,
+)
+from pwnproxy.services.session.manager import ScopeConfig
+from pwnproxy.services.session.target_policy import TARGET_OUT_OF_SCOPE
 from pwnproxy.shared.api_token import SCOPE_AGENT
 from pwnproxy.shared.scan.evasion import EvasionLevel
 from pwnproxy.shared.scan.stage import MANUAL_SCAN_DEPTHS
 from pwnproxy.transport.rest.auth import WWW_AUTHENTICATE
+from pwnproxy.transport.rest.crawler import (
+    _raise_target_blocked,
+    _target_policy_scope,
+)
+from pwnproxy.transport.rest.scope_gate import SCOPE_GATE_RESPONSES
 
 logger = logging.getLogger(__name__)
 
@@ -191,6 +202,76 @@ def _scope_of(request: Request) -> str | None:
     return getattr(request.state, "scope", None)
 
 
+def _dns_domain() -> str:
+    """Domain of the running DNS callback server, or the default fallback.
+
+    Without a live server no DNS canary can be minted (``POST /oob/canary``
+    answers ``503``), so the default only feeds the comparison of the ``Host``
+    judgment — it must never raise here for a missing server.
+    """
+    from pwnproxy.shared import dns_server as dns_server_module
+
+    server = dns_server_module._server
+    return server.domain if server is not None else DEFAULT_DNS_DOMAIN
+
+
+def enforce_scan_scope(
+    request: Request, url: str, headers: dict[str, str] | None
+) -> None:
+    """Refuse a scan whose target or ``Host`` header violates the scope, or return.
+
+    Only applies when the auth middleware resolved the token's scope to
+    ``agent`` (:data:`~pwnproxy.shared.api_token.SCOPE_AGENT`), the same rule
+    as :func:`_enforce_agent_link_local_target`: ``full`` tokens (and requests
+    with no published scope, e.g. direct calls in tests) keep historical
+    behaviour.
+
+    An ``agent`` token passes the same strict target-policy gate as the rest
+    of the jobs: the ordinary verdict on *url*, then the ``Host`` verdict of
+    :func:`~pwnproxy.services.session.host_judgment.judge_host_header`.
+
+    Args:
+        request: FastAPI request (reads ``session_manager`` / ``hook_bus``).
+        url: The scan's target URL.
+        headers: Headers the scan will send (any casing of ``Host``), or
+            ``None``.
+
+    Raises:
+        HTTPException: ``409`` when the global gate is closed (or the live
+            scope cannot be read), ``422`` when the URL or the ``Host`` is out
+            of scope, both with the shared ``TargetBlockedDetail``.
+    """
+    if _scope_of(request) != SCOPE_AGENT:
+        return
+    scope: ScopeConfig | None = _target_policy_scope(request)
+    if scope is None:
+        logger.warning("scan refused: session scope unavailable")
+        _raise_target_blocked(request, "scan", "scope_off", [])
+        return
+    pair = headers or {}
+    host_header = pair.get("host") or pair.get("Host")
+    reason = judge_host_header(scope, url, host_header, _dns_domain())
+    if reason is None:
+        return
+    blocked: list[str] = []
+    if reason == TARGET_OUT_OF_SCOPE:
+        blocked = _offending_url(scope, url, host_header)
+    _raise_target_blocked(request, "scan", reason, blocked)
+
+
+def _offending_url(scope: ScopeConfig, url: str, host_header: str | None) -> list[str]:
+    """Which URL a ``422`` names: the ``Host`` as its own URL, else the target.
+
+    The shared ``TargetBlockedDetail`` lists the offending URL. When the
+    refusal came from the ``Host`` verdict (the target itself is in scope),
+    the ``Host`` judged as ``<scheme>://<Host><path>`` is what the client must
+    fix, so that is what is listed.
+    """
+    if host_header and host_header.strip() and scope.target_blocked_reason(url) is None:
+        return [f"{urlparse(url).scheme}://{host_header.strip()}{urlparse(url).path}"]
+    return [url]
+
+
 def _target_host(url: str) -> str | None:
     """Host part of a scan ``url``, with or without a scheme.
 
@@ -279,12 +360,13 @@ def _enforce_agent_link_local_target(request: Request, url: str) -> None:
     "/scan",
     response_model=ScanLaunchResponse,
     responses={
+        **SCOPE_GATE_RESPONSES,
         403: {
             "description": (
                 "An agent-scope token asked to scan a target in the "
                 "link-local range 169.254.0.0/16 (literal or DNS-resolved)"
             )
-        }
+        },
     },
 )
 async def launch_scan(
@@ -320,6 +402,13 @@ async def launch_scan(
     :data:`AGENT_LINK_LOCAL_SCAN_DETAIL`) before any task exists, so the
     scan loader is never built and no traffic is sent. A ``full`` token is
     unrestricted.
+
+    Any token other than ``full`` also passes the strict target-policy gate
+    (see :func:`enforce_scan_scope`): the target and the ``Host`` header go
+    through the live session scope and are refused ``409``/``422`` with
+    ``TargetBlockedDetail`` before any task row exists. A ``Host`` that is a
+    live OOB DNS canary (``<token>.<dns domain>`` minted via
+    ``POST /api/v1/oob/canary``) is allowed. A ``full`` token stays exempt.
     """
     _enforce_agent_link_local_target(request, url)
 
@@ -354,6 +443,7 @@ async def launch_scan(
         config["content_type"] = content_type
     if session_name:
         config["session_name"] = session_name
+    parsed_headers: dict[str, str] | None = None
     if cookies:
         config["cookies"] = cookies
     if headers:
@@ -366,6 +456,9 @@ async def launch_scan(
         if not all(isinstance(value, str) for value in parsed_headers.values()):
             raise HTTPException(status_code=400, detail="each headers value must be a string")
         config["headers"] = parsed_headers
+    # Scope gate last, before the task row: the refusal must know the parsed
+    # Host header and must leave no row behind.
+    enforce_scan_scope(request, url, parsed_headers)
     task_id = await store.create("scan", config, session_name=session_name)
 
     from pwnproxy.transport.rest.tasks import _launch_task_runner

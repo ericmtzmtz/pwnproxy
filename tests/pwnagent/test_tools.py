@@ -96,10 +96,10 @@ async def _run(registry, tool_name: str, **kwargs):
 
 
 class TestRegistryShape:
-    def test_exactly_the_23_tools_with_their_classes(self):
+    def test_exactly_the_24_tools_with_their_classes(self):
         registry = build_tool_registry(FakeApi(), sleep=_no_sleep)
         assert set(registry) == set(LOCAL_TOOLS) | set(REQUEST_TOOLS)
-        assert len(registry) == 23
+        assert len(registry) == 24
         for name in LOCAL_TOOLS:
             assert registry[name].tool_class == "local", name
         for name in REQUEST_TOOLS:
@@ -680,6 +680,92 @@ class TestEvidenceGateTools:
 
 
 # ── Errors are results, not exceptions ───────────────────────────────────────
+
+
+class TestRequestCanaryTool:
+    """``request_canary`` (task 0.3a): the scan id is the loop's own, never the model's."""
+
+    @pytest.mark.asyncio
+    async def test_the_scan_id_comes_from_the_context_and_the_value_is_returned(self):
+        api = FakeApi().queue(
+            "POST",
+            "/api/v1/oob/canary",
+            ApiReply(
+                200,
+                {
+                    "token": "0123456789abcdef",
+                    "scan_id": "pwnagent:run-1:agent-task-1",
+                    "channel": "dns",
+                    "value": "0123456789abcdef.oob.pwnproxy.local",
+                    "expires_at": 1900000000.0,
+                },
+            ),
+        )
+        result = await _run(build_tool_registry(api, sleep=_no_sleep), "request_canary")
+        assert (result.ok, _json(result.content)) == (
+            True,
+            {
+                "token": "[redacted]",
+                "scan_id": "pwnagent:run-1:agent-task-1",
+                "channel": "dns",
+                "value": "0123456789abcdef.oob.pwnproxy.local",
+                "expires_at": 1900000000.0,
+            },
+        )
+        assert api.calls == [
+            (
+                "POST",
+                "/api/v1/oob/canary",
+                None,
+                {"scan_id": "pwnagent:run-1:agent-task-1", "channel": "dns"},
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_http_channel_and_a_ttl_are_forwarded(self):
+        api = FakeApi().queue(
+            "POST",
+            "/api/v1/oob/canary",
+            ApiReply(
+                200,
+                {
+                    "token": "0123456789abcdef",
+                    "scan_id": "pwnagent:run-1:agent-task-1",
+                    "channel": "http",
+                    "value": "http://127.0.0.1:8000/cb/0123456789abcdef",
+                    "expires_at": 1900000000.0,
+                },
+            ),
+        )
+        await _run(
+            build_tool_registry(api, sleep=_no_sleep),
+            "request_canary",
+            channel="http",
+            ttl_s=120,
+        )
+        assert api.calls == [
+            (
+                "POST",
+                "/api/v1/oob/canary",
+                None,
+                {
+                    "scan_id": "pwnagent:run-1:agent-task-1",
+                    "channel": "http",
+                    "ttl_s": 120,
+                },
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_503_from_the_api_is_an_error_result(self):
+        api = FakeApi().queue(
+            "POST",
+            "/api/v1/oob/canary",
+            ApiReply(503, {"detail": "Start pwnproxy and its OOB DNS callback server first"}),
+        )
+        result = await _run(build_tool_registry(api, sleep=_no_sleep), "request_canary")
+        assert result.ok is False
+        assert _json(result.content)["status"] == 503
 
 
 class TestErrorsAreResults:
