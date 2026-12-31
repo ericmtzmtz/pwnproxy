@@ -8,17 +8,22 @@ runtime takes effect on the next payload without restarting anything — these
 endpoints are the remote-control seam for that (the user learns the tunnel URL
 only after ``pwnproxy start`` is already running).
 
-Like ``/proxy/*`` the endpoints carry no ``require_scope``: both token scopes
-(full and agent) may use them.
+``GET /oob/status`` carries no ``require_scope`` (like ``/proxy/*``): both token
+scopes (full and agent) may read the status. ``PUT /oob/public-address`` is
+restricted to the ``full`` token through ``Depends(require_scope("full"))``: it
+decides where blind-vulnerability callbacks are delivered, so an ``agent``
+token must not be able to point it at a host we do not control (the callback
+would go to a third party instead of our canary log).
 """
 import logging
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict
 
 from pwnproxy.shared import dns_server as dns_server_module
 from pwnproxy.shared import http_server as http_server_module
 from pwnproxy.shared.http_server import check_public_address
+from pwnproxy.transport.rest.auth import require_scope
 
 logger = logging.getLogger(__name__)
 
@@ -112,13 +117,19 @@ async def oob_status():
     }
 
 
-@router.put("/oob/public-address", response_model=HttpStatus)
+@router.put(
+    "/oob/public-address",
+    response_model=HttpStatus,
+    dependencies=[Depends(require_scope("full"))],
+)
 async def put_public_address(body: PublicAddressRequest):
     """Set (or clear, with ``host=None``) the address the callback server advertises.
 
-    The same validation ``pwnproxy start`` runs applies — a pasted URL, a port
-    embedded in the host or an invalid scheme is rejected with ``422`` and the
-    exact message ``check_public_address`` produces (no ``SystemExit`` here).
+    ``full`` token only (``403`` for an ``agent`` token, before anything is
+    applied). The same validation ``pwnproxy start`` runs applies — a pasted
+    URL, a port embedded in the host or an invalid scheme is rejected with
+    ``422`` and the exact message ``check_public_address`` produces (no
+    ``SystemExit`` here).
     """
     server = http_server_module._server
     if server is None or not server.is_running:
