@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -428,6 +429,38 @@ class TaskStore:
 
     def track(self, task_id: str, coro) -> None:
         self._running_tasks[task_id] = asyncio.create_task(coro)
+
+    async def cancel_tracked(
+        self, task_ids: Iterable[str], *, timeout: float = CANCEL_ALL_WAIT_S
+    ) -> int:
+        """Cancel and wait (bounded) for some tracked runners by task id.
+
+        Unlike :meth:`cancel`, this touches no database record -- it is for
+        the process-lifetime loops the API owns (the pwnagent worker, its
+        notification loop and the schedule clock) at app shutdown: once
+        their stop event is set, they must actually END before the engines
+        and seams close under them, or the event loop is left with orphan
+        pending tasks. Returns the number of runners that were live and
+        cancelled. A runner that ignores cancellation cannot hang the close:
+        the wait is bounded by *timeout* like :meth:`cancel_all`.
+        """
+        live: list[asyncio.Task[Any]] = []
+        for task_id in task_ids:
+            runner = self._running_tasks.pop(task_id, None)
+            if runner is not None and not runner.done():
+                runner.cancel()
+                live.append(runner)
+        if live:
+            done, _still = await asyncio.wait(live, timeout=timeout)
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    logger.warning(
+                        "TaskStore: cancelled tracked task raised during cleanup: %r", exc
+                    )
+        return len(live)
 
     @staticmethod
     def _record_to_dict(

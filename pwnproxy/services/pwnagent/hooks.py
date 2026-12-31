@@ -164,7 +164,7 @@ async def _discard_run_tasks_and_turns(session: AsyncSession, run_id: str, *, su
 
 
 async def pwnagent_on_close(session: Any, run_id: str, status: str) -> None:
-    """hunt's ``on_close`` hook (D17): see the module docstring's close bullet.
+    """hunt's ``on_close`` hook (D17) plus the run-closed notification (D10).
 
     Args:
         session: The live ``AsyncSession`` of hunt's own ``close_run``
@@ -172,13 +172,19 @@ async def pwnagent_on_close(session: Any, run_id: str, status: str) -> None:
             type alias naming this parameter ``conn`` -- see the module
             docstring for how this was confirmed.
         run_id: The run that just closed.
-        status: Unused. D17's close effects (cancel queued, flag running,
-            discard open tasks) are identical regardless of WHICH terminal
-            status the run closed into (``completed``/``failed``/
-            ``stopped_on_proof``).
+        status: The terminal status the run closed into.
     """
-    del status
     await _discard_run_tasks_and_turns(session, run_id, summary=ON_CLOSE_SUMMARY)
+    # Outbound notice (D10): record pending outbox rows in THIS transaction
+    # (no network, no second session) -- delivery happens on the next poll or
+    # the restart sweep. A failure here is logged and never rolls back the
+    # close: the notice is best effort, the human decision is not.
+    try:
+        from pwnproxy.services.pwnagent.notifications import notify_run_closed
+
+        await notify_run_closed(session, run_id=run_id, status=status)
+    except Exception:
+        logger.warning("run_closed notification could not be recorded", exc_info=True)
 
 
 async def pwnagent_on_abandon(session: Any, run_id: str) -> None:

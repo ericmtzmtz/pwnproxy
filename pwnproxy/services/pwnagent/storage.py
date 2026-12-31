@@ -15,6 +15,9 @@ row; pwnagent never gets its own database file):
   one-pending-per-run index).
 - ``hunt_participants`` -- who is in the room: the first participant of a
   session is its ``owner``, every later one a ``tester`` (D10).
+- ``hunt_schedules``  -- the session's schedules (D9, task 6.1): ``interval``
+  (>= 15 min), ``daily`` or ``weekly``, with their ``next_run_at`` and
+  ``last_result``. Additive on pre-existing databases, like every table here.
 
 Patterns follow :mod:`pwnproxy.services.hunt.storage` exactly: dedicated
 metadata (:class:`PwnAgentBase`, never shares the app's own ``Base.metadata``
@@ -188,6 +191,38 @@ class HuntTurnORM(PwnAgentBase):
     )
 
 
+class HuntScheduleORM(PwnAgentBase):
+    """One schedule of the session (D9, ``tasks.md`` 6.1).
+
+    ``kind`` is ``interval``/``daily``/``weekly``; ``spec`` is the JSON the
+    kind needs (``{"minutes": 60}``, ``{"time": "03:30"}``,
+    ``{"time": "03:30", "weekdays": [1, 3]}``); ``tz`` is the IANA zone name
+    the wall-clock kinds resolve in; ``action`` is what a due run does
+    (``turn``/``cartographer``/``kick``); ``last_result`` is the explanation
+    of the last run (or refusal) in one short sentence.
+
+    ``next_run_at`` is what the clock claims on and what it advances after a
+    run: ``system``-owned, so no API body can set it.
+    """
+
+    __tablename__ = "hunt_schedules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), default="interval")
+    spec: Mapped[str] = mapped_column(Text, default="{}")
+    tz: Mapped[str] = mapped_column(String(64), default="UTC")
+    action: Mapped[str] = mapped_column(String(20), default="turn")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    #: Server-owned: ISO 8601 UTC instant of the next due run (``None`` while
+    #: disabled). The clock claims on it with one conditional ``UPDATE``.
+    next_run_at: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
+    #: Short explanation of the last run or refusal (``None`` until then).
+    last_result: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    last_run_at: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
+    created_at: Mapped[str] = mapped_column(String(40), default="")
+    updated_at: Mapped[str] = mapped_column(String(40), default="")
+
+
 class HuntParticipantORM(PwnAgentBase):
     """One person in the room (D10).
 
@@ -220,6 +255,7 @@ _ALL_TABLES: tuple[Table, ...] = (
     cast(Table, HuntMessageORM.__table__),
     cast(Table, HuntTurnORM.__table__),
     cast(Table, HuntParticipantORM.__table__),
+    cast(Table, HuntScheduleORM.__table__),
 )
 
 

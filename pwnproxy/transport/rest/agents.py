@@ -66,6 +66,12 @@ _MAX_SKILL_BYTES = 16 * 1024
 _MAX_SKILLS_PER_ROLE = 10
 _SKILL_CAP_DETAIL = "A role carries at most 10 skills"
 _UNKNOWN_TOOL_DETAIL = "Unknown tool"
+#: Role keys that are already a path under ``/api/v1/agents``: a role with one
+#: of these names would be unreachable (its routes are shadowed by the more
+#: specific prefix, e.g. ``/api/v1/agents/policies``), so creating it is ``422``.
+#: Other lots adding a sub-prefix here just extend this set.
+RESERVED_ROLE_KEYS: frozenset[str] = frozenset({"policies"})
+_RESERVED_ROLE_KEY_DETAIL = "Role key is reserved"
 
 
 # ── Request bodies (D13) ─────────────────────────────────────────────────────
@@ -118,6 +124,10 @@ class AgentCreateRequest(BaseModel):
     @model_validator(mode="after")
     def _check_sizes_and_model(self) -> AgentCreateRequest:
         """D11 caps: prompt bytes and the model shape (``422``)."""
+        if self.key in RESERVED_ROLE_KEYS:
+            raise ValueError(
+                f"{_RESERVED_ROLE_KEY_DETAIL}: {self.key!r} (already a path under /api/v1/agents)"
+            )
         _check_utf8_size("system_prompt", self.system_prompt, _MAX_SYSTEM_PROMPT_BYTES)
         self.model = _validated_model(self.model)
         return self

@@ -151,6 +151,58 @@ def test_worker_is_rebuilt_per_session_and_previous_hook_survives(tmp_path, monk
     asyncio.run(scenario())
 
 
+def test_policies_storage_uses_the_injected_catalog_engine(tmp_path, monkeypatch):
+    """Point 2: policies share the injected ``agents_storage`` engine.
+
+    The wiring must NOT build a second engine via ``default_agents_engine()``:
+    with ``app.state.agents_storage`` injected over a temp DB, the policies
+    storage must read that SAME file and create no other ``agents.db``.
+    """
+    cfg = tmp_path / "cfg"
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(cfg))
+    cfg.mkdir(parents=True, exist_ok=True)
+
+    async def scenario() -> None:
+        from apps.api.server import install_pwnagent_worker_wiring
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'agents.db').as_posix()}"
+        )
+        hunt_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'hunt.db').as_posix()}"
+        )
+        agents = AgentsStorage(engine)
+        manager = _FakeManager({"a": hunt_engine})
+        worker = None
+        try:
+            await HuntStorage(hunt_engine).create_table()
+            await PwnAgentStorage(hunt_engine).create_table()
+            app.state.agents_storage = agents
+            worker = await install_pwnagent_worker_wiring(
+                manager, hook_bus=_RecordingBus(), llm=object()
+            )
+            assert worker is not None
+            policies_storage = app.state.agent_policies_storage
+            assert policies_storage.engine is engine
+        finally:
+            if worker is not None:
+                await worker.stop()
+            for attribute in (
+                "pwnagent_worker",
+                "pwnagent_api",
+                "agents_storage",
+                "agent_policies_storage",
+            ):
+                if hasattr(app.state, attribute):
+                    delattr(app.state, attribute)
+            await engine.dispose()
+            await hunt_engine.dispose()
+
+    asyncio.run(scenario())
+    # No second agents.db was created in the config dir.
+    assert list(cfg.glob("*.db")) == []
+
+
 async def _run_worker_turn(worker, engine, run_id: str, actions: list[dict]) -> None:
     """Drive one real turn through the wired worker's ``_execute_turn``.
 
@@ -388,5 +440,127 @@ def test_install_pwnagent_worker_wiring_leaves_catalog_empty(tmp_path, monkeypat
                     delattr(app.state, attribute)
             if storage is not None:
                 await storage.engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_stops_the_pwnagent_background_tasks_with_no_orphan(tmp_path, monkeypatch):
+    """Connection 8: after shutdown no pwnagent loop is left pending.
+
+    The worker (poll + notification loops) and the schedule clock are tracked
+    in the active session's ``TaskStore``. At shutdown the stop event alone
+    only ASKS them to end; ``shutdown_pwnagent_runtime`` must cancel and wait
+    for them so the event loop is not torn down with them still pending.
+    """
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path / "cfg"))
+    (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
+
+    async def scenario() -> None:
+        from apps.api.server import install_pwnagent_worker_wiring, shutdown_pwnagent_runtime
+        from pwnproxy.services.session.store import TaskStore
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'a.db').as_posix()}"
+        )
+        agents_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'agents.db').as_posix()}"
+        )
+        task_store = TaskStore(engine)
+        await task_store.init()
+        manager = _FakeManager({"a": engine})
+        manager.task_store = task_store
+        app.state.agents_storage = AgentsStorage(agents_engine)
+        app.state.session_manager = manager
+
+        try:
+            await HuntStorage(engine).create_table()
+            await PwnAgentStorage(engine).create_table()
+            worker = await install_pwnagent_worker_wiring(
+                manager, hook_bus=_RecordingBus(), llm=object()
+            )
+            assert worker is not None
+            tracked = dict(task_store._running_tasks)  # noqa: SLF001 - the tracked map
+            assert set(tracked) == {
+                "pwnagent-worker",
+                "pwnagent-notifications",
+                "pwnagent-schedule-clock",
+            }
+            loops = [tracked[name] for name in sorted(tracked)]
+            assert [task.done() for task in loops] == [False, False, False]
+
+            await shutdown_pwnagent_runtime(app)
+
+            # Every tracked loop ended and the store no longer holds them.
+            assert [task.done() for task in loops] == [True, True, True]
+            assert task_store._running_tasks == {}  # noqa: SLF001 - the tracked map
+            assert worker._running is False
+        finally:
+            await shutdown_pwnagent_runtime(app)
+            for attribute in ("pwnagent_worker", "pwnagent_api", "agents_storage", "session_manager"):
+                if hasattr(app.state, attribute):
+                    delattr(app.state, attribute)
+            for eng in (engine, agents_engine):
+                await eng.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_a_broken_notifications_db_does_not_block_wiring_or_kill_the_loop(tmp_path, monkeypatch):
+    """Connection 8: an optional component down never blocks app startup.
+
+    ``notifications.db`` cannot be opened here (a directory sits on its path),
+    so every settings read of the delivery loop fails. The wiring must still
+    build and start the worker, the loop must survive its failed rounds, and
+    shutdown must stay clean.
+    """
+    import pwnproxy.services.pwnagent.notification_settings as nsmod
+
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "notifications.db").mkdir()  # a directory where sqlite expects a file
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(cfg))
+    nsmod._ENGINE = None  # noqa: SLF001 - test reset
+    nsmod._ENGINE_PATH = ""  # noqa: SLF001 - test reset
+
+    async def scenario() -> None:
+        from apps.api.server import install_pwnagent_worker_wiring, shutdown_pwnagent_runtime
+        from pwnproxy.services.session.store import TaskStore
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'a.db').as_posix()}"
+        )
+        agents_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'agents.db').as_posix()}"
+        )
+        task_store = TaskStore(engine)
+        await task_store.init()
+        manager = _FakeManager({"a": engine})
+        manager.task_store = task_store
+        app.state.agents_storage = AgentsStorage(agents_engine)
+        app.state.session_manager = manager
+        try:
+            await HuntStorage(engine).create_table()
+            await PwnAgentStorage(engine).create_table()
+            # Must not raise: startup continues with the notifications db down.
+            worker = await install_pwnagent_worker_wiring(
+                manager, hook_bus=_RecordingBus(), llm=object()
+            )
+            assert worker is not None
+            notifications_loop = manager.task_store._running_tasks[  # noqa: SLF001
+                "pwnagent-notifications"
+            ]
+            # Let a few rounds fail on the broken settings db.
+            await asyncio.sleep(0.3)
+            # The loop is still alive: a failed round is logged, never fatal.
+            assert notifications_loop.done() is False
+            await shutdown_pwnagent_runtime(app)
+            assert notifications_loop.done() is True
+        finally:
+            await shutdown_pwnagent_runtime(app)
+            for attribute in ("pwnagent_worker", "pwnagent_api", "agents_storage", "session_manager"):
+                if hasattr(app.state, attribute):
+                    delattr(app.state, attribute)
+            for eng in (engine, agents_engine):
+                await eng.dispose()
 
     asyncio.run(scenario())

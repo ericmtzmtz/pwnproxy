@@ -143,6 +143,49 @@ def _answers_task_question(message: dict[str, Any], by_id: Mapping[int, dict[str
     return parent is not None and parent["kind"] == "question" and parent.get("task_id") is not None
 
 
+def _make_on_permission_hardened(deps: OrchestratorDeps, run_id: str, role: str):
+    """One ``on_permission_hardened`` callback: one hunt event per hardening.
+
+    Task 3.4: every call whose verdict was decided by a policy, a hook or the
+    ceiling (anything but the role's own mode) leaves a ``hunt_events`` row
+    naming what tightened it. ``event_type="progress"`` with the mapped hunt
+    role; the payload carries the decision, its source and -- when a policy
+    or a hook did it -- the policy id (:data:`policy_id`) or the hook's
+    observer name (:data:`hook`). Ids and the decision only: no arguments, no
+    body, no URL. A failure to record is logged: it never turns a hardening
+    into a permit.
+    """
+
+    async def _on_permission_hardened(permission: Any) -> None:
+        payload: dict[str, Any] = {
+            "error": "permission_hardened",
+            "decision": permission.decision,
+            "source": permission.source,
+        }
+        if permission.policy_id is not None:
+            payload["policy_id"] = permission.policy_id
+        if permission.hook_name is not None:
+            payload["hook"] = permission.hook_name
+        if permission.reason:
+            payload["reason"] = permission.reason
+        try:
+            await deps.hunt.add_client_event(
+                run_id,
+                role=role_to_hunt_role(role),
+                event_type="progress",
+                payload=payload,
+            )
+        except Exception:
+            logger.warning(
+                "on_permission_hardened failed for run %s (source=%s)",
+                run_id,
+                permission.source,
+                exc_info=True,
+            )
+
+    return _on_permission_hardened
+
+
 def _make_on_progress(
     deps: OrchestratorDeps,
     run_id: str,
@@ -394,6 +437,8 @@ async def run_turn(
                 limits=limits,
                 on_progress=_make_on_progress(deps, run_id, to_run, last_seen),
                 on_scope_refused=_make_on_scope_refused(deps, run_id),
+                get_policies=deps.get_policies,
+                on_permission_hardened=_make_on_permission_hardened(deps, run_id, to_run.role),
             )
             try:
                 result = await loop.run(to_run.task_id, resume=to_run.resume)

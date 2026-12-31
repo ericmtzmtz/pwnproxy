@@ -2169,6 +2169,72 @@ Details that are part of the contract:
 - **`POST /participants`** (`name` 1..120 chars): the first participant of a session is
   `owner`, the rest `tester`; a duplicate name is `409`. The answer is exactly `{id, name, cap}`.
 
+### Schedules and external messages
+
+Five more routes under `/api/v1/pwnagent` cover scheduling (`hunt_schedules`, D9) and messages
+posted by a machine client (D11). Schedules are stored in the same session `hunt.db` as the
+pwnagent tables above; **only the active session's schedules run**, and only while the process
+is on (the clock lives next to the pwnagent worker in the API lifespan and is stopped when the
+session switches or the API shuts down).
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /schedules` | — | `200 {data: [schedule]}` |
+| `POST /schedules` | `{kind, spec, tz, action, enabled?}` | `201 schedule` |
+| `PATCH /schedules/{id}` | `{kind?, spec?, tz?, action?, enabled?}` | `200 schedule` |
+| `DELETE /schedules/{id}` | — | `204` |
+| `POST /external/messages` | `{text, run_id?, author?}` | `201 {message, turn}` |
+
+- A schedule is `{id, kind, spec, tz, action, enabled, next_run_at, last_result, last_run_at,
+  created_at, updated_at}`. `kind` is `interval` (minimum **15** minutes; `spec: {"minutes": N}`),
+  `daily` (`spec: {"time": "HH:MM"}`) or `weekly` (`spec: {"time": "HH:MM", "weekdays": [1..7]}`
+  with ISO weekday numbers, 1 = Monday). `tz` is an IANA zone name resolved with `zoneinfo`; an
+  unknown name is `422`, and on Windows without the `tzdata` package every named zone is `422`
+  with a message that says so (`UTC` always resolves, no database needed). `action` is `turn`
+  (enqueue a `scheduled` turn on the active run), `cartographer` (start a cartographer pass) or
+  `kick` (open a new run). `next_run_at` and `last_result` are **server-owned**: no body can set
+  them.
+- **Writing a schedule** (create, patch, delete) needs the `full` token (`403` for an `agent`
+  token, gated after the body-shape `422`). **Reading** accepts any token. Error order: body
+  `422` → session/engine `409`/`503` → scope `403` → not-found `404` → definition `422`.
+- **The same gates as a person.** A due schedule runs through the routes' own rules: `kick`
+  refuses `409`-equivalently (stored in `last_result`) when the target-policy scope gate is closed
+  or a run is already active; `turn` refuses when the scope gate is closed (off or no include
+  rules), there is no active run, the run is terminal, or the run is **braked** (engaged or due);
+  `cartographer` refuses when a cartographer task is already queued/running in the session. Its
+  config comes from `CartographerRunRequest`'s defaults with `use_llm` forced **false** (an
+  automatic firing never spends on models) and the server-set `enforce_scope` mark a non-`full`
+  token's run carries, and it dispatches through the same shared task runner
+  `POST /cartographer/run` uses. A scheduled fire writes and publishes through the same
+  `on_change` listener and `hunt.event` mirror the REST routes use (`pwnagent.turn`,
+  `pwnagent.message`, `hunt.event`), so the Web tab sees it like a person's. The `scheduled`
+  trigger is **automatic**: it never resets any brake and never answers a question. A refused run
+  records the reason in `last_result` (one short sentence) and moves on to the next due instant —
+  no retry loop.
+- **Missed firings collapse.** However many due instants passed while the app was off, one run is
+  produced and `next_run_at` is computed in the future. The due instant is **claimed atomically**
+  (one conditional `UPDATE` on `next_run_at`, checked by rowcount), so two clocks firing at once
+  trigger only once and the same due instant never executes twice.
+- **`POST /external/messages`** is the machine client's entry point (D11) — the one pwnagent
+  write that accepts the `agent` token. `author_kind` is set by the server to `external` (no body
+  field can override it; an unknown field is `422`), `author` is a display name prefixed
+  `external:` (default `external`), the body is capped at 2 KB (`422` over it), and the rate is
+  limited **per session across every author** (10 per 60 s → `429` with `Retry-After`; a fresh
+  `author` name does not reset the budget). The route writes through the request's own service
+  (with its `on_change` listener) and publishes `pwnagent.message`, `pwnagent.turn` and
+  `hunt.event` like `POST /chat`. An external message **never answers a question, an approval or
+  a brake** (those only count `author_kind == "human"`), it enters the orchestrator digest marked
+  `is_untrusted` (and a top-level `untrusted_messages` note), and it raises the automatic
+  `external_message` trigger on the addressed run (`409` with no active run when `run_id` is
+  omitted; `404` for an unknown run, `409` for a terminal one). If a turn is already queued for
+  the run, the trigger coalesces into it (the message still lands in chat and in the digest), and
+  a **braked** run stores the message but enqueues no turn — the response carries `turn: null`.
+- **A human message into a queued automatic turn.** When a person posts through `/chat` while a
+  queued `scheduled` or `external_message` turn is waiting, that turn is converted in the same
+  transaction to `human_message` with the message's id as `trigger_ref` (so the person's request
+  is not run as an automatic, untrusted turn and cancelled under a brake). Any other queued
+  trigger (`task_result`, `kickoff`, `approval_decided`, `manual`) is returned as-is.
+
 ### Live events: `pwnagent.*` channels and the `hunt:<session>` room
 
 Every committed pwnagent change publishes **after** the write commits (persist first, publish
@@ -2226,6 +2292,184 @@ body beats the scope error) → scope `403` → `404` unknown role/skill → `40
   tool is not in the real tool registry — the admin surface (scope, proxy, tokens, deletes) is
   not in that registry, so it can never be granted), unknown key `404`. The answer's `tools` is
   the stored `{tool: mode}` map with the entries applied.
+
+### Hardening policies (`agents.db`)
+
+Five routes under `/api/v1/agents/policies` manage the policies that only ever **harden** a
+specialist call (design D8, tasks 3.2/3.3). They live in the global `agents.db` next to the role
+catalog (`agent_policies`, created additively on an existing database) and there is **no session
+gate**: reads accept any token, writes need `full`. Error order: body `422` → scope `403` →
+`404` unknown id. The policies router is mounted **before** the role catalog, so
+`/api/v1/agents/{key}` never swallows `/policies`.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/v1/agents/policies` | — | `200 {data: [policy]}` (ordered by id) |
+| `POST /api/v1/agents/policies` | `{role?, tool?, host_glob?, method?, effect, reason?, enabled?}` | `201 policy` |
+| `GET /api/v1/agents/policies/{policy_id}` | — | `200 policy`; `404 No policy with id <id>` |
+| `PUT /api/v1/agents/policies/{policy_id}` | same body as `POST` (a full replace) | `200 policy`; `404` when unknown |
+| `DELETE /api/v1/agents/policies/{policy_id}` | — | `204`; `404` when unknown |
+
+- A policy is `{id, role, tool, host_glob, method, effect, reason, enabled}`. **`effect` is only
+  `ask` or `deny`** (`allow` is `422`: a policy can never loosen a role's own mode). At least one
+  filter is required (`role`, `tool`, `host_glob` or `method`; none → `422`). `method` is an HTTP
+  method token (`422` otherwise) and is stored uppercased; `reason` is capped at 500 chars;
+  `host_glob` at 253. Unknown body fields are `422`. **`tool` must be a real registry tool and
+  `role` a role of the catalog** (`422` naming the value: a policy that names something that
+  never matches would make the author believe the target is protected). `host_glob` is a
+  host-only pattern — a value with a scheme, port, path, query or whitespace (`https://pay…`,
+  `pay:8443`, `pay/x`) is `422`, because it would never match; it is stored lowercased with the
+  trailing FQDN dot dropped (`pay.example.test.` → `pay.example.test`).
+- `policies` is a **reserved role key**: `POST /api/v1/agents` answers `422` for it (a role with
+  that name would be unreachable, its routes shadowed by `/api/v1/agents/policies`).
+- **The fold, at call time:** the effective permission is the strictest of the role's tool mode,
+  every enabled policy covering the call, and the `pre_tool` hooks (`deny` > `ask` > `allow`).
+  `host_glob` and `method` are judged against the call's real target(s), compared with the host
+  lowercased and its trailing dot stripped. A **`local` tool never matches a `host_glob`/`method`
+  filter** (it sends no traffic: `{method: DELETE, deny}` does not touch `list_flows`/`ask_human`;
+  a role/tool-only policy does reach it). A `request` call that cannot say where it goes
+  (`server_judged` with no target, or an extractor that raised) matches any host/method filter —
+  the safe reading hardens. **The policy judges the destination the agent asks for, not the
+  redirects the server follows** (those are judged by the session scope). A policy is re-read on
+  every call, so **a policy created while a call waits for approval is honoured when it resumes**:
+  a human approval does not rescue a call that is `deny` now. A policy read that fails, and a
+  `pre_tool` hook that raises or returns garbage, both count as `deny`.
+- A policy never replaces the session scope gate: the scope is checked first, unchanged.
+
+### Lesson memory (`memory.db`)
+
+Eight routes under `/api/v1/pwnagent/lessons` manage the lessons the agent proposes and a person
+approves (design D7). The store is **global** (`<config_dir>/memory.db`, not per-session) and
+there is **no session gate** on the routes themselves. Reads accept any token; `POST /` (propose)
+accepts the `agent` scope (that is how the agent remembers); activate, edit, archive and delete
+need `full`. Error order: body `422` first (a malformed body beats the `403`) → scope `403` →
+`404` → the service's `422` refusals.
+
+The **session is always the active one** the server holds (`SessionManager.active_name`), never
+a body or query field: a body `session` field is refused by the model (`422`) and a `session`
+query parameter is ignored.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/v1/pwnagent/lessons` | — (filters: `status`, `kind`, `host`, `query`, `limit`, `offset`) | `200 {data: [lesson…]}` (`uses` on every row) |
+| `GET /api/v1/pwnagent/lessons/recall` | — (`query`, `run_id`, `task_id`, `limit` ≤ 10) | `200 {data: [lesson…]}` (active only, use recorded) |
+| `GET /api/v1/pwnagent/lessons/{id}` | — | `200 lesson` + `uses`; `404 Lesson not found` |
+| `POST /api/v1/pwnagent/lessons` | `{kind, text, tags?, host?, author?, source_run?, source_task?}` | `201 lesson` (`status: proposed`) |
+| `PATCH /api/v1/pwnagent/lessons/{id}` | `{text?, tags?, kind?, host?}` | `200 lesson` (re-validated before writing) |
+| `POST /api/v1/pwnagent/lessons/{id}/activate` | — | `200 lesson` (`status: active`, `approved_by`) |
+| `POST /api/v1/pwnagent/lessons/{id}/archive` | — | `200 lesson` (`status: archived`) |
+| `DELETE /api/v1/pwnagent/lessons/{id}` | — | `204`; `404` when unknown |
+
+- An `agent` token sees only what it could recall: with `GET /` the listing filters to `active`
+  lessons visible in the active session (a `target_fact` only in its own session), and
+  `GET /{id}` answers `404` for anything else (a `proposed` lesson or another engagement's fact
+  stays hidden). A `full` token sees every status and every session.
+- A lesson is `{id, kind, text, tags, session, host, source_run, source_task, status, author,
+  created_at, updated_at, approved_by, approved_at, use_count, last_used_at, uses}`. `kind` is
+  `technique`, `false_positive`, `target_fact` or `preference`; `status` is `proposed`, `active`
+  or `archived`; `text` is at most 1000 characters.
+- **Only `active` lessons are recalled** and only they enter the digest or any prompt.
+  `POST /` always creates a `proposed` lesson — an `agent` token can propose but never
+  activate. Activating an already `active` lesson is a no-op that stays `active`; a person may
+  also reactivate an `archived` one (the three statuses are a flat set, no conflict error).
+- **`target_fact` needs `host` and a session** (`422` otherwise) and is recalled only in its own
+  session. The `host` must look like a host (hostname labels, IPv4, or `localhost`, optionally
+  with a port); free text is refused. The other kinds cross sessions but are refused (`422`)
+  when the text or tags name a host of the scope (matched with `host_mentions.target_mention`,
+  which catches URLs, bare `host:port`, IP literals, percent-encoded forms and `*.x` apexes).
+  Every lesson is refused when the text or tags carry a secret detected by `sanitize_text` or
+  hidden/bidi characters `strip_hidden_chars` would rewrite. The same rule runs on propose, edit
+  and activate.
+- **`GET /recall`** returns at most 10 active lessons visible to the active session; a query is
+  reduced to plain quoted words, so FTS5 operators (`OR`, `NEAR`, `text:`, `*`) are literal and
+  never raise. Both FTS5 and the `LIKE` fallback **OR** the tokens. With a query the order is by
+  relevance (`bm25`) then recency; with no query (the digest) a `target_fact` of the active
+  session and a `preference` come first, then the rest, newest approved first within each group.
+  `use_count` never decides the order. Each recall records a use against `run_id`/`task_id` and
+  bumps `use_count`.
+- The **digest** carries up to 5 active lessons under `lessons: {untrusted_data, items}`, marked
+  as data and not instructions; when the digest exceeds its 6144-byte cap the lessons are trimmed
+  before the recent human messages. A use is recorded only for the lessons that stay in the
+  digest after trimming, once per lesson per run.
+
+### Notifications (outbound alerts)
+
+Three routes under `/api/v1/pwnagent/notifications` manage the outbound alerts of design D10
+(Telegram, Discord, Slack, generic `https` webhook). The configuration is **global**
+(`<config_dir>/notifications.db`, not per-session; no `[notifications]` section in `config.toml`
+and no environment variables) and **no session gate**: nothing is sent until the global switch,
+the channel switch, the channel's `ready` and the event's own switch are all on.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/v1/pwnagent/notifications/settings` | — (any token) | `200` settings payload |
+| `PATCH /api/v1/pwnagent/notifications/settings` | partial patch (token `full`; `agent` → `403`) | `200` settings payload; `422` on an invalid field |
+| `POST /api/v1/pwnagent/notifications/test` | optional `{channel}` (token `full`) | `200 {results: [{channel, ok, error}]}`; `429` + `Retry-After` |
+
+The settings payload is exactly:
+
+```json
+{
+  "enabled": false,
+  "include_details": false,
+  "events": {
+    "approval_pending": true, "question": true, "brake": true,
+    "candidate_upheld": true, "turn_failed": true, "run_closed": true
+  },
+  "channels": {
+    "telegram": { "enabled": false, "ready": false, "reason": "Bot token is not set", "bot_token": { "set": false }, "chat_id": null },
+    "discord":  { "enabled": false, "ready": false, "reason": "Webhook URL is not set", "webhook_url": { "set": false } },
+    "slack":    { "enabled": false, "ready": false, "reason": "Webhook URL is not set", "webhook_url": { "set": false } },
+    "webhook":  { "enabled": false, "ready": false, "reason": "Webhook URL is not set", "url": { "set": false } }
+  }
+}
+```
+
+- **A secret is never returned**, not even in part: only `{"set": true|false}`. The secrets are
+  `bot_token`, both `webhook_url` and `url`; `chat_id` is not a secret and travels as text
+  (`null` when unset). `ready` says whether the channel is missing a datum, `reason` which one;
+  it does not depend on `enabled`. Nothing is sent unless the global switch, the channel switch,
+  `ready` and the event are all on; everything starts off except the events.
+- **`PATCH` changes only what is sent** (absent field = it stays as it is). In a secret, `null`
+  clears it, a text replaces it, `""` is `422`. The change applies to the next send, with no
+  restart; a send already retrying re-reads the settings. Enabling a channel that is missing a
+  datum is allowed: `enabled: true`, `ready: false` with its reason. The answer is the shape of
+  the `GET`. The patch is atomic: one bad field rejects the whole body and nothing is stored.
+- **`422` naming the field**, never repeating the sent value, has the shape of
+  `role-models-api.md`: `{"detail": {"reason", "field", "message"}}` with `field` as the full path
+  (`channels.telegram.bot_token`). `reason` is `invalid_format` (Telegram token, `chat_id` or URL
+  malformed), `insecure_url` (no `https`), `wrong_host` (Discord or Slack that is not its own
+  service) or `empty_secret` (`""`). A malformed body (wrong type, unknown field, unknown
+  channel/event) keeps FastAPI's `detail` list `{type, loc, msg}` **without `input`**. The
+  redaction applies only to these routes; every other route keeps FastAPI's normal `422`.
+- **`POST /test` uses the stored settings** (save first, then test) and answers `200` in both
+  cases: with no active channel and no `channel`, `{"results": []}`; with a channel missing a
+  datum, `ok: false` and in `error` the same text as `reason`, without touching the network. With
+  `channel` it works even when the channel is switched off; an unknown `channel` is `422` with
+  `field: "channel"` and `reason: "unknown_channel"`. It needs **no active session** (the
+  configuration is global) and answers `403` for an `agent` token, `429` with `Retry-After` when
+  called again too fast. The body it sends says it is a test (`[pwnagent] Test notification
+  (this is a test, not a real alert)`) so it cannot be mistaken for a real `run_closed`.
+- **What leaves for the external channel**: always the event type, a short id and a local link
+  (`127.0.0.1`, opens only on this machine); with `include_details` also a title of up to 120
+  characters, mentions and links stripped, and only for `candidate_upheld` (the candidate's),
+  `approval_pending` and `question` (the task's) — `brake`, `turn_failed` and `run_closed` add
+  nothing. Never evidence, requests, responses, headers, the question text or secrets. A title is
+  written by a model and may name the host, a path or the vulnerability; hidden/bidi characters,
+  mentions and URLs are stripped in a loop until the text stops changing. Discord payloads carry
+  `"allowed_mentions": {"parse": []}` (no mention can ping anyone).
+- **Delivery** goes through the session's `hunt_notifications` outbox (one row per event and
+  channel, atomic claim, 3 retries honouring `Retry-After`, restart recovery). Every event is
+  enqueued inside the transaction that confirms the fact (a savepoint with a flush, so a missing
+  table or a duplicate key never breaks the caller's commit) and delivered later: on session
+  activation (`recover_sending=True`, the only place a `sending` row is returned to `pending`)
+  and then on every poll interval, one delivery at a time per channel: a channel waiting on a
+  `Retry-After` never delays the others. A pending row older than 24 h is
+  never sent: it becomes `failed` with `last_error: "expired"`. Only network failures, `429` and
+  `5xx` are retried (a `4xx` is final); the wait uses `asyncio.sleep` by default. The title is
+  stored sanitized in the row and sent only if `include_details` is on at delivery time. An
+  outbox row never stores a secret. A failure on one channel never stops the other channels, the
+  turn or the hunt close; the outbound log never shows a token or webhook URL.
 
 ## Health
 

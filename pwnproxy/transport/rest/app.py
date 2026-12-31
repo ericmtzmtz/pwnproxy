@@ -1,12 +1,14 @@
 import os
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import Response
 
 from pwnproxy.shared.observability import gen_correlation_id, set_correlation_id
 from pwnproxy.shared.ports import DEFAULT_WEB_PORT
 from pwnproxy.transport.rest import (
+    agent_policies,
     agents,
     auth,
     cartographer,
@@ -20,11 +22,14 @@ from pwnproxy.transport.rest import (
     hunt,
     interceptor,
     intruder,
+    notifications,
     oob,
     plugin_config,
     plugins,
     proxy,
     pwnagent,
+    pwnagent_lessons,
+    pwnagent_schedules,
     repeater,
     reports,
     scanners,
@@ -36,6 +41,9 @@ from pwnproxy.transport.rest import (
     workers,
 )
 from pwnproxy.transport.rest.auth import api_auth_middleware
+from pwnproxy.transport.rest.notifications import (
+    notification_request_validation_error as _notification_validation_error,
+)
 from pwnproxy.transport.ws.events import router as ws_router
 
 _ORIGINS_ENV = os.environ.get(
@@ -115,6 +123,16 @@ app.include_router(cartographer_discards)
 app.include_router(cartographer_capture)
 app.include_router(hunt)
 app.include_router(pwnagent)
+# Before ``agents``: its ``GET/PUT/DELETE /api/v1/agents/{key}`` would
+# otherwise swallow ``/api/v1/agents/policies`` as a role key.
+app.include_router(agent_policies)
+app.include_router(pwnagent_schedules)
+app.include_router(pwnagent_lessons)
+app.include_router(notifications)
+app.add_exception_handler(
+    RequestValidationError,
+    _notification_validation_error,
+)
 app.include_router(agents)
 app.include_router(proxy)
 app.include_router(oob)
