@@ -9,7 +9,6 @@ import {
   getAgent,
   listAgentVersions,
   listAgents,
-  setAgentTools,
   updateAgent,
   updateAgentSkill,
 } from "@/api/agents/calls";
@@ -17,23 +16,14 @@ import type {
   AgentDetail,
   AgentSkill,
   AgentSummary,
-  AgentToolMode,
   AgentVersionItem,
 } from "@/api/agents/types";
 import { formatTimestamp } from "@/utils/formatTimestamp";
 import { RoleCard } from "./RoleCard";
-
-const TOOL_MODES: AgentToolMode[] = ["allow", "ask", "deny"];
+import { ToolPermissions } from "./ToolPermissions";
 
 /** Same slug rule the server enforces for a created role's key. */
 const ROLE_KEY_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
-
-/** Semantic color cue for each tool mode (the `<select>` stays the control). */
-const TOOL_MODE_CUE: Record<AgentToolMode, string> = {
-  allow: "border-success-800 bg-success-900/20 text-success-300",
-  ask: "border-warning-700 bg-warning-900/30 text-warning-300",
-  deny: "border-danger-800 bg-danger-900/20 text-danger-300",
-};
 
 /**
  * The side panel: pinned to the right edge, full height. Overrides the UA
@@ -76,9 +66,10 @@ function skillDraftOf(skill: AgentSkill): SkillDraft {
 /**
  * Role editor over the global catalog (`/api/v1/agents`, no session): a grid of
  * role cards plus a side panel to create a role, edit its name/description/
- * system prompt/model/enabled, manage its skills and its tool grants. There is
- * no read route for the catalog of valid tool names, so a new grant takes the
- * tool name as free text — the server answers `422` for an unknown tool.
+ * system prompt/model/enabled, manage its skills and its tool permissions.
+ * The tool permissions are painted from the server's tool catalog
+ * (`GET /api/v1/pwnagent/tools`) by `ToolPermissions` — no free-text tool
+ * names.
  */
 export function RolesPage() {
   const [agents, setAgents] = useState<AgentSummary[]>([]);
@@ -113,14 +104,14 @@ export function RolesPage() {
   const [newSkillContent, setNewSkillContent] = useState("");
   const [newSkillPosition, setNewSkillPosition] = useState("0");
   const [creatingSkill, setCreatingSkill] = useState(false);
-
-  const [grants, setGrants] = useState<Record<string, AgentToolMode>>({});
-  const [newToolName, setNewToolName] = useState("");
-  const [newToolMode, setNewToolMode] = useState<AgentToolMode>("allow");
   const [savingTools, setSavingTools] = useState(false);
 
   const busy =
-    savingRole || creatingRole || savingSkillId !== null || creatingSkill || savingTools;
+    savingRole ||
+    creatingRole ||
+    savingSkillId !== null ||
+    creatingSkill ||
+    savingTools;
 
   const closePanel = useCallback((): void => {
     if (busy) return;
@@ -140,7 +131,6 @@ export function RolesPage() {
     setSkillDrafts(
       Object.fromEntries(next.skills.map((skill) => [skill.id, skillDraftOf(skill)])),
     );
-    setGrants({ ...next.tools });
     setConfirmDeleteId(null);
   }, []);
 
@@ -343,37 +333,6 @@ export function RolesPage() {
     }
   };
 
-  const onAddToolGrant = (): void => {
-    const tool = newToolName.trim();
-    if (!tool) return;
-    if (grants[tool]) {
-      setError(`Tool "${tool}" already has a grant — change its mode below.`);
-      return;
-    }
-    setError(null);
-    setGrants((prev) => ({ ...prev, [tool]: newToolMode }));
-    setNewToolName("");
-  };
-
-  const onSaveTools = async (): Promise<void> => {
-    if (!detail) return;
-    setSavingTools(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await setAgentTools(
-        detail.key,
-        Object.entries(grants).map(([tool, mode]) => ({ tool, mode })),
-      );
-      setGrants({ ...res.tools });
-      setNotice("Tool grants saved.");
-    } catch (err) {
-      setError(errorText(err, "Failed to save tool grants."));
-    } finally {
-      setSavingTools(false);
-    }
-  };
-
   const newRoleKeyInvalid =
     newRoleKeyTouched && newRoleKey.trim() !== "" && !ROLE_KEY_PATTERN.test(newRoleKey.trim());
 
@@ -448,7 +407,7 @@ export function RolesPage() {
         <div>
           <h1 class="text-xl font-bold text-neutral-50">Roles</h1>
           <p class="mt-0.5 text-sm text-neutral-400">
-            Global agent catalog — prompts, skills and tool grants.{" "}
+            Global agent catalog — prompts, skills and tools.{" "}
             <a href="/agents" class="text-primary-300 hover:underline">
               Back to Agents
             </a>
@@ -581,7 +540,7 @@ export function RolesPage() {
                     Enabled
                   </label>
                 </div>
-                <button type="submit" disabled={savingRole} class={BTN_PRIMARY_CLS}>
+                <button type="submit" disabled={busy} class={BTN_PRIMARY_CLS}>
                   {savingRole ? "Saving…" : "Save role"}
                 </button>
               </form>
@@ -669,7 +628,7 @@ export function RolesPage() {
                               <div class="mt-2 flex gap-2">
                                 <button
                                   type="button"
-                                  disabled={savingSkillId === skill.id}
+                                  disabled={busy}
                                   onClick={() => void onSaveSkill(skill)}
                                   class={BTN_PRIMARY_CLS}
                                 >
@@ -677,7 +636,7 @@ export function RolesPage() {
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={savingSkillId === skill.id}
+                                  disabled={busy}
                                   onClick={() => void onDeleteSkill(skill)}
                                   class={`rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${
                                     confirmDeleteId === skill.id
@@ -731,91 +690,29 @@ export function RolesPage() {
                       class={`${FIELD_CLS} font-mono text-xs`}
                     />
                   </label>
-                  <button type="submit" disabled={creatingSkill} class={BTN_SECONDARY_CLS}>
+                  <button type="submit" disabled={busy} class={BTN_SECONDARY_CLS}>
                     {creatingSkill ? "Adding…" : "Add skill"}
                   </button>
                 </form>
               </section>
 
-              <section class="border-t border-neutral-800 pt-3">
-                <h3 class="text-sm font-medium text-neutral-50">Tool grants</h3>
-                <p class="mt-1 text-xs text-neutral-400">
-                  The API has no read route for the valid tool names, so a new
-                  grant is typed by hand (an unknown name answers 422 on save).
-                  Grants are upserted — there is no delete route.
-                </p>
-                {Object.keys(grants).length === 0 ? (
-                  <p class="mt-2 text-sm text-neutral-400">No grants on this role.</p>
-                ) : (
-                  <ul class="mt-2 space-y-1.5">
-                    {Object.entries(grants).map(([tool, mode], index) => (
-                      <li
-                        key={tool}
-                        class={`flex items-center gap-2 rounded-md border px-2 py-1 ${TOOL_MODE_CUE[mode]}`}
-                      >
-                        <span class="min-w-0 flex-1 truncate font-mono text-sm">{tool}</span>
-                        <label class="sr-only" for={`tool-mode-${index}`}>
-                          Mode for {tool}
-                        </label>
-                        <select
-                          id={`tool-mode-${index}`}
-                          value={mode}
-                          onInput={(e) =>
-                            setGrants((prev) => ({
-                              ...prev,
-                              [tool]: e.currentTarget.value as AgentToolMode,
-                            }))
-                          }
-                          class="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 outline-none focus:border-primary-500"
-                        >
-                          {TOOL_MODES.map((m) => (
-                            <option key={m} value={m}>
-                              {m}
-                            </option>
-                          ))}
-                        </select>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                <div class="mt-3 flex flex-wrap items-end gap-2 border-t border-neutral-800 pt-3">
-                  <label class={FIELD_LABEL_CLS}>
-                    New tool name
-                    <input
-                      type="text"
-                      value={newToolName}
-                      onInput={(e) => setNewToolName(e.currentTarget.value)}
-                      placeholder="free text — no catalog route"
-                      class="mt-1 block w-48 rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 font-mono text-sm text-neutral-100 outline-none focus:border-primary-500"
-                    />
-                  </label>
-                  <label class={FIELD_LABEL_CLS}>
-                    Mode
-                    <select
-                      value={newToolMode}
-                      onInput={(e) => setNewToolMode(e.currentTarget.value as AgentToolMode)}
-                      class="mt-1 block rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-sm text-neutral-100 outline-none focus:border-primary-500"
-                    >
-                      {TOOL_MODES.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <button type="button" onClick={onAddToolGrant} class={BTN_SECONDARY_CLS}>
-                    Add grant
-                  </button>
-                  <button
-                    type="button"
-                    disabled={savingTools}
-                    onClick={() => void onSaveTools()}
-                    class={BTN_PRIMARY_CLS}
-                  >
-                    {savingTools ? "Saving…" : "Save tool grants"}
-                  </button>
-                </div>
-              </section>
+              <ToolPermissions
+                key={detail.key}
+                roleKey={detail.key}
+                saved={detail.tools}
+                disabled={busy}
+                onSavingChange={setSavingTools}
+                onSaved={(savedKey, tools) => {
+                  // An answer that lands after another role was opened belongs
+                  // to the role it was saved for: drop it instead of painting
+                  // its grants on the role now open.
+                  setDetail((prev) =>
+                    prev && prev.key === savedKey ? { ...prev, tools } : prev,
+                  );
+                  // The cards carry a tool count: refresh them like every other save.
+                  void refreshList();
+                }}
+              />
             </>
           )}
         </div>
