@@ -298,3 +298,69 @@ export function classifyPoll(
 export function canPressStop(stopping: boolean, running: boolean): boolean {
   return running && !stopping;
 }
+
+/**
+ * Whether a terminal notice may auto-dismiss RIGHT NOW: it must ask for it (a
+ * finished run; a failure or a cancel never fades), the page must be visible
+ * (a person in another tab finds the notice when they come back) and the
+ * reader must not have the pointer or the focus on it.
+ */
+export function noticeCountsDown(
+  notice: Pick<RunNotice, "autoDismiss"> | null,
+  pageVisible: boolean,
+  paused: boolean,
+): boolean {
+  return notice !== null && notice.autoDismiss && pageVisible && !paused;
+}
+
+/**
+ * The height, in px, of the page's overlay stack over the map body (run
+ * strip / connection lost / terminal notice). A negative or absurd reading
+ * (a layout still settling, a browser reporting NaN) becomes 0 so the
+ * controls never shift off-screen.
+ */
+export function overlayHeightPx(height: number): number {
+  if (!Number.isFinite(height) || height <= 0) return 0;
+  return Math.round(height);
+}
+
+/**
+ * Whether the detail panel of the map must keep its top edge BELOW the
+ * overlay stack. On the Map tab the panel is anchored to the whole body, so
+ * the strip and the notice would cover its close button and first lines; on
+ * a table tab the panel is not mounted at all (`CartographerMap` stays
+ * mounted but hidden, and with nothing covering it the panel spans from the
+ * top). `overlayPx` is the measured height (0 = nothing covering).
+ */
+export function panelTopOffsetPx(tab: "map" | "other", overlayPx: number): number {
+  if (tab !== "map") return 0;
+  return overlayHeightPx(overlayPx);
+}
+
+// Lookup tables (never an unused enum, never a Tailwind class name built from
+// a variable — the JIT scanner only sees literals in the source).
+const NOTICE_TONE: Record<RunNotice["kind"], string> = {
+  finished: "border-neutral-800 bg-neutral-900 text-neutral-200",
+  failed: "border-danger-800 bg-danger-950 text-danger-300",
+  cancelled: "border-neutral-700 bg-neutral-900 text-neutral-300",
+};
+
+const NOTICE_TEXT_LAYOUT: Record<RunNotice["kind"], string> = {
+  // A failure carries the server's own error, which can be long: it WRAPS
+  // (capped, with its own scroll) instead of hiding behind a hover tooltip,
+  // and breaks inside a long token so an unbroken path never pushes the close
+  // button off-screen.
+  failed: "min-w-0 flex-1 whitespace-pre-wrap break-words max-h-24 overflow-y-auto py-0.5",
+  finished: "min-w-0 flex-1 truncate py-0.5",
+  cancelled: "min-w-0 flex-1 truncate py-0.5",
+};
+
+/** Border and colours of the terminal notice for its outcome. */
+export function noticeToneClass(kind: RunNotice["kind"]): string {
+  return NOTICE_TONE[kind];
+}
+
+/** Layout of the notice's text: wrapped and capped for a failure, one line otherwise. */
+export function noticeTextClass(kind: RunNotice["kind"]): string {
+  return NOTICE_TEXT_LAYOUT[kind];
+}

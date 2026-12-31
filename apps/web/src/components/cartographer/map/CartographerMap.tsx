@@ -2970,7 +2970,14 @@ export function CartographerMap({ filters, refreshSignal, active, onToggleHidden
         {showPanel && (
           <aside
             aria-label={tree.selectedRoute ? "Route details" : "Branch details"}
-            class="absolute bottom-0 right-0 top-0 z-30 w-[340px] max-w-[calc(100%-2rem)] overflow-y-auto border-l border-neutral-800 bg-neutral-900 px-4 py-3 shadow-xl"
+            // The page's overlay stack (run strip / run notice) sits over the
+            // top of the map body: `--carto-overlay-h` is its measured height
+            // so the panel starts BELOW it — its close button and first lines
+            // stay reachable while a run is followed. The panel is an overlay
+            // of the canvas, so a shorter panel never resizes or recenters the
+            // map (the tree keeps its zoom, pan and the same width).
+            class="absolute bottom-0 right-0 z-30 w-[340px] max-w-[calc(100%-2rem)] overflow-y-auto border-l border-neutral-800 bg-neutral-900 px-4 py-3 shadow-xl"
+            style={{ top: "var(--carto-overlay-h, 0px)" }}
           >
             <div class="mb-2 flex justify-end">
               <button

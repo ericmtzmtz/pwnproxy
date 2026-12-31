@@ -14,6 +14,11 @@ import {
   terminalNotice,
   durationSeconds,
   visibleRouteTotal,
+  noticeCountsDown,
+  noticeTextClass,
+  noticeToneClass,
+  overlayHeightPx,
+  panelTopOffsetPx,
 } from "../src/components/cartographer/runFeedback.ts";
 
 test("each phase reads in plain words", () => {
@@ -321,4 +326,51 @@ test("Stop is one click: not repeatable once stopping, nor once stopped", () => 
   assert.equal(canPressStop(true, true), false);
   assert.equal(canPressStop(false, false), false);
   assert.equal(canPressStop(true, false), false);
+});
+
+test("the finished notice counts down only while visible and not paused", () => {
+  const finished = { autoDismiss: true };
+  assert.equal(noticeCountsDown(finished, true, false), true);
+  // Hidden tab: the reader gets the notice when they come back.
+  assert.equal(noticeCountsDown(finished, false, false), false);
+  // Pointer or focus on the notice: it must not disappear under the reader.
+  assert.equal(noticeCountsDown(finished, true, true), false);
+  assert.equal(noticeCountsDown(finished, false, true), false);
+  // A failure or a cancel never fades, whatever the page does.
+  assert.equal(noticeCountsDown({ autoDismiss: false }, true, false), false);
+  assert.equal(noticeCountsDown({ autoDismiss: false }, true, true), false);
+  assert.equal(noticeCountsDown(null, true, false), false);
+});
+
+test("the overlay height is a non-negative whole number of px", () => {
+  assert.equal(overlayHeightPx(29.4), 29);
+  assert.equal(overlayHeightPx(0), 0);
+  // A layout still settling or a browser reporting NaN never shifts the
+  // controls off-screen.
+  assert.equal(overlayHeightPx(-12), 0);
+  assert.equal(overlayHeightPx(Number.NaN), 0);
+  assert.equal(overlayHeightPx(Number.POSITIVE_INFINITY), 0);
+});
+
+test("the detail panel starts below the overlay stack on the Map tab", () => {
+  // Map tab, strip measured: the panel is pushed down by the real height.
+  assert.equal(panelTopOffsetPx("map", 29), 29);
+  // Nothing covering the map: the panel spans from the very top.
+  assert.equal(panelTopOffsetPx("map", 0), 0);
+  assert.equal(panelTopOffsetPx("map", -5), 0);
+  // Table tabs have no map body to shift (the spacer already pushes them).
+  assert.equal(panelTopOffsetPx("other", 29), 0);
+});
+
+test("a failure wraps its text; the other outcomes stay on one line", () => {
+  assert.equal(
+    noticeTextClass("failed"),
+    "min-w-0 flex-1 whitespace-pre-wrap break-words max-h-24 overflow-y-auto py-0.5",
+  );
+  assert.equal(noticeTextClass("finished"), "min-w-0 flex-1 truncate py-0.5");
+  assert.equal(noticeTextClass("cancelled"), "min-w-0 flex-1 truncate py-0.5");
+  // The failed class must never carry the one-line truncation.
+  assert.equal(noticeTextClass("failed").includes("truncate"), false);
+  // The three outcomes keep distinct tones.
+  assert.equal(new Set([noticeToneClass("finished"), noticeToneClass("failed"), noticeToneClass("cancelled")]).size, 3);
 });

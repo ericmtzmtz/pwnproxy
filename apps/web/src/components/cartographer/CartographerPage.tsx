@@ -32,6 +32,11 @@ import {
   canPressStop,
   classifyPoll,
   formatElapsed,
+  noticeCountsDown,
+  noticeTextClass,
+  noticeToneClass,
+  overlayHeightPx,
+  panelTopOffsetPx,
   progressLine,
   terminalNotice,
   visibleRouteTotal,
@@ -245,8 +250,14 @@ export function CartographerPage() {
   const announcedPhaseRef = useRef("");
   // The finished notice fades on its own after a few seconds (counted only
   // while the page is visible and the pointer/focus is not on it); a failure
-  // or a cancel never does.
+  // or a cancel never does. The pause flag is RESET whenever a notice appears
+  // or goes away: closing the notice while the pointer or the focus is on it
+  // unmounts the element without firing mouseleave/focusout, and a stale
+  // `true` would keep the NEXT notice from ever fading on its own.
   const noticePausedRef = useRef(false);
+  useEffect(() => {
+    noticePausedRef.current = false;
+  }, [runNotice]);
   // Height of the overlay stack (run strip / connection lost / notice) measured
   // from the DOM, published as a CSS variable so the floating controls of the
   // map and the top of the other tabs sit BELOW it without resizing the map.
@@ -678,7 +689,7 @@ export function CartographerPage() {
   useEffect(() => {
     const el = overlayRef.current;
     if (!el) return;
-    const update = () => setOverlayHeight(Math.round(el.getBoundingClientRect().height));
+    const update = () => setOverlayHeight(overlayHeightPx(el.getBoundingClientRect().height));
     update();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(update);
@@ -698,9 +709,7 @@ export function CartographerPage() {
       const now = Date.now();
       const elapsed = now - last;
       last = now;
-      const paused =
-        document.visibilityState !== "visible" || noticePausedRef.current;
-      if (paused) return;
+      if (!noticeCountsDown(runNotice, document.visibilityState === "visible", noticePausedRef.current)) return;
       remaining -= elapsed;
       if (remaining <= 0) setRunNotice(null);
     };
@@ -965,6 +974,11 @@ export function CartographerPage() {
   // with a transform: they clear the strip WITHOUT changing the map's size
   // (a margin here would shrink the map, which the strip must never do).
   const mapOverlayShift = overlayHeight > 0 ? { transform: "translateY(var(--carto-overlay-h, 0px))" } : undefined;
+  // The detail panel of the map is anchored to the whole body, so the overlay
+  // stack would cover its close button and its first lines. Published as a
+  // second variable so the map can lift ONLY the panel (width, pan and zoom
+  // untouched): table tabs have no map body to shift.
+  const panelTopPx = panelTopOffsetPx(tab === "map" ? "map" : "other", overlayHeight);
   const pct = Math.min(100, Math.max(0, Math.round(task?.progress ?? 0)));
   const elapsed = formatElapsed(task?.created_at ?? null, elapsedNow);
   const stopAllowed = canPressStop(stopping, running);
@@ -1187,7 +1201,7 @@ export function CartographerPage() {
 
       <div
         class="relative flex min-h-0 flex-1 flex-col"
-        style={{ "--carto-overlay-h": `${overlayHeight}px` }}
+        style={{ "--carto-overlay-h": `${panelTopPx}px` }}
       >
         {/* Progress overlay: over the top of the body, never pushing the map.
             The visible line is the human one ("Reading JavaScript · 312 of 715
@@ -1233,19 +1247,23 @@ export function CartographerPage() {
               region: the sr-only one is the only announcement (never twice). */}
           {runNotice && (
             <div
-              class={`pointer-events-auto flex items-center gap-2 border-b px-4 py-1 text-xs ${
-                runNotice.kind === "finished"
-                  ? "border-neutral-800 bg-neutral-900 text-neutral-200"
-                  : runNotice.kind === "failed"
-                    ? "border-danger-800 bg-danger-950 text-danger-300"
-                    : "border-neutral-700 bg-neutral-900 text-neutral-300"
-              }`}
+              class={`pointer-events-auto flex items-start gap-2 border-b px-4 py-1 text-xs ${noticeToneClass(runNotice.kind)}`}
               onMouseEnter={() => { noticePausedRef.current = true; }}
               onMouseLeave={() => { noticePausedRef.current = false; }}
               onFocusIn={() => { noticePausedRef.current = true; }}
               onFocusOut={() => { noticePausedRef.current = false; }}
             >
-              <span class="min-w-0 flex-1 truncate" title={runNotice.text}>{runNotice.text}</span>
+              {/* A failure carries the server's own error, which can be long:
+                  it wraps up to a cap with its own scroll (never hidden behind
+                  a hover tooltip). The notice's height is measured by the same
+                  ResizeObserver as the strip, so `--carto-overlay-h` follows
+                  however many lines it takes. */}
+              <span
+                class={noticeTextClass(runNotice.kind)}
+                title={runNotice.kind === "failed" ? undefined : runNotice.text}
+              >
+                {runNotice.text}
+              </span>
               <button
                 type="button"
                 onClick={() => setRunNotice(null)}
