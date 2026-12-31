@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { PwnAgentMessage, PwnAgentParticipant } from "@/api/pwnagent/types";
 import { formatTimestamp } from "@/utils/formatTimestamp";
 import { BTN, BTN_PRIMARY, INPUT_CLS, LINK_BTN } from "./agentsUi";
+import { composerKeyAction } from "./asks";
 import {
   authorKindLabel,
   brakeLabel,
@@ -64,6 +65,7 @@ export function ChatPanel({
   });
   const [replyToId, setReplyToId] = useState<number | null>(null);
   const [newParticipantName, setNewParticipantName] = useState("");
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const atBottomRef = useRef(true);
@@ -127,7 +129,32 @@ export function ChatPanel({
     if (error === null) {
       setChatText("");
       setReplyToId(null);
+      // Focus stays in the box after a good send (it never left for a bad one).
+      composerRef.current?.focus();
     }
+  };
+
+  // Enter sends, Shift+Enter is a new line; the decision is the pure
+  // `composerKeyAction` (composition, repeat, modifiers, empty box, an open
+  // suggestion list and a send in flight are all handled there).
+  const onComposerKeyDown = (event: KeyboardEvent): void => {
+    const action = composerKeyAction({
+      key: event.key,
+      shiftKey: event.shiftKey,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      altKey: event.altKey,
+      repeat: event.repeat,
+      isComposing: event.isComposing,
+      keyCode: event.keyCode,
+      text: chatText,
+      sending: posting,
+      listOpen: false,
+    });
+    if (action === "ignore") return;
+    if (action === "newline") return; // let the box insert the line break
+    event.preventDefault();
+    if (action === "send") void submit();
   };
 
   const onAddParticipantSubmit = async (event: Event): Promise<void> => {
@@ -234,15 +261,13 @@ export function ChatPanel({
             </label>
             <textarea
               id="agents-composer"
+              name="agents-composer"
+              ref={composerRef}
               rows={2}
               value={chatText}
               onInput={(event) => setChatText(event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
-                  event.preventDefault();
-                  void submit();
-                }
-              }}
+              onKeyDown={onComposerKeyDown}
+              aria-describedby="agents-composer-hint"
               placeholder="Tell the agent what to do next…"
               class={`${INPUT_CLS} resize-y`}
             />
@@ -264,15 +289,20 @@ export function ChatPanel({
                   </option>
                 ))}
               </select>
-              <span class="ml-auto hidden text-[11px] text-muted-500 sm:inline">Ctrl+Enter</span>
               <button
                 type="submit"
-                class={`${BTN_PRIMARY} flex-none`}
+                class={`${BTN_PRIMARY} ml-auto flex-none`}
                 disabled={posting || chatText.trim().length === 0}
               >
                 {posting ? "Sending…" : "Send"}
               </button>
             </div>
+            <p
+              id="agents-composer-hint"
+              class="mt-1 whitespace-nowrap text-[11px] text-muted-500"
+            >
+              Enter to send · Shift+Enter for new line
+            </p>
           </form>
         </div>
       ) : composer.kind === "ended" ? (

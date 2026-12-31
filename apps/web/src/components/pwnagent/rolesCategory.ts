@@ -32,8 +32,9 @@ const CATEGORIES: Record<RoleCategoryId, RoleCategoryInfo> = {
   offensive: {
     id: "offensive",
     label: "Offensive",
-    badgeClass: "bg-red-900/40 text-red-400",
-    accentClass: "bg-red-400",
+    // Pink, not red: a red badge reads as an error next to the danger tones.
+    badgeClass: "bg-pink-900/40 text-pink-400",
+    accentClass: "bg-pink-400",
   },
   infra: {
     id: "infra",

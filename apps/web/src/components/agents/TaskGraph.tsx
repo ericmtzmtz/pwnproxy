@@ -25,7 +25,9 @@ import {
   type GraphMeasure,
   type RailTone,
 } from "./graphLayout";
+import { taskStatePaint } from "./asks";
 import { areaOf, countTasks, taskStateOf, type AreaStationState, type RoleNameMap } from "./boardModel";
+import { useObstacleEndPadding } from "./useObstacleEndPadding";
 
 export interface TaskGraphProps {
   tasks: PwnAgentTask[];
@@ -37,6 +39,13 @@ export interface TaskGraphProps {
   loading: boolean;
   /** The run on screen: a new run resets the opened nodes and the pinned highlight. */
   runId?: string;
+  /**
+   * The floating obstacle over the graph (the ask notice), or null. The extra
+   * space goes at the end of the content inside the scroller, measured from
+   * the obstacle's real box; the graph keeps its full height and never shows
+   * a scrollbar it did not need.
+   */
+  obstacle?: Element | null;
 }
 
 const PAD = 8;
@@ -79,16 +88,21 @@ const measureText: GraphTextMeasure = (text, size, weight) => {
   return Math.ceil(textContext.measureText(text).width * 100) / 100;
 };
 
-/** Circle of a station, by state. A task waiting for the person wins over "working". */
+/**
+ * Circle of a station, by state. A task waiting for the person wins over
+ * "working". The glyph and the fill come from `taskStatePaint`: `blocked` is
+ * an amber pause with no fill (drawn as two bars, never the red "×"), and
+ * `needs_you` is the only filled one, with its "!".
+ */
 const STATION_ICON: Record<string, { glyph: string; cls: string }> = {
-  done: { glyph: "✓", cls: "border-success-600 bg-success-900/30 text-success-300" },
+  done: { glyph: taskStatePaint("done").glyph, cls: taskStatePaint("done").stationCls },
   // Never the "✓": a station whose tasks were all discarded did not finish.
-  discarded: { glyph: "×", cls: "border-neutral-600 bg-neutral-900 text-neutral-400" },
-  working: { glyph: "●", cls: "border-primary-500 bg-primary-900/30 text-primary-300" },
-  needs_you: { glyph: "!", cls: "border-warning-600 bg-warning-900/30 text-warning-300" },
-  blocked: { glyph: "×", cls: "border-danger-600 bg-danger-900/30 text-danger-300" },
-  proposed: { glyph: "○", cls: "border-neutral-600 bg-neutral-900 text-neutral-300" },
-  unknown: { glyph: "?", cls: "border-neutral-600 bg-neutral-900 text-neutral-300" },
+  discarded: { glyph: taskStatePaint("discarded").glyph, cls: taskStatePaint("discarded").stationCls },
+  working: { glyph: taskStatePaint("working").glyph, cls: taskStatePaint("working").stationCls },
+  needs_you: { glyph: taskStatePaint("needs_you").glyph, cls: taskStatePaint("needs_you").stationCls },
+  blocked: { glyph: taskStatePaint("blocked").glyph, cls: taskStatePaint("blocked").stationCls },
+  proposed: { glyph: taskStatePaint("proposed").glyph, cls: taskStatePaint("proposed").stationCls },
+  unknown: { glyph: taskStatePaint("unknown").glyph, cls: taskStatePaint("unknown").stationCls },
   empty: { glyph: "○", cls: "border-dashed border-neutral-700 bg-transparent text-muted-500" },
 };
 
@@ -157,7 +171,10 @@ export function TaskGraph({
   roleNames,
   loading,
   runId,
+  obstacle = null,
 }: TaskGraphProps) {
+  const desktopScroll = useObstacleEndPadding<HTMLDivElement>(obstacle);
+  const stackedScroll = useObstacleEndPadding<HTMLDivElement>(obstacle);
   const [openDone, setOpenDone] = useState<ReadonlySet<string>>(new Set());
   const [pinned, setPinned] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
@@ -473,7 +490,14 @@ export function TaskGraph({
 
   return (
     <section class="flex min-h-0 flex-1 flex-col overflow-hidden" aria-label="Task graph">
-      <div ref={scrollRef} class="hidden min-h-0 flex-1 overflow-auto p-2 sm:block">
+      <div
+        ref={(node) => {
+          scrollRef.current = node;
+          desktopScroll.ref(node);
+        }}
+        class="hidden min-h-0 flex-1 overflow-auto p-2 sm:block"
+        style={desktopScroll.endPadding > 0 ? { paddingBottom: `${desktopScroll.endPadding}px` } : undefined}
+      >
         <div ref={canvasRef} class="relative min-h-full" style={{ minWidth: `${minWidth}px` }}>
           <div class="flex items-stretch" style={{ padding: `0 ${PAD}px` }}>
             {model.stations.map((station, columnIndex) => (
@@ -589,7 +613,11 @@ export function TaskGraph({
         </div>
       </div>
 
-      <div class="min-h-0 flex-1 overflow-y-auto p-2 sm:hidden">
+      <div
+        ref={stackedScroll.ref}
+        class="min-h-0 flex-1 overflow-y-auto p-2 sm:hidden"
+        style={stackedScroll.endPadding > 0 ? { paddingBottom: `${stackedScroll.endPadding}px` } : undefined}
+      >
         {model.stations.filter((s) => s.hasWork).map((station) => (
           <StackedArea
             key={station.area.id}
@@ -738,7 +766,11 @@ function GraphColumn({
                 onBlur={() => onHover(null)}
                 onClick={() => onPin(agentKey)}
                 class={`ml-[12px] mr-1 mb-0.5 flex min-w-0 items-center gap-1 rounded-full border px-1.5 py-1 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 ${
-                  agent.tone === "active" ? "border-primary-600 bg-primary-900/20" : "border-neutral-700 bg-neutral-900"
+                  agent.needsYou
+                    ? "border-warning-600 bg-warning-900/20"
+                    : agent.tone === "active"
+                      ? "border-primary-600 bg-primary-900/20"
+                      : "border-neutral-700 bg-neutral-900"
                 } ${lit !== null && !lit.has(agentKey) ? "opacity-50" : ""} ${
                   agentPinned ? "ring-1 ring-primary-400" : ""
                 } hover:bg-neutral-800`}
@@ -762,7 +794,11 @@ function GraphColumn({
                       wider than `GRAPH_WORK_CAP`. */}
                   <span
                     class={`text-[10px] leading-tight [overflow-wrap:anywhere] ${
-                      agent.tone === "active" ? "text-primary-300" : "text-neutral-400"
+                      agent.needsYou
+                        ? "font-semibold text-warning-300"
+                        : agent.tone === "active"
+                          ? "text-primary-300"
+                          : "text-neutral-400"
                     }`}
                   >
                     {agent.stateLabel}
@@ -886,16 +922,9 @@ function GraphTaskNode({
   onSelectTask: (taskId: string) => void;
 }) {
   const state = taskStateOf(task.status);
-  const dot =
-    state.id === "working"
-      ? "bg-primary-400"
-      : state.id === "needs_you"
-        ? "bg-warning-400"
-        : state.id === "blocked"
-          ? "bg-danger-400"
-          : state.id === "discarded"
-            ? "bg-neutral-600"
-            : "bg-neutral-500";
+  const paint = taskStatePaint(state.id);
+  const isBlocked = state.id === "blocked";
+  const isNeedsYou = state.id === "needs_you";
   return (
     <button
       type="button"
@@ -917,10 +946,21 @@ function GraphTaskNode({
       } ${lit !== null && !lit.has(keyName) ? "opacity-50" : ""}`}
     >
       {/* The status dot sits 6 px from the node's left edge and a 6 px gap
-          follows it before the text; the text takes the rest of the width. */}
+          follows it before the text; the text takes the rest of the width.
+          `blocked` and `needs_you` share the amber dot: the pause glyph (or
+          the «!») right after it says which one it is without colour. */}
       <span class="mt-[3px] flex h-3 w-[12px] flex-none items-center justify-start pl-[6px]" aria-hidden="true">
-        <span data-graph-mark="status" class={`inline-block h-1.5 w-1.5 rounded-full ${dot}`} />
+        <span data-graph-mark="status" class={`inline-block h-1.5 w-1.5 rounded-full ${paint.dot}`} />
       </span>
+      {(isBlocked || isNeedsYou) && (
+        <span
+          data-graph-mark="state-glyph"
+          aria-hidden="true"
+          class={`mt-[1px] min-w-0 flex-none pl-[3px] text-[9px] font-semibold leading-[1.35] ${paint.text}`}
+        >
+          {paint.glyph}
+        </span>
+      )}
       <span
         class="line-clamp-6 min-w-0 pl-[6px] text-[11px] leading-snug text-neutral-100 [overflow-wrap:anywhere]"
         title={task.title}

@@ -5,8 +5,10 @@ import type { HuntEvent } from "@/api/hunt/types";
 import { formatDateTimeShort } from "@/utils/formatTimestamp";
 import { ActivityView } from "./ActivityView";
 import { NewRunDialog } from "./NewRunDialog";
+import { RunStateChip, RunStateMetrics } from "./RunStateChip";
 import { StatusRegions } from "./StatusRegions";
 import { WorkspaceView } from "./WorkspaceView";
+import type { RunStateView } from "./runState";
 import { useAgentRuns } from "./useAgentRuns";
 import { useAgentsSocket } from "./useAgentsSocket";
 import {
@@ -139,6 +141,8 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [newRunOpen, setNewRunOpen] = useState(false);
+  const [stateOpen, setStateOpen] = useState(false);
+  // Selected run's state chip dialog (closed when the run changes).
 
   const notify = useCallback((message: string) => {
     setError(null);
@@ -150,6 +154,14 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
   }, []);
   const clearStatus = useCallback(() => {
     setNotice(null);
+    setError(null);
+  }, []);
+  // Each toast leaves on its own: a notice after its lifetime, an error only
+  // when its Close is pressed (or replaced by a newer message).
+  const dismissNotice = useCallback(() => {
+    setNotice(null);
+  }, []);
+  const dismissError = useCallback(() => {
     setError(null);
   }, []);
 
@@ -304,6 +316,32 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
     [clearStatus, reload, navigate],
   );
 
+  // Header run state: the workspace view owns tasks, turns, approvals and the
+  // request count, so it derives the compact state (pure `runStateView`,
+  // which reads NO clock: the time lives in the leaf, `RunStateChip` /
+  // `RunStateMetrics`, so a tick never re-renders the workspace) and sends it
+  // up once per change of the DATA. External/other-origin runs are derived
+  // here since they never open a workspace.
+  const [runState, setRunState] = useState<RunStateView | null>(null);
+  useEffect(() => {
+    setRunState(null);
+  }, [selectedRunId]);
+  // The failed-run notice key already closed by the person: owned HERE (not
+  // in the workspace, which unmounts on a view switch) so going to Activity
+  // and back never brings a closed failure back. The key carries the run id
+  // AND the text, so another run's failure — or another text on the same run
+  // — still opens.
+  const [failureClosedKey, setFailureClosedKey] = useState<string | null>(null);
+  const onRunState = useCallback((state: RunStateView | null): void => {
+    setRunState(state);
+  }, []);
+  // The state dialog's shortcut to a waiting task: the page raises a request
+  // (a new sequence each time) and the workspace opens that task.
+  const [openTaskRequest, setOpenTaskRequest] = useState<{ taskId: string; seq: number } | null>(null);
+  const onOpenTaskFromState = useCallback((taskId: string) => {
+    setOpenTaskRequest((prev) => ({ taskId, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+
   const onOpenActive = useCallback(
     (runId: string): void => {
       clearStatus();
@@ -317,8 +355,16 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
     setNewRunOpen(true);
   }, [clearStatus]);
 
+  // Where the ONE stack of notices and errors is painted: inside the
+  // WorkspaceView's board column while the workspace is on screen (only one
+  // instance, never both); here in Activity or with no run. The notice/error
+  // state is the page's, so one raised just before a view switch is shown by
+  // whichever view renders next — never lost.
+  const workspaceShown =
+    runs.length > 0 && selectedRun !== null && selectedRunId !== null && view === "workspace";
+
   return (
-    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+    <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
       <header class="flex h-12 flex-none items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-3">
         <h1 class="flex-none text-sm font-semibold text-neutral-50">Agents</h1>
         <label class="sr-only" for="agents-run-select">
@@ -356,6 +402,21 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
           />
           {connected ? "Live" : "Reconnecting…"}
         </span>
+
+        {runState !== null && (
+          <RunStateChip
+            state={runState}
+            open={stateOpen}
+            onOpenChange={setStateOpen}
+            onOpenTask={onOpenTaskFromState}
+          />
+        )}
+
+        {/* Small metrics in the same row: time, cost, requests when they fit
+            (wide screens only, one line truncated). A datum the page does not
+            have is left out here (it stays in the state dialog, labelled
+            "No data"). The leaf reads the clock for its own elapsed. */}
+        {runState !== null && <RunStateMetrics state={runState} />}
 
         <div class="ml-auto flex flex-none items-center gap-2">
           <div
@@ -398,7 +459,36 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
         </div>
       </header>
 
-      <StatusRegions notice={notice} error={error} />
+      {/* The one stack of notices and errors: the WorkspaceView paints it
+          inside the board column while the workspace is on screen; here it
+          anchors bottom-right of the page for Activity / no runs. The
+          runs-list failure floats here too (never a band in the flow). */}
+      {!workspaceShown && (
+        <StatusRegions
+          notice={notice}
+          error={error}
+          onDismissNotice={dismissNotice}
+          onDismissError={dismissError}
+        >
+          {runsError !== null && runs.length > 0 && (
+            <div
+              role="alert"
+              data-runs-error-notice="true"
+              title={runsError}
+              class="pointer-events-auto flex max-w-full items-start gap-2 rounded-lg border border-danger-800 bg-neutral-900 px-3 py-1.5 text-xs text-danger-300 shadow-lg"
+            >
+              <span class="line-clamp-3 min-w-0 break-words [overflow-wrap:anywhere]">{runsError}</span>
+              <button
+                type="button"
+                onClick={() => void reload()}
+                class="flex-none rounded border border-danger-700 px-1.5 py-0.5 text-[11px] font-medium text-danger-300 hover:bg-danger-900/30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+        </StatusRegions>
+      )}
 
       {runs.length === 0 ? (
         runsLoading ? (
@@ -420,17 +510,6 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
           aria-labelledby={`agents-tab-${view}`}
           class="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
-          {runsError !== null && (
-            <div
-              role="alert"
-              class="flex flex-none flex-wrap items-center gap-2 border-b border-danger-800 bg-danger-900/20 px-3 py-2 text-xs text-danger-300"
-            >
-              <span class="min-w-0 flex-1 break-words">{runsError}</span>
-              <button type="button" class={BTN} onClick={() => void reload()}>
-                Retry
-              </button>
-            </div>
-          )}
           {selectedRun === null || selectedRunId === null ? (
             <p class="p-4 text-sm text-neutral-400">No run selected.</p>
           ) : view === "workspace" ? (
@@ -442,13 +521,22 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
               registerWsHandler={subscribe}
               connected={connected}
               onRunsChanged={reload}
-              onOpenActivity={onOpenActivity}
               notify={notify}
               fail={fail}
               clearStatus={clearStatus}
               layout={layout}
               onLayoutChange={(next) => navigate({ layout: next })}
               onNewRun={openNewRun}
+              onRunState={onRunState}
+              openTaskRequest={openTaskRequest}
+              notice={notice}
+              error={error}
+              onDismissNotice={dismissNotice}
+              onDismissError={dismissError}
+              failureClosedKey={failureClosedKey}
+              onDismissFailure={setFailureClosedKey}
+              runsError={runsError}
+              onRetryRuns={() => void reload()}
             />
           ) : (
             <ActivityView

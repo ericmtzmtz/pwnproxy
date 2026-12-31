@@ -12,6 +12,7 @@ import {
   type RoleNameMap,
   type TaskFilterId,
 } from "./boardModel";
+import { taskStatePaint } from "./asks";
 
 export interface BottomDrawerProps {
   tasks: PwnAgentTask[];
@@ -166,16 +167,20 @@ export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, a
                         {task.host ?? "No host"}
                       </span>
                       <span
-                        class={`w-20 flex-none text-right ${
-                          state.id === "working"
-                            ? "text-primary-300"
-                            : state.id === "needs_you"
-                              ? "text-warning-300"
-                              : state.id === "blocked"
-                                ? "text-danger-300"
-                                : "text-neutral-400"
-                        }`}
+                        class={`flex w-20 flex-none items-center justify-end gap-1 ${taskStatePaint(state.id).text}`}
                       >
+                        {state.id === "blocked" && (
+                          <svg
+                            class="h-2.5 w-2.5 flex-none"
+                            viewBox="0 0 10 10"
+                            fill="currentColor"
+                            aria-hidden="true"
+                            data-blocked-mark="true"
+                          >
+                            <rect x="1.5" y="2" width="2.4" height="6" rx="0.6" />
+                            <rect x="6.1" y="2" width="2.4" height="6" rx="0.6" />
+                          </svg>
+                        )}
                         {state.label}
                       </span>
                     </button>

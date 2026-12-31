@@ -2,6 +2,7 @@
 import type { PwnAgentParticipant } from "@/api/pwnagent/types";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import { BTN, CHIP_CLS } from "./agentsUi";
+import { taskStatePaint } from "./asks";
 import { taskStateOf } from "./boardModel";
 import {
   createdByLabel,
@@ -140,7 +141,9 @@ export function TaskDetail({
   onShowIn,
 }: TaskDetailProps) {
   // Known statuses in words; an unknown one shows the server's own text as is.
-  const state = taskStateOf(task.status).label;
+  const stateInfo = taskStateOf(task.status);
+  const state = stateInfo.label;
+  const paint = taskStatePaint(stateInfo.id);
   const facts: Array<[string, string]> = [
     ["State", state],
     ["Specialist", specialist],
@@ -167,7 +170,27 @@ export function TaskDetail({
             {facts.map(([label, value]) => (
               <div key={label} class="flex gap-2">
                 <dt class="w-20 flex-none text-muted-500">{label}</dt>
-                <dd class="min-w-0 flex-1 break-words text-neutral-100">{value}</dd>
+                <dd class="min-w-0 flex-1 break-words text-neutral-100">
+                  {label === "State" ? (
+                    <span class={stateInfo.id === "unknown" ? undefined : paint.text} data-task-state={stateInfo.id}>
+                      {stateInfo.id === "blocked" && (
+                        <svg
+                          class="mr-1 inline-block h-2.5 w-2.5 align-baseline"
+                          viewBox="0 0 10 10"
+                          fill="currentColor"
+                          aria-hidden="true"
+                          data-blocked-mark="true"
+                        >
+                          <rect x="1.5" y="2" width="2.4" height="6" rx="0.6" />
+                          <rect x="6.1" y="2" width="2.4" height="6" rx="0.6" />
+                        </svg>
+                      )}
+                      {value}
+                    </span>
+                  ) : (
+                    value
+                  )}
+                </dd>
               </div>
             ))}
           </dl>
