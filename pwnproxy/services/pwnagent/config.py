@@ -13,6 +13,18 @@ three specialist loops at once); a value outside that range is invalid and
 falls back to the default (3) with an error logged, exactly like any other
 invalid value.
 
+``max_steps`` is the default LLM step budget for a specialist role with no
+entry in the optional ``[pwnagent.max_steps_by_role]`` table; it is never 0
+(minimum 1). ``max_steps_by_role`` maps a role-catalog key to an integer
+``>= 0`` where ``0`` means "no step limit for this role" (the per-task cost
+cap, the request budget, scope and approvals still apply). Built-in role
+budgets (:data:`DEFAULT_MAX_STEPS_BY_ROLE`) are merged first and a user entry
+overrides only that role; an invalid entry (text, boolean, negative, float)
+is logged at ERROR naming ``max_steps_by_role.<role>`` and that role alone
+falls back (built-in default when present, else :data:`DEFAULT_MAX_STEPS_IN_LIMIT`).
+:func:`resolve_max_steps` is the one pure function that decides a role's
+limit.
+
 ``redis_url`` (D16) is the one string key: any string is valid, including
 the empty string (the default, meaning "no Redis -- use the in-process
 seams"); a non-string value is invalid and falls back to ``""`` like any
@@ -30,7 +42,8 @@ from __future__ import annotations
 import logging
 import math
 import tomllib
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -39,14 +52,71 @@ from pwnproxy.shared.config_dir import config_dir as shared_config_dir
 
 logger = logging.getLogger(__name__)
 
+#: Built-in per-role step budgets (role key -> steps; ``0`` = no step limit).
+#: A user entry in ``[pwnagent.max_steps_by_role]`` overrides only that role.
+DEFAULT_MAX_STEPS_BY_ROLE: Mapping[str, int] = {
+    "exploit-validator": 0,
+    "pentest-discovery": 30,
+    "api-audit": 24,
+    "web-vulns": 24,
+    "auth-tester": 24,
+    "pwnproxy": 24,
+    "chain-builder": 20,
+}
+
+#: Step limit of a role with neither a user entry nor a built-in one. Mirrors
+#: :class:`PwnAgentConfig`'s ``max_steps`` default (kept as a plain int so
+#: :func:`resolve_max_steps` stays pure and importable on its own).
+DEFAULT_MAX_STEPS_IN_LIMIT: int = 20
+
+
+def resolve_max_steps(config: PwnAgentConfig | Mapping[str, Any] | None, role: str) -> int:
+    """The step limit for *role*: the ONE place that decides it (pure).
+
+    Args:
+        config: A :class:`PwnAgentConfig`, a mapping with the same two
+            attributes (``max_steps`` and ``max_steps_by_role``), or ``None``
+            (the built-in defaults). A mapping without ``max_steps`` falls back
+            to :data:`DEFAULT_MAX_STEPS_IN_LIMIT` and one without
+            ``max_steps_by_role`` to :data:`DEFAULT_MAX_STEPS_BY_ROLE`.
+        role: Role-catalog key.
+
+    Returns:
+        The step limit for *role*: an integer ``>= 1``, or ``0`` for "no step
+        limit" (only ever a user entry or a built-in default: ``max_steps``
+        itself is never 0).
+    """
+    by_role: Mapping[str, Any] | None = None
+    default: int = DEFAULT_MAX_STEPS_IN_LIMIT
+    if config is None:
+        by_role = DEFAULT_MAX_STEPS_BY_ROLE
+    elif isinstance(config, PwnAgentConfig):
+        by_role = config.max_steps_by_role
+        default = config.max_steps
+    elif isinstance(config, Mapping):
+        raw_by_role = config.get("max_steps_by_role")
+        by_role = raw_by_role if isinstance(raw_by_role, Mapping) else None
+        raw_default = config.get("max_steps")
+        if isinstance(raw_default, int) and not isinstance(raw_default, bool) and raw_default >= 1:
+            default = raw_default
+    if by_role is not None:
+        value = by_role.get(role)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+    return default
+
 
 @dataclass(frozen=True)
 class PwnAgentConfig:
     """pwnagent's spending/step brakes (``[pwnagent]`` in ``config.toml``, D4/D15).
 
     Attributes:
-        max_steps: LLM steps one specialist loop may take before it is
-            stopped as ``blocked``.
+        max_steps: Default LLM steps one specialist loop may take before it is
+            closed as ``partial``. Used for a role with no entry in
+            ``max_steps_by_role``; never 0.
+        max_steps_by_role: Role key -> step budget merged over
+            :data:`DEFAULT_MAX_STEPS_BY_ROLE` (``0`` = no step limit for that
+            role). Read through :func:`resolve_max_steps`, never directly.
         max_cost_per_task_usd: USD cap for one specialist task's LLM calls.
         max_cost_per_turn_usd: USD cap for one whole turn (orchestrator plus
             every specialist loop it dispatched).
@@ -55,7 +125,7 @@ class PwnAgentConfig:
             tranche of this size (see :mod:`.brake`).
         max_turns_without_human: Consecutive automatic turns (triggers
             ``task_result``/``approval_decided``) allowed since the last
-            human signal before the run brake engages.
+            human signal before the run brake engages (200).
         turn_timeout_s: Wall-clock cap for one turn, in seconds.
         max_parallel_tasks: Specialist loops one turn may run at once
             (1..3).
@@ -64,11 +134,14 @@ class PwnAgentConfig:
             use their in-process implementations.
     """
 
-    max_steps: int = 12
+    max_steps: int = DEFAULT_MAX_STEPS_IN_LIMIT
+    max_steps_by_role: Mapping[str, int] = field(
+        default_factory=lambda: dict(DEFAULT_MAX_STEPS_BY_ROLE)
+    )
     max_cost_per_task_usd: float = 0.15
     max_cost_per_turn_usd: float = 0.50
     max_cost_per_run_usd: float = 5.00
-    max_turns_without_human: int = 20
+    max_turns_without_human: int = 200
     turn_timeout_s: float = 900.0
     max_parallel_tasks: int = 3
     redis_url: str = ""
@@ -156,6 +229,33 @@ def _str_value(key: str, raw: Any, default: str) -> str:
     return raw
 
 
+def _role_step_budgets(raw: Any, default_steps: int) -> dict[str, int]:
+    """Merge ``[pwnagent.max_steps_by_role]`` over the built-in role budgets.
+
+    One invalid entry is logged at ERROR naming ``max_steps_by_role.<role>``
+    and only that role falls back (its built-in default when there is one,
+    else *default_steps*). A table that is not a table is one error and the
+    built-in budgets.
+    """
+    budgets: dict[str, int] = dict(DEFAULT_MAX_STEPS_BY_ROLE)
+    if raw is None:
+        return budgets
+    if not isinstance(raw, dict):
+        _invalid("max_steps_by_role", raw, DEFAULT_MAX_STEPS_BY_ROLE)
+        return budgets
+    for role, value in raw.items():
+        builtin = DEFAULT_MAX_STEPS_BY_ROLE.get(str(role), default_steps)
+        if (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or value < 0
+        ):
+            _invalid(f"max_steps_by_role.{role}", value, builtin)
+            continue
+        budgets[str(role)] = value
+    return budgets
+
+
 def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
     """Load ``[pwnagent]`` from ``config.toml``, key by key.
 
@@ -167,17 +267,20 @@ def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
     Returns:
         The validated configuration. Every invalid value (text, boolean,
         zero, negative, ``NaN``, infinite, ``max_parallel_tasks`` outside
-        1..3, or a non-string ``redis_url``) is replaced by its default and
-        logged at ERROR naming the key;
-        valid sibling keys are respected. A missing file/section yields the
-        pure defaults; a broken file yields the pure defaults plus one error.
+        1..3, an invalid ``max_steps_by_role`` entry, or a non-string
+        ``redis_url``) is replaced by its default and logged at ERROR naming
+        the key; valid sibling keys are respected. A missing file/section
+        yields the pure defaults; a broken file yields the pure defaults plus
+        one error.
     """
     section = _section(config_dir or shared_config_dir())
     defaults = PwnAgentConfig()
+    max_steps = _int_value(
+        "max_steps", section.get("max_steps"), defaults.max_steps, minimum=1
+    )
     return PwnAgentConfig(
-        max_steps=_int_value(
-            "max_steps", section.get("max_steps"), defaults.max_steps, minimum=1
-        ),
+        max_steps=max_steps,
+        max_steps_by_role=_role_step_budgets(section.get("max_steps_by_role"), max_steps),
         max_cost_per_task_usd=_float_value(
             "max_cost_per_task_usd",
             section.get("max_cost_per_task_usd"),

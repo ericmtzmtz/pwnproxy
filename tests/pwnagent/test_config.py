@@ -86,7 +86,7 @@ class TestValidValues:
     def test_an_int_is_accepted_for_a_float_key(self, tmp_path):
         _write(tmp_path, "[pwnagent]\nmax_cost_per_run_usd = 9\n")
         config = load_pwnagent_config(tmp_path)
-        assert (config.max_cost_per_run_usd, config.max_steps) == (9.0, 12)
+        assert (config.max_cost_per_run_usd, config.max_steps) == (9.0, 20)
 
 
 class TestInvalidValues:

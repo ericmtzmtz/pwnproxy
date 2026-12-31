@@ -1011,7 +1011,7 @@ class TestLiveScopeAndResume:
         )
 
     @pytest.mark.asyncio
-    async def test_a_model_repeating_out_of_scope_calls_still_ends_by_max_steps(self, make_env):
+    async def test_a_model_repeating_out_of_scope_calls_ends_partial_at_the_step_budget(self, make_env):
         env = await make_env()
         url = f"https://{OUT_HOST}/a"
         fake = FakeLLMClient(
@@ -1020,17 +1020,22 @@ class TestLiveScopeAndResume:
         result = await _loop(env, fake, scope=_scope(), limits=LoopLimits(max_steps=3)).run(
             env.task_id
         )
-        assert result == LoopResult(
-            outcome=LoopOutcome.BLOCKED,
-            reason="max steps reached",
-            steps=3,
-            request_calls=0,
-            cost_unknown_calls=3,
-            model="fake-1",
-        )
+        # Step 3 is the last allowed step: only finish_task is offered, so
+        # the third call is never refused by the scope gate (budget spent).
+        assert result.outcome is LoopOutcome.DONE
+        assert result.status == "partial"
+        assert result.steps == 3
+        assert result.request_calls == 0
+        assert result.cost_unknown_calls == 3
+        assert result.model == "fake-1"
         assert _executed(env) == []
-        assert len(env.refusals) == 3
+        assert len(env.refusals) == 2
         assert {refusal.reason for refusal in env.refusals} == {"out_of_scope"}
+        saved = await env.service.get_task(env.task_id)
+        c2 = [m for m in saved.item["agent_state"]["history"] if m.get("tool_call_id") == "c2"]
+        assert [m["content"] for m in c2] == [
+            "error: the step budget is spent; only finish_task is allowed"
+        ]
 
 
 # ── event wiring in turn.py against a real HuntService ───────────────────────

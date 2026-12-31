@@ -437,6 +437,7 @@ class TestCreateTask:
                     "summary": None,
                     "agent_state": None,
                     "report_id": None,
+                    "evidence_task_ids": None,
                 },
                 1,
             )

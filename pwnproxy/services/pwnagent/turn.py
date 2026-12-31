@@ -22,12 +22,13 @@ import asyncio
 import json
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from pwnproxy.ai.llm.models import LLMResponse
 from pwnproxy.services.hunt.sanitize import sanitize_text, sanitize_value
 from pwnproxy.services.hunt.service import HuntApprovalConflict
+from pwnproxy.services.pwnagent.config import resolve_max_steps
 from pwnproxy.services.pwnagent.contracts import role_to_hunt_role
 from pwnproxy.services.pwnagent.loop import (
     LoopLimits,
@@ -362,6 +363,7 @@ async def run_turn(
     max_parallel_tasks: int,
     registry: Mapping[str, ToolDefinition] | None = None,
     turn_id: int | None = None,
+    max_steps_by_role: Mapping[str, int] | None = None,
 ) -> TurnRunResult:
     """Run the orchestrator (unless skippable) and every task to resume.
 
@@ -380,6 +382,10 @@ async def run_turn(
             loops with an empty registry (only ``finish_task`` synthesized).
         turn_id: The claimed turn's id, when the caller has it -- used to
             define which human messages are "fresh" for the skip rule.
+        max_steps_by_role: Optional role key -> step budget (``0`` = no step
+            limit). A role present here gets that budget; every other role
+            keeps ``limits.max_steps``. ``None`` (tests and callers without
+            per-role budgets) keeps ``limits.max_steps`` for every role.
     """
     service = deps.pwnagent
     cost = _CostAccumulator()
@@ -466,17 +472,28 @@ async def run_turn(
                     LoopResult(outcome=LoopOutcome.BLOCKED, reason=reason),
                     current,
                 )
+            loop_limits = limits
+            if max_steps_by_role is not None and to_run.role in max_steps_by_role:
+                resolved = resolve_max_steps(
+                    {"max_steps": limits.max_steps, "max_steps_by_role": max_steps_by_role},
+                    to_run.role,
+                )
+                loop_limits = replace(limits, max_steps=resolved)
+            loop_kwargs: dict[str, Any] = {}
+            if deps.get_cartographer_map is not None:
+                loop_kwargs["get_cartographer_map"] = deps.get_cartographer_map
             loop = SpecialistLoop(
                 service=service,
                 agents=deps.agents,
                 get_scope=deps.get_scope,
                 llm=llm,
                 registry=registry or {},
-                limits=limits,
+                limits=loop_limits,
                 on_progress=_make_on_progress(deps, run_id, to_run, last_seen),
                 on_scope_refused=_make_on_scope_refused(deps, run_id),
                 get_policies=deps.get_policies,
                 on_permission_hardened=_make_on_permission_hardened(deps, run_id, to_run.role),
+                **loop_kwargs,
             )
             try:
                 result = await loop.run(to_run.task_id, resume=to_run.resume)

@@ -386,6 +386,7 @@ DEFAULT_AGENTS: tuple[AgentSeed, ...] = (
             "get_flow": "allow",
             "get_app_map": "allow",
             "save_report": "allow",
+            "get_task": "allow",
             "ask_human": "allow",
             "finish_task": "allow",
         },

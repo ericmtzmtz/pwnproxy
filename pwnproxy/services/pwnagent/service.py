@@ -209,7 +209,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -413,6 +413,7 @@ def _task_item(row: HuntTaskORM, *, report_id: int | None = None) -> dict[str, A
         "summary": row.summary,
         "agent_state": _loads(row.agent_state, None),
         "report_id": report_id,
+        "evidence_task_ids": _loads(row.evidence_task_ids, None),
     }
 
 
@@ -1057,8 +1058,13 @@ class PwnAgentService:
         budget: int | None = None,
         priority: int = 50,
         parent_id: str | None = None,
+        evidence_task_ids: Sequence[str] | None = None,
     ) -> PwnAgentChange:
         """Propose a new work-board task, ``status: proposed`` (D3, D5 ``create_task``).
+
+        ``evidence_task_ids`` is the optional list of earlier board tasks of
+        the same run whose stored results this task depends on; stored as a
+        JSON list on the task row (``None`` when not given).
 
         Raises:
             FieldTooLarge: Any text field exceeds its D3 byte cap.
@@ -1099,6 +1105,9 @@ class PwnAgentService:
             closed_at=None,
             summary=None,
             agent_state=None,
+            evidence_task_ids=(
+                json.dumps(list(evidence_task_ids)) if evidence_task_ids else None
+            ),
         )
         async with self._factory() as session:
             session.add(row)

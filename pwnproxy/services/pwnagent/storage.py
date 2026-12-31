@@ -105,6 +105,11 @@ class HuntTaskORM(PwnAgentBase):
     #: to stay under its byte cap -- see
     #: :mod:`pwnproxy.services.pwnagent.service`.
     agent_state: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    #: JSON list of earlier BOARD task ids of the SAME run whose stored results
+    #: this task depends on (``evidence_task_ids`` on ``create_task``). Plain
+    #: task-level field (survives a close, unlike ``agent_state``), read by
+    #: the specialist's first prompt. ``None`` when no evidence was cited.
+    evidence_task_ids: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
     __table_args__ = (Index("ix_hunt_tasks_run_id_status", "run_id", "status"),)
 
