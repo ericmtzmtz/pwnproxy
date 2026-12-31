@@ -2096,17 +2096,17 @@ socket at all.
 
 ## PwnAgent (the in-process agent harness)
 
-Eleven routes under `/api/v1/pwnagent` drive pwnagent, the LLM operator that lives **inside**
+Twelve routes under `/api/v1/pwnagent` drive pwnagent, the LLM operator that lives **inside**
 the process: an orchestrator turn reads a digest of the run and emits validated actions, and
 specialist roles execute them as tasks on a board. Storage is the **same session `hunt.db` and
 engine as [Hunt run tracking](#hunt-run-tracking)** — pwnagent adds its own tables
 (`hunt_tasks`, `hunt_messages`, `hunt_turns`, `hunt_participants`) to that database, never a
-second store — so every route needs an active session (`409` with none) and the engine (`503`
-if somehow missing), and a run created here is an ordinary hunt run (close it through
-`POST /api/v1/hunt/runs/{id}/close`). Error order mirrors hunt: body `422` → session/engine
-`409`/`503` → scope `403` → not-found `404` → conflict `409`. Reads accept any token; **every
-write needs the `full` token**, gated after the body-shape check so a malformed body still
-answers `422` first.
+second store — so every route except `GET /tools` needs an active session (`409` with none) and
+the engine (`503` if somehow missing), and a run created here is an ordinary hunt run (close it
+through `POST /api/v1/hunt/runs/{id}/close`). Error order mirrors hunt: body `422` →
+session/engine `409`/`503` → scope `403` → not-found `404` → conflict `409`. Reads accept any
+token; **every write needs the `full` token**, gated after the body-shape check so a malformed
+body still answers `422` first.
 
 Writes also accept the optional `X-PwnAgent-Participant: <id>` header (cooperative attribution,
 not cryptography — there is one shared `full` token in v1): absent or blank, the write proceeds
@@ -2127,6 +2127,7 @@ never the token gate.
 | `GET /turns?run_id=` | — | `200 {data: [turn]}` |
 | `POST /runs/{run_id}/stop` | — | `200 {cancelled_queued, flagged_running}` |
 | `POST /participants` | `{name}` | `201 {id, name, cap}` |
+| `GET /tools` | — | `200 {default_mode, modes, effects, groups, tools}` |
 
 Details that are part of the contract:
 
@@ -2168,6 +2169,60 @@ Details that are part of the contract:
   answer says whether each primitive actually found a turn: `{cancelled_queued, flagged_running}`.
 - **`POST /participants`** (`name` 1..120 chars): the first participant of a session is
   `owner`, the rest `tester`; a duplicate name is `409`. The answer is exactly `{id, name, cap}`.
+
+### Tool catalog (`GET /api/v1/pwnagent/tools`)
+
+Contract: `openspec/changes/pwnagent-framework-gaps/contracts/tools-catalog-api.md`. Any token
+may read it (**no session gate**, no active session needed: it reflects the global tool
+registry, not a session), and no token is `401`.
+
+It answers the human-readable catalog of the PwnAgent tool registry, in presentation order. The
+Web UI renders it instead of copying tool names and prose: a role's permission screen lists
+these `label`/`description` pairs, and a `group` with no tools is never published.
+
+```json
+{
+  "default_mode": "deny",
+  "modes": [
+    { "id": "deny", "label": "Off", "description": "The role cannot use this tool." },
+    { "id": "ask", "label": "Ask first", "description": "Each use waits for a person's approval." },
+    { "id": "allow", "label": "Allowed", "description": "The role can use it without asking, inside the session scope, unless a policy restricts it." }
+  ],
+  "effects": [
+    { "id": "read", "label": "Reads data", "description": "Only reads data stored in pwnproxy." },
+    { "id": "write", "label": "Saves data", "description": "Saves or changes data in pwnproxy. Sends nothing to the target." },
+    { "id": "request", "label": "Contacts the target", "description": "Can send traffic to the target." }
+  ],
+  "groups": [ { "id": "traffic", "label": "Captured traffic" } ],
+  "tools": [
+    {
+      "name": "get_flow",
+      "label": "Read a captured request",
+      "description": "Shows one captured request and its response.",
+      "group": "traffic",
+      "effect": "read",
+      "configurable": true
+    }
+  ]
+}
+```
+
+- `name` is the key that `PUT /api/v1/agents/{key}/tools` accepts.
+- `tools[].group` and `tools[].effect` are an `id` of `groups` and `effects`.
+- `configurable: false` (today only `finish_task`, which the specialist loop owns as a signal)
+  means a role's mode does not control it: the Web UI does not show it as a permission.
+- `default_mode` is `deny`: a tool with no grant row for a role is off
+  (`AgentsStorage.DEFAULT_TOOL_MODE`).
+- This catalog does not change the text the model receives: the specialist loop keeps its own
+  descriptions and schemas from the registry.
+- Group and tool order are the presentation order (the contract's table): `traffic`, `map`,
+  `scans`, `send`, `findings`, `memory`, `context`, `control`.
+
+The grant count on **`GET /api/v1/agents`** changed with this contract: `tools_count` counts
+**only configurable tools the role has in `ask` or `allow`**. A stored `deny` row means "no tool"
+and is not counted, and neither is a grant for a name the catalog does not publish as
+configurable. Everything else in that response is unchanged, and `PUT /{key}/tools` still
+stores `deny` rows the same way (sending `deny` is equivalent to not having the tool).
 
 ### Schedules and external messages
 
@@ -2292,6 +2347,9 @@ body beats the scope error) → scope `403` → `404` unknown role/skill → `40
   tool is not in the real tool registry — the admin surface (scope, proxy, tokens, deletes) is
   not in that registry, so it can never be granted), unknown key `404`. The answer's `tools` is
   the stored `{tool: mode}` map with the entries applied.
+- **`tools_count`** in `GET /api/v1/agents` counts only **configurable** tools (see
+  `GET /api/v1/pwnagent/tools`) the role has in `ask` or `allow`; a stored `deny` row does not
+  count (it means "no tool").
 
 ### Hardening policies (`agents.db`)
 

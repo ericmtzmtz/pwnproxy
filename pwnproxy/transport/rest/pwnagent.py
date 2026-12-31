@@ -61,6 +61,7 @@ from pwnproxy.services.hunt.contracts import HuntRunOrigin
 from pwnproxy.services.hunt.sanitize import FieldTooLarge
 from pwnproxy.services.hunt.service import HuntRunNotFound, HuntService
 from pwnproxy.services.pwnagent import lifecycle
+from pwnproxy.services.pwnagent.api_client import ApiReply
 from pwnproxy.services.pwnagent.brake import brake_status
 from pwnproxy.services.pwnagent.config import load_pwnagent_config
 from pwnproxy.services.pwnagent.contracts import InvalidTaskTransition
@@ -75,6 +76,8 @@ from pwnproxy.services.pwnagent.service import (
     PwnAgentService,
     PwnAgentTaskNotFound,
 )
+from pwnproxy.services.pwnagent.tool_catalog import build_tool_catalog
+from pwnproxy.services.pwnagent.tools import build_tool_registry
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.services.session.target_policy import (
     TARGET_SCOPE_OFF,
@@ -479,6 +482,36 @@ async def _resolve_run(
         if run["status"] in _ACTIVE_STATUSES:
             return str(run["id"]), listing.events
     raise HTTPException(status_code=409, detail=_NO_ACTIVE_RUN_DETAIL)
+
+
+# ── Tool catalog ─────────────────────────────────────────────────────────────
+
+
+@router.get("/tools")
+async def catalog_tools():
+    """The published tool catalog (contract ``contracts/tools-catalog-api.md``).
+
+    Any token may read it; there is no session gate and it needs no active
+    session. The tools are the ones of the real registry, with the human texts
+    the Web UI shows instead of copying names and prose into the browser.
+    """
+    registry = build_tool_registry(_CatalogNamesOnlyApi())
+    return build_tool_catalog(registry).as_dict()
+
+
+class _CatalogNamesOnlyApi:
+    """``AgentApi`` double that only exists so the registry can be built for
+    its tool NAMES and classes (the tool catalog); no handler is invoked."""
+
+    async def call(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Any = None,
+        json: Any = None,
+    ) -> ApiReply:
+        raise AssertionError("tool registry built for names only")
 
 
 # ── Kick / state ─────────────────────────────────────────────────────────────
