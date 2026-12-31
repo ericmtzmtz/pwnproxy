@@ -1,5 +1,6 @@
 /** @jsxImportSource preact */
-import { useEffect, useRef, useState } from "preact/hooks";
+import { memo } from "preact/compat";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { PwnAgentMessage, PwnAgentParticipant } from "@/api/pwnagent/types";
 import { formatTimestamp } from "@/utils/formatTimestamp";
 import { BTN, BTN_PRIMARY, INPUT_CLS, LINK_BTN } from "./agentsUi";
@@ -11,9 +12,84 @@ import {
   chatScrollAction,
   type ChatComposerState,
 } from "./agentsState";
+import {
+  anchoredScrollTop,
+  earlierWindowStart,
+  initialWindowStart,
+  revealStart,
+  windowAfterGrowth,
+} from "./chatWindow";
 import { formatPwnAgentMessageText, pwnAgentMessageLinks } from "./pwnagentState";
 
 const DRAFT_KEY = "agents-chat-draft";
+
+interface ChatMessageRowProps {
+  message: PwnAgentMessage;
+  canCompose: boolean;
+  /** Stable callback (setReplyToId): the memoized row only re-renders when its message changes. */
+  onReply: (id: number) => void;
+}
+
+/**
+ * One painted message. Memoized on the message object (the data owner keeps
+ * the old object when a read brings the same content) and on two stable
+ * props, so a new message only paints its own row and never re-renders the
+ * hundred rows above it.
+ */
+const ChatMessageRow = memo(function ChatMessageRow({
+  message,
+  canCompose,
+  onReply,
+}: ChatMessageRowProps) {
+  const links = pwnAgentMessageLinks(message);
+  return (
+    <article
+      data-message-id={message.id}
+      class={`min-w-0 rounded-lg border border-neutral-800 px-3 py-2 ${
+        message.author_kind === "human" ? "bg-primary-900/20" : "bg-neutral-900"
+      }`}
+    >
+      <p class="flex flex-wrap items-baseline gap-x-1.5 text-[11px] text-neutral-400">
+        <span class="font-semibold text-neutral-200">
+          {chatAuthorLabel(message.author, message.author_kind)}
+        </span>
+        <span>{authorKindLabel(message.author_kind)}</span>
+        <span>· #{message.id}</span>
+        <span>· {formatTimestamp(message.ts)}</span>
+        {message.payload?.brake && (
+          <span class="ml-1 rounded bg-yellow-900/40 px-1.5 py-0.5 text-yellow-300">
+            Brake: {brakeLabel(message.payload.brake)}
+          </span>
+        )}
+      </p>
+      {/* plain JSX text only: message text is data, never markup */}
+      <p class="mt-1 max-w-[75ch] whitespace-pre-wrap break-words text-sm text-neutral-200">
+        {formatPwnAgentMessageText(message)}
+      </p>
+      {message.payload?.next && (
+        <p class="mt-1 max-w-[75ch] text-xs text-neutral-400">Next: {message.payload.next}</p>
+      )}
+      {(links.length > 0 || canCompose) && (
+        <p class="mt-1 flex flex-wrap items-center gap-2 text-xs">
+          {links.map((link) => (
+            <a key={`${link.href}:${link.label}`} href={link.href} class={LINK_BTN}>
+              {link.label}
+            </a>
+          ))}
+          {canCompose && (
+            <button
+              type="button"
+              onClick={() => onReply(message.id)}
+              class="rounded text-xs text-neutral-400 hover:text-neutral-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+            >
+              Reply
+            </button>
+          )}
+        </p>
+      )}
+    </article>
+  );
+});
 
 export interface ChatPanelProps {
   messages: PwnAgentMessage[];
@@ -72,6 +148,35 @@ export function ChatPanel({
   const ownScrollRef = useRef(false);
   const prevCountRef = useRef(0);
   const [newBelow, setNewBelow] = useState(false);
+  /**
+   * The `scrollTop` this panel itself assigned when following the tail. The
+   * scroll event that assignment fires can arrive after the list grew again
+   * (another chat page landed), so its geometry would wrongly say "not at the
+   * bottom" and turn the next growth into a "New messages" offer. A scroll
+   * event that still reports this exact position is our own and says nothing
+   * about where the person is; any other position is a real scroll.
+   */
+  const lastProgrammaticTopRef = useRef<number | null>(null);
+  /** Set when a growth must end at the bottom (the person was following the tail). */
+  const followTailRef = useRef(false);
+
+  const scrollPanelToBottom = (el: HTMLDivElement): void => {
+    el.scrollTop = el.scrollHeight;
+    lastProgrammaticTopRef.current = el.scrollTop;
+  };
+
+  // The conversation paints only the last window of messages (see
+  // `chatWindow.ts`): a long run holds thousands of them and every row is
+  // links, buttons and formatted text. `windowStart` is the index in the
+  // full list where the painted slice begins; the question search and the
+  // links above the panel read the FULL `messages` prop, only painting is
+  // windowed.
+  const [windowStart, setWindowStart] = useState<number>(() => initialWindowStart(messages.length));
+  // Height of the list before "Show earlier messages" inserted rows above
+  // the reading position, and the offset that was being read: the new offset
+  // is restored in the layout pass so the reading position never moves.
+  const anchorHeightRef = useRef<number | null>(null);
+  const anchorScrollTopRef = useRef<number | null>(null);
 
   // Persist the draft in sessionStorage (the page already uses it for the
   // sidebar scroll); never in localStorage.
@@ -86,35 +191,96 @@ export function ChatPanel({
 
   useEffect(() => {
     const count = messages.length;
-    const action = chatScrollAction(
-      prevCountRef.current,
-      count,
-      atBottomRef.current,
-      ownScrollRef.current,
-    );
+    const previousCount = prevCountRef.current;
+    const action = chatScrollAction(previousCount, count, atBottomRef.current, ownScrollRef.current);
     ownScrollRef.current = false;
     prevCountRef.current = count;
+    // A shorter list (a fresh page of a run) cannot keep a start past its end.
+    setWindowStart((prev) => {
+      const bounded = Math.min(prev, count);
+      return windowAfterGrowth(bounded, previousCount, count, action);
+    });
     if (action === "stay") return;
     if (action === "bottom") {
-      const el = chatScrollRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
+      // Follow the tail once the DOM has the new window (see the layout
+      // effect below): sliding the window to the tail shrinks the list, and
+      // scrolling to the bottom before that shrink would be clamped away.
+      followTailRef.current = true;
       atBottomRef.current = true;
       setNewBelow(false);
       return;
     }
+    followTailRef.current = false;
     setNewBelow(true);
   }, [messages.length]);
 
+  // After the DOM has the painted slice from this render:
+  // - following the tail: stay at the bottom (the window slid to the newest
+  //   messages, so the bottom is the newest one);
+  // - "Show earlier messages" inserted rows ABOVE what the person is reading:
+  //   put the same message back under the same pixel (no reading jump).
+  useLayoutEffect(() => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    if (followTailRef.current) {
+      followTailRef.current = false;
+      scrollPanelToBottom(el);
+      return;
+    }
+    const previousHeight = anchorHeightRef.current;
+    const previousTop = anchorScrollTopRef.current;
+    anchorHeightRef.current = null;
+    anchorScrollTopRef.current = null;
+    if (previousHeight === null || previousTop === null) return;
+    el.scrollTop = anchoredScrollTop(previousTop, el.scrollHeight - previousHeight);
+  }, [windowStart, messages.length]);
+
+  // A reply target is a link to a message that may be older than the painted
+  // window: widen the window (in the layout pass, before paint) so the
+  // quoted message is on screen.
+  useLayoutEffect(() => {
+    if (replyToId === null) return;
+    const index = messages.findIndex((m) => m.id === replyToId);
+    if (index < 0) return;
+    setWindowStart((prev) => revealStart(prev, index));
+  }, [replyToId, messages]);
+
+  const showEarlier = (): void => {
+    const el = chatScrollRef.current;
+    anchorHeightRef.current = el ? el.scrollHeight : null;
+    // A click on the button is the person moving: not a tail-follow growth
+    // and not an offer, the reading position is restored in the layout pass.
+    followTailRef.current = false;
+    // Capture the reading position NOW: the focused button is about to be
+    // removed and re-added, and a browser may scroll the position back to 0
+    // when the focused element leaves the DOM. Restoring `scrollTop +
+    // heightDelta` from a capture taken before the rows are inserted does not
+    // depend on where the browser put the scroller in between.
+    anchorScrollTopRef.current = el ? el.scrollTop : null;
+    setWindowStart((prev) => earlierWindowStart(prev));
+  };
+
+  const toggleReply = useCallback((id: number): void => {
+    setReplyToId(id);
+  }, []);
+
   const scrollToBottom = (): void => {
     const el = chatScrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el) scrollPanelToBottom(el);
     atBottomRef.current = true;
+    // Back at the tail: follow it again with the newest window of messages.
+    setWindowStart(initialWindowStart(messages.length));
     setNewBelow(false);
   };
 
   const onChatScroll = (): void => {
     const el = chatScrollRef.current;
     if (!el) return;
+    if (lastProgrammaticTopRef.current !== null && el.scrollTop === lastProgrammaticTopRef.current) {
+      // The position this panel itself assigned: not a move by the person.
+      return;
+    }
+    lastProgrammaticTopRef.current = null;
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 32;
     atBottomRef.current = atBottom;
     if (atBottom && newBelow) setNewBelow(false);
@@ -177,58 +343,21 @@ export function ChatPanel({
           {messages.length === 0 ? (
             <p class="text-xs text-neutral-400">No messages in this run yet.</p>
           ) : (
-            messages.map((message) => {
-              const links = pwnAgentMessageLinks(message);
-              return (
-                <article
+            <>
+              {windowStart > 0 && (
+                <button type="button" class={`${BTN} mb-2 w-full`} onClick={showEarlier}>
+                  Show earlier messages
+                </button>
+              )}
+              {messages.slice(windowStart).map((message) => (
+                <ChatMessageRow
                   key={message.id}
-                  class={`min-w-0 rounded-lg border border-neutral-800 px-3 py-2 ${
-                    message.author_kind === "human" ? "bg-primary-900/20" : "bg-neutral-900"
-                  }`}
-                >
-                  <p class="flex flex-wrap items-baseline gap-x-1.5 text-[11px] text-neutral-400">
-                    <span class="font-semibold text-neutral-200">
-                      {chatAuthorLabel(message.author, message.author_kind)}
-                    </span>
-                    <span>{authorKindLabel(message.author_kind)}</span>
-                    <span>· #{message.id}</span>
-                    <span>· {formatTimestamp(message.ts)}</span>
-                    {message.payload?.brake && (
-                      <span class="ml-1 rounded bg-yellow-900/40 px-1.5 py-0.5 text-yellow-300">
-                        Brake: {brakeLabel(message.payload.brake)}
-                      </span>
-                    )}
-                  </p>
-                  {/* plain JSX text only: message text is data, never markup */}
-                  <p class="mt-1 max-w-[75ch] whitespace-pre-wrap break-words text-sm text-neutral-200">
-                    {formatPwnAgentMessageText(message)}
-                  </p>
-                  {message.payload?.next && (
-                    <p class="mt-1 max-w-[75ch] text-xs text-neutral-400">
-                      Next: {message.payload.next}
-                    </p>
-                  )}
-                  {(links.length > 0 || canCompose) && (
-                    <p class="mt-1 flex flex-wrap items-center gap-2 text-xs">
-                      {links.map((link) => (
-                        <a key={`${link.href}:${link.label}`} href={link.href} class={LINK_BTN}>
-                          {link.label}
-                        </a>
-                      ))}
-                      {canCompose && (
-                        <button
-                          type="button"
-                          onClick={() => setReplyToId(message.id)}
-                          class="rounded text-xs text-neutral-400 hover:text-neutral-200 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-                        >
-                          Reply
-                        </button>
-                      )}
-                    </p>
-                  )}
-                </article>
-              );
-            })
+                  message={message}
+                  canCompose={canCompose}
+                  onReply={toggleReply}
+                />
+              ))}
+            </>
           )}
         </div>
         {newBelow && (
