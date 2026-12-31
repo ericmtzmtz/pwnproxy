@@ -42,6 +42,7 @@ from pwnproxy.services.cartographer.asset_fetcher import (
     ALLOWED_EXTENSIONS,
     StaticAssetFetcher,
     StaticAssetPolicyError,
+    StaticAssetScopeRefused,
     StaticRequestBudgetExceeded,
 )
 from pwnproxy.services.cartographer.boundary_slicer import slice_boundaries
@@ -350,13 +351,20 @@ ProgressCallback = Callable[
 
 @dataclass
 class CartographerRunConfig:
-    """Per-run knobs of :meth:`CartographerService.run` (all opt-in)."""
+    """Per-run knobs of :meth:`CartographerService.run` (all opt-in).
+
+    ``enforce_scope`` is the server-set mark of task 0.6 of
+    ``pwnagent-framework-gaps``: a run requested with a non-``full`` token
+    sets it to ``True`` (the runner reads it with ``is True``), and the
+    static-asset harvest then downloads only URLs the LIVE scope admits.
+    """
 
     fetch_static_assets: bool = False
     use_llm: bool = False
     max_llm_slices: int = 40
     max_static_requests: int = 35
     extension_dir: str | None = None
+    enforce_scope: bool = False
 
 
 def _dedupe_slices(slices: Sequence[SliceRecord]) -> list[SliceRecord]:
@@ -380,6 +388,7 @@ class CartographerService:
         *,
         session_path: Path | None = None,
         scope: Any = None,
+        scope_provider: Callable[[], Any] | None = None,
         llm_client: LLMClient | None = None,
         hook_bus: Any = None,
         http_client: httpx.AsyncClient | None = None,
@@ -390,10 +399,16 @@ class CartographerService:
         self._session_id = session_id
         self._session_path = Path(session_path) if session_path is not None else None
         self._scope = scope
+        #: Live scope reader for the strict static-asset harvest (task 0.6):
+        #: called per asset so a host excluded mid-run stops being fetched.
+        self._scope_provider = scope_provider
         self._llm_client = llm_client
         self._hook_bus = hook_bus
         self._http_client = http_client
         self._allow_llm_config_fallback = allow_llm_config_fallback
+        #: Strict-harvest omissions of the last run, by target-policy reason.
+        #: ``None`` unless the run was strict and asked for static assets.
+        self.last_static_skipped: dict[str, int] | None = None
 
     # -- phases -----------------------------------------------------------------
 
@@ -434,9 +449,22 @@ class CartographerService:
 
         A truncated capture that was fetched whole REPLACES its partial body
         in the queue; the partial slice is never produced.
+
+        With ``config.enforce_scope is True`` the fetcher runs in strict mode
+        against the LIVE scope (task 0.6): a URL outside the current scope is
+        not downloaded, the CDN exception does not apply, and the omissions
+        are counted per reason in ``self.last_static_skipped``. The run itself
+        still completes — turning the scope off mid-run only stops the rest.
         """
+        strict = config.enforce_scope is True
         gate = self._scope.target_gate_code() if self._scope is not None else TARGET_SCOPE_OFF
-        if self._scope is None or gate is not None:
+        if not strict and (self._scope is None or gate is not None):
+            # Non-strict (``full`` token): the historical pre-flight refusal
+            # stays. In strict mode the harvest does NOT abort here: the gate
+            # is judged per URL against the live scope, so a scope that went
+            # off after launch (or a session without one) fails closed as
+            # ``scope_off`` without sending anything, and the run completes
+            # with the omissions counted.
             raise StaticAssetPolicyError(
                 build_target_blocked_message(gate or TARGET_SCOPE_OFF, job="Cartographer")
             )
@@ -463,8 +491,11 @@ class CartographerService:
             client=self._http_client,
             allowed_http_origins=http_origins,
             referenced_urls=referenced,
+            strict_scope=strict,
+            scope_provider=self._scope_provider,
             max_requests=max_requests,
         )
+        self.last_static_skipped = None
         fetched = 0
         replaced_urls: set[str] = set()
         # Whole bodies fetched during the loop: kept OUT of ``bundle_sources``
@@ -501,6 +532,10 @@ class CartographerService:
                     result = await fetcher.get(entry.chunk_url)
                 except StaticRequestBudgetExceeded:
                     break  # hard cap reached: keep what we have, never fail the run
+                except StaticAssetScopeRefused as exc:
+                    # Strict mode counted it per reason; the run goes on.
+                    logger.warning("cartographer static asset refused by scope: %s", exc)
+                    continue
                 except StaticAssetPolicyError as exc:
                     logger.warning("cartographer static asset refused: %s", exc)
                     continue
@@ -521,6 +556,8 @@ class CartographerService:
         finally:
             await fetcher.aclose()
 
+        if strict:
+            self.last_static_skipped = dict(fetcher.stats.skipped_by_reason)
         if replaced_urls:
             bundle_sources = [
                 (text, asset) for (text, asset) in bundle_sources if asset not in replaced_urls
@@ -674,10 +711,19 @@ class CartographerService:
         truncated_count = sum(1 for e in manifest if e.truncated_in_traffic)
 
         static_fetched = 0
+        static_skipped: dict[str, int] | None = None
         if config.fetch_static_assets:
             await self._progress(progress_cb, 22, "static_assets")
             static_fetched, bundle_sources = await self._fetch_static_assets(
                 manifest, bundle_sources, config, flows
+            )
+            # Present only for a strict run that asked for static assets; a
+            # non-strict run keeps ``None`` and the key is omitted from the
+            # serialized summary.
+            static_skipped = (
+                dict(self.last_static_skipped)
+                if self.last_static_skipped is not None
+                else None
             )
 
         await self._progress(
@@ -798,6 +844,10 @@ class CartographerService:
             bundles_from_cache=bundles_from_cache,
             bundles_truncated=truncated_count,
             static_assets_fetched=static_fetched,
+            # Strict harvest omissions (task 0.6): only present when the run
+            # was strict and asked for static assets, so the result of every
+            # other run is byte-for-byte what it was.
+            static_assets_skipped=static_skipped,
             slices_total=len(deduped_slices),
             slices_per_asset_capped=semantic.slices_per_asset_capped,
             link_table_slices_demoted=semantic.link_table_slices_demoted,

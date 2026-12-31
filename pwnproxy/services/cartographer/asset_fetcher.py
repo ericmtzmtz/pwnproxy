@@ -14,6 +14,16 @@ The policy below is enforced in code, not advisory:
   None``), the URL must not match any ``out_of_scope`` pattern, and it must
   either be directly in scope or be a CDN asset referenced from in-scope
   traffic (``referenced_from_in_scope_urls``).
+- **Strict mode** (``strict_scope=True``; server-set mark ``enforce_scope``
+  for a non-``full`` token, task 0.6 of ``pwnagent-framework-gaps``): every
+  URL is judged with ``ScopeConfig.target_blocked_reason`` of the LIVE scope
+  read per request (``scope_provider``) — a copied scope would go stale. No
+  reference exception (a CDN outside the scope is refused), a missing scope
+  fails closed as ``scope_off``. The verdict runs BEFORE the disk cache and
+  BEFORE the rate-limit wait (so refused URLs never sleep and never answer
+  from the cache), and again AFTER the wait, immediately before sending (a
+  host excluded during the wait is not contacted). A refusal consumes no
+  request budget and is counted once in ``FetcherStats.skipped_by_reason``.
 - **Zero credentials:** every outbound request carries exactly
   ``{"User-Agent": ..., "Accept": "*/*"}`` — cookies and Authorization are
   never forwarded, whatever the session holds.
@@ -47,7 +57,10 @@ from urllib.parse import urlsplit
 import httpx
 
 from pwnproxy.services.cartographer.chunk_manifest import normalize_url_set
-from pwnproxy.services.session.target_policy import build_target_blocked_message
+from pwnproxy.services.session.target_policy import (
+    TARGET_SCOPE_OFF,
+    build_target_blocked_message,
+)
 
 ALLOWED_EXTENSIONS = (".js", ".mjs", ".js.map")
 
@@ -93,6 +106,20 @@ class AssetTooLarge(StaticAssetPolicyError):
     """Raised when a response exceeds the per-file byte cap."""
 
 
+class StaticAssetScopeRefused(StaticAssetPolicyError):
+    """Strict-mode refusal: the URL failed the live scope verdict.
+
+    Carries the target-policy vocabulary ``reason`` (``scope_off``,
+    ``scope_no_rules`` or ``out_of_scope``) so the caller can count the
+    omission without parsing the sentence.
+    """
+
+    def __init__(self, url: str, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.url = url
+        self.reason = reason
+
+
 @dataclass
 class FetchResult:
     url: str
@@ -111,6 +138,10 @@ class FetcherStats:
     cache_hits: int = 0
     bytes_downloaded: int = 0
     errors: list[str] = field(default_factory=list)
+    #: Strict-mode omissions: URLs the live scope refused, counted per
+    #: target-policy reason (``scope_off``, ``scope_no_rules``,
+    #: ``out_of_scope``). Empty outside strict mode.
+    skipped_by_reason: dict[str, int] = field(default_factory=dict)
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -141,6 +172,13 @@ class StaticAssetFetcher:
             ``http`` is tolerated (derived from in-scope flows upstream).
         referenced_urls: CDN/asset URLs referenced from in-scope traffic;
             they pass the scope gate unless they match ``out_of_scope``.
+            Ignored in strict mode (no reference exception).
+        strict_scope: When true, every request is judged against the LIVE
+            scope (:attr:`scope_provider`) with ``target_blocked_reason`` —
+            no reference exception, ``scope_off`` when no scope is readable.
+        scope_provider: Callable returning the live scope for each request
+            (strict mode). Without one, the ``scope`` passed at construction
+            is the only scope the fetcher can see.
         min_interval_s / max_requests / max_bytes: Hard guard rails.
         clock / sleep: Injectable timing (fake clocks in tests).
     """
@@ -153,6 +191,8 @@ class StaticAssetFetcher:
         client: httpx.AsyncClient | None = None,
         allowed_http_origins: Iterable[str] = (),
         referenced_urls: Iterable[str] = (),
+        strict_scope: bool = False,
+        scope_provider: Callable[[], Any] | None = None,
         min_interval_s: float = DEFAULT_MIN_INTERVAL_S,
         max_requests: int = DEFAULT_MAX_REQUESTS,
         max_bytes: int = DEFAULT_MAX_BYTES,
@@ -166,6 +206,8 @@ class StaticAssetFetcher:
         self.max_requests = max_requests
         self.max_bytes = max_bytes
         self.scope = scope
+        self.strict_scope = strict_scope
+        self._scope_provider = scope_provider
         self._allowed_http_origins = frozenset(allowed_http_origins)
         self._referenced = normalize_url_set(referenced_urls)
         self._owns_client = client is None
@@ -227,6 +269,75 @@ class StaticAssetFetcher:
         raise StaticAssetPolicyError(
             f"not in scope and not referenced from in-scope traffic: {url}"
         )
+
+    def _live_scope(self) -> Any:
+        """The scope to judge a strict-mode request against, right now.
+
+        Re-read on every request: a scope handed over at construction would
+        go stale the moment the session excludes a host or turns the scope
+        off, and the fetcher would keep reaching it.
+        """
+        if self._scope_provider is not None:
+            return self._scope_provider()
+        return self.scope
+
+    def _strict_check_scope(self, url: str) -> None:
+        """Strict-mode verdict: the live scope's ``target_blocked_reason``.
+
+        No reference exception (a CDN outside the scope is refused like any
+        other host) and no ``is_in_scope`` shortcut (with the scope off it
+        accepts everything): the single target-policy verdict decides, and a
+        scope that cannot be read fails closed as ``scope_off``.
+
+        Raises:
+            StaticAssetScopeRefused: the live scope refuses *url* (counted in
+                ``skipped_by_reason`` once, by :meth:`_record_skip`).
+        """
+        scope = self._live_scope()
+        if scope is None or not hasattr(scope, "target_blocked_reason"):
+            self._record_skip(url, TARGET_SCOPE_OFF)
+            return
+        reason = scope.target_blocked_reason(url)
+        if reason is not None:
+            self._record_skip(url, reason)
+
+    def _record_skip(self, url: str, reason: str) -> None:
+        """Count one refusal by reason and raise it."""
+        self.stats.skipped_by_reason[reason] = self.stats.skipped_by_reason.get(reason, 0) + 1
+        raise StaticAssetScopeRefused(url, reason, f"refused by live scope ({reason}): {url}")
+
+    async def _strict_admit(self, url: str, cache_get: Callable[[str], Any]) -> FetchResult | None:
+        """Strict-mode admission sequence for HEAD and GET.
+
+        One place for the two methods so the order is frozen:
+
+        1. Judge *url* against the live scope BEFORE the cache and before
+           ``_reserve_slot``: a refused URL neither answers from the cache nor
+           waits out the rate-limit interval, and its refusal costs no
+           request budget (``requests_made`` is not touched). A run of
+           refused URLs therefore sleeps nowhere.
+        2. Only once admitted: the cache may answer (a hit returns it and
+           ``cache_hits`` goes up).
+        3. On a miss, ``_reserve_slot`` waits the rate-limit interval (and
+           raises ``StaticRequestBudgetExceeded`` when the budget is gone),
+           then the verdict runs AGAIN right before sending — a host excluded
+           during the wait is refused (still counted once: this pass only
+           reaches here after the first one admitted the URL, and a refusal
+           raises on the spot).
+        4. Back to the caller: ``requests_made`` is incremented just before
+           the request goes out.
+
+        Returns the cached :class:`FetchResult` when there is one, else
+        ``None`` (the caller sends the request).
+        """
+        self._strict_check_scope(url)
+        cached = cache_get(url)
+        if cached is not None:
+            self.stats.cache_hits += 1
+            return cached
+        await self._reserve_slot()
+        self._strict_check_scope(url)
+        return None
 
     # -- rate limit / budget ------------------------------------------------------
 
@@ -325,13 +436,19 @@ class StaticAssetFetcher:
     async def head(self, url: str) -> FetchResult:
         """HEAD one guarded asset URL (never follows redirects)."""
         clean = self.validate_asset_url(url)
-        self._check_scope(clean)
-        cached = self._head_cache_get(clean)
-        if cached is not None:
-            self.stats.cache_hits += 1
-            return cached
-        await self._reserve_slot()
-        self.stats.requests_made += 1
+        if self.strict_scope:
+            cached = await self._strict_admit(clean, self._head_cache_get)
+            if cached is not None:
+                return cached
+            self.stats.requests_made += 1
+        else:
+            self._check_scope(clean)
+            cached = self._head_cache_get(clean)
+            if cached is not None:
+                self.stats.cache_hits += 1
+                return cached
+            await self._reserve_slot()
+            self.stats.requests_made += 1
         try:
             response = await self._client.request("HEAD", clean, headers=dict(CLEAN_HEADERS))
         except httpx.HTTPError as exc:
@@ -350,13 +467,19 @@ class StaticAssetFetcher:
     async def get(self, url: str) -> FetchResult:
         """GET one guarded asset URL with streaming byte-cap enforcement."""
         clean = self.validate_asset_url(url)
-        self._check_scope(clean)
-        cached = self._cache_get(clean)
-        if cached is not None:
-            self.stats.cache_hits += 1
-            return cached
-        await self._reserve_slot()
-        self.stats.requests_made += 1
+        if self.strict_scope:
+            cached = await self._strict_admit(clean, self._cache_get)
+            if cached is not None:
+                return cached
+            self.stats.requests_made += 1
+        else:
+            self._check_scope(clean)
+            cached = self._cache_get(clean)
+            if cached is not None:
+                self.stats.cache_hits += 1
+                return cached
+            await self._reserve_slot()
+            self.stats.requests_made += 1
         chunks: list[bytes] = []
         declared: int | None = None
         content_type: str | None = None

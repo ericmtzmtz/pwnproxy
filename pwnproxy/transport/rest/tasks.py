@@ -472,12 +472,30 @@ async def _run_cartographer(config: dict, task_id: str, store: TaskStore, reques
     llm_client = getattr(request.app.state, "llm_client", None)
     hook_bus = getattr(request.app.state, "hook_bus", None)
 
+    def _live_scope() -> Any:
+        """The scope of the session manager right now (task 0.6).
+
+        Re-read on every asset of a strict run, so excluding a host or
+        turning the scope off mid-run stops the remaining downloads. A
+        manager that is gone (session switch/close) or carries something
+        that is not a ``ScopeConfig`` reads as ``None`` — the strict fetcher
+        fails closed with ``scope_off``.
+        """
+        from pwnproxy.services.session.manager import ScopeConfig
+
+        current = getattr(request.app.state, "session_manager", None)
+        live = getattr(current, "scope", None) if current is not None else None
+        return live if isinstance(live, ScopeConfig) else None
+
     run_config = CartographerRunConfig(
         fetch_static_assets=bool(config.get("fetch_static_assets", False)),
         use_llm=bool(config.get("use_llm", False)),
         max_llm_slices=int(config.get("max_llm_slices", 40)),
         max_static_requests=int(config.get("max_static_requests", 35)),
         extension_dir=config.get("extension_dir"),
+        # Only the server's mark (``is True``) turns on the strict harvest:
+        # a truthy leftover (``1``, ``"yes"``) does not.
+        enforce_scope=config.get("enforce_scope") is True,
     )
 
     service = CartographerService(
@@ -486,6 +504,7 @@ async def _run_cartographer(config: dict, task_id: str, store: TaskStore, reques
         session_id,
         session_path=session_path,
         scope=scope,
+        scope_provider=_live_scope,
         llm_client=llm_client,
         hook_bus=hook_bus,
     )

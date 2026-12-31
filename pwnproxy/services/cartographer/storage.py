@@ -780,7 +780,13 @@ class CartographerStorage:
         together) and never deletes rows or rewrites anything but ``category``,
         and ``host``/``host_source`` when the stored host is empty.
         """
-        run_row = RunORM(**summary.to_dict())
+        # ``summary.to_dict()`` carries at most one key the table has no
+        # column for: ``static_assets_skipped`` (the strict-harvest count,
+        # present only for a strict run and kept in the task result, not in
+        # the database — no migration). Every other key IS a column.
+        run_data = summary.to_dict()
+        run_data.pop("static_assets_skipped", None)
+        run_row = RunORM(**run_data)
         # An old-format run (null observed count) stores NULL in the three
         # evidence columns even though ``EndpointEntry`` defaults them.
         new_format = summary.observed_endpoints_count is not None

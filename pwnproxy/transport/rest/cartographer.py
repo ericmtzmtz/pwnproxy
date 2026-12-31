@@ -8,7 +8,10 @@ Two endpoints, the contract frozen with the MCP server and the CLI:
   (``422``), the target gate for ``fetch_static_assets`` (``409``) and a
   duplicate active run (``409``) — then creates a ``cartographer`` task in
   the :class:`~pwnproxy.services.session.store.TaskStore` and dispatches the
-  shared task runner.
+  shared task runner. A token that is not ``full`` gets the server-set
+  ``enforce_scope`` mark on the task config (:func:`mark_cartographer_config`):
+  the static-asset harvest of that run then downloads only URLs the live
+  scope admits (task 0.6 of ``pwnagent-framework-gaps``).
 - ``GET /api/v1/cartographer/map`` (``200``): the persisted map of the latest
   run of the active session (or an explicit ``run_id``), with section, risk,
   host and pagination filters. Before any run it answers ``200`` with
@@ -43,6 +46,7 @@ from pwnproxy.services.session.target_policy import (
 )
 from pwnproxy.transport.rest.auth import FORBIDDEN_SCOPE_DETAIL, WWW_AUTHENTICATE
 from pwnproxy.transport.rest.crawler import TargetBlockedDetail
+from pwnproxy.transport.rest.plugins import is_agent_scope
 from pwnproxy.transport.rest.tasks import _launch_task_runner, get_task_store
 
 router = APIRouter(prefix="/api/v1/cartographer", tags=["cartographer"])
@@ -78,6 +82,22 @@ class CartographerRunRequest(BaseModel):
     max_llm_slices: int = Field(default=40, ge=1, le=200)
     max_static_requests: int = Field(default=35, ge=1, le=100)
     extension_dir: str | None = None
+
+
+def mark_cartographer_config(request: Request, config: dict[str, Any]) -> None:
+    """Stamp the server-owned ``enforce_scope`` mark on a cartographer config.
+
+    Task 0.6 of ``pwnagent-framework-gaps``: a run requested with a token
+    that is not ``full`` (``is_agent_scope``) downloads static assets only
+    from URLs the live scope admits, so the server sets ``enforce_scope``
+    to ``True``. Whatever the client sent under that key is dropped first
+    (any value, any token) — the mark can neither be disabled by an
+    ``agent`` nor enabled by a ``full`` token. *config* must be the server's
+    own copy, never the client's mapping.
+    """
+    config.pop("enforce_scope", None)
+    if is_agent_scope(request):
+        config["enforce_scope"] = True
 
 
 def _resolve_session(request: Request) -> tuple[object, str]:
@@ -155,6 +175,12 @@ async def start_cartographer_run(request: Request, body: CartographerRunRequest)
        fetching static assets is self-generated traffic.
     5. One run at a time per session (``409``).
 
+    The config stored with the task is the server's own copy, and a token
+    that is not ``full`` gets the server-set ``enforce_scope`` mark
+    (:func:`mark_cartographer_config`): its static-asset harvest is then
+    limited to URLs the live scope admits (task 0.6 of
+    ``pwnagent-framework-gaps``).
+
     Returns:
         ``{"task_id": ..., "status": "queued"}`` (``202``); progress and the
         run summary arrive through ``GET /api/v1/tasks/{task_id}`` and the
@@ -208,6 +234,7 @@ async def start_cartographer_run(request: Request, body: CartographerRunRequest)
 
     # 6. Create the task row and dispatch the shared runner.
     config_dict = body.model_dump()
+    mark_cartographer_config(request, config_dict)
     task_id = await store.create("cartographer", config_dict, session_name=session_name)
     store.track(
         task_id,
