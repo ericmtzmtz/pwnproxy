@@ -295,6 +295,37 @@ dialog::backdrop { background: light-dark(rgba(15, 23, 42, 0.45), rgba(0, 0, 0, 
    The sandbox attribute itself is untouched. */
 .target-frame { color-scheme: only light; background: var(--color-target-canvas); }
 
+/* Cross-document view transitions: each section is its own HTML document, so
+   every click used to show a blank frame while the next one loaded. With the
+   opt-in below the browser keeps the old snapshot painted until the new page
+   is ready and cross-fades the content in 100 ms (Firefox, which has no
+   cross-document transitions yet, simply navigates as before). The sidebar
+   gets its own view-transition-name: it is taken out of the root snapshot and
+   painted untouched, so the list stays exactly where it was. Reduced motion
+   turns the whole thing off. */
+@view-transition {
+  navigation: auto;
+}
+@media (prefers-reduced-motion: reduce) {
+  @view-transition {
+    navigation: none;
+  }
+}
+::view-transition-old(root) { animation-duration: 100ms; }
+::view-transition-new(root) { animation-duration: 100ms; }
+#sidebar { view-transition-name: sidebar; }
+/* The sidebar has its own name, so it is swapped as its own picture. Zero
+   duration makes that swap instant instead of the default 250 ms fade: the
+   list never blurs, only the active-link highlight changes. */
+::view-transition-old(sidebar),
+::view-transition-new(sidebar) { animation-duration: 0s; }
+
+/* Reserve the nav's scrollbar track so showing or hiding it (compact list
+   vs. a short window) never shifts the labels sideways. */
+#sidebar-nav {
+  scrollbar-gutter: stable;
+}
+
 /* Theme selector in the sidebar footer (native radios, segmented look).
    The pill is .theme-pill only: the inner text span inherits its color. */
 .theme-pill {
