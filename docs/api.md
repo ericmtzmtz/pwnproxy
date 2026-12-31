@@ -224,7 +224,9 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/proxy/statu
 
 The OOB callback servers (HTTP + DNS) listen on the machine where pwnproxy runs. When a remote target
 must reach them, the advertised address is reconfigured **hot** — `get_callback_url()` reads it on
-every payload, so nothing restarts. Both endpoints work with either token scope (no `require_scope`).
+every payload, so nothing restarts. `GET /api/v1/oob/status` works with either token scope (no
+`require_scope`); `PUT /api/v1/oob/public-address` requires the `full` token — an `agent` token gets
+`403`, because it decides where blind-vulnerability callbacks are delivered.
 
 #### Get OOB server status
 
@@ -259,14 +261,16 @@ fails for that reason.
 #### Set the public address
 
 ```bash
-curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+# $FULL_TOKEN: a full-scope token — the agent/MCP token is refused with 403.
+curl -X PUT -H "Authorization: Bearer $FULL_TOKEN" -H "Content-Type: application/json" \
   -d '{"host": "abc123.ngrok-free.app", "port": 443, "scheme": "https"}' \
   http://127.0.0.1:17171/api/v1/oob/public-address
 ```
 
 Body: `host` (string or null), `port` (int or null), `scheme` (`"http"` default, `"https"` allowed).
 `host: null` clears the public address — the server goes back to advertising its bind address. The
-response is the `http` block of the status above.
+response is the `http` block of the status above. This route needs the `full` token scope
+(`Depends(require_scope("full"))`): an `agent` token is refused with `403` and nothing changes.
 
 Validation is the same `pwnproxy start` applies (`check_public_address`): a pasted URL, a port
 embedded in the host, or a scheme other than http/https is refused with `422` and the exact message
