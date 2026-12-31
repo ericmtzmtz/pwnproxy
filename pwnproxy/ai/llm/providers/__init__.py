@@ -2,6 +2,7 @@
 import httpx
 
 from pwnproxy.ai.llm.config import LLMSettings, load_llm_config
+from pwnproxy.ai.llm.pricing import PriceSource, default_price_source
 from pwnproxy.ai.llm.providers.anthropic import AnthropicProvider
 from pwnproxy.ai.llm.providers.base import Provider
 from pwnproxy.ai.llm.providers.ollama import OllamaProvider
@@ -17,19 +18,35 @@ PROVIDER_CLASSES: dict[str, type[Provider]] = {
 __all__ = ["PROVIDER_CLASSES", "Provider", "build_providers", "create_client_from_config"]
 
 
-def build_providers(settings: LLMSettings) -> dict[str, Provider]:
-    return {
-        name: cls(
-            model=getattr(settings, name).model,
-            api_key=getattr(settings, name).api_key,
-            base_url=getattr(settings, name).base_url,
-            timeout_s=settings.timeout_s,
-            reasoning_effort=getattr(settings, name).reasoning_effort,
-            input_price_per_mtok=getattr(settings, name).input_price_per_mtok,
-            output_price_per_mtok=getattr(settings, name).output_price_per_mtok,
-        )
-        for name, cls in PROVIDER_CLASSES.items()
-    }
+def build_providers(
+    settings: LLMSettings, *, price_source: PriceSource | None = None
+) -> dict[str, Provider]:
+    """Build one provider per known backend from *settings*.
+
+    Only the OpenAI-compatible provider reads published prices, so only it
+    receives the price source; it defaults to the process-wide cache so every
+    consumer (chat, cartographer, pinned roles) shares one cache. Passing
+    ``price_source=None`` keeps the default; tests that need an isolated or
+    clock-driven cache pass their own here.
+    """
+    source = price_source if price_source is not None else default_price_source()
+    providers: dict[str, Provider] = {}
+    for name, cls in PROVIDER_CLASSES.items():
+        provider_settings = getattr(settings, name)
+        kwargs: dict = {
+            "model": provider_settings.model,
+            "api_key": provider_settings.api_key,
+            "base_url": provider_settings.base_url,
+            "timeout_s": settings.timeout_s,
+            "reasoning_effort": provider_settings.reasoning_effort,
+            "input_price_per_mtok": provider_settings.input_price_per_mtok,
+            "output_price_per_mtok": provider_settings.output_price_per_mtok,
+            "cached_input_price_per_mtok": provider_settings.cached_input_price_per_mtok,
+        }
+        if cls is OpenAIProvider:
+            kwargs["price_source"] = source
+        providers[name] = cls(**kwargs)
+    return providers
 
 
 def resolve_chain(settings: LLMSettings) -> list[str]:

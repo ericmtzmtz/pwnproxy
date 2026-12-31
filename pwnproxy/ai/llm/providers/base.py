@@ -162,6 +162,7 @@ class Provider(ABC):
         reasoning_effort: str | None = None,
         input_price_per_mtok: float | None = None,
         output_price_per_mtok: float | None = None,
+        cached_input_price_per_mtok: float | None = None,
     ):
         # A ``#effort`` suffix on the configured model is split off and kept as
         # ``self.reasoning_effort``; ``self.model`` is always the clean id.
@@ -172,12 +173,20 @@ class Provider(ABC):
         self.base_url = (base_url or self.default_base_url).rstrip("/")
         self.timeout_s = timeout_s
         #: Configured USD prices per million tokens for ``self.model`` only;
-        #: both set or both ``None`` (``ProviderSettings`` enforces that).
+        #: input and output both set or both ``None`` (``ProviderSettings``
+        #: enforces that). ``cached_input_price_per_mtok`` is optional: ``None``
+        #: prices cached prompt tokens at the full input price.
         self.input_price_per_mtok = input_price_per_mtok
         self.output_price_per_mtok = output_price_per_mtok
+        self.cached_input_price_per_mtok = cached_input_price_per_mtok
 
     def _configured_cost(
-        self, *, input_tokens: int, output_tokens: int, model: str
+        self,
+        *,
+        input_tokens: int,
+        output_tokens: int,
+        model: str,
+        cached_input_tokens: int = 0,
     ) -> float | None:
         """Price a call from the configured per-million-token prices, or ``None``.
 
@@ -186,6 +195,14 @@ class Provider(ABC):
         effort-suffix-free payload model) is exactly that model. A request
         that overrides the model gets no price from somebody else's tariff:
         ``None`` ("unknown"), never a guess.
+
+        ``input_tokens`` is the whole prompt (cached tokens included);
+        ``cached_input_tokens`` is the part served from the prompt cache and
+        is billed at ``cached_input_price_per_mtok`` when configured. Without
+        a cached price those tokens keep the full input price, so the cost is
+        never understated. A cached count outside ``0..input_tokens`` is
+        clamped into that range: this is a billing figure and must not go
+        negative or bill more cached tokens than the prompt had.
         """
         in_price = self.input_price_per_mtok
         out_price = self.output_price_per_mtok
@@ -193,7 +210,16 @@ class Provider(ABC):
             return None
         if model != self.model:
             return None
-        return (input_tokens * in_price + output_tokens * out_price) / 1_000_000
+        cached = min(max(cached_input_tokens, 0), max(input_tokens, 0))
+        cached_price = (
+            self.cached_input_price_per_mtok
+            if self.cached_input_price_per_mtok is not None
+            else in_price
+        )
+        fresh_tokens = input_tokens - cached
+        return (
+            fresh_tokens * in_price + cached * cached_price + output_tokens * out_price
+        ) / 1_000_000
 
     @property
     def default_base_url(self) -> str:
