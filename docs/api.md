@@ -2340,6 +2340,36 @@ and is not counted, and neither is a grant for a name the catalog does not publi
 configurable. Everything else in that response is unchanged, and `PUT /{key}/tools` still
 stores `deny` rows the same way (sending `deny` is equivalent to not having the tool).
 
+### Run limits and mode (`GET`/`PUT /api/v1/pwnagent/limits`)
+
+The default mode and limits of PwnAgent runs. They are global (one row in `agents.db`) and both
+routes work **without an active session**. This version only stores and publishes them: nothing
+enforces these values yet.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/v1/pwnagent/limits` | — (any token) | `200 {mode, modes, limits}` |
+| `PUT /api/v1/pwnagent/limits` | `{mode?, limits?: {key: number \| null}}` (token `full`; `agent` → `403`) | the same body as `GET` |
+
+- `mode` is `ask_me` (factory default) or `yolo`; `modes` lists both as `{id, label}`.
+- `limits` is a list in display order. Each entry carries its effective value, its factory value,
+  its bounds and the modes that require it:
+
+| Key | Unit | Factory | Range |
+|---|---|---|---|
+| `cost_usd` | USD (the only one that accepts decimals) | 5 | 0.5–500 |
+| `duration_s` | seconds | 14400 | 600–259200 |
+| `llm_calls` | model calls | 1000 | 10–50000 |
+| `requests_per_host` | requests | 1000 | 1–100000 |
+| `idle_turns` | turns without progress | 5 | 1–50 |
+
+- `PUT` changes only what is sent; `null` restores the factory value of that limit. An unknown
+  key or mode, a value out of range, a boolean or `NaN` is a `422` `{detail: {field, message}}`
+  that names the field and its range, and **nothing** of that request is saved.
+- The factory value of `cost_usd` and `idle_turns` is replaced by `[pwnagent]
+  max_cost_per_run_usd` and `max_turns_without_human` when `config.toml` sets them explicitly and
+  they are in range; an out-of-range config value is ignored with a log warning.
+
 ### Saved progress (`agent_state`, autonomy D2)
 
 The task checkpoint (`hunt_tasks.agent_state`, the same field the loop checkpoints after every
