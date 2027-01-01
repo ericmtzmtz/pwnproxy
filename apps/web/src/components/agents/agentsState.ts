@@ -296,7 +296,6 @@ export interface WorkspaceCapabilities {
   canAddTask: boolean;
   canAddParticipant: boolean;
   canRunTurn: boolean;
-  canStop: boolean;
   canEndRun: boolean;
   /** Approvals stay decidable while the run is live, whatever its origin. */
   canDecideApprovals: boolean;
@@ -304,7 +303,18 @@ export interface WorkspaceCapabilities {
   showConversation: boolean;
 }
 
-/** What the Workspace may offer for a run of this origin and status. */
+/**
+ * What the Workspace may offer for a run of this origin and status.
+ *
+ * A paused run (`autonomy.state` = `paused` | `pausing`) keeps every write
+ * the server still accepts — chat, answers, task edits, «Run a turn»,
+ * approvals — because the server only holds the worker back: the loop checks
+ * the pause at its step boundaries (`is_run_paused`), the routes and the turn
+ * claim do not refuse a paused run. What a pause does NOT hold is the single
+ * active slot, so it never blocks a kick. Its tasks stay `in_progress` until
+ * the resume picks them up: the board's card state (`Paused`, never
+ * `Working`) is handled where the board is built (`taskStateOf`).
+ */
 export function workspaceCapabilities(
   origin: string | null | undefined,
   status: string | null | undefined,
@@ -316,11 +326,11 @@ export function workspaceCapabilities(
     terminal,
     notice: workspaceNotice(origin),
     canCompose: interactive,
+    // A paused run's worker is held; editing its board writes and is kept.
     canEditBoard: interactive,
     canAddTask: interactive,
     canAddParticipant: interactive,
     canRunTurn: interactive,
-    canStop: interactive,
     canEndRun: interactive,
     canDecideApprovals: !terminal,
     showBoard: normalized === "pwnagent",
@@ -506,28 +516,6 @@ export function chatAuthorLabel(
   return raw;
 }
 
-/**
- * Why the server says a run was paused (`autonomy.pause.reason`, part A only
- * knows `requested`). Part B's reasons arrive as codes the server also sends
- * in words (`pause.text`), so a reason not in this map falls back to that
- * server text — never a derived guess.
- */
-const PAUSE_REASON_LABELS: LabelMap = {
-  requested: "Paused by a person",
-};
-
-export function pauseReasonLabel(
-  reason: string | null | undefined,
-  serverText?: string | null,
-): string {
-  const key = (reason ?? "").trim();
-  const known = key ? PAUSE_REASON_LABELS[key] : undefined;
-  if (known) return known;
-  const text = (serverText ?? "").trim();
-  if (text) return text;
-  return labelOr(PAUSE_REASON_LABELS, reason, "Paused");
-}
-
 const BRAKE_LABELS: LabelMap = {
   cost: "Cost limit",
   turns: "Turn limit",
@@ -594,21 +582,6 @@ export function budgetPercent(
   if (!Number.isFinite(spent) || !Number.isFinite(budget) || budget <= 0 || spent <= 0) return 0;
   const pct = (spent / budget) * 100;
   return Math.min(100, Math.max(0, Math.round(pct)));
-}
-
-export interface StopRunResult {
-  cancelled_queued: boolean;
-  flagged_running: boolean;
-}
-
-/** Plain-word outcome of `POST /pwnagent/runs/{id}/stop`. */
-export function formatStopResult(result: StopRunResult): string {
-  if (result.cancelled_queued && result.flagged_running) {
-    return "Queued turn cancelled and the running turn was flagged to stop.";
-  }
-  if (result.cancelled_queued) return "Queued turn cancelled.";
-  if (result.flagged_running) return "The running turn was flagged to stop.";
-  return "Nothing queued or running to stop.";
 }
 
 /** Whether a failed kick was the server refusing because a run is already active. */

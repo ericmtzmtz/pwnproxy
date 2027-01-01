@@ -527,6 +527,7 @@ function AgentsLive({ sessionName }: { sessionName: string }) {
               layout={layout}
               onLayoutChange={(next) => navigate({ layout: next })}
               onNewRun={openNewRun}
+              onOpenRun={onOpenActive}
               onRunState={onRunState}
               openTaskRequest={openTaskRequest}
               notice={notice}

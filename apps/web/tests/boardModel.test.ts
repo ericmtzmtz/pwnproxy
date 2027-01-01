@@ -184,7 +184,7 @@ test("only in_progress is Working; each status has its own state and label", () 
   assert.deepEqual(taskStateOf("  awaiting_review "), { id: "unknown", label: "awaiting_review" });
   assert.deepEqual(taskStateOf(""), { id: "unknown", label: "Unknown" });
   assert.deepEqual(taskStateOf(null), { id: "unknown", label: "Unknown" });
-  assert.deepEqual([...ACTIVE_STATE_ORDER], ["needs_you", "working", "blocked", "proposed"]);
+  assert.deepEqual([...ACTIVE_STATE_ORDER], ["needs_you", "working", "paused", "blocked", "proposed"]);
   assert.equal(stateCountLabel("working", 2), "2 working");
   assert.equal(stateCountLabel("needs_you", 1), "1 needs you");
   assert.equal(stateCountLabel("unknown", 2, "awaiting_review"), "2 awaiting_review");
@@ -201,6 +201,7 @@ test("an unknown status is opened, not counted as working nor proposed, and keep
     active: 4,
     needsYou: 0,
     working: 1,
+    paused: 0,
     blocked: 0,
     proposed: 1,
     unknown: 2,
@@ -312,6 +313,7 @@ test("countTasks counts every state once and counts active areas", () => {
     active: 5,
     needsYou: 1,
     working: 2,
+    paused: 0,
     blocked: 1,
     proposed: 1,
     unknown: 0,

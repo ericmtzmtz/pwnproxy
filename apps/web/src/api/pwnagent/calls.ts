@@ -8,7 +8,6 @@ import type {
   PwnAgentPostChatResponse,
   PwnAgentRunResponse,
   PwnAgentState,
-  PwnAgentStopResponse,
   PwnAgentTask,
   PwnAgentTaskResponse,
   PwnAgentTaskStatus,
@@ -253,17 +252,6 @@ export async function enqueuePwnAgentTurn(
 
 export async function listPwnAgentTurns(runId?: string): Promise<PwnAgentTurnsResponse> {
   return getJson<PwnAgentTurnsResponse>(withParams("/pwnagent/turns", { run_id: runId }));
-}
-
-/**
- * Stop a run's pending work (`POST /pwnagent/runs/{run_id}/stop`): cancels
- * its queued turn and flags its running one. The run itself stays open.
- */
-export async function stopPwnAgentRun(runId: string): Promise<PwnAgentStopResponse> {
-  return sendJson<PwnAgentStopResponse>(
-    `/pwnagent/runs/${encodeURIComponent(runId)}/stop`,
-    { method: "POST" },
-  );
 }
 
 /**

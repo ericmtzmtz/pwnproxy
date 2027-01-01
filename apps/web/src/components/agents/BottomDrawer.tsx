@@ -20,6 +20,11 @@ export interface BottomDrawerProps {
   onSelectTask: (taskId: string) => void;
   /** Catalog display names by role key (`listAgents`), for specialist names. */
   roleNames?: RoleNameMap;
+  /**
+   * True when the server's autonomy says the run is paused (or pausing): its
+   * `in_progress` tasks read «Paused», never «Working».
+   */
+  paused?: boolean;
   /** Rendered by the caller (ActivityView takes session-wide props: not duplicated here). */
   activity: ComponentChildren;
   /** Rendered by the caller (RunInsights takes the run id: not duplicated here). */
@@ -47,10 +52,19 @@ const DRAWER_TAB_LABEL: Readonly<Record<DrawerTab, string>> = {
  * board behind it. Escape closes it and focus returns to the control that
  * opened it (the caller's trigger has `aria-controls` naming this panel).
  */
-export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, activity, coverage, onClose }: BottomDrawerProps) {
+export function BottomDrawer({
+  tasks,
+  selectedTaskId,
+  onSelectTask,
+  roleNames,
+  paused = false,
+  activity,
+  coverage,
+  onClose,
+}: BottomDrawerProps) {
   const [tab, setTab] = useState<DrawerTab>("tasks");
   const [filter, setFilter] = useState<TaskFilterId>("open");
-  const visible = useMemo(() => filterTasks(tasks, filter), [tasks, filter]);
+  const visible = useMemo(() => filterTasks(tasks, filter, paused), [tasks, filter, paused]);
   const all = tasks.length;
   const rootRef = useRef<HTMLElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
@@ -134,7 +148,7 @@ export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, a
             <div role="group" aria-label="Filter tasks" class="flex flex-wrap gap-1.5">
               {TASK_FILTERS.map((option) => {
                 const active = filter === option.id;
-                const n = filterCount(tasks, option.id);
+                const n = filterCount(tasks, option.id, paused);
                 return (
                   <button
                     key={option.id}
@@ -157,7 +171,7 @@ export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, a
           ) : (
             <ul class="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
               {visible.map((task) => {
-                const state = taskStateOf(task.status);
+                const state = taskStateOf(task.status, paused);
                 const selected = selectedTaskId === task.id;
                 return (
                   <li key={task.id}>

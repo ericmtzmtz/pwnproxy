@@ -115,9 +115,10 @@ test("paused: Continue offered, Pause not, server text kept", () => {
   });
 });
 
-test("pausing: Pause not offered, Continue only when the server says can_resume", () => {
+test("pausing: Pause not offered, Continue only when the server says can_resume, and it is NOT paused yet", () => {
   // The in-flight turn was accepted but not cut yet: the server still allows
-  // resuming (it cancels the pause), so Continue appears.
+  // resuming (it cancels the pause), so Continue appears. `paused` stays false
+  // (only `state === "paused"`): the tasks are still being worked on.
   const pausing = runControlView(
     autonomy({
       state: "pausing",
@@ -127,6 +128,7 @@ test("pausing: Pause not offered, Continue only when the server says can_resume"
     }),
   );
   assert.equal(pausing.pausing, true);
+  assert.equal(pausing.paused, false);
   assert.equal(pausing.showResume, true);
   assert.equal(pausing.showPause, false);
   // can_resume false: no Continue, and no invented note either (the server

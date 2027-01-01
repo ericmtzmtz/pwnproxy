@@ -39,7 +39,6 @@ import {
   eventsLabel,
   eventTypeLabel,
   formatHostBudget,
-  formatStopResult,
   humanizeToken,
   chatComposerState,
   isActiveRunConflict,
@@ -48,7 +47,6 @@ import {
   isTerminalRunStatus,
   normalizeRunOrigin,
   parseAgentsQuery,
-  pauseReasonLabel,
   participantCapLabel,
   requestsLabel,
   resolveRunId,
@@ -115,13 +113,6 @@ test("a paused run is not terminal and does not hold the active slot: another ru
   assert.equal(defaultRunId([{ id: "done", status: "completed" }, { id: "failed", status: "failed" }]), "done");
   // The effective status keeps a paused status when the list says paused.
   assert.equal(effectiveRunStatus("paused", "paused"), "paused");
-  // Its pause reason reads in the server's words: a known code, else the
-  // server's own text, else its code in words (never a derived sentence).
-  assert.equal(pauseReasonLabel("requested"), "Paused by a person");
-  assert.equal(pauseReasonLabel("cost_cap", "Paused by the cost limit"), "Paused by the cost limit");
-  assert.equal(pauseReasonLabel(null, "Paused by the supervisor"), "Paused by the supervisor");
-  assert.equal(pauseReasonLabel("cost_cap"), "Cost cap");
-  assert.equal(pauseReasonLabel(null), "Paused");
 });
 
 test("event types, roles, triggers, turn states and task statuses are in words", () => {
@@ -383,7 +374,6 @@ test("workspace capabilities: a live pwnagent run gets every control", () => {
     canAddTask: true,
     canAddParticipant: true,
     canRunTurn: true,
-    canStop: true,
     canEndRun: true,
     canDecideApprovals: true,
     showBoard: true,
@@ -400,7 +390,6 @@ test("workspace capabilities: a live external run only decides approvals", () =>
     canAddTask: false,
     canAddParticipant: false,
     canRunTurn: false,
-    canStop: false,
     canEndRun: false,
     canDecideApprovals: true,
     showBoard: false,
@@ -417,7 +406,6 @@ test("workspace capabilities: a terminal run hides every write action", () => {
     assert.equal(caps.canAddTask, false, status);
     assert.equal(caps.canAddParticipant, false, status);
     assert.equal(caps.canRunTurn, false, status);
-    assert.equal(caps.canStop, false, status);
     assert.equal(caps.canEndRun, false, status);
     assert.equal(caps.canDecideApprovals, false, status);
     // Read-only views of the pwnagent run stay visible.
@@ -432,7 +420,6 @@ test("workspace capabilities: an unknown origin is read-only with its own notice
   assert.equal(caps.terminal, false);
   assert.equal(caps.notice, "Run origin is unknown: controls are hidden to stay safe");
   assert.equal(caps.canCompose, false);
-  assert.equal(caps.canStop, false);
   assert.equal(caps.canEndRun, false);
   assert.equal(caps.showBoard, false);
   assert.equal(caps.canDecideApprovals, true);
@@ -532,26 +519,7 @@ test("isOverBudget and budgetPercent clamp to the declared limit", () => {
   assert.equal(budgetPercent(null, 100), 0);
 });
 
-/* ---------- stop result, conflicts, title and errors ---------- */
-
-test("formatStopResult explains every boolean combination", () => {
-  assert.equal(
-    formatStopResult({ cancelled_queued: true, flagged_running: true }),
-    "Queued turn cancelled and the running turn was flagged to stop.",
-  );
-  assert.equal(
-    formatStopResult({ cancelled_queued: true, flagged_running: false }),
-    "Queued turn cancelled.",
-  );
-  assert.equal(
-    formatStopResult({ cancelled_queued: false, flagged_running: true }),
-    "The running turn was flagged to stop.",
-  );
-  assert.equal(
-    formatStopResult({ cancelled_queued: false, flagged_running: false }),
-    "Nothing queued or running to stop.",
-  );
-});
+/* ---------- conflicts, title and errors ---------- */
 
 test("isActiveRunConflict only matches the already-active refusal", () => {
   assert.equal(isActiveRunConflict("A pwnagent run is already active"), true);

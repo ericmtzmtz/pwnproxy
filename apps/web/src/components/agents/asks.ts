@@ -86,6 +86,17 @@ const PAINT: Record<string, TaskStatePaint> = {
     glyph: "?",
     filled: false,
   },
+  // An `in_progress` task of a run the server reports as paused: held for the
+  // resume, so it reads neutral — never the working primary tone, never the
+  // warning of `blocked` nor the danger of a failure.
+  paused: {
+    ring: "border-neutral-700",
+    text: "text-neutral-300",
+    dot: "bg-neutral-400",
+    stationCls: "border-neutral-600 bg-neutral-900 text-neutral-300",
+    glyph: "||",
+    filled: false,
+  },
 };
 
 /**

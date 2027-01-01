@@ -226,6 +226,7 @@ export interface RunTimeData {
  * is terminal (the range's start is data, not time).
  */
 export function runStateView(input: RunStateInput): RunStateView {
+  const control = runControlView(input.autonomy ?? null);
   const derived = boardBanner({
     runStatus: input.runStatus,
     runSummary: input.run.summary,
@@ -233,11 +234,16 @@ export function runStateView(input: RunStateInput): RunStateView {
     approvesPending: input.pendingApprovals.length,
     lastTurn: input.turns.length > 0 ? input.turns[input.turns.length - 1] : null,
     loading: input.loading,
+    // The server's autonomy state decides whether `in_progress` tasks are
+    // held for the resume: a PAUSED run never claims agents are working. While
+    // `pausing` the turn is still being cut, so the tasks are still working.
+    paused: control.paused,
   });
-  // The server's autonomy object decides whether this run is paused: a
-  // `null` (external run) or absent object means no pause at all.
-  const control = runControlView(input.autonomy ?? null);
-  const pausedBanner: BoardBanner | null = control.paused
+  // The server's autonomy object decides whether this run is held: a `null`
+  // (external run) or absent object means no pause at all. A `pausing` run
+  // gets the banner word too («Pausing the run»), while the tasks stay
+  // working until the cut lands (`control.paused` is false while pausing).
+  const pausedBanner: BoardBanner | null = control.paused || control.pausing
     ? {
         kind: "idle",
         title: control.pausing ? "Pausing the run" : "Run paused",
@@ -245,7 +251,7 @@ export function runStateView(input: RunStateInput): RunStateView {
         detail:
           control.pauseText ??
           (control.pausing
-            ? "The current step is being cut; the run pauses when it ends."
+            ? "The run pauses when the current turn ends."
             : "The run is paused and resumes from its checkpoint."),
         approvalNote: null,
       }
@@ -270,14 +276,21 @@ export function runStateView(input: RunStateInput): RunStateView {
             approvalNote: null,
           };
   const external = !input.pwnagent && !input.terminal;
-  const label = runStateLabel(banner.kind, external, input.runStatus, control.paused ? input.autonomy?.state : null);
+  const label = runStateLabel(
+    banner.kind,
+    external,
+    input.runStatus,
+    control.paused || control.pausing ? input.autonomy?.state : null,
+  );
   const range = `${input.formatDate(input.run.started_at)}${
     input.run.ended_at ? ` – ${input.formatDate(input.run.ended_at)}` : " – now"
   }`;
   // A task waiting for the person that produces no ask (a question with no
   // text, an external run): the dialog is the way to reach it.
   const waiting = input.pwnagent
-    ? sortActiveTasks(input.tasks).find((task) => taskStateOf(task.status).id === "needs_you") ?? null
+    ? sortActiveTasks(input.tasks, control.paused).find(
+        (task) => taskStateOf(task.status, control.paused).id === "needs_you",
+      ) ?? null
     : null;
   const failureText = failedRunText(banner);
   const costText = input.pwnagent ? costLabel(input.turns) : "No data";

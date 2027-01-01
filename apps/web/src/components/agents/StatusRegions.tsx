@@ -26,6 +26,12 @@ export interface StatusRegionsProps {
   bottom?: number;
   /** Called with the stack's own width when it mounts or resizes. */
   onWidth?: (width: number) => void;
+  /**
+   * A control of the error's own box, shown after the Close button and ONLY
+   * while the box carries an error (the page's "Open that run" of a refused
+   * resume): same box, same alert, one row.
+   */
+  errorAction?: preact.ComponentChildren;
 }
 
 const DEFAULT_NOTICE_MS = 6000;
@@ -57,6 +63,7 @@ export function StatusRegions({
   children,
   bottom = 48,
   onWidth,
+  errorAction,
 }: StatusRegionsProps) {
   // A notice that has been shown for its lifetime fades on its own.
   useEffect(() => {
@@ -120,6 +127,7 @@ export function StatusRegions({
                 Close
               </button>
             )}
+            {errorAction}
           </>
         )}
       </p>

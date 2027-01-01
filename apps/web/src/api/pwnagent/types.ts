@@ -260,12 +260,6 @@ export interface PwnAgentCreateParticipantResponse {
   cap: string;
 }
 
-/** Answer of `POST /pwnagent/runs/{run_id}/stop`: which primitive found a turn. */
-export interface PwnAgentStopResponse {
-  cancelled_queued: boolean;
-  flagged_running: boolean;
-}
-
 /**
  * Answer of `POST /pwnagent/runs/{run_id}/pause` and `/resume`: `200 {run}`,
  * the run carrying its `autonomy` object.

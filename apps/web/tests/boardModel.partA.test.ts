@@ -157,12 +157,13 @@ test("the requests text is only the run total: a per-host limit is never divided
 
 // --- station state of the graph -------------------------------------------
 
-function column(tasks: PwnAgentTask[]): BoardColumn {
-  const done = tasks.filter((t) => taskStateOf(t.status).id === "done");
-  const discarded = tasks.filter((t) => taskStateOf(t.status).id === "discarded");
-  const active = tasks.filter(
-    (t) => taskStateOf(t.status).id !== "done" && taskStateOf(t.status).id !== "discarded",
-  );
+function column(tasks: PwnAgentTask[], paused = false): BoardColumn {
+  const done = tasks.filter((t) => taskStateOf(t.status, paused).id === "done");
+  const discarded = tasks.filter((t) => taskStateOf(t.status, paused).id === "discarded");
+  const active = tasks.filter((t) => {
+    const id = taskStateOf(t.status, paused).id;
+    return id !== "done" && id !== "discarded";
+  });
   return {
     area: areaOf(tasks[0]?.role ?? "api-audit"),
     active,
@@ -190,6 +191,37 @@ test("station state: empty, done, discarded-only, working, needs you, blocked, p
   assert.equal(areaStationState(column([task({ status: "blocked" })])), "blocked");
   assert.equal(areaStationState(column([task({ status: "proposed" })])), "proposed");
   assert.equal(areaStationState(column([task({ status: "awaiting_review" })])), "unknown");
+});
+
+test("station state of a paused run: paused stands for in-progress, but needs you still wins over paused", () => {
+  // Paused run: `in_progress` reads paused (kept for the resume).
+  assert.equal(areaStationState(column([task({ status: "in_progress" })], true), true), "paused");
+  // A task waiting for the person CAN be answered during the pause: the
+  // station says so instead of «Paused».
+  assert.equal(
+    areaStationState(
+      column([task({ status: "awaiting_human" }), task({ status: "in_progress" })], true),
+      true,
+    ),
+    "needs_you",
+  );
+  // And paused wins over blocked and proposed (same order as a working task).
+  assert.equal(
+    areaStationState(
+      column([task({ status: "blocked" }), task({ status: "in_progress" })], true),
+      true,
+    ),
+    "paused",
+  );
+  assert.equal(
+    areaStationState(
+      column([task({ status: "proposed" }), task({ status: "in_progress" })], true),
+      true,
+    ),
+    "paused",
+  );
+  // Negative: without the pause flag the same column is `working`, not `paused`.
+  assert.equal(areaStationState(column([task({ status: "in_progress" })]), false), "working");
 });
 
 test("station state: a finished task next to an open one is not done", () => {

@@ -8,6 +8,7 @@ import {
   runStateView,
   runTimeView,
 } from "../src/components/agents/runState.ts";
+import { taskStateOf } from "../src/components/agents/boardModel.ts";
 import type { HuntApprovalItem, HuntRunItem } from "../src/api/hunt/types.ts";
 import type { PwnAgentTask, PwnAgentTurn, RunAutonomy } from "../src/api/pwnagent/types.ts";
 
@@ -384,7 +385,38 @@ test("runStateView: a paused run reads Paused (neutral), never Working, and the 
   });
   assert.deepEqual(pausing.label, { word: "Pausing", tone: "neutral" });
   assert.equal(pausing.banner.title, "Pausing the run");
-  assert.equal(pausing.banner.detail, "The current step is being cut; the run pauses when it ends.");
+  // No `pause.text` yet (pausing): the fallback sentence says the pause lands
+  // when the current TURN ends (the pause cuts the in-flight model call, not
+  // the current step) — the server emits no sentence of its own for this.
+  assert.equal(pausing.banner.detail, "The run pauses when the current turn ends.");
+});
+
+test("runStateView: a PAUSING run keeps its banner word but its in-progress tasks are still working (never Paused)", () => {
+  // `pausing`: accepted, the turn not cut yet. The header says «Pausing» and
+  // the banner «Pausing the run», but the task is still being worked on: the
+  // board-groups flag passed to `boardBanner` is `paused` (false here), so
+  // nothing reads Paused until the server says `paused`.
+  const view = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [task("w", "in_progress")],
+    turns: [turn("running")],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({ state: "pausing", state_label: "Pausing", pause: null }),
+  });
+  assert.deepEqual(view.label, { word: "Pausing", tone: "neutral" });
+  assert.equal(view.banner.title, "Pausing the run");
+  // `time.paused` is false too: the readout keeps moving until the cut lands.
+  assert.equal(view.time.paused, false);
+  // The board model a pausing run gets (paused=false) reads the task Working.
+  assert.deepEqual(taskStateOf("in_progress", view.time.paused), { id: "working", label: "Working" });
 });
 
 test("runStateView: no autonomy (older server / external run) keeps the derived word — never an invented Paused", () => {

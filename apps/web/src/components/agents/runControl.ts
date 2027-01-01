@@ -23,7 +23,13 @@ export interface RunControlView {
   label: string;
   /** The server's text of the pause (`pause.text`), else null. */
   pauseText: string | null;
-  /** True when this run is paused or pausing, so the header reads it as such. */
+  /**
+   * The server says the run IS paused (`state === "paused"`), never while it
+   * is still cutting its turn (`pausing`): the tasks of a pausing run are
+   * still being worked on, so the board, the graph, the drawer, the task
+   * detail and the board banner read them as working. `pausing` keeps its own
+   * banner word («Pausing the run»).
+   */
   paused: boolean;
 }
 
@@ -46,19 +52,21 @@ export function runControlView(autonomy: RunAutonomy | null | undefined): RunCon
   if (!autonomy) return EMPTY;
   const state = (autonomy.state ?? "").trim();
   const pausing = state === "pausing";
-  const paused = pausing || state === "paused";
-  // A run that is not paused and not pausing offers no buttons at all: a
-  // ``can_resume`` on a live run would be a server bug, never a button here.
+  const paused = state === "paused";
+  // A run that is neither paused nor pausing offers no resume (and no pause
+  // text) at all: a ``can_resume`` on a live run would be a server bug, never a
+  // button here.
+  const holdable = paused || pausing;
   const showPause = autonomy.can_pause === true;
-  const showResume = paused && autonomy.can_resume === true;
-  const resumeNote = paused && autonomy.can_resume !== true ? trimmed(autonomy.resume_blocked_reason) : null;
+  const showResume = holdable && autonomy.can_resume === true;
+  const resumeNote = holdable && autonomy.can_resume !== true ? trimmed(autonomy.resume_blocked_reason) : null;
   return {
     showPause,
     showResume,
     pausing,
     resumeNote,
     label: trimmed(autonomy.state_label) ?? "",
-    pauseText: paused ? trimmed(autonomy.pause?.text) : null,
+    pauseText: holdable ? trimmed(autonomy.pause?.text) : null,
     paused,
   };
 }

@@ -128,6 +128,41 @@ test("specialists are rows under their station, tasks under them, in Board order
   assert.equal(apiAudit.needsYou, false);
 });
 
+test("graph of a paused run: an in-progress task reads Paused, but Needs you wins over Paused (specialist and station)", () => {
+  const tasks = [
+    task({ id: "t1", role: "api-audit", status: "in_progress", priority: 10 }),
+    task({ id: "t2", role: "web-vulns", status: "awaiting_human", priority: 80 }),
+  ];
+  // Not paused: the in-progress task is Working, as always.
+  const live = buildGraphModel(tasks, undefined, new Set(), false);
+  const liveApi = live.stations.find((s) => s.area.id === "testing")!.agents.find((a) => a.role === "api-audit")!;
+  assert.equal(liveApi.stateLabel, "Working");
+  // Paused: `in_progress` reads Paused...
+  const model = buildGraphModel(tasks, undefined, new Set(), true);
+  const testing = model.stations.find((s) => s.area.id === "testing")!;
+  const apiAudit = testing.agents.find((a) => a.role === "api-audit")!;
+  assert.equal(apiAudit.stateLabel, "Paused");
+  // ...but the task waiting for the person still says Needs you (it can be
+  // answered during the pause), and the station prefers it over Paused.
+  const webVulns = testing.agents.find((a) => a.role === "web-vulns")!;
+  assert.equal(webVulns.stateLabel, "Needs you");
+  assert.equal(testing.state, "needs_you");
+  assert.equal(stationStateLabel(testing.state), "Needs you");
+  // Negative: paused with a blocked task next to the in-progress one -> Paused wins.
+  const blockedModel = buildGraphModel(
+    [
+      task({ id: "b1", role: "api-audit", status: "blocked" }),
+      task({ id: "p1", role: "api-audit", status: "in_progress" }),
+    ],
+    undefined,
+    new Set(),
+    true,
+  );
+  const blockedStation = blockedModel.stations.find((s) => s.area.id === "testing")!;
+  assert.equal(blockedStation.state, "paused");
+  assert.equal(stationStateLabel(blockedStation.state), "Paused");
+});
+
 test("a finished task folds into its specialist's `done` node; discarded counted apart", () => {
   const tasks = [
     task({ id: "d1", role: "api-audit", status: "done", closed_at: "2026-01-01T01:00:00Z" }),

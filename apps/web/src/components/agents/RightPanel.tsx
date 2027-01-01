@@ -155,6 +155,11 @@ export interface TaskDetailProps {
   roleNames?: import("./boardModel").RoleNameMap;
   /** Open another task in the panel (the review task of a reviewed task). */
   onOpenTask?: (taskId: string) => void;
+  /**
+   * True when the server's autonomy says the run is paused (or pausing): an
+   * `in_progress` task reads «Paused», never «Working».
+   */
+  paused?: boolean;
 }
 
 /** Detail of the selected task, shown in the right panel instead of the chat. */
@@ -172,6 +177,7 @@ export function TaskDetail({
   onRetryDetail,
   roleNames,
   onOpenTask,
+  paused = false,
 }: TaskDetailProps) {
   // The discard dialog is its own component, mounted with `key={task.id}`:
   // another task is another instance, so its draft and any late answer die
@@ -212,7 +218,7 @@ export function TaskDetail({
   }, [discardOpen]);
 
   // Known statuses in words; an unknown one shows the server's own text as is.
-  const stateInfo = taskStateOf(task.status);
+  const stateInfo = taskStateOf(task.status, paused);
   const state = stateInfo.label;
   const paint = taskStatePaint(stateInfo.id);
   const truncated = task.summary_truncated === true;

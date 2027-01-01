@@ -31,6 +31,12 @@ export interface TaskBoardProps {
   onSelectTask: (taskId: string) => void;
   /** True while the run is live: the cards' clock ticks only then. */
   live: boolean;
+  /**
+   * True when the server's autonomy says the run is paused (or pausing): its
+   * in_progress tasks are held for the resume and read «Paused», never
+   * «Working», and their age does not tick.
+   */
+  paused?: boolean;
   /** Catalog display names by role key (`listAgents`), for specialist names. */
   roleNames?: RoleNameMap;
   loading: boolean;
@@ -67,11 +73,13 @@ export function SpecialistAvatar({ role, size }: { role: string; size: "sm" | "x
 function TaskStateLine({
   task,
   live,
+  paused,
 }: {
   task: PwnAgentTask;
   live: boolean;
+  paused: boolean;
 }) {
-  const state = taskStateOf(task.status);
+  const state = taskStateOf(task.status, paused);
   const paint = taskStatePaint(state.id);
   return (
     <p class={`mt-1.5 flex min-w-0 items-center gap-1.5 text-[11px] ${paint.text}`}>
@@ -80,7 +88,7 @@ function TaskStateLine({
       )}
       {state.id === "blocked" && <BlockedMark />}
       <span class="min-w-0 truncate font-medium">{state.label}</span>
-      <TaskAge task={task} live={live} />
+      <TaskAge task={task} live={live && state.id === 'working'} />
     </p>
   );
 }
@@ -124,15 +132,17 @@ function ActiveCard({
   selected,
   onSelect,
   live,
+  paused,
   roleNames,
 }: {
   task: PwnAgentTask;
   selected: boolean;
   onSelect: (taskId: string) => void;
   live: boolean;
+  paused: boolean;
   roleNames?: RoleNameMap;
 }) {
-  const state = taskStateOf(task.status);
+  const state = taskStateOf(task.status, paused);
   const specialist = specialistName(task.role, roleNames);
   const ring = taskStatePaint(state.id).ring;
   return (
@@ -158,7 +168,7 @@ function ActiveCard({
           {specialist}
         </span>
       </p>
-      <TaskStateLine task={task} live={live} />
+      <TaskStateLine task={task} live={live} paused={paused} />
     </button>
   );
 }
@@ -286,6 +296,7 @@ function AreaColumn({
   selectedTaskId,
   onSelectTask,
   live,
+  paused,
   roleNames,
   obstacle = null,
 }: {
@@ -296,6 +307,7 @@ function AreaColumn({
   selectedTaskId: string | null;
   onSelectTask: (taskId: string) => void;
   live: boolean;
+  paused: boolean;
   roleNames?: RoleNameMap;
   obstacle?: Element | null;
 }) {
@@ -329,6 +341,7 @@ function AreaColumn({
             selected={selectedTaskId === task.id}
             onSelect={onSelectTask}
             live={live}
+            paused={paused}
             roleNames={roleNames}
           />
         ))}
@@ -430,12 +443,14 @@ function AgentRow({
   selectedTaskId,
   onSelectTask,
   live,
+  paused,
   roleNames,
 }: {
   agent: AgentSummary;
   selectedTaskId: string | null;
   onSelectTask: (taskId: string) => void;
   live: boolean;
+  paused: boolean;
   roleNames?: RoleNameMap;
 }) {
   const specialist = specialistName(agent.role, roleNames);
@@ -460,7 +475,7 @@ function AgentRow({
       {agent.active.length > 0 && (
         <ul class="mt-1 space-y-1">
           {agent.active.map((task) => {
-            const state = taskStateOf(task.status);
+            const state = taskStateOf(task.status, paused);
             const paint = taskStatePaint(state.id);
             // A row's resting border stays quiet: only a state that has its
             // own ring (needs you, blocked) brings a coloured edge.
@@ -488,7 +503,7 @@ function AgentRow({
                       {task.host}
                     </span>
                   )}
-                  <AgentTaskState task={task} live={live} />
+                  <AgentTaskState task={task} live={live} paused={paused} />
                 </button>
               </li>
             );
@@ -500,8 +515,16 @@ function AgentRow({
 }
 
 /** State word of a row in the Agent view, with the updated age when working. */
-function AgentTaskState({ task, live }: { task: PwnAgentTask; live: boolean }) {
-  const state = taskStateOf(task.status);
+function AgentTaskState({
+  task,
+  live,
+  paused,
+}: {
+  task: PwnAgentTask;
+  live: boolean;
+  paused: boolean;
+}) {
+  const state = taskStateOf(task.status, paused);
   const nowMs = useNow(live && state.id === "working");
   const age = state.id === "working" ? taskUpdatedLabel(task.updated_at, nowMs) : null;
   const tone = taskStatePaint(state.id).text;
@@ -527,13 +550,14 @@ export function TaskBoard({
   selectedTaskId,
   onSelectTask,
   live,
+  paused = false,
   roleNames,
   loading,
   obstacle = null,
 }: TaskBoardProps) {
-  const board = useMemo(() => groupBoard(tasks), [tasks]);
-  const agents = useMemo(() => groupAgents(tasks), [tasks]);
-  const counts = useMemo(() => countTasks(tasks), [tasks]);
+  const board = useMemo(() => groupBoard(tasks, paused), [tasks, paused]);
+  const agents = useMemo(() => groupAgents(tasks, paused), [tasks, paused]);
+  const counts = useMemo(() => countTasks(tasks, paused), [tasks, paused]);
   const showFinished = board.noActive;
   // Which finished-only columns are open (width grows into a normal column).
   const [openFinished, setOpenFinished] = useState<ReadonlySet<string>>(new Set());
@@ -579,6 +603,7 @@ export function TaskBoard({
               selectedTaskId={selectedTaskId}
               onSelectTask={onSelectTask}
               live={live}
+              paused={paused}
               roleNames={roleNames}
               obstacle={obstacle}
             />
@@ -626,6 +651,7 @@ export function TaskBoard({
                   selectedTaskId={selectedTaskId}
                   onSelectTask={onSelectTask}
                   live={live}
+                  paused={paused}
                   roleNames={roleNames}
                   obstacle={obstacle}
                 />
@@ -650,6 +676,7 @@ export function TaskBoard({
               selectedTaskId={selectedTaskId}
               onSelectTask={onSelectTask}
               live={live}
+              paused={paused}
               roleNames={roleNames}
             />
           ))}
