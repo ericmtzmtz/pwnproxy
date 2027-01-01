@@ -445,6 +445,19 @@ async def _apply_result(
                 to_run.task_id, status="blocked", summary=APPROVAL_QUEUE_BUSY_SUMMARY
             )
             return False
+        # D14: the approval's mirrored event row reaches ``hunt.event`` exactly
+        # once, as soon as it exists (the REST route announces it the same
+        # way). A missing publisher or a bus failure publishes nothing and
+        # never fails the turn: the approval is already committed.
+        if deps.publish_hunt_event is not None:
+            try:
+                deps.publish_hunt_event(approval.events)
+            except Exception:
+                logger.warning(
+                    "could not publish the approval's hunt.event for task %s",
+                    to_run.task_id,
+                    exc_info=True,
+                )
         await service.post_message(
             run_id,
             author_kind="agent",

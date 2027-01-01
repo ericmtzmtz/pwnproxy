@@ -189,7 +189,9 @@ def _install_fake_orchestrator(monkeypatch, *, failed=False, error=None, respons
     return calls
 
 
-def _make_worker(env: _Env, *, llm=None, external_provider=None, **config_kwargs) -> PwnAgentWorker:
+def _make_worker(
+    env: _Env, *, llm=None, external_provider=None, hook_bus=None, **config_kwargs
+) -> PwnAgentWorker:
     config_kwargs.setdefault("max_cost_per_run_usd", 1000.0)
     config_kwargs.setdefault("max_turns_without_human", 1000)
     scope = ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []})
@@ -204,6 +206,7 @@ def _make_worker(env: _Env, *, llm=None, external_provider=None, **config_kwargs
         session_manager=env.session_manager,
         external_provider=external_provider,
         poll_interval_s=0.02,
+        hook_bus=hook_bus,
     )
 
 
@@ -1478,3 +1481,56 @@ class TestIdentityReaderWiring:
             ScopeConfig({"enabled": True, "in_scope": ["other.invalid"], "out_of_scope": []})
         ) == []
         await traffic.dispose()
+
+
+class TestApprovalEventWiring:
+    @pytest.mark.asyncio
+    async def test_worker_publishes_the_approval_hunt_event_on_its_bus(
+        self, make_env, monkeypatch
+    ):
+        """D14: the worker binds its ``hook_bus`` into the turn's deps, so a
+        specialist asking for an approval announces ``awaiting_approval`` on
+        ``hunt.event`` (with the session tag) from the worker path, not only
+        from the REST route."""
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        class _Bus:
+            def __init__(self) -> None:
+                self.published: list[tuple[str, dict]] = []
+
+            def publish(self, topic, payload) -> None:
+                self.published.append((topic, payload))
+
+        bus = _Bus()
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        worker = _make_worker(env, hook_bus=bus)
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+            )
+        }
+        turn_id = await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, turn_id, "done"))
+        finally:
+            await worker.stop()
+
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert len(approvals) == 1
+        assert [
+            (topic, payload.get("event_type"), payload.get("session_id"))
+            for topic, payload in bus.published
+            if topic == "hunt.event"
+        ] == [("hunt.event", "awaiting_approval", "session-a")]
+        event_payload = next(
+            payload for topic, payload in bus.published if topic == "hunt.event"
+        )["payload"]
+        assert event_payload == {"approval_id": approvals[0]["id"], "run_id": env.run_id}
+        item = (await env.service.get_task(task_id)).item
+        assert (item["status"], item["waiting"]["kind"]) == ("awaiting_human", "approval")
