@@ -71,8 +71,15 @@ export function gapRows(coverage: RunCoverage): GapRow[] {
   }));
 }
 
+/** One task counter column: the contract's key, its header label and its hint. */
+export interface TaskColumn {
+  key: keyof RoleCounters;
+  label: string;
+  hint: string;
+}
+
 /** The eight task counters of the contract, in the order the table paints them. */
-export const TASK_COLUMNS: ReadonlyArray<{ key: keyof RoleCounters; label: string; hint: string }> = [
+export const TASK_COLUMNS: ReadonlyArray<TaskColumn> = [
   { key: "total", label: "Total", hint: "Tasks this role worked" },
   { key: "open", label: "Open", hint: "Not closed yet" },
   { key: "candidate", label: "Candidate", hint: "Closed as a candidate" },
@@ -115,6 +122,33 @@ function counterCell(value: number | null | undefined): CounterCell {
 /** The eight task cells of one role row, in {@link TASK_COLUMNS} order. */
 export function taskCells(row: RoleCounters | null | undefined): CounterCell[] {
   return TASK_COLUMNS.map((column) => counterCell(row?.[column.key]));
+}
+
+/** The cells of the {@link visibleTaskColumns} of a run, in the same order. */
+export function visibleTaskCells(
+  row: RoleCounters | null | undefined,
+  columns: ReadonlyArray<TaskColumn>,
+): CounterCell[] {
+  return columns.map((column) => counterCell(row?.[column.key]));
+}
+
+/**
+ * The task columns the table shows for a whole run, in {@link TASK_COLUMNS}
+ * order.
+ *
+ * "Unknown" ("Closed with no result recorded") is kept only when some role in
+ * the run has an `unknown` count other than `0` — a role the server did not
+ * send it for counts as 0 for this purpose (`unknown` is not a computed state
+ * here, just whether the column carries any data at all). Every other task
+ * column is always shown: they are the contract's main breakdown.
+ */
+export function visibleTaskColumns(metrics: Pick<RunMetrics, "roles">): TaskColumn[] {
+  const roles = metrics.roles ?? [];
+  const hasUnknown = roles.some((row) => {
+    const value = row.tasks?.unknown;
+    return value !== null && value !== undefined && value !== 0;
+  });
+  return TASK_COLUMNS.filter((column) => column.key !== "unknown" || hasUnknown);
 }
 
 /** The five proposal cells of one role row, in {@link PROPOSAL_COLUMNS} order. */

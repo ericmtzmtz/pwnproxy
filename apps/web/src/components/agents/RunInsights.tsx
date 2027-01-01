@@ -9,7 +9,6 @@ import {
   NO_DATA,
   NO_RATIO,
   PROPOSAL_COLUMNS,
-  TASK_COLUMNS,
   costText,
   costUnknownNote,
   coverageHeadline,
@@ -18,7 +17,9 @@ import {
   proposalCells,
   reviewCells,
   sortedRoles,
-  taskCells,
+  visibleTaskCells,
+  visibleTaskColumns,
+  type TaskColumn,
 } from "./insightsModel";
 
 export interface RunInsightsProps {
@@ -139,9 +140,17 @@ export function RunInsights({ runId, roleNames }: RunInsightsProps) {
           Refresh
         </button>
       </div>
-      <div class="grid min-h-0 flex-1 gap-3 overflow-y-auto p-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
-        <CoveragePanel state={coverage} onRetry={loadCoverage} />
-        <MetricsPanel state={metrics} roleNames={roleNames} onRetry={loadMetrics} />
+      <div class="@container flex min-h-0 flex-1 flex-col overflow-y-auto p-3">
+        {/*
+          One column by default; side by side once the drawer itself is at
+          least 960 px wide (container query, not the viewport): gaps keep a
+          fixed ~264 px and the metrics table takes the rest, so the 22
+          columns get the room the gap list was wasting.
+        */}
+        <div class="grid min-h-0 flex-1 grid-cols-1 gap-3 @[960px]:grid-cols-[264px_minmax(0,1fr)]">
+          <CoveragePanel state={coverage} onRetry={loadCoverage} />
+          <MetricsPanel state={metrics} roleNames={roleNames} onRetry={loadMetrics} />
+        </div>
       </div>
     </div>
   );
@@ -241,6 +250,7 @@ function MetricsPanel({
   const metrics = state.data;
   const nameOf = (role: string): string => specialistName(role, roleNames);
   const rows = metrics === null ? [] : sortedRoles(metrics, nameOf);
+  const taskColumns: ReadonlyArray<TaskColumn> = metrics === null ? [] : visibleTaskColumns(metrics);
   return (
     <section class="flex min-h-0 min-w-0 flex-col gap-2" aria-label="Metrics per role">
       {state.error !== null && <PanelError message={state.error} onRetry={onRetry} />}
@@ -260,13 +270,13 @@ function MetricsPanel({
           class={`${SCROLL_REGION} min-h-0 overflow-auto rounded-md border border-neutral-800`}
         >
           <table class="w-max min-w-full border-collapse text-xs">
-            <caption class="px-2 py-1 text-left text-[11px] text-muted-500">
+            <caption class="px-1.5 py-1 text-left text-[11px] text-muted-500">
               Tasks, cost, reviews and proposals per role in this run. A covered host only
               means it has a finished task.
             </caption>
             <colgroup>
-              <col class="w-40" />
-              {TASK_COLUMNS.map((column) => (
+              <col class="w-36" />
+              {taskColumns.map((column) => (
                 <col key={column.key} />
               ))}
               <col />
@@ -282,11 +292,15 @@ function MetricsPanel({
                 <th
                   scope="col"
                   rowSpan={2}
-                  class={`${TH_LEFT} sticky left-0 z-30 w-40 bg-neutral-900 align-bottom`}
+                  class={`${TH_LEFT} sticky left-0 z-30 w-36 bg-neutral-900 align-bottom`}
                 >
                   Role
                 </th>
-                <th scope="colgroup" colSpan={TASK_COLUMNS.length} class={`${GROUP_HEAD} ${GROUP_START}`}>
+                <th
+                  scope="colgroup"
+                  colSpan={taskColumns.length}
+                  class={`${GROUP_HEAD} ${GROUP_START}`}
+                >
                   Tasks
                 </th>
                 <th scope="colgroup" class={`${GROUP_HEAD} ${GROUP_START}`}>Cost</th>
@@ -295,8 +309,14 @@ function MetricsPanel({
                   Proposals
                 </th>
               </tr>
-              <tr class="whitespace-nowrap">
-                {TASK_COLUMNS.map((column, index) => (
+              {/*
+                No `whitespace-nowrap` here: a header may break onto two lines
+                at its own space when the drawer narrows ("Refuted" above "%"),
+                while a single-word label ("Candidate") still wants its own
+                width and the data cells below it keep the numbers on one line.
+              */}
+              <tr>
+                {taskColumns.map((column, index) => (
                   <th
                     key={column.key}
                     scope="col"
@@ -309,7 +329,9 @@ function MetricsPanel({
                 <th scope="col" class={`${TH_NUM} ${GROUP_START}`}>Cost</th>
                 <th scope="col" class={`${TH_NUM} ${GROUP_START}`}>Reviewed</th>
                 <th scope="col" class={TH_NUM}>Refuted</th>
-                <th scope="col" class={TH_NUM}>Refuted %</th>
+                <th scope="col" class={TH_NUM}>
+                  Refuted <span class="whitespace-nowrap">%</span>
+                </th>
                 {PROPOSAL_COLUMNS.map((column, index) => (
                   <th
                     key={column.key}
@@ -324,7 +346,12 @@ function MetricsPanel({
             </thead>
             <tbody>
               {rows.map((row) => (
-                <RoleRow key={row.role} row={row} name={nameOf(row.role)} />
+                <RoleRow
+                  key={row.role}
+                  row={row}
+                  name={nameOf(row.role)}
+                  taskColumns={taskColumns}
+                />
               ))}
             </tbody>
           </table>
@@ -334,8 +361,16 @@ function MetricsPanel({
   );
 }
 
-function RoleRow({ row, name }: { row: RoleMetrics; name: string }) {
-  const tasks = taskCells(row.tasks);
+function RoleRow({
+  row,
+  name,
+  taskColumns,
+}: {
+  row: RoleMetrics;
+  name: string;
+  taskColumns: ReadonlyArray<TaskColumn>;
+}) {
+  const tasks = visibleTaskCells(row.tasks, taskColumns);
   const proposals = proposalCells(row.proposals);
   const review = reviewCells(row);
   const unknownNote = costUnknownNote(row.cost_unknown_calls);
@@ -343,21 +378,21 @@ function RoleRow({ row, name }: { row: RoleMetrics; name: string }) {
     <tr class="border-t border-neutral-800">
       <th
         scope="row"
-        class={`${TH_LEFT} sticky left-0 z-10 w-40 bg-neutral-950 font-medium text-neutral-100`}
+        class={`${TH_LEFT} sticky left-0 z-10 w-36 bg-neutral-950 py-1 font-medium normal-case tracking-normal text-neutral-100`}
         title={name}
       >
         <span class="block truncate">{name}</span>
       </th>
       {tasks.map((cell, index) => (
         <td
-          key={TASK_COLUMNS[index].key}
+          key={taskColumns[index].key}
           class={index === 0 ? `${tdClass(cell)} ${GROUP_START}` : tdClass(cell)}
         >
           {cell.text}
         </td>
       ))}
       <td
-        class={`${GROUP_START} whitespace-nowrap px-2 py-1 text-right tabular-nums text-neutral-100`}
+        class={`${GROUP_START} whitespace-nowrap px-1 py-1 text-right tabular-nums text-neutral-100`}
       >
         {costText(row.cost)}
         {unknownNote !== null && (
@@ -389,12 +424,22 @@ function tdClass(cell: { zero: boolean; missing: boolean }): string {
 
 /** A scrollable region reachable with Tab (the keyboard can scroll it with the arrows). */
 const SCROLL_REGION = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400";
-/** A table group label of the first header row ("Tasks", "Cost", "Reviews", "Proposals"). */
+/**
+ * A table group label of the first header row ("Tasks", "Cost", "Reviews",
+ * "Proposals"). No uppercase and no tracking: the group name sits in one
+ * line, spans its own columns and names the group by itself.
+ */
 const GROUP_HEAD =
-  "px-2 py-1 text-left text-[11px] font-semibold uppercase tracking-wider text-muted-500";
+  "whitespace-nowrap px-1 py-1 text-left text-[11px] font-semibold text-neutral-400";
 /** A thin vertical divider at the first column of a group. */
 const GROUP_START = "border-l border-neutral-700";
-const TH_LEFT =
-  "px-2 py-1.5 text-left text-[11px] font-semibold uppercase tracking-wider text-muted-500";
+/**
+ * A header cell: sentence case (no uppercase, no tracking) that may wrap onto
+ * two lines when a column is tight — "Refuted %" breaks at its space and every
+ * single-word label stays on one line — with small inline padding so the 22
+ * columns fit in about 880 px. The data cell right after it is one 12 px line
+ * plus 4 px of vertical padding (24 px), so a row stays below 30 px.
+ */
+const TH_LEFT = "px-1 py-1 text-left align-bottom text-[11px] font-semibold leading-tight text-neutral-400";
 const TH_NUM = `${TH_LEFT} text-right`;
-const NUM_TD = "whitespace-nowrap px-2 py-1 text-right tabular-nums";
+const NUM_TD = "whitespace-nowrap px-1 py-1 text-right tabular-nums";

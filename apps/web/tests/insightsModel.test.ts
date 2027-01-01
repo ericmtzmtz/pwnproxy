@@ -22,6 +22,8 @@ import {
   reviewCells,
   sortedRoles,
   taskCells,
+  visibleTaskCells,
+  visibleTaskColumns,
 } from "../src/components/agents/insightsModel.ts";
 import type {
   RoleMetrics,
@@ -223,4 +225,99 @@ test("sortedRoles orders by the display name the catalog gives, then by key", ()
 test("sortedRoles keeps an empty roles list empty: no synthetic row", () => {
   const empty: RunMetrics = { run_id: "r-1", roles: [] };
   assert.deepEqual(sortedRoles(empty, (key) => key), []);
+});
+
+const ALL_TASK_KEYS = [
+  "total",
+  "open",
+  "candidate",
+  "clean",
+  "partial",
+  "blocked",
+  "discarded",
+  "unknown",
+] as const;
+
+function roleRow(key: string, unknown: number | null | undefined, withTasks = true): RoleMetrics {
+  const base: RoleMetrics = {
+    role: key,
+    tasks: {
+      total: 3,
+      open: 1,
+      candidate: 1,
+      clean: 0,
+      partial: 0,
+      blocked: 1,
+      discarded: 0,
+      unknown: unknown as number,
+    },
+    cost: null,
+    cost_unknown_calls: null,
+    reviewed: 0,
+    refuted: 0,
+    refuted_percent: null,
+    proposals: { proposed: 0, approved: 0, discarded: 0, pending: 0, useful: 0 },
+  };
+  return withTasks ? base : { ...base, tasks: null } as unknown as RoleMetrics;
+}
+
+test("visibleTaskColumns hides Unknown when every role has unknown 0 or the server sent none", () => {
+  const allZero = visibleTaskColumns({ roles: [roleRow("a", 0), roleRow("b", 0)] });
+  assert.deepEqual(
+    allZero.map((column) => column.key),
+    ALL_TASK_KEYS.slice(0, 7),
+  );
+  // Absent/numberless unknown never counts as "some role has a value".
+  const absent = visibleTaskColumns({ roles: [roleRow("a", 0), roleRow("b", null), roleRow("c", undefined)] });
+  assert.deepEqual(
+    absent.map((column) => column.key),
+    ALL_TASK_KEYS.slice(0, 7),
+  );
+  // A role with no tasks at all does not bring the column in either.
+  const noTasks = visibleTaskColumns({ roles: [roleRow("a", 0), roleRow("b", 0, false)] });
+  assert.deepEqual(
+    noTasks.map((column) => column.key),
+    ALL_TASK_KEYS.slice(0, 7),
+  );
+  // Empty run: never a column nobody asked for.
+  assert.deepEqual(
+    visibleTaskColumns({ roles: [] }).map((column) => column.key),
+    ALL_TASK_KEYS.slice(0, 7),
+  );
+});
+
+test("visibleTaskColumns keeps Unknown as soon as one role has a non-zero unknown", () => {
+  const one = visibleTaskColumns({ roles: [roleRow("a", 0), roleRow("b", 1), roleRow("c", 0)] });
+  assert.deepEqual(
+    one.map((column) => column.key),
+    ALL_TASK_KEYS,
+  );
+  // Order stays the contract's own and the labels are untouched.
+  assert.deepEqual(
+    one.map((column) => column.label),
+    ["Total", "Open", "Candidate", "Clean", "Partial", "Blocked", "Discarded", "Unknown"],
+  );
+  const missing = visibleTaskColumns({ roles: [roleRow("a", undefined), roleRow("b", 4)] });
+  assert.deepEqual(
+    missing.map((column) => column.key),
+    ALL_TASK_KEYS,
+  );
+});
+
+test("visibleTaskCells follows the visible columns: no Unknown cell when the column is hidden", () => {
+  const row = roleRow("a", 0).tasks;
+  const hidden = visibleTaskColumns({ roles: [roleRow("a", 0)] });
+  assert.deepEqual(
+    visibleTaskCells(row, hidden).map((cell) => cell.text),
+    ["3", "1", "1", "0", "0", "1", "0"],
+  );
+  const shown = visibleTaskColumns({ roles: [roleRow("a", 2)] });
+  assert.deepEqual(
+    visibleTaskCells(roleRow("a", 2).tasks, shown).map((cell) => cell.text),
+    ["3", "1", "1", "0", "0", "1", "0", "2"],
+  );
+  assert.deepEqual(
+    visibleTaskCells(null, hidden).map((cell) => cell.text),
+    [NO_DATA, NO_DATA, NO_DATA, NO_DATA, NO_DATA, NO_DATA, NO_DATA],
+  );
 });
