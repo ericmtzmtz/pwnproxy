@@ -41,7 +41,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sqlalchemy import Column, Index, Integer, String, Table, insert, select
+from sqlalchemy import insert, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
@@ -50,7 +50,7 @@ from pwnproxy.services.hunt.service import (
     HuntActiveRunConflict,
     HuntService,
 )
-from pwnproxy.services.pwnagent.storage import HuntTurnORM, PwnAgentBase
+from pwnproxy.services.pwnagent.storage import HuntTurnORM, pwnagent_background_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -97,19 +97,11 @@ def pause_text(reason: str | None) -> str:
 
 # ── Background-job registry ──────────────────────────────────────────────────
 #: Table of ``TaskStore`` task ids a run launched (scans, Cartographer runs,
-#: plugin actions). A plain Core table on the pwnagent metadata so
-#: ``PwnAgentStorage.create_table`` creates it; old databases get it from the
-#: lazy :func:`ensure_background_jobs_table` (called before every record/read).
-pwnagent_background_jobs = Table(
-    "pwnagent_background_jobs",
-    PwnAgentBase.metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("run_id", String(36), nullable=False, default=""),
-    Column("task_id", String(64), nullable=False, default=""),
-    Index("uq_pwnagent_background_jobs_run_task", "run_id", "task_id", unique=True),
-)
-
-
+#: plugin actions). It is declared in :mod:`pwnproxy.services.pwnagent.storage`
+#: next to the other tables so ``PwnAgentStorage.create_table`` always creates
+#: it (this module is not always imported before the schema is created); old
+#: databases still get it from the lazy :func:`ensure_background_jobs_table`
+#: (called before every record/read).
 async def ensure_background_jobs_table(engine: AsyncEngine) -> None:
     """Create the registry table on an existing database (additive)."""
     try:

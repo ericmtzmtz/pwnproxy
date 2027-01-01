@@ -21,6 +21,9 @@ row; pwnagent never gets its own database file):
 - ``hunt_line_reopens`` -- one reopen of an exhausted investigation line
   (D11, ``task_lines.py``): the only repeat-cutoff state stored; the line
   itself is derived on read.
+- ``pwnagent_background_jobs`` -- the ``TaskStore`` task ids a run launched,
+  so a pause cancels exactly those (declared here, not in ``autonomy.py``, so
+  ``create_table`` always creates it).
 
 Patterns follow :mod:`pwnproxy.services.hunt.storage` exactly: dedicated
 metadata (:class:`PwnAgentBase`, never shares the app's own ``Base.metadata``
@@ -45,7 +48,7 @@ from __future__ import annotations
 import logging
 from typing import Any, cast
 
-from sqlalchemy import Boolean, Float, Index, Integer, Table
+from sqlalchemy import Boolean, Column, Float, Index, Integer, Table
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import text
@@ -314,6 +317,21 @@ class HuntLineReopenORM(PwnAgentBase):
     __table_args__ = (
         Index("uq_hunt_line_reopens_run_line", "run_id", "line_key", unique=True),
     )
+
+
+# ── Background-job registry ──────────────────────────────────────────────────
+#: Table of ``TaskStore`` task ids a run launched (scans, Cartographer runs,
+#: plugin actions). A plain Core table on the pwnagent metadata so
+#: ``PwnAgentStorage.create_table`` creates it; old databases get it from the
+#: lazy :func:`ensure_background_jobs_table` (called before every record/read).
+pwnagent_background_jobs = Table(
+    "pwnagent_background_jobs",
+    PwnAgentBase.metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("run_id", String(36), nullable=False, default=""),
+    Column("task_id", String(64), nullable=False, default=""),
+    Index("uq_pwnagent_background_jobs_run_task", "run_id", "task_id", unique=True),
+)
 
 
 #: Every pwnagent table, in creation order. ``__table__`` types as the

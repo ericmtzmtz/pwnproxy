@@ -35,6 +35,7 @@ EXPECTED_TABLES = {
     "hunt_reports",
     # D11 repeat cutoff: the one reopen per line per run.
     "hunt_line_reopens",
+    "pwnagent_background_jobs",
 }
 
 #: Hunt's own four tables -- D1's additive pass must coexist with these in
