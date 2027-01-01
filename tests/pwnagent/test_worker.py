@@ -236,6 +236,7 @@ async def _turns(env: _Env) -> list[dict]:
             "trigger_ref": row.trigger_ref,
             "error": row.error,
             "cost": row.cost,
+            "llm_calls": row.llm_calls,
         }
         for row in rows
     ]
@@ -686,6 +687,9 @@ class TestCuts:
 
         turn = (await env.service.get_turn(turn_id)).item
         assert turn["error"] == "turn cost cap"
+        # 2 calls of 0.03 reach the 0.05 cap; the third is refused before
+        # being sent, so the cut turn records exactly the 2 that went out.
+        assert (turn["llm_calls"], turn["cost"], turn["cost_unknown_calls"]) == (2, 0.06, 0)
         assert (await env.service.get_task(task_id)).item["status"] == "proposed"
 
     @pytest.mark.asyncio

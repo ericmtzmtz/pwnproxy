@@ -118,6 +118,42 @@ class TestAccounting:
             await metered.generate(_request())
         assert (metered.known_cost_usd, metered.unknown_calls, metered.model) == (None, 0, None)
 
+    @pytest.mark.asyncio
+    async def test_calls_counts_a_failed_a_cancelled_and_a_timed_out_call(self):
+        """Every call handed to the client counts, whatever happened to it:
+        a failure (no answer), a cancellation and a timeout all still were
+        sent. A cost-unknown answer counts once, like any other."""
+        assert MeteredLLM(FakeLLMClient([]), cap_usd=10.0).calls == 0
+        errors = MeteredLLM(FakeLLMClient([LLMError("boom")]), cap_usd=10.0)
+        with pytest.raises(LLMError):
+            await errors.generate(_request())
+        assert (errors.calls, errors.unknown_calls) == (1, 0)
+
+        timed_out = MeteredLLM(FakeLLMClient([LLMTimeout("slow")]), cap_usd=10.0)
+        with pytest.raises(LLMTimeout):
+            await timed_out.generate(_request())
+        assert (timed_out.calls, timed_out.unknown_calls) == (1, 1)
+
+        stub = _SwitchableStub([_response(cost=0.25)])
+        cancelled = MeteredLLM(stub, cap_usd=10.0)
+        await cancelled.generate(_request())
+        stub.hang = True
+        in_flight = asyncio.create_task(cancelled.generate(_request()))
+        await asyncio.sleep(0)
+        in_flight.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await in_flight
+        assert (cancelled.calls, cancelled.unknown_calls, stub.calls) == (2, 1, 2)
+
+    @pytest.mark.asyncio
+    async def test_a_call_refused_by_the_cap_does_not_count_as_sent(self):
+        inner = FakeLLMClient([_response(cost=0.25), _response(cost=0.25)])
+        metered = MeteredLLM(inner, cap_usd=0.25)
+        await metered.generate(_request())
+        with pytest.raises(TurnCostCapReached):
+            await metered.generate(_request())
+        assert (metered.calls, len(inner.calls)) == (1, 1)
+
 
 class TestCap:
     @pytest.mark.asyncio

@@ -512,6 +512,7 @@ def _turn_item(row: HuntTurnORM) -> dict[str, Any]:
         "ended_at": row.ended_at,
         "cost": row.cost,
         "cost_unknown_calls": row.cost_unknown_calls,
+        "llm_calls": row.llm_calls,
         "model": row.model,
         "error": row.error,
         "cancel_requested": row.cancel_requested,
@@ -965,6 +966,7 @@ class PwnAgentService:
         state: str,
         cost: float | None = None,
         cost_unknown_calls: int = 0,
+        llm_calls: int = 0,
         model: str | None = None,
         error: str | None = None,
     ) -> PwnAgentChange:
@@ -989,10 +991,14 @@ class PwnAgentService:
             cost_unknown_calls: How many of the turn's LLM calls reported
                 no cost -- persisted alongside *cost* so a later reader can
                 tell a total from a partial sum.
+            llm_calls: How many model calls the turn sent (failed/cancelled
+                ones included) -- the real size of the turn's work, whatever
+                its cost figure says.
 
         Raises:
             ValueError: *state* is none of ``"done"``/``"failed"``/
-                ``"cancelled"``, or *cost_unknown_calls* is negative.
+                ``"cancelled"``, or *cost_unknown_calls* / *llm_calls* is
+                negative.
             PwnAgentTurnNotFound: Unknown turn id (404).
             PwnAgentTurnConflict: The turn is not ``running`` (409).
         """
@@ -1003,6 +1009,8 @@ class PwnAgentService:
             )
         if cost_unknown_calls < 0:
             raise ValueError(f"cost_unknown_calls must be >= 0, got {cost_unknown_calls!r}")
+        if llm_calls < 0:
+            raise ValueError(f"llm_calls must be >= 0, got {llm_calls!r}")
         sanitized_error = sanitize_text(error) if error else None
         sanitized_model = sanitize_text(model) if model else None
         async with self._factory() as session:
@@ -1015,6 +1023,7 @@ class PwnAgentService:
             row.ended_at = utc_now_iso()
             row.cost = cost
             row.cost_unknown_calls = cost_unknown_calls
+            row.llm_calls = llm_calls
             row.model = sanitized_model
             row.error = sanitized_error
             run_id = row.run_id
@@ -1044,6 +1053,7 @@ class PwnAgentService:
                 "state": new_state.value,
                 "cost_usd": cost,
                 "cost_unknown_calls": cost_unknown_calls,
+                "llm_calls": llm_calls,
                 "model": sanitized_model,
             },
         )
