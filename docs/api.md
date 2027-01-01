@@ -2285,6 +2285,11 @@ PwnAgent run, so its `external_run` wins even when it is terminal.
 `pausing` (accepted, cut not finished yet) vs `paused` (nothing in flight) is derived from
 whether a turn of the run is still `running`.
 
+`end_reason` is `{"code", "text"}` once the run has ended and its reason is known:
+`closed_by_person` (closed with the `full` token) or `inactive` (ended by the sweep after a period
+without activity). It is `null` while the run is open, when it ended before this field existed and
+when an external agent closed its own run. The run itself carries the raw code in `end_reason`.
+
 **Events** (`hunt.event` channel; see [Live events](#live-events-pwnagent-channels-and-the-huntsession-room)):
 a person pause/resume emits nothing. A pause or resume requested by anything other than a
 person (a limit or the supervisor, part B) emits `run_paused` / `run_resumed` with the run's

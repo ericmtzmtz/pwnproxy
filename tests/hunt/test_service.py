@@ -134,6 +134,7 @@ class TestCreateRun:
                     "pause_by": None,
                     "pause_reason": None,
                     "pause_since": None,
+                    "end_reason": None,
                 },
                 (),
             )
@@ -280,11 +281,22 @@ class TestCloseRun:
         service, engine = await _make_service(tmp_path)
         try:
             run_id = (await service.create_run()).item["id"]
-            change = await service.close_run(run_id, status="completed", summary="done")
-            assert (change.item["status"], change.item["ended_at"], change.item["summary"]) == (
+            change = await service.close_run(
+                run_id,
+                status="completed",
+                summary="done",
+                end_reason="closed_by_person",
+            )
+            assert (
+                change.item["status"],
+                change.item["ended_at"],
+                change.item["summary"],
+                change.item["end_reason"],
+            ) == (
                 "completed",
                 frozen_clock.iso(2),
                 "done",
+                "closed_by_person",
             )
             assert len(change.events) == 1
             assert (change.events[0]["event_type"], change.events[0]["role"]) == (
@@ -1348,6 +1360,34 @@ class TestLazyAbandonmentSweep:
             await _backdate_started_at(engine, run_id, _recent_iso(5))
             change = await service.get_run(run_id)
             assert (change.item["status"], change.events) == ("running", ())
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_swept_run_records_the_inactive_end_reason(self, tmp_path):
+        """The sweep ends the run as ``abandoned`` AND writes ``inactive`` in
+        the same transaction."""
+        service, engine = await _make_service(tmp_path)
+        try:
+            run_id = (await service.create_run()).item["id"]
+            await _backdate_started_at(engine, run_id, ANCIENT_ISO)
+            change = await service.get_run(run_id)
+            assert (change.item["status"], change.item["end_reason"]) == (
+                "abandoned",
+                "inactive",
+            )
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_active_run_has_no_end_reason(self, tmp_path):
+        service, engine = await _make_service(tmp_path)
+        try:
+            run_id = (await service.create_run()).item["id"]
+            await _backdate_started_at(engine, run_id, _recent_iso(5))
+            change = await service.get_run(run_id)
+            assert change.item["status"] == "running"
+            assert change.item["end_reason"] is None
         finally:
             await engine.dispose()
 

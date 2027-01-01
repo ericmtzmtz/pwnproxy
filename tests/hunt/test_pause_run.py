@@ -393,14 +393,17 @@ class TestPausedMigration:
                 }
                 row = (
                     await conn.execute(
-                        text("SELECT id, origin, status, pause_by, pause_reason, pause_since FROM hunt_runs")
+                        text(
+                            "SELECT id, origin, status, pause_by, pause_reason, pause_since, "
+                            "end_reason FROM hunt_runs"
+                        )
                     )
                 ).one()
             assert (
-                {"pause_by", "pause_reason", "pause_since"} <= columns,
+                {"pause_by", "pause_reason", "pause_since", "end_reason"} <= columns,
                 "uq_hunt_runs_one_active_pwnagent" in indexes,
                 tuple(row),
-            ) == (True, True, ("old-run", "external", "running", None, None, None))
+            ) == (True, True, ("old-run", "external", "running", None, None, None, None))
         finally:
             await engine.dispose()
 

@@ -47,9 +47,9 @@ class HuntBase(DeclarativeBase):
 class HuntRunORM(HuntBase):
     """One agent run (D2).
 
-    ``status``/``ended_at``/``summary`` are written ONLY by the service's
-    single mutation point (:mod:`pwnproxy.services.hunt.service`); no other
-    code may update this table.
+    ``status``/``ended_at``/``summary``/``end_reason`` are written ONLY by the
+    service's single mutation point (:mod:`pwnproxy.services.hunt.service`); no
+    other code may update this table.
     """
 
     __tablename__ = "hunt_runs"
@@ -76,6 +76,11 @@ class HuntRunORM(HuntBase):
     pause_by: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
     pause_reason: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
     pause_since: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
+    #: Why the run ended, as a code (``inactive`` for the stale sweep,
+    #: ``closed_by_person`` for a close); written only in the same transaction
+    #: that sets a terminal ``status``. ``None`` until then, and for receiver
+    #: rows that ended before this column existed. Additive on old tables.
+    end_reason: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
 
     __table_args__ = (
         # One active pwnagent run at a time, enforced by the database itself

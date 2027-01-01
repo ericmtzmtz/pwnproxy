@@ -218,6 +218,60 @@ class TestOriginAdditiveMigration:
         await engine.dispose()
 
 
+class TestEndReasonAdditiveMigration:
+    """``hunt_runs.end_reason`` added to a pre-existing table that lacks it:
+    the old table gains the nullable column and keeps its rows untouched."""
+
+    @pytest.mark.asyncio
+    async def test_old_runs_table_gains_end_reason_and_keeps_its_rows(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    CREATE TABLE hunt_runs (
+                        id VARCHAR(36) NOT NULL,
+                        origin VARCHAR(20) NOT NULL DEFAULT 'external',
+                        status VARCHAR(20) NOT NULL DEFAULT 'running',
+                        started_at VARCHAR(40) NOT NULL DEFAULT '',
+                        ended_at VARCHAR(40),
+                        model_policy TEXT NOT NULL DEFAULT '{}',
+                        host_request_budget INTEGER,
+                        summary TEXT,
+                        pause_by VARCHAR(20),
+                        pause_reason VARCHAR(40),
+                        pause_since VARCHAR(40),
+                        PRIMARY KEY (id)
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO hunt_runs (id, origin, status, started_at, ended_at) "
+                    "VALUES ('old-ended', 'pwnagent', 'completed', "
+                    "'2026-01-01T00:00:00+00:00', '2026-01-01T01:00:00+00:00')"
+                )
+            )
+        await HuntStorage(engine).create_table()
+
+        async with engine.connect() as conn:
+            columns = {
+                row[1]
+                for row in (await conn.execute(text("PRAGMA table_info(hunt_runs)"))).fetchall()
+            }
+            row = (
+                await conn.execute(
+                    text("SELECT id, status, ended_at, end_reason FROM hunt_runs")
+                )
+            ).one()
+        assert (columns >= {"end_reason"}, tuple(row)) == (
+            True,
+            ("old-ended", "completed", "2026-01-01T01:00:00+00:00", None),
+        )
+        await engine.dispose()
+
+
 class TestApprovalsPartialUniqueIndex:
     """D2/R3: ``UNIQUE(run_id) WHERE status='pending'`` at the raw DB level.
 

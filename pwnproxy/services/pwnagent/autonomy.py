@@ -88,11 +88,34 @@ _PAUSE_TEXTS: dict[str, str] = {
 _ACTIVE_STATUSES = (HuntStatus.RUNNING.value, HuntStatus.AWAITING_APPROVAL.value)
 
 
+#: Server-side text of each ``end_reason`` code published in ``end_reason``
+#: (the run's own ``end_reason`` column, written when it ended).
+_END_REASON_TEXTS: dict[str, str] = {
+    "inactive": "Ended after a period without activity",
+    "closed_by_person": "Closed by a person",
+}
+
+
 def pause_text(reason: str | None) -> str:
     """The server-side text of a ``pause_reason`` code."""
     if reason is None:
         return "Paused"
     return _PAUSE_TEXTS.get(reason, "Paused")
+
+
+def end_reason_object(code: str | None) -> dict[str, str] | None:
+    """The ``autonomy.end_reason`` object of a run, or ``None``.
+
+    ``None`` for a run that is not terminal and for a terminal one with no
+    ``end_reason`` (it ended before the column existed) or with a code this
+    server does not know: only a known code publishes ``{code, text}``.
+    """
+    if not code:
+        return None
+    text = _END_REASON_TEXTS.get(code)
+    if text is None:
+        return None
+    return {"code": code, "text": text}
 
 
 # ── Background-job registry ──────────────────────────────────────────────────
@@ -300,9 +323,13 @@ def build_autonomy(
     """The ``autonomy`` object of one run (contract section 1, part A).
 
     ``run_item`` is the hunt run dict (``status``, ``origin``, ``pause_by``,
-    ``pause_reason``, ``pause_since``). An ``external`` run publishes
-    ``autonomy: null`` (contract section 1); :func:`autonomy_for_run` is the
-    caller-facing wrapper that applies that rule.
+    ``pause_reason``, ``pause_since``, ``end_reason``). An ``external`` run
+    publishes ``autonomy: null`` (contract section 1); :func:`autonomy_for_run`
+    is the caller-facing wrapper that applies that rule.
+
+    ``end_reason`` is ``{"code", "text"}`` for a terminal run whose stored
+    ``end_reason`` code is known, and ``None`` otherwise (an open run, a run
+    that ended before the column existed, or a code this server does not know).
     """
     status = str(run_item.get("status") or "")
     pause_by = run_item.get("pause_by")
@@ -319,6 +346,11 @@ def build_autonomy(
     if state == STATE_PAUSED and pause is not None:
         label = f"{label}: {pause['text']}"
     is_paused_state = state in (STATE_PAUSED, STATE_PAUSING)
+    end_reason = (
+        end_reason_object(run_item.get("end_reason"))
+        if status in TERMINAL_STATES
+        else None
+    )
     return {
         "state": state,
         "state_label": label,
@@ -326,7 +358,7 @@ def build_autonomy(
         "can_resume": is_paused_state and resume_blocked_reason is None,
         "resume_blocked_reason": resume_blocked_reason if is_paused_state else None,
         "pause": pause,
-        "end_reason": None,
+        "end_reason": end_reason,
         "mode": None,
         "next_attempt": None,
         "limits": None,
@@ -596,6 +628,7 @@ __all__ = [
     "cancel_launched_task_while_paused",
     "cancel_run_background_jobs",
     "derive_state",
+    "end_reason_object",
     "ensure_background_jobs_table",
     "has_running_turn",
     "install_background_job_recorder",
