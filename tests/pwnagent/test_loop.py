@@ -997,9 +997,10 @@ async def test_ask_mode_pauses_without_executing_and_saves_pending(make_env):
     saved = await env.stored_state()
     assert set(saved) == {
         "v", "history", "steps", "request_calls", "external_calls", "known_cost_usd",
-        "cost_unknown_calls", "budget_warned_step", "bad_streak", "invalid_closes", "model",
-        "pending",
+        "cost_unknown_calls", "budget_warned_step", "bad_streak", "invalid_closes",
+        "cost_last_call_spent", "model", "pending",
     }
+    assert saved["cost_last_call_spent"] is False
     assert (saved["v"], saved["pending"]["kind"], saved["pending"]["step"]) == (1, "approval", 1)
     assert saved["pending"]["call"] == {"id": "c_search", "name": "search_flows", "arguments": {"host": "example.com"}}
 

@@ -25,6 +25,19 @@ falls back (built-in default when present, else :data:`DEFAULT_MAX_STEPS_IN_LIMI
 :func:`resolve_max_steps` is the one pure function that decides a role's
 limit.
 
+``max_cost_per_task_usd_by_role`` maps a role-catalog key to a USD cap for one
+specialist task (a finite number ``> 0``). Built-in role caps
+(:data:`DEFAULT_MAX_COST_PER_TASK_BY_ROLE`) are merged first and a user entry
+overrides only that role; an invalid entry is logged at ERROR naming
+``max_cost_per_task_usd_by_role.<role>`` and that role alone falls back (its
+built-in cap when present, else ``max_cost_per_task_usd``).
+:func:`resolve_max_cost_per_task` is the one pure function that decides a
+role's cap: a user entry wins as written (even below
+``max_cost_per_task_usd``); a factory role with no valid user entry gets the
+larger of its built-in cap and ``max_cost_per_task_usd`` (raising the global
+cap above 0.30 never silently lowers the reviewer); a role with no entry
+uses ``max_cost_per_task_usd``.
+
 ``redis_url`` (D16) is the one string key: any string is valid, including
 the empty string (the default, meaning "no Redis -- use the in-process
 seams"); a non-string value is invalid and falls back to ``""`` like any
@@ -68,6 +81,67 @@ DEFAULT_MAX_STEPS_BY_ROLE: Mapping[str, int] = {
 #: :class:`PwnAgentConfig`'s ``max_steps`` default (kept as a plain int so
 #: :func:`resolve_max_steps` stays pure and importable on its own).
 DEFAULT_MAX_STEPS_IN_LIMIT: int = 20
+
+#: Built-in per-role per-task USD caps (role key -> USD). The ``reviewer``
+#: gets twice the 0.15 default: a review that hits the cap without a verdict
+#: leaves the candidate unreviewed and the task blocked. A user entry in
+#: ``[pwnagent.max_cost_per_task_usd_by_role]`` overrides only that role.
+DEFAULT_MAX_COST_PER_TASK_BY_ROLE: Mapping[str, float] = {"reviewer": 0.30}
+
+#: Default per-task USD cap for a role with no user entry. Mirrors
+#: :class:`PwnAgentConfig`'s ``max_cost_per_task_usd`` default.
+DEFAULT_MAX_COST_PER_TASK_IN_LIMIT: float = 0.15
+
+
+def _finite_positive(value: Any) -> float | None:
+    """*value* as a finite float ``> 0``, or ``None`` when it is not one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return number
+
+
+def resolve_max_cost_per_task(
+    config: PwnAgentConfig | Mapping[str, Any] | None, role: str
+) -> float:
+    """The per-task USD cap for *role*: the ONE place that decides it (pure).
+
+    An explicit user entry in ``max_cost_per_task_usd_by_role`` wins as
+    written, even when it is below ``max_cost_per_task_usd``. The "larger of
+    the two" rule applies only to a FACTORY role (``reviewer``) with no valid
+    user entry: :func:`_role_cost_caps` already folds it there. A role with no
+    entry at all uses ``max_cost_per_task_usd``.
+
+    Args:
+        config: A :class:`PwnAgentConfig`, a mapping with the same two
+            attributes (``max_cost_per_task_usd`` and
+            ``max_cost_per_task_usd_by_role``), or ``None`` (the built-in
+            defaults).
+        role: Role-catalog key.
+
+    Returns:
+        A finite float ``> 0``.
+    """
+    by_role: Mapping[str, Any] | None = None
+    default: float = DEFAULT_MAX_COST_PER_TASK_IN_LIMIT
+    if config is None:
+        by_role = DEFAULT_MAX_COST_PER_TASK_BY_ROLE
+    elif isinstance(config, PwnAgentConfig):
+        by_role = config.max_cost_per_task_usd_by_role
+        default = config.max_cost_per_task_usd
+    elif isinstance(config, Mapping):
+        raw_by_role = config.get("max_cost_per_task_usd_by_role")
+        by_role = raw_by_role if isinstance(raw_by_role, Mapping) else None
+        raw_default = _finite_positive(config.get("max_cost_per_task_usd"))
+        if raw_default is not None:
+            default = raw_default
+    if by_role is not None:
+        entry = _finite_positive(by_role.get(role))
+        if entry is not None:
+            return entry
+    return default
 
 
 def resolve_max_steps(config: PwnAgentConfig | Mapping[str, Any] | None, role: str) -> int:
@@ -118,6 +192,10 @@ class PwnAgentConfig:
             :data:`DEFAULT_MAX_STEPS_BY_ROLE` (``0`` = no step limit for that
             role). Read through :func:`resolve_max_steps`, never directly.
         max_cost_per_task_usd: USD cap for one specialist task's LLM calls.
+            Used for a role with no entry in ``max_cost_per_task_usd_by_role``.
+        max_cost_per_task_usd_by_role: Role key -> per-task USD cap merged
+            over :data:`DEFAULT_MAX_COST_PER_TASK_BY_ROLE`. Read through
+            :func:`resolve_max_cost_per_task`, never directly.
         max_cost_per_turn_usd: USD cap for one whole turn (orchestrator plus
             every specialist loop it dispatched).
         max_cost_per_run_usd: USD cap for one hunt run -- the base tranche;
@@ -147,6 +225,9 @@ class PwnAgentConfig:
         default_factory=lambda: dict(DEFAULT_MAX_STEPS_BY_ROLE)
     )
     max_cost_per_task_usd: float = 0.15
+    max_cost_per_task_usd_by_role: Mapping[str, float] = field(
+        default_factory=lambda: dict(DEFAULT_MAX_COST_PER_TASK_BY_ROLE)
+    )
     max_cost_per_turn_usd: float = 0.50
     max_cost_per_run_usd: float = 5.00
     max_turns_without_human: int = 200
@@ -266,6 +347,41 @@ def _role_step_budgets(raw: Any, default_steps: int) -> dict[str, int]:
     return budgets
 
 
+def _role_cost_caps(raw: Any, default_cost: float) -> dict[str, float]:
+    """Merge ``[pwnagent.max_cost_per_task_usd_by_role]`` over the built-in caps.
+
+    A valid user entry wins as written, even when it is below *default_cost*
+    (``reviewer = 0.10`` means 0.10). A FACTORY role the user did not set
+    validly (no entry, or an invalid one) gets the larger of its built-in cap
+    and *default_cost*, so raising ``max_cost_per_task_usd`` above 0.30 never
+    silently lowers the reviewer.
+
+    One invalid entry (text, boolean, zero, negative, ``NaN``, infinite) is
+    logged at ERROR naming ``max_cost_per_task_usd_by_role.<role>`` and only
+    that role falls back to its factory rule (built-in cap when there is one,
+    else *default_cost*). A value that is not a table is one error and the
+    built-in caps.
+    """
+    caps: dict[str, float] = {
+        str(role): max(cap, default_cost)
+        for role, cap in DEFAULT_MAX_COST_PER_TASK_BY_ROLE.items()
+    }
+    if raw is None:
+        return caps
+    if not isinstance(raw, dict):
+        _invalid("max_cost_per_task_usd_by_role", raw, DEFAULT_MAX_COST_PER_TASK_BY_ROLE)
+        return caps
+    for role, value in raw.items():
+        key = str(role)
+        fallback = caps.get(key, default_cost)
+        number = _finite_positive(value)
+        if number is None:
+            _invalid(f"max_cost_per_task_usd_by_role.{role}", value, fallback)
+            continue
+        caps[key] = number
+    return caps
+
+
 def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
     """Load ``[pwnagent]`` from ``config.toml``, key by key.
 
@@ -277,7 +393,8 @@ def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
     Returns:
         The validated configuration. Every invalid value (text, boolean,
         zero, negative, ``NaN``, infinite, ``max_parallel_tasks`` outside
-        1..3, an invalid ``max_steps_by_role`` entry, or a non-string
+        1..3, an invalid ``max_steps_by_role`` or
+        ``max_cost_per_task_usd_by_role`` entry, or a non-string
         ``redis_url``) is replaced by its default and logged at ERROR naming
         the key; valid sibling keys are respected. A missing file/section
         yields the pure defaults; a broken file yields the pure defaults plus
@@ -288,13 +405,17 @@ def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
     max_steps = _int_value(
         "max_steps", section.get("max_steps"), defaults.max_steps, minimum=1
     )
+    max_cost_per_task_usd = _float_value(
+        "max_cost_per_task_usd",
+        section.get("max_cost_per_task_usd"),
+        defaults.max_cost_per_task_usd,
+    )
     return PwnAgentConfig(
         max_steps=max_steps,
         max_steps_by_role=_role_step_budgets(section.get("max_steps_by_role"), max_steps),
-        max_cost_per_task_usd=_float_value(
-            "max_cost_per_task_usd",
-            section.get("max_cost_per_task_usd"),
-            defaults.max_cost_per_task_usd,
+        max_cost_per_task_usd=max_cost_per_task_usd,
+        max_cost_per_task_usd_by_role=_role_cost_caps(
+            section.get("max_cost_per_task_usd_by_role"), max_cost_per_task_usd
         ),
         max_cost_per_turn_usd=_float_value(
             "max_cost_per_turn_usd",
