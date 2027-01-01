@@ -417,6 +417,7 @@ const TRIGGER_LABELS: LabelMap = {
   approval_decided: "Approval decided",
   task_result: "Task result",
   manual: "Manual",
+  supervisor: "Supervisor",
 };
 
 export function triggerLabel(trigger: string | null | undefined): string {

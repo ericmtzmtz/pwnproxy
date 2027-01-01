@@ -48,3 +48,13 @@ export interface RunLimitsPatch {
   mode?: string;
   limits?: Record<string, number | null>;
 }
+
+/**
+ * Body of `PATCH /pwnagent/runs/{run_id}/limits` (`docs/api.md` "Run limits
+ * and mode"): only the limits that changed, and whether a paused run goes on
+ * after saving. `mode` never travels here: a run's mode is fixed at kick.
+ */
+export interface RunLimitsChangeBody {
+  limits: Record<string, number>;
+  resume: boolean;
+}
