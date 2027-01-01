@@ -34,7 +34,11 @@ from pwnproxy.services.hunt.service import (
 )
 from pwnproxy.services.pwnagent.approval_decision import AskContext, decide_ask
 from pwnproxy.services.pwnagent.brake import brake_status
-from pwnproxy.services.pwnagent.config import PwnAgentConfig, resolve_max_steps
+from pwnproxy.services.pwnagent.config import (
+    PwnAgentConfig,
+    resolve_max_cost_per_task,
+    resolve_max_steps,
+)
 from pwnproxy.services.pwnagent.contracts import role_to_hunt_role
 from pwnproxy.services.pwnagent.loop import (
     LoopLimits,
@@ -734,6 +738,7 @@ async def run_turn(
     external_provider: Callable[[], Mapping[str, ToolDefinition]] | None = None,
     turn_id: int | None = None,
     max_steps_by_role: Mapping[str, int] | None = None,
+    max_cost_by_role: Mapping[str, float] | None = None,
     brake_config: PwnAgentConfig | None = None,
 ) -> TurnRunResult:
     """Run the orchestrator (unless skippable) and every task to resume.
@@ -760,6 +765,12 @@ async def run_turn(
             limit). A role present here gets that budget; every other role
             keeps ``limits.max_steps``. ``None`` (tests and callers without
             per-role budgets) keeps ``limits.max_steps`` for every role.
+        max_cost_by_role: Optional role key -> per-task USD cap (the merged
+            ``[pwnagent.max_cost_per_task_usd_by_role]``). A role present here
+            gets :func:`resolve_max_cost_per_task`'s answer (a user entry as
+            written; a factory role the user did not set never below
+            ``limits.max_cost_usd``); every other role and ``None`` keep
+            ``limits.max_cost_usd``.
         brake_config: The ``[pwnagent]`` limits the brake is measured against
             before dispatching reviews (design D5: a braked run leaves a
             review ``proposed`` until a person answers). ``None`` uses the
@@ -886,6 +897,15 @@ async def run_turn(
                     to_run.role,
                 )
                 loop_limits = replace(limits, max_steps=resolved)
+            if max_cost_by_role is not None and to_run.role in max_cost_by_role:
+                cost_cap = resolve_max_cost_per_task(
+                    {
+                        "max_cost_per_task_usd": limits.max_cost_usd,
+                        "max_cost_per_task_usd_by_role": max_cost_by_role,
+                    },
+                    to_run.role,
+                )
+                loop_limits = replace(loop_limits, max_cost_usd=cost_cap)
             loop_kwargs: dict[str, Any] = {}
             if deps.get_cartographer_map is not None:
                 loop_kwargs["get_cartographer_map"] = deps.get_cartographer_map

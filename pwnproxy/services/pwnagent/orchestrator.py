@@ -1693,9 +1693,10 @@ class _TurnContext:
     #: is rejected and never causes another call (task 2.12a).
     in_yolo_followup: bool = False
     #: True when at least one rejection so far was caused by a missing or
-    #: invalid ``acceptance``. When the first reply applied nothing and this is
-    #: True, the turn makes ONE correction call listing every rejection of the
-    #: turn; any other rejection alone makes no extra call.
+    #: invalid ``acceptance``. The turn makes ONE correction call when this is
+    #: True, even if other actions of the reply did apply (partial reply);
+    #: without it, a call is made only when nothing at all was applied and
+    #: some action was rejected for any other reason.
     has_fixable_rejection: bool = False
 
     @property
@@ -2821,20 +2822,48 @@ def _yolo_followup_message(questions: Sequence[tuple[int, str]]) -> str:
     return "\n".join(lines)
 
 
-def _rejection_correction_message(rejections: Sequence[tuple[str, str]]) -> str:
-    """The one correction message: every rejection, its literal reason, the fix.
+def _rejection_correction_message(
+    applied: Sequence[str],
+    rejections: Sequence[tuple[str, str]],
+    *,
+    acceptance_hint: bool,
+) -> str:
+    """The one correction message: what already applied, every rejection, the fix.
 
-    Nothing of the turn was applied (the correction only runs then), so the
-    model is asked for the whole JSON reply again with the ``acceptance``
-    criterion fixed; the server never invents one.
+    The turn can be corrected after a PARTIAL reply (a ``close_task`` that
+    applied alongside two rejected ``create_task``), so the message names every
+    action that was applied, in order, and says not to repeat them: only the
+    corrected actions belong in the reply. Each rejection is listed with its
+    literal reason. The ``acceptance`` example is included only when at least
+    one rejection was about a missing or invalid ``acceptance``. The note about
+    the ``reviewer`` role is always there: reviews are created by the server
+    when a task closes as a candidate, never as a task the model creates.
     """
-    lines = [
-        "None of the actions in your previous reply was applied. The rejected actions were:",
-        *[f"- {action}: {reason}" for action, reason in rejections],
-        'Reply with the complete corrected JSON object {"actions": [...]} and nothing else.',
-        "Every create_task needs a non-empty \"acceptance\": 1 to 6 criteria, for example "
-        "\"acceptance\": [{\"id\": \"c1\", \"text\": \"the answer is recorded\"}].",
-    ]
+    if applied:
+        lines = [
+            "These actions from your previous reply were already applied and must NOT be "
+            "repeated, because the server already ran them:",
+            *[f"- {action}" for action in applied],
+            "No action from the rejected ones below was applied. The rejected actions were:",
+        ]
+    else:
+        lines = [
+            "None of the actions in your previous reply was applied. The rejected actions were:",
+        ]
+    lines.extend(
+        [
+            *[f"- {action}: {reason}" for action, reason in rejections],
+            'Reply with the complete corrected JSON object {"actions": [...]} and nothing else, '
+            "with only the corrected or alternative actions.",
+            "Reviews are created by the server when a task closes as a candidate; "
+            "never create a task for the reviewer role.",
+        ]
+    )
+    if acceptance_hint:
+        lines.append(
+            'Every create_task needs a non-empty "acceptance": 1 to 6 criteria, for example '
+            '"acceptance": [{"id": "c1", "text": "the answer is recorded"}].'
+        )
     return "\n".join(lines)
 
 
@@ -2845,14 +2874,18 @@ async def _run_actions(
     first_index: int,
     create_count: int,
 ) -> tuple[bool, int]:
-    """Validate and execute one reply's actions (D5), shared by both replies.
+    """Validate and execute one reply's actions (D5), shared by every reply.
 
-    *first_index* is the index the reply's first action takes in the
-    ``AppliedAction``/``RejectedAction`` records: it is 0 for the first reply
-    and continues after the first reply's actions for the YOLO follow-up, so
-    the per-turn cap of 8 counts across the whole turn. *create_count* carries
-    the ``create_task`` count over from the previous reply (cap of 3 across the
-    turn). Returns ``(run_closed, new_create_count)``: ``run_closed`` is True
+    The caps count APPLIED actions, never positions: at most 8 actions applied
+    per turn (``len(ctx.applied) >= 8`` rejects the rest) and at most 8 in one
+    reply (``offset >= 8``), so a first reply whose actions were all rejected
+    leaves the whole quota for the correction reply. *first_index* is only the
+    index the reply's first action takes in the ``AppliedAction``/
+    ``RejectedAction`` records: it is 0 for the first reply and continues after
+    the actions of the reply before it, so the indexes never repeat across
+    replies. *create_count* carries the APPLIED ``create_task`` count over from
+    the previous reply (cap of 3 across the turn; a rejected one takes no
+    slot). Returns ``(run_closed, new_create_count)``: ``run_closed`` is True
     when the run went terminal mid-reply.
     """
     run_closed = False
@@ -2862,14 +2895,16 @@ async def _run_actions(
         if run_closed:
             await _record_rejection(ctx, index, action, "run closed")
             continue
-        if index >= _MAX_ACTIONS_PER_TURN:
+        if offset >= _MAX_ACTIONS_PER_TURN or len(ctx.applied) >= _MAX_ACTIONS_PER_TURN:
             await _record_rejection(ctx, index, action, "turn action limit exceeded")
             continue
-        if isinstance(item, dict) and item.get("action") == "create_task":
-            create_count += 1
-            if create_count > _MAX_CREATE_TASK_PER_TURN:
-                await _record_rejection(ctx, index, action, "create_task limit exceeded")
-                continue
+        # Only an APPLIED ``create_task`` counts toward the cap of 3: a rejected
+        # one (missing acceptance, scope, duplicate) leaves the slot free, so a
+        # correction reply or the YOLO follow-up can still create tasks.
+        is_create = isinstance(item, dict) and item.get("action") == "create_task"
+        if is_create and create_count >= _MAX_CREATE_TASK_PER_TURN:
+            await _record_rejection(ctx, index, action, "create_task limit exceeded")
+            continue
         applied_before = len(ctx.applied)
         try:
             await _execute_action(ctx, index, item)
@@ -2886,6 +2921,8 @@ async def _run_actions(
             # else: the action already applied (create_task whose dispatch
             # half hit the closing run) -- the rest still reads run closed.
         else:
+            if is_create and len(ctx.applied) > applied_before:
+                create_count += 1
             if action == "finish_run" and len(ctx.applied) > applied_before:
                 # ``finish_run`` closed the run itself: every later action of
                 # this reply is rejected as "run closed", and the turn ends as
@@ -2931,14 +2968,15 @@ async def _yolo_followup(
     the per-turn caps shared and the indexes continuing after the first reply.
 
     The chat history always ends with a decision or says there was none: when
-    no action slot is left (the first reply already used all 8) no call is
-    made and the "no decision" system message is posted; also when the
-    follow-up applied no action at all (everything rejected or an empty list),
-    an invalid reply or an ``LLMError`` -- unless the run closed. The turn is
-    not failed and what was already applied stays. ``TurnCostCapReached`` and
-    any other exception propagate. Returns ``(run_closed, new_create_count)``.
+    no action slot is left (8 actions were already APPLIED this turn -- what
+    was rejected took no slot) no call is made and the "no decision" system
+    message is posted; also when the follow-up applied no action at all
+    (everything rejected or an empty list), an invalid reply or an ``LLMError``
+    -- unless the run closed. The turn is not failed and what was already
+    applied stays. ``TurnCostCapReached`` and any other exception propagate.
+    Returns ``(run_closed, new_create_count)``.
     """
-    if first_actions >= _MAX_ACTIONS_PER_TURN:
+    if len(ctx.applied) >= _MAX_ACTIONS_PER_TURN:
         # No per-turn action slot left: a paid call could only be rejected.
         return await _post_yolo_no_decision(ctx), create_count
     followup_messages: list[LLMMessage] = [
@@ -3012,21 +3050,28 @@ async def run_orchestrator_turn(
     error; a turn in which actions existed but none applied fails with
     ``"all actions rejected"``.
 
-    Acceptance correction (31-dic-2026): when the first reply applied nothing
-    and at least one action was rejected for a missing or invalid
-    ``acceptance``, ONE correction call
-    (``operation="orchestrator_correction"``) carries the turn's messages, the
-    assistant's reply and a user message listing each rejection with its
-    literal reason, asking for the whole ``{"actions": [...]}`` again. Nothing
-    had applied, so the corrected reply starts the per-turn caps (8 actions, 3
-    ``create_task``) from zero. The same strict validation (scope included)
-    applies and the server never invents criteria. The message lists every
-    rejection of the turn with its literal reason. Never a second correction:
-    a bad reply, an empty action list or ``LLMError`` there leaves the turn as
-    "all actions rejected" (keeping the paid responses); ``TurnCostCapReached``
-    propagates.
-    ``ctx.rejected`` keeps the rejections of both replies; other rejection
-    reasons (scope, role, limits) make no extra call.
+    Correction (31-dic-2026, widened 1-ene-2027 for partial replies): while the
+    run is open and some action slot is left, ONE correction call
+    (``operation="orchestrator_correction"``) is made when at least one action
+    was rejected for a missing or invalid ``acceptance`` -- even if other
+    actions of the reply did apply -- or when NOTHING was applied and some
+    action was rejected for any other reason (except when the turn asked a
+    question in YOLO: the follow-up owns that call). Anything applied with no
+    ``acceptance`` rejection makes no call. The call carries the turn's
+    messages, the assistant's reply and a user message naming the actions
+    already applied (in order, not to be repeated), each rejection with its
+    literal reason, the note that reviews are created by the server (never a
+    task for the ``reviewer`` role) and, only when an ``acceptance`` rejection
+    happened, the ``acceptance`` example; it asks for only the corrected
+    actions in ``{"actions": [...]}``. What applied counts toward the caps and
+    the corrected reply's indexes continue after the first reply's actions (at
+    most 8 applied actions and 3 applied ``create_task`` per turn). The same
+    strict validation (scope included) applies and the server never invents
+    criteria. Never a second correction: a bad reply, an empty action list or
+    ``LLMError`` there keeps what applied and ends the turn fine, or leaves it
+    as "all actions rejected" when nothing applied (keeping the paid
+    responses); ``TurnCostCapReached`` propagates. ``ctx.rejected`` keeps the
+    rejections of both replies.
 
     YOLO (task 2.12a): in a run with ``run_mode == "yolo"`` nobody waits. An
     ``ask_human`` posts the question and a system answer saying no person is
@@ -3157,24 +3202,44 @@ async def run_orchestrator_turn(
         run_mode=run_mode,
     )
     run_closed, create_count = await _run_actions(ctx, actions, first_index=0, create_count=0)
-    # One correction call: when the reply applied NOTHING and at least one
-    # action was rejected for a missing or invalid ``acceptance``, the model
-    # gets the turn's messages, its own reply and a user message listing each
-    # rejection of the turn with its literal reason, and is asked once for the
-    # whole corrected ``{"actions": [...]}``. Nothing was applied, so the
-    # corrected reply starts the per-turn caps from zero (8 actions, 3
-    # create_task). The same strict validation (scope included) applies to it,
-    # and the server never invents acceptance criteria. A second correction is
-    # never made; an ``LLMError``, an unparseable reply or an empty action list
-    # leaves the turn as "all actions rejected" (the paid responses stay).
-    # ``TurnCostCapReached`` propagates. Other rejection reasons (scope, role,
-    # limits) make no call.
-    if not run_closed and not ctx.applied and ctx.has_fixable_rejection:
+    # One correction call per turn. It is made when the run is still open, some
+    # action slot is left (fewer than 8 APPLIED this turn) and either some
+    # action was rejected for a missing or invalid ``acceptance`` (even when
+    # other actions of the reply did apply -- a partial reply), or NOTHING was
+    # applied and some action was rejected for any other reason (except when
+    # ``ctx.yolo_questions`` has questions: the YOLO follow-up owns that call).
+    # Anything applied with no ``acceptance`` rejection makes no call, as
+    # before. The model gets the turn's messages, its own reply and a user
+    # message naming what already applied (never to be repeated), each
+    # rejection with its literal reason, and is asked once for only the
+    # corrected actions. The caps count APPLIED actions and the indexes
+    # continue after the first reply: what applied counts, what was rejected
+    # does not, so the corrected reply may fill the rest of the quota (never
+    # more than 8 applied actions and 3 applied ``create_task`` per turn). The
+    # same strict validation (scope included) applies to it, and the server
+    # never invents acceptance criteria. A second correction is never made; an
+    # ``LLMError``, an unparseable reply or an empty action list keeps what
+    # applied and ends the turn fine, or "all actions rejected" when nothing
+    # applied (the paid responses stay). ``TurnCostCapReached`` propagates.
+    first_actions = len(actions)
+    corrected_actions = 0
+    if (
+        not run_closed
+        and len(ctx.applied) < _MAX_ACTIONS_PER_TURN
+        and (ctx.has_fixable_rejection or (not ctx.applied and bool(ctx.rejected) and not ctx.yolo_questions))
+    ):
         rejections = [(rejected.action, rejected.reason) for rejected in ctx.rejected]
         correction_messages: list[LLMMessage] = [
             *messages,
             LLMMessage(role="assistant", content=responses[-1].text),
-            LLMMessage(role="user", content=_rejection_correction_message(rejections)),
+            LLMMessage(
+                role="user",
+                content=_rejection_correction_message(
+                    [applied.action for applied in ctx.applied],
+                    rejections,
+                    acceptance_hint=ctx.has_fixable_rejection,
+                ),
+            ),
         ]
         corrected: list[Any] | None = None
         try:
@@ -3190,9 +3255,9 @@ async def run_orchestrator_turn(
             responses.append(correction)
             corrected = _parse_actions(correction.text)
         if corrected:
-            actions = corrected
+            corrected_actions = len(corrected)
             run_closed, create_count = await _run_actions(
-                ctx, actions, first_index=0, create_count=0
+                ctx, corrected, first_index=first_actions, create_count=create_count
             )
     # YOLO (task 2.12a): when the first reply asked a question, nobody answers
     # it -- make ONE follow-up call in the same turn for the orchestrator to
@@ -3206,7 +3271,7 @@ async def run_orchestrator_turn(
             messages=messages,
             first_reply=responses[-1],
             responses=responses,
-            first_actions=len(actions),
+            first_actions=first_actions + corrected_actions,
             create_count=create_count,
         )
 

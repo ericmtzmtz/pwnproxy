@@ -1356,6 +1356,7 @@ class PwnAgentWorker:
                 external_provider=self._external_provider,
                 turn_id=turn_id,
                 max_steps_by_role=dict(self._config.max_steps_by_role),
+                max_cost_by_role=dict(self._config.max_cost_per_task_usd_by_role),
                 brake_config=self._config,
             )
         )

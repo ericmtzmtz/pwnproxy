@@ -345,8 +345,14 @@ class TestF2AskHumanGuard:
         task_id = await _task(env)
         await _awaiting_approval(env, task_id)
         before = await _messages(env)
+        # Rule of 1-ene-2027: nothing applied and a rejection (not acceptance)
+        # earns the one correction call; the second reply carries nothing, so
+        # no action is applied and the turn still ends "all actions rejected".
         llm = FakeLLMClient(
-            [_fenced_response([{"action": "ask_human", "question": "which user?", "task_id": task_id}])]
+            [
+                _fenced_response([{"action": "ask_human", "question": "which user?", "task_id": task_id}]),
+                json.dumps({"actions": []}),
+            ]
         )
 
         result = await run_orchestrator_turn(
@@ -364,6 +370,9 @@ class TestF2AskHumanGuard:
                     ),
                     provider="fake",
                     model="fake-1",
+                ),
+                LLMResponse(
+                    text=json.dumps({"actions": []}), provider="fake", model="fake-1"
                 ),
             ),
             failed=True,

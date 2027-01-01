@@ -98,7 +98,9 @@ from pwnproxy.services.pwnagent.proposals import (
 )
 from pwnproxy.services.pwnagent.scan_accounting import SCAN_ACCOUNTING_TOOLS
 from pwnproxy.services.pwnagent.step_budget import (
+    cost_last_call_message,
     forced_partial_summary,
+    last_call_cost_instruction,
     last_step_instruction,
     steps_available_text,
     steps_remaining_message,
@@ -232,6 +234,16 @@ class LoopLimits:
     max_external_calls: int = 10
     max_output_tokens: int = 8192
     request_timeout_s: float = 120.0
+
+
+#: Share of ``max_cost_usd`` from which the loop grants its one closing call
+#: (only the close tool offered, the cost-exhaustion instruction added).
+COST_LAST_CALL_FRACTION: float = 0.8
+
+#: Multiple of ``max_cost_usd`` up to which a REVIEW task that jumped straight
+#: past the cap still gets that single closing call: a review that ends on the
+#: cap without a verdict leaves the candidate unreviewed. Never a second call.
+COST_LAST_CALL_REVIEW_OVERDRAFT: float = 1.5
 
 
 class LoopOutcome(str, enum.Enum):
@@ -437,6 +449,10 @@ class _LoopState:
     #: D4: how many invalid ``finish_task`` closes this task has already had
     #: (persisted with the checkpoint; the second one closes it ``partial``).
     invalid_closes: int = 0
+    #: Whether the single closing call granted by the cost budget (80 % of the
+    #: per-task cap) was already offered. Persisted with the checkpoint so a
+    #: restart mid-task never grants a second one.
+    cost_last_call_spent: bool = False
 
 
 @dataclass
@@ -834,6 +850,7 @@ def _serialize_state(state: _LoopState) -> dict[str, Any]:
         "budget_warned_step": state.budget_warned_step,
         "bad_streak": state.bad_streak,
         "invalid_closes": state.invalid_closes,
+        "cost_last_call_spent": state.cost_last_call_spent,
         "model": state.model,
         "pending": _pending_to_dict(state.pending) if state.pending is not None else None,
     }
@@ -870,6 +887,7 @@ def _load_state(raw: Any) -> _LoopState:
         budget_warned_step=raw.get("budget_warned_step"),
         bad_streak=int(raw.get("bad_streak", 0)),
         invalid_closes=int(raw.get("invalid_closes", 0)),
+        cost_last_call_spent=bool(raw.get("cost_last_call_spent", False)),
         model=raw.get("model"),
         pending=_pending_from_dict(pending_raw) if pending_raw is not None else None,
     )
@@ -1988,6 +2006,7 @@ class SpecialistLoop:
         initial_executed: tuple[str, ...] = (),
         initial_outputs: tuple[tuple[str, str], ...] = (),
         last_step: bool = False,
+        last_step_cause: str = "steps",
     ) -> _ProcessOutcome:
         """Answer one step's calls in order, applying the per-call table.
 
@@ -2034,12 +2053,13 @@ class SpecialistLoop:
                 continue
             mode: str = "allow"
             if name not in (FINISH_TASK_TOOL, FINISH_REVIEW_TOOL) and last_step:
+                spent_what = "cost budget" if last_step_cause == "cost" else "step budget"
                 self._append_tool_message(
                     state,
                     call,
-                    "error: the step budget is spent; only finish_review is allowed"
+                    f"error: the {spent_what} is spent; only finish_review is allowed"
                     if is_review
-                    else "error: the step budget is spent; only finish_task is allowed",
+                    else f"error: the {spent_what} is spent; only finish_task is allowed",
                 )
                 continue
             if is_explorer and name not in EXPLORER_TOOLS:
@@ -2921,13 +2941,54 @@ class SpecialistLoop:
                 return resumed_result
 
         max_steps = self._limits.max_steps
+        max_cost_usd = self._limits.max_cost_usd
         while max_steps == 0 or state.steps < max_steps:
             if await self._is_paused():
                 # pwnagent-autonomy D1: the next boundary before a new model
                 # call. Nothing was executed since the last checkpoint, so it
                 # is saved as it stands.
                 await self._pause_boundary(state, task_id, ctx)
-            if state.known_cost_usd is not None and state.known_cost_usd >= self._limits.max_cost_usd:
+            spent = state.known_cost_usd
+            # The task's only closing call driven by the cost budget: offered
+            # once the known spend reaches the warning share of the cap and
+            # stays under a ceiling (1.5x the cap for a review -- which may
+            # already have crossed it -- and the cap itself for a work task).
+            # It is spent the moment it is granted, so a restart never grants
+            # a second one.
+            cost_last_call = False
+            if (
+                spent is not None
+                and max_cost_usd > 0
+                and spent >= COST_LAST_CALL_FRACTION * max_cost_usd
+            ):
+                if state.cost_last_call_spent:
+                    # The closing call was already granted (checkpoint from a
+                    # previous run, or a restart): no second one and no further
+                    # model call -- the task closes with the forced mechanism
+                    # from what is stored (work ``partial``, review
+                    # ``inconclusive``). Never a normal call and never blocked.
+                    return await self._close_forced_partial(
+                        state=state,
+                        ctx=ctx,
+                        task_id=task_id,
+                        role=role,
+                        max_steps=max_steps,
+                        step_number=state.steps,
+                        is_review=is_review,
+                        cause="cost",
+                    )
+                ceiling = (
+                    COST_LAST_CALL_REVIEW_OVERDRAFT if is_review else 1.0
+                ) * max_cost_usd
+                if spent < ceiling:
+                    cost_last_call = True
+                    state.cost_last_call_spent = True
+            if spent is not None and spent >= max_cost_usd and not cost_last_call:
+                # The cap is crossed with no closing call to give: a normal
+                # step that jumped past 100 %, or a spend at or beyond the
+                # closing call's ceiling. The task blocks on the cap (a granted
+                # last call that did not close was already closed
+                # ``partial``/``inconclusive`` in the branch above).
                 return self._make_result(
                     state, ctx, LoopOutcome.BLOCKED, reason="task cost cap"
                 )
@@ -2941,8 +3002,9 @@ class SpecialistLoop:
                 is_explorer=is_explorer,
             )
             last_step = max_steps > 0 and step_number == max_steps
-            if last_step:
-                # Last allowed step: ONLY the close tool of this task
+            if last_step or cost_last_call:
+                # Last allowed step (step budget spent) or the cost-driven
+                # closing call: ONLY the close tool of this task
                 # (finish_review on a review, finish_task otherwise) is
                 # offered; the model is told to close with what it
                 # established, what was not tested and why.
@@ -2956,12 +3018,23 @@ class SpecialistLoop:
                     _spec_tool_name(spec) == close_tool for spec in specs
                 ) else ()
             messages = copy.deepcopy(state.history)
+            # Fresh transient message per call: never written to
+            # state.history, so never persisted in agent_state.
+            body: str | None = None
             if max_steps > 0 and remaining is not None:
-                # Fresh transient message per call: never written to
-                # state.history, so never persisted in agent_state.
                 body = steps_remaining_message(max_steps, remaining)
                 if last_step:
                     body = f"{body}\n\n{last_step_instruction(is_review=is_review)}"
+            if cost_last_call and not last_step:
+                # The cost-exhaustion text says the COST budget is what runs
+                # out, never the steps (the step count may be far from spent).
+                assert spent is not None
+                cost_body = (
+                    f"{cost_last_call_message(spent, max_cost_usd)}\n\n"
+                    f"{last_call_cost_instruction(is_review=is_review)}"
+                )
+                body = cost_body if body is None else f"{body}\n\n{cost_body}"
+            if body is not None:
                 messages.append(LLMMessage(role="user", content=body))
             request = LLMRequest(
                 messages=messages,
@@ -3010,12 +3083,16 @@ class SpecialistLoop:
                 else []
             )
 
-            if state.known_cost_usd is not None and state.known_cost_usd >= self._limits.max_cost_usd:
+            if state.known_cost_usd is not None and state.known_cost_usd >= max_cost_usd:
                 # The crossing call is usually the most expensive one and
                 # often IS the close: a paid-for valid finish_task /
                 # finish_review (or a normal plain-text answer) still closes
                 # DONE. Anything else does not execute tools and blocks on
-                # the cap.
+                # the cap -- except on the cost's own closing call, which
+                # closes with the forced mechanism (work ``partial``, review
+                # ``inconclusive``) instead of blocking, and never calls the
+                # model again.
+                forced: LoopResult | None = None
                 finish_args: FinishTaskArgs | None = None
                 review_args: FinishReviewArgs | None = None
                 finish_index: int | None = None
@@ -3066,6 +3143,26 @@ class SpecialistLoop:
                     )
                     if criteria_error is None:
                         criteria_error = self._candidate_for_close(finish_args)
+                    if criteria_error is not None and cost_last_call:
+                        # The closing call the cost budget granted did not
+                        # produce a valid close: forced close, never blocked
+                        # and never a further call.
+                        state.history.append(response.as_message())
+                        for tool_call in calls:
+                            self._append_tool_message(
+                                state, tool_call, "error: task cost cap"
+                            )
+                        forced = await self._close_forced_partial(
+                            state=state,
+                            ctx=ctx,
+                            task_id=task_id,
+                            role=role,
+                            max_steps=max_steps,
+                            step_number=step_number,
+                            is_review=is_review,
+                            cause="cost",
+                        )
+                        return forced
                     if criteria_error is not None:
                         # The paid-for close does not answer the criteria: the
                         # task does not close on a cap it cannot answer.
@@ -3106,6 +3203,48 @@ class SpecialistLoop:
                         criteria=criteria_answer,
                         candidate_id=finish_args.candidate_id,
                     )
+                if cost_last_call:
+                    # The closing call the cost budget granted still did not
+                    # close (free text, another tool, empty answer): forced
+                    # close from what is stored, never blocked and never a
+                    # further call. A free-text answer is NOT a close here.
+                    if calls:
+                        state.history.append(response.as_message())
+                        for tool_call in calls:
+                            self._append_tool_message(
+                                state, tool_call, "error: task cost cap"
+                            )
+                    elif response.text.strip():
+                        state.history.append(response.as_message())
+                    return await self._close_forced_partial(
+                        state=state,
+                        ctx=ctx,
+                        task_id=task_id,
+                        role=role,
+                        max_steps=max_steps,
+                        step_number=step_number,
+                        is_review=is_review,
+                        cause="cost",
+                    )
+                if (
+                    is_review
+                    and state.known_cost_usd < COST_LAST_CALL_REVIEW_OVERDRAFT * max_cost_usd
+                ):
+                    # The reviewer's exception: a normal step jumped past the
+                    # cap without closing, and the spend is still under 1.5x
+                    # the cap. Nothing the crossing call asked runs (each call
+                    # answered as today, its text kept), the step is
+                    # checkpointed, and the next iteration grants the single
+                    # cost-driven closing call.
+                    if response.text.strip() or calls:
+                        state.history.append(response.as_message())
+                    for tool_call in calls:
+                        self._append_tool_message(state, tool_call, "error: task cost cap")
+                    state.bad_streak = 0
+                    blocked_save = await self._try_save(state, task_id, ctx)
+                    if blocked_save is not None:
+                        return blocked_save
+                    continue
                 if (
                     not calls
                     and response.text.strip()
@@ -3149,10 +3288,11 @@ class SpecialistLoop:
                 return self._make_result(state, ctx, LoopOutcome.BLOCKED, reason="task cost cap")
 
             if not calls:
-                if last_step:
-                    # The step budget is spent: the task closes from the last
-                    # response as it stands (work ``partial``, review
-                    # ``inconclusive`` with the same text as reasons, D5).
+                if last_step or cost_last_call:
+                    # The step or the cost budget is spent: the task closes
+                    # from the last response as it stands (work ``partial``,
+                    # review ``inconclusive`` with the same text as reasons,
+                    # D5).
                     return await self._close_forced_partial(
                         state=state,
                         ctx=ctx,
@@ -3162,6 +3302,7 @@ class SpecialistLoop:
                         max_steps=max_steps,
                         step_number=step_number,
                         is_review=is_review,
+                        cause="steps" if last_step else "cost",
                     )
                 no_calls_result = await self._handle_no_calls(
                     state, ctx, task_id, response, is_review=is_review
@@ -3184,7 +3325,8 @@ class SpecialistLoop:
                 offered=offered,
                 works=works,
                 step_number=step_number,
-                last_step=last_step,
+                last_step=last_step or cost_last_call,
+                last_step_cause="steps" if last_step else ("cost" if cost_last_call else "steps"),
             )
             if outcome.kind in ("pause_approval", "pause_human"):
                 assert outcome.pause_index is not None
@@ -3226,7 +3368,7 @@ class SpecialistLoop:
                 outcome.executed,
                 tool_outputs=outcome.tool_outputs,
             )
-            if last_step:
+            if last_step or cost_last_call:
                 return await self._close_forced_partial(
                     state=state,
                     ctx=ctx,
@@ -3236,6 +3378,7 @@ class SpecialistLoop:
                     max_steps=max_steps,
                     step_number=step_number,
                     is_review=is_review,
+                    cause="steps" if last_step else "cost",
                 )
 
         # The loop only exits here when the step budget is spent: a pending
@@ -3243,7 +3386,9 @@ class SpecialistLoop:
         # next model call would exceed the budget (checkpoints written before
         # per-role budgets could also land here). Close ``partial`` with the
         # model's last text and the tools that ran -- never an empty
-        # "max steps reached" row and never clean.
+        # "max steps reached" row and never clean. A model that crossed the
+        # COST cap on that last allowed step names the cost as the cause, never
+        # the steps.
         if max_steps > 0:
             return await self._close_forced_partial(
                 state=state,
@@ -3253,6 +3398,12 @@ class SpecialistLoop:
                 max_steps=max_steps,
                 step_number=state.steps,
                 is_review=is_review,
+                cause=(
+                    "cost"
+                    if state.known_cost_usd is not None
+                    and state.known_cost_usd >= max_cost_usd
+                    else "steps"
+                ),
             )
         return self._make_result(state, ctx, LoopOutcome.BLOCKED, reason="max steps reached")
 
@@ -3267,6 +3418,7 @@ class SpecialistLoop:
         step_number: int,
         response: LLMResponse | None = None,
         is_review: bool = False,
+        cause: str = "steps",
     ) -> LoopResult:
         """Close the task ``partial`` when the model did not finish on its last step.
 
@@ -3278,6 +3430,10 @@ class SpecialistLoop:
         A review task (D5) has no ``partial``: the budget-closed review
         closes ``inconclusive`` with the same text as its reasons, never a
         verdict it did not reach.
+
+        *cause* is ``"steps"`` (the step budget ran out) or ``"cost"`` (the
+        cost-driven closing call was granted and the model still did not
+        close): the forced summary names the real one.
         """
         if response is not None:
             if response.tool_calls:
@@ -3297,6 +3453,7 @@ class SpecialistLoop:
             executed_tools=self._executed_tools_in_history(state),
             steps=step_number if step_number else max_steps,
             max_steps=max_steps,
+            cause=cause,
         )
         blocked_save = await self._try_save(state, task_id, ctx)
         if blocked_save is not None:
