@@ -16,7 +16,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from pwnproxy.services.hunt.service import HuntService
-from pwnproxy.services.hunt.storage import HuntRunORM, HuntStorage
+from pwnproxy.services.hunt.storage import HuntRunORM, HuntStorage, utc_now_iso
 from pwnproxy.services.pwnagent.storage import HuntTurnORM, PwnAgentStorage
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.api_token import SCOPE_AGENT, write_token
@@ -106,15 +106,20 @@ def agent_headers(tmp_path, monkeypatch):
 
 
 async def _make_running_turn(engine, run_id: str) -> int:
-    """Insert a ``running`` turn for *run_id* (the cut in flight)."""
+    """Insert a ``running`` turn for *run_id* (the cut in flight).
+
+    ``started_at``/``created_at`` are the current UTC instant: a running
+    turn's duration counts up to *now*, so a fixed past date would read as
+    hours of work and reach the run's duration limit."""
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory() as session:
+        now = utc_now_iso()
         row = HuntTurnORM(
             run_id=run_id,
             state="running",
             trigger="kickoff",
-            created_at="2026-12-31T00:00:00+00:00",
-            started_at="2026-12-31T00:00:00+00:00",
+            created_at=now,
+            started_at=now,
         )
         session.add(row)
         await session.commit()
@@ -167,7 +172,14 @@ class TestPauseHappyPath:
                     "requests_per_host": 1000,
                     "idle_turns": 5,
                 },
-                "usage": None,
+                "usage": {
+                    "cost_usd": 0.0,
+                    "cost_unknown_calls": 0,
+                    "llm_calls": 0,
+                    "duration_s": 0,
+                    "idle_turns": None,
+                    "requests": None,
+                },
             },
         )
         turns = client.get(f"{BASE}/turns", params={"run_id": run_id}).json()["data"]
@@ -247,12 +259,13 @@ class TestPauseHappyPath:
         async def _flag_running_turn() -> None:
             factory = async_sessionmaker(pwnagent_app.engine, expire_on_commit=False)
             async with factory() as session:
+                now = utc_now_iso()
                 row = HuntTurnORM(
                     run_id=run_id,
                     state="running",
                     trigger="kickoff",
-                    created_at="2026-12-31T00:00:00+00:00",
-                    started_at="2026-12-31T00:00:00+00:00",
+                    created_at=now,
+                    started_at=now,
                 )
                 session.add(row)
                 await session.commit()
@@ -298,7 +311,14 @@ class TestStateAutonomy:
                 "requests_per_host": 1000,
                 "idle_turns": 5,
             },
-            "usage": None,
+            "usage": {
+                "cost_usd": 0.0,
+                "cost_unknown_calls": 0,
+                "llm_calls": 0,
+                "duration_s": 0,
+                "idle_turns": None,
+                "requests": None,
+            },
         }
 
     def test_closed_run_autonomy_carries_closed_by_person_end_reason(self, pwnagent_app):

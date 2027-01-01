@@ -8,14 +8,17 @@ Two sources:
 
 - The finished turns of ``hunt_turns``, summed in SQL: known cost, calls
   that reported no price, and the model calls the turn sent.
-- Optionally, the LIVE :class:`~pwnproxy.services.pwnagent.metering.MeteredLLM`
-  of a turn that is still running (the worker has it; the row is still
-  ``running`` and carries no figures yet). Its numbers are added on top.
+- The ``running`` turn of the run, read one of two ways. When the caller
+  holds the LIVE :class:`~pwnproxy.services.pwnagent.metering.MeteredLLM`
+  for it, those numbers are added on top and the row's own figures are
+  ignored. When no meter is given (the REST routes, a supervisor, a cold
+  read), the figures already checkpointed on the ``running`` row by
+  ``checkpoint_turn`` are added instead -- a turn killed mid-flight keeps
+  what it spent.
 
-Double counting is impossible by construction: the SQL side sums only the
-turns that are NOT ``running``, so a running turn is read either from the
-database (once it is finished) or from the live meter (while it runs),
-never both.
+Double counting is impossible by construction: a ``running`` turn is read
+either from the live meter or from its checkpointed row, never both, and a
+finished turn is only ever read from SQL.
 
 Time is working time, not wall-clock since the run started: the sum of
 ``ended_at - started_at`` of the run's turns, with a turn still running
@@ -145,7 +148,10 @@ async def read_run_usage(
             caller has it (the worker owns it while the turn executes).
             Its cost, unpriced-call count and call count are added to the
             finished turns' sums -- the running row itself is excluded from
-            the SQL side exactly so it can never be counted twice.
+            the SQL side exactly so it can never be counted twice. When
+            ``None``, the figures checkpointed on the ``running`` row
+            (``cost``, ``cost_unknown_calls``, ``llm_calls``) are added
+            instead.
         now: The instant a still-running turn is counted up to (defaults to
             the current UTC time); tests pass a fixed one.
 
@@ -174,6 +180,25 @@ async def read_run_usage(
         cost_usd = float(totals[0] or 0.0)
         cost_unknown_calls = int(totals[1] or 0)
         llm_calls = int(totals[2] or 0)
+
+        # A running turn's checkpointed figures count only when the caller
+        # has no live meter for it; with a meter they would be counted twice.
+        if metered is None:
+            running_totals = (
+                await session.execute(
+                    select(
+                        func.coalesce(func.sum(HuntTurnORM.cost), 0.0),
+                        func.coalesce(func.sum(HuntTurnORM.cost_unknown_calls), 0),
+                        func.coalesce(func.sum(HuntTurnORM.llm_calls), 0),
+                    ).where(
+                        HuntTurnORM.run_id == run_id,
+                        HuntTurnORM.state == TurnState.RUNNING.value,
+                    )
+                )
+            ).one()
+            cost_usd += float(running_totals[0] or 0.0)
+            cost_unknown_calls += int(running_totals[1] or 0)
+            llm_calls += int(running_totals[2] or 0)
 
         # Spans of every turn of the run that is not queued: a queued turn
         # never ran. A turn that never ended (running) counts up to *now*.
