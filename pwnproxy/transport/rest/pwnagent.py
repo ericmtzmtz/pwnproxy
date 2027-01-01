@@ -59,7 +59,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from pwnproxy.services.hunt.contracts import HuntRunOrigin
 from pwnproxy.services.hunt.sanitize import FieldTooLarge
-from pwnproxy.services.hunt.service import HuntRunNotFound, HuntService
+from pwnproxy.services.hunt.service import HuntActiveRunConflict, HuntRunNotFound, HuntService
 from pwnproxy.services.pwnagent import lifecycle
 from pwnproxy.services.pwnagent.api_client import ApiReply
 from pwnproxy.services.pwnagent.brake import brake_status
@@ -616,19 +616,29 @@ def _unusable_models_notice(unusable: list[dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
+def _scope_gate_refusal(context: _PwnAgentContext) -> str | None:
+    """The scope-gate sentence, or ``None`` when the scope allows work (D15).
+
+    The target policy's own verdict (scope on with at least one include rule),
+    reworded by :func:`build_target_blocked_message`. A missing or
+    non-``ScopeConfig`` scope fails closed (off). Shared by ``kick`` and by
+    ``resume`` (a resume puts a paused run back to work: same gate).
+    """
+    scope = getattr(context.manager, "scope", None) if context.manager is not None else None
+    gate = scope.target_gate_code() if isinstance(scope, ScopeConfig) else TARGET_SCOPE_OFF
+    if gate is None:
+        return None
+    return build_target_blocked_message(gate, job="Pwnagent")
+
+
 def _kick_scope_gate(
     context: _PwnAgentContext = Depends(_resolve_pwnagent_context),
 ) -> None:
     """Kick-only global scope gate (D15): ``409`` unless the scope is on
-    with at least one include rule -- the target policy's own verdict,
-    reworded by :func:`build_target_blocked_message`. A missing or
-    non-``ScopeConfig`` scope fails closed (off)."""
-    scope = getattr(context.manager, "scope", None) if context.manager is not None else None
-    gate = scope.target_gate_code() if isinstance(scope, ScopeConfig) else TARGET_SCOPE_OFF
-    if gate is not None:
-        raise HTTPException(
-            status_code=409, detail=build_target_blocked_message(gate, job="Pwnagent")
-        )
+    with at least one include rule."""
+    refusal = _scope_gate_refusal(context)
+    if refusal is not None:
+        raise HTTPException(status_code=409, detail=refusal)
 
 
 async def _resolve_run(
@@ -729,9 +739,15 @@ async def kick(
     if any(run["status"] in _ACTIVE_STATUSES for run in listing.item["runs"]):
         raise HTTPException(status_code=409, detail=_ACTIVE_RUN_EXISTS_DETAIL)
     policy, unusable = await _build_model_policy(request)
-    run_change = await context.hunt.create_run(
-        origin=HuntRunOrigin.PWNAGENT, model_policy=policy
-    )
+    try:
+        run_change = await context.hunt.create_run(
+            origin=HuntRunOrigin.PWNAGENT, model_policy=policy
+        )
+    except HuntActiveRunConflict:
+        # A concurrent kick won the race between the listing and the insert
+        # (pwnagent-autonomy D1: the single-active-run check is in the same
+        # transaction). Same 409 string the pre-check answers.
+        raise HTTPException(status_code=409, detail=_ACTIVE_RUN_EXISTS_DETAIL) from None
     run_id = str(run_change.item["id"])
     events: tuple[dict[str, Any], ...] = listing.events
     # DESIGN D8: ``run_started`` fires ONCE per pwnagent-origin run, right
@@ -802,13 +818,19 @@ async def state(request: Request, run_id: str | None = Query(default=None)):
             counts[task["status"]] += 1
     recent = (await context.service.list_recent_messages(resolved_id, limit=1)).item["messages"]
     participants = (await context.service.list_participants()).item["participants"]
+    from pwnproxy.services.pwnagent.autonomy import active_pwnagent_run_id, autonomy_for_run
+
+    other_active = await active_pwnagent_run_id(context.engine, exclude=resolved_id)
+    autonomy = await autonomy_for_run(
+        context.engine, run_change.item, active_other_run=other_active
+    )
     _publish_hunt_events(
         request,
         session_id=context.session_name,
         events=(*events, *approvals_change.events, *run_change.events),
     )
     return {
-        "run": run_change.item,
+        "run": {**run_change.item, "autonomy": autonomy},
         "counts": counts,
         "pending_approvals": [
             row for row in approvals_change.item["approvals"] if row["status"] == "pending"
@@ -1260,6 +1282,105 @@ async def stop_run(
         "cancelled_queued": cancelled is not None,
         "flagged_running": flagged is not None,
     }
+
+
+# ── Pause / resume (pwnagent-autonomy, contract section 4) ───────────────────
+
+
+def _pause_conflict(exc: Any) -> HTTPException:
+    """Map a :class:`autonomy.PauseRefused` to its ``409`` ``{code, text}``."""
+    return HTTPException(status_code=409, detail=exc.detail())
+
+
+@router.post("/runs/{run_id}/pause")
+async def pause_run(
+    request: Request,
+    run_id: str,
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _full: None = Depends(require_scope("full")),
+):
+    """Pause a pwnagent run (contract section 4, task 1.2).
+
+    Token ``full``. No body. Answers ``200 {run}``: the run carries
+    ``status: paused`` and its ``autonomy`` object, whose ``state`` is
+    ``pausing`` while the in-flight turn has not been cut yet or ``paused``
+    when nothing was in flight. Repeating it answers the same item.
+
+    The pause takes effect at each specialist's current step: the in-flight
+    model call is cut, an already-sent request has up to 10 s to record its
+    response, and the run's background tasks (scans, Cartographer, plugin
+    actions) are cancelled. A paused run allows kicking or resuming another
+    one, keeps its tasks and progress, and resumes from the checkpoint.
+
+    Errors: ``404`` unknown run; ``409`` ``{code, text}`` --
+    ``run_closed`` (terminal run), ``external_run`` (not opened by PwnAgent);
+    ``403`` without the ``full`` token.
+    """
+    from pwnproxy.services.pwnagent.autonomy import PauseRefused
+    from pwnproxy.services.pwnagent.autonomy import pause_run as _pause_run
+
+    context = _resolve_pwnagent_context(request)
+    task_store = getattr(request.app.state, "task_store", None)
+    if task_store is None and context.manager is not None:
+        task_store = getattr(context.manager, "task_store", None)
+    try:
+        outcome = await _pause_run(
+            context.engine,
+            run_id,
+            task_store=task_store,
+            service=context.service,
+        )
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PauseRefused as exc:
+        raise _pause_conflict(exc) from None
+    _publish_hunt_events(
+        request, session_id=context.session_name, events=outcome["events"]
+    )
+    return {"run": outcome["run"]}
+
+
+@router.post("/runs/{run_id}/resume")
+async def resume_run(
+    request: Request,
+    run_id: str,
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _full: None = Depends(require_scope("full")),
+):
+    """Resume a paused pwnagent run (contract section 4, task 1.2).
+
+    Token ``full``. No body. Answers ``200 {run}`` with the run's
+    ``autonomy`` object. Already active: idempotent (the same item, nothing
+    enqueued). Resume during ``pausing`` cancels the pause. Otherwise the run
+    goes back to ``awaiting_approval`` if a pending approval remains, else
+    ``running``, and a turn continues the tasks kept ``in_progress`` from
+    their checkpoint.
+
+    Errors: ``404`` unknown run; ``409`` ``{code, text}`` --
+    ``run_closed``, ``external_run``, ``other_run_active`` (with
+    ``detail.run_id`` naming the active run), ``scope_disabled`` (the session
+    scope is off or has no include rule: the same gate ``kick`` applies; not
+    checked when the run is already active); ``403`` without ``full``.
+    """
+    from pwnproxy.services.pwnagent.autonomy import PauseRefused
+    from pwnproxy.services.pwnagent.autonomy import resume_run as _resume_run
+
+    context = _resolve_pwnagent_context(request)
+    try:
+        outcome = await _resume_run(
+            context.engine,
+            run_id,
+            scope_gate=lambda: _scope_gate_refusal(context),
+            service=context.service,
+        )
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PauseRefused as exc:
+        raise _pause_conflict(exc) from None
+    _publish_hunt_events(
+        request, session_id=context.session_name, events=outcome["events"]
+    )
+    return {"run": outcome["run"]}
 
 
 # ── Participants (D10) ───────────────────────────────────────────────────────

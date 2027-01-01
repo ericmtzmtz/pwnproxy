@@ -1896,3 +1896,388 @@ async def test_loop_pinned_fallback_chain_branch_leaves_effort_unresolved(make_e
     assert result.outcome is LoopOutcome.DONE
     sent = fake.calls[0]
     assert (sent.effort, sent.thinking, sent.effort_resolved) == (None, None, False)
+
+# ── pwnagent-autonomy D1: pause at a step boundary ──────────────────────────────
+
+
+def _stored_tool_messages(history: list[dict]) -> dict[str, str]:
+    """``tool_call_id -> content`` of the saved JSON history's tool messages."""
+    return {
+        str(m["tool_call_id"]): str(m.get("content") or "")
+        for m in history
+        if m.get("role") == "tool" and m.get("tool_call_id")
+    }
+
+
+def _paused_loop(env: _Env, fake: FakeLLMClient, flag: dict, *, registry=None, **kwargs):
+    async def _pause() -> bool:
+        return bool(flag["on"])
+
+    return SpecialistLoop(
+        service=env.service,
+        agents=env.agents,
+        get_scope=lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        llm=fake,
+        registry=registry if registry is not None else _registry(env.recorder),
+        limits=LoopLimits(),
+        llm_settings=_test_llm_settings(),
+        pause_requested=_pause,
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_pause_grace_result_enters_the_checkpoint_and_resume_does_not_repeat_it(make_env):
+    """A request that finishes inside the pause grace keeps its result in the
+    saved history; the calls after it get their "not executed; run paused"
+    answer; a resume continues from that checkpoint without calling the
+    handler again."""
+    from pwnproxy.services.pwnagent import loop as loop_module
+
+    env = await make_env()
+
+    gate = asyncio.Event()
+    sent: list[str] = []
+
+    async def slow_handler(ctx: ToolContext, args: BaseModel) -> ToolResult:
+        sent.append(args.url)  # type: ignore[attr-defined]
+        gate.set()
+        await asyncio.sleep(0.05)  # finishes inside the 1.5s grace
+        return ToolResult(ok=True, content="recorded flow 9")
+
+    registry = _registry(env.recorder)
+    registry["repeater_send"] = ToolDefinition(
+        name="repeater_send", description="Send a request.", tool_class="request",
+        args_model=_UrlArgs, handler=slow_handler,
+        targets=lambda model: (RequestTarget(url=model.url),),
+    )
+    flag = {"on": False}
+    fake1 = FakeLLMClient([
+        _resp(calls=[
+            _call("c1", "repeater_send", {"url": "https://example.com/a"}),
+            _call("c2", "repeater_send", {"url": "https://example.com/b"}),
+            _call("c3", "get_flow", {"flow_id": 9}),
+        ])
+    ])
+    loop = _paused_loop(env, fake1, flag, registry=registry)
+    task = asyncio.ensure_future(loop.run(env.task_id))
+    await gate.wait()
+    flag["on"] = True
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    saved = await env.stored_state()
+    tool_msgs = _stored_tool_messages(saved["history"])
+    assert (
+        sent,
+        "recorded flow 9" in tool_msgs["c1"],
+        tool_msgs["c2"],
+        tool_msgs["c3"],
+        saved["request_calls"],
+    ) == (["https://example.com/a"], True,
+          loop_module.PAUSE_NOT_EXECUTED_MESSAGE,
+          loop_module.PAUSE_NOT_EXECUTED_MESSAGE, 1)
+
+    # Resume: the same checkpoint continues with the next model call; the
+    # handler is never called again for the request that already finished.
+    flag["on"] = False
+    fake2 = FakeLLMClient([_resp(calls=[_finish(status="clean", summary="done")])])
+    result = await _paused_loop(env, fake2, flag, registry=registry).run(env.task_id)
+    assert (result.outcome, result.status, sent) == (LoopOutcome.DONE, "clean", ["https://example.com/a"])
+    assert_history_complete(fake2.calls[0].messages)
+
+
+@pytest.mark.asyncio
+async def test_pause_before_a_request_answers_the_call_and_stops_without_calling_it(make_env):
+    """A pause that lands between two calls of one response: the next request
+    is not sent; every remaining call gets its answer and the loop stops."""
+    from pwnproxy.services.pwnagent import loop as loop_module
+
+    env = await make_env()
+
+    flag = {"on": False}
+
+    async def flip_handler(ctx: ToolContext, args: BaseModel) -> ToolResult:
+        flag["on"] = True  # the pause lands while the first request runs
+        return ToolResult(ok=True, content="first done")
+
+    registry = _registry(env.recorder)
+    registry["repeater_send"] = ToolDefinition(
+        name="repeater_send", description="Send a request.", tool_class="request",
+        args_model=_UrlArgs, handler=flip_handler,
+        targets=lambda model: (RequestTarget(url=model.url),),
+    )
+    fake = FakeLLMClient([
+        _resp(calls=[
+            _call("c1", "repeater_send", {"url": "https://example.com/a"}),
+            _call("c2", "repeater_send", {"url": "https://example.com/b"}),
+        ])
+    ])
+    with pytest.raises(asyncio.CancelledError):
+        await _paused_loop(env, fake, flag, registry=registry).run(env.task_id)
+    saved = await env.stored_state()
+    tool_msgs = _stored_tool_messages(saved["history"])
+    assert (
+        "first done" in tool_msgs["c1"],
+        tool_msgs["c2"],
+        len(fake.calls),
+    ) == (True, loop_module.PAUSE_NOT_EXECUTED_MESSAGE, 1)
+
+
+@pytest.mark.asyncio
+async def test_pause_at_the_step_boundary_stops_before_the_next_model_call(make_env):
+    """The pause is noticed at the boundary before the next model call: the
+    second response is never requested and the checkpoint holds only step 1."""
+    env = await make_env()
+    flag = {"on": False}
+    fake = FakeLLMClient([
+        _resp(calls=[_call("c1", "get_flow", {"flow_id": 1})]),
+        _resp(calls=[_finish(status="clean", summary="should not be used")]),
+    ])
+
+    async def flip_progress(_progress) -> None:
+        flag["on"] = True
+
+    with pytest.raises(asyncio.CancelledError):
+        await _paused_loop(env, fake, flag, on_progress=flip_progress).run(env.task_id)
+    saved = await env.stored_state()
+    assert (len(fake.calls), saved["steps"], _executed_names(env)) == (1, 1, ["get_flow"])
+
+# ── pwnagent-autonomy D1 review: grace/cancel edge cases ────────────────────────
+
+
+def _patch_definition(handler, *, tool_class="request"):
+    return ToolDefinition(
+        name="repeater_send",
+        description="d",
+        tool_class=tool_class,
+        args_model=_UrlArgs,
+        handler=handler,
+        targets=lambda model: (RequestTarget(url=model.url),),
+    )
+
+
+def _bare_loop(paused: dict | None = None) -> SpecialistLoop:
+    loop = object.__new__(SpecialistLoop)
+    if paused is not None:
+        async def _paused() -> bool:
+            return bool(paused["on"])
+
+        loop._pause_requested = _paused
+    else:
+        loop._pause_requested = None
+    return loop
+
+
+@pytest.mark.asyncio
+async def test_grace_expiry_cancels_and_awaits_the_still_running_handler(monkeypatch):
+    """Past the grace the handler is CANCELLED and awaited (the docstring
+    promises it): it must stop running, not keep going in the background."""
+    from pwnproxy.services.pwnagent import loop as loop_module
+
+    monkeypatch.setattr(loop_module, "PAUSE_REQUEST_GRACE_S", 0.05)
+    stopped = asyncio.Event()
+
+    class _Args(BaseModel):
+        url: str = "https://example.com/"
+
+    async def _handler(ctx: ToolContext, args: BaseModel) -> ToolResult:
+        try:
+            await asyncio.sleep(5.0)
+        finally:
+            stopped.set()
+        return ToolResult(ok=True, content="late")
+
+    paused = {"on": True}
+    loop = _bare_loop(paused)
+    task = asyncio.ensure_future(
+        loop._run_tool(_patch_definition(_handler), _Args(), "task-1", "run-1", ROLE)
+    )
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stopped.is_set() is True
+
+
+@pytest.mark.asyncio
+async def test_second_cancel_during_the_grace_cancels_and_awaits_the_handler(monkeypatch):
+    """A second cancellation during the grace propagates, and the handler is
+    cancelled and awaited on the way out (never left running)."""
+    from pwnproxy.services.pwnagent import loop as loop_module
+
+    monkeypatch.setattr(loop_module, "PAUSE_REQUEST_GRACE_S", 0.4)
+    stopped = asyncio.Event()
+
+    class _Args(BaseModel):
+        url: str = "https://example.com/"
+
+    async def _handler(ctx: ToolContext, args: BaseModel) -> ToolResult:
+        try:
+            await asyncio.sleep(30.0)
+        finally:
+            stopped.set()
+        return ToolResult(ok=True, content="late")
+
+    paused = {"on": True}
+    loop = _bare_loop(paused)
+    task = asyncio.ensure_future(
+        loop._run_tool(_patch_definition(_handler), _Args(), "task-1", "run-1", ROLE)
+    )
+    await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.05)  # inside the grace
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stopped.is_set() is True
+
+
+@pytest.mark.asyncio
+async def test_handler_raising_inside_the_grace_becomes_the_error_tool_message(monkeypatch):
+    """A handler that fails within the grace is answered with the same
+    ``error: tool ... failed`` message a normal failure gets (the exception
+    must not escape the ``except Exception`` shaping)."""
+    from pwnproxy.services.pwnagent import loop as loop_module
+
+    monkeypatch.setattr(loop_module, "PAUSE_REQUEST_GRACE_S", 0.5)
+
+    class _Args(BaseModel):
+        url: str = "https://example.com/"
+
+    async def _handler(ctx: ToolContext, args: BaseModel) -> ToolResult:
+        await asyncio.sleep(0.02)
+        raise RuntimeError("boom inside grace")
+
+    paused = {"on": True}
+    loop = _bare_loop(paused)
+    task = asyncio.ensure_future(
+        loop._run_tool(_patch_definition(_handler), _Args(), "task-1", "run-1", ROLE)
+    )
+    await asyncio.sleep(0.01)
+    task.cancel()
+    content, ok, raw = await task
+    assert (
+        ok,
+        "error: tool repeater_send failed: RuntimeError: boom inside grace" in raw,
+        content.startswith("<tool_output") and "boom inside grace" in content,
+    ) == (False, True, True)
+
+
+@pytest.mark.asyncio
+async def test_handler_already_done_on_cancel_keeps_its_result_when_paused(monkeypatch):
+    """A handler that completed before the cancellation was delivered keeps
+    its result when the run is paused (the turn must not throw away the
+    response it already recorded)."""
+    from pwnproxy.services.pwnagent import loop as loop_module
+
+    monkeypatch.setattr(loop_module, "PAUSE_REQUEST_GRACE_S", 0.2)
+
+    class _Args(BaseModel):
+        url: str = "https://example.com/"
+
+    async def _handler(ctx: ToolContext, args: BaseModel) -> ToolResult:
+        # Cancel the running loop task on the very next loop iteration: the
+        # handler has finished, but the cancellation is delivered before the
+        # shield await resumes, so ``handler_task.done()`` is True when the
+        # settle runs.
+        asyncio.get_running_loop().call_soon(running.cancel)
+        return ToolResult(ok=True, content="recorded in time")
+
+    paused = {"on": True}
+    loop = _bare_loop(paused)
+    running = asyncio.ensure_future(
+        loop._run_tool(_patch_definition(_handler), _Args(), "task-1", "run-1", ROLE)
+    )
+    content, ok, raw = await running
+    assert (ok, "recorded in time" in raw) == (True, True)
+
+
+@pytest.mark.asyncio
+async def test_pause_cancellation_is_latched_when_the_run_is_resumed_during_the_grace(make_env):
+    """Once a pause cancellation was absorbed (grace ran), the loop latches
+    it: even if the run is resumed during the grace, the loop stops at the
+    next boundary instead of running on as an orphan of the ended observer."""
+
+    env = await make_env()
+    gate = asyncio.Event()
+
+    async def slow_handler(ctx: ToolContext, args: BaseModel) -> ToolResult:
+        gate.set()
+        await asyncio.sleep(0.15)  # finishes inside the grace, after the resume
+        return ToolResult(ok=True, content="done in grace")
+
+    registry = _registry(env.recorder)
+    registry["repeater_send"] = _patch_definition(slow_handler)
+    flag = {"on": False}
+    fake = FakeLLMClient([
+        _resp(calls=[_call("c1", "repeater_send", {"url": "https://example.com/a"})]),
+        _resp(calls=[_finish(status="clean", summary="should not be used")]),
+    ])
+    loop = _paused_loop(env, fake, flag, registry=registry)
+    task = asyncio.ensure_future(loop.run(env.task_id))
+    await gate.wait()
+    flag["on"] = True
+    task.cancel()
+    # The run is resumed DURING the grace: the pause flag is off again.
+    await asyncio.sleep(0.02)
+    flag["on"] = False
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (len(fake.calls), await loop._is_paused()) == (1, True)
+
+
+@pytest.mark.asyncio
+async def test_approved_request_paused_before_resume_stays_pending_and_runs_once_on_resume(make_env):
+    """An approved call is NOT answered "not executed; run paused" when the
+    run is paused: the approved pending stays intact (started=False, the call
+    unexecuted, the request not counted), and the resume sends it exactly once."""
+
+    env = await make_env(modes={"repeater_send": "ask"})
+
+    async def _handler(ctx: ToolContext, args: BaseModel) -> ToolResult:
+        env.recorder.append(("repeater_send", ctx, args))
+        return ToolResult(ok=True, content="sent once")
+
+    registry = _registry(env.recorder)
+    registry["repeater_send"] = _patch_definition(_handler)
+    fake1 = FakeLLMClient(
+        [_resp(calls=[
+            _call("c1", "repeater_send", {"url": "https://example.com/a"}),
+            _call("c2", "get_flow", {"flow_id": 3}),
+        ])]
+    )
+    first = await _paused_loop(env, fake1, {"on": False}, registry=registry).run(env.task_id)
+    assert first.outcome is LoopOutcome.NEEDS_APPROVAL
+    assert env.recorder == []
+
+    # Paused when the resume starts: the approved call is NOT executed and the
+    # pending is left intact for the resume that follows.
+    flag = {"on": True}
+    fake2 = FakeLLMClient([])  # no model call may happen when paused
+    paused = await _paused_loop(env, fake2, flag, registry=registry).run(
+        env.task_id, resume=ResumeInput(kind="approved")
+    )
+    saved = await env.stored_state()
+    assert (
+        paused.outcome,
+        env.recorder,
+        saved["pending"]["started"],
+        saved["pending"]["call"]["id"],
+        saved["request_calls"],
+        fake2.calls,
+    ) == (LoopOutcome.NEEDS_APPROVAL, [], False, "c1", 0, [])
+    assert "not executed; run paused" not in str(saved["history"])
+
+    # Resume: the approved call runs exactly once and the loop continues.
+    flag["on"] = False
+    fake3 = FakeLLMClient([_resp(calls=[_finish(status="clean", summary="all checked")])])
+    done = await _paused_loop(env, fake3, flag, registry=registry).run(
+        env.task_id, resume=ResumeInput(kind="approved")
+    )
+    after = await env.stored_state()
+    assert (
+        done.outcome,
+        [name for name, _ctx, _args in env.recorder],
+        after["request_calls"],
+    ) == (LoopOutcome.DONE, ["repeater_send", "get_flow"], 1)

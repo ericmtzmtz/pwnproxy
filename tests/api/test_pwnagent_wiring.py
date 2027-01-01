@@ -670,3 +670,81 @@ def test_wired_worker_digest_reads_a_stored_finding_from_the_scanner_engine(tmp_
                 await eng.dispose()
 
     asyncio.run(scenario())
+
+
+def test_background_job_recorder_uses_the_activated_sessions_task_store(tmp_path, monkeypatch):
+    """Point 8: after a session switch the background-job recorder installed by
+    the wiring points at the NEW session's ``task_store``, not the boot one.
+
+    A run in session B is paused and records a task through the recorder the
+    wiring installed on the switch: the task must be cancelled in B's store
+    (and A's store must be untouched)."""
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(tmp_path / "cfg"))
+    (tmp_path / "cfg").mkdir(parents=True, exist_ok=True)
+
+    async def scenario() -> None:
+        from apps.api.server import install_pwnagent_worker_wiring
+        from pwnproxy.services.hunt.contracts import HuntRunOrigin
+        from pwnproxy.services.pwnagent import autonomy as autonomy_module
+        from pwnproxy.services.session.store import TaskStore
+
+        engine_a = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'a.db').as_posix()}"
+        )
+        engine_b = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'b.db').as_posix()}"
+        )
+        agents_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'agents.db').as_posix()}"
+        )
+        manager = _FakeManager({"a": engine_a, "b": engine_b})
+        store_a = TaskStore(engine_a)
+        store_b = TaskStore(engine_b)
+        await store_a.init()
+        await store_b.init()
+        manager.task_store = store_a  # the BOOT store
+        app.state.agents_storage = AgentsStorage(agents_engine)
+        worker = None
+        try:
+            for engine in (engine_a, engine_b):
+                await HuntStorage(engine).create_table()
+                await PwnAgentStorage(engine).create_table()
+            await install_pwnagent_worker_wiring(
+                manager, hook_bus=_RecordingBus(), llm=object()
+            )
+            # The switch A -> B: _point_engines already set B's TaskStore,
+            # then the change hook re-activates the wiring.
+            manager.active_name = "b"
+            manager.task_store = store_b
+            await manager._on_session_change("b")
+            worker = app.state.pwnagent_worker
+            assert worker is not None
+
+            run = (await HuntService(engine_b).create_run(origin=HuntRunOrigin.PWNAGENT)).item
+            run_b = str(run["id"])
+            await HuntService(engine_b).pause_run(
+                run_b, pause_by="person", pause_reason="requested"
+            )
+            task_b = await store_b.create("scan", {"url": "https://example.com/b"})
+            await store_b.update(task_b, status="running")
+            task_a = await store_a.create("scan", {"url": "https://example.com/a"})
+            await store_a.update(task_a, status="running")
+
+            await autonomy_module.record_launched_task(run_b, task_b)
+
+            assert (
+                (await store_b.get(task_b))["status"],
+                (await store_a.get(task_a))["status"],
+            ) == ("cancelled", "running")
+        finally:
+            if worker is not None:
+                await worker.stop()
+            for attribute in ("pwnagent_worker", "pwnagent_api", "agents_storage"):
+                if hasattr(app.state, attribute):
+                    delattr(app.state, attribute)
+            await store_a.cancel_all()
+            await store_b.cancel_all()
+            for engine in (engine_a, engine_b, agents_engine):
+                await engine.dispose()
+
+    asyncio.run(scenario())

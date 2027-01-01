@@ -570,12 +570,26 @@ class PwnAgentWorker:
             )
         )
         cut: dict[str, tuple[str, str]] = {}
+        flag_seen_unpaused = False
 
         async def _watch() -> None:
+            from pwnproxy.services.pwnagent.autonomy import is_run_paused
+
+            nonlocal flag_seen_unpaused
             while not turn_task.done():
                 await asyncio.sleep(self._poll_interval_s)
                 if self._session_changed(session_name):
                     cut["value"] = ("session changed", "cancelled")
+                    turn_task.cancel()
+                    return
+                engine = self._engine()
+                paused_now = engine is not None and await is_run_paused(engine, run_id)
+                if paused_now:
+                    # pwnagent-autonomy D1: a pause cuts the in-flight model
+                    # call right away; the loop's request grace lets an
+                    # already-sent request finish. The cut keeps the run's
+                    # tasks in_progress (_cut_turn) so resume picks them up.
+                    cut["value"] = ("run paused", "cancelled")
                     turn_task.cancel()
                     return
                 try:
@@ -583,10 +597,22 @@ class PwnAgentWorker:
                 except Exception:
                     logger.warning("cancel observer could not read turn %s", turn_id, exc_info=True)
                     continue
-                if current["cancel_requested"]:
+                if not current["cancel_requested"]:
+                    flag_seen_unpaused = False
+                    continue
+                if flag_seen_unpaused:
+                    # The flag is still set on the poll after the one that saw
+                    # it on a run that was not paused: a manual cancel. (A
+                    # pause's own flag is cut by the pause check above; a resume
+                    # that cleared it in between means the turn keeps running.)
                     cut["value"] = ("turn cancelled", "cancelled")
                     turn_task.cancel()
                     return
+                # The flag is set but the run is not paused: either a manual
+                # cancel, or a resume in progress (resume_run sets the run to
+                # running before it clears the pause's flag). Cut only on the
+                # next poll if the flag is still set then.
+                flag_seen_unpaused = True
 
         watcher = asyncio.create_task(_watch())
         try:
@@ -604,7 +630,16 @@ class PwnAgentWorker:
             return None, "turn timeout", "failed"
         except asyncio.CancelledError:
             if "value" not in cut:
-                raise
+                # The loop itself saw the pause at a step boundary and raised
+                # CancelledError: nobody cancelled the task from outside (the
+                # awaited shield never propagates a cancel into turn_task), so
+                # ``turn_task.cancelled()`` proves the turn ended itself. The
+                # run need not still be paused: a resume landing after that
+                # boundary must not turn the pause cut into a release.
+                if turn_task.done() and turn_task.cancelled():
+                    cut["value"] = ("run paused", "cancelled")
+                else:
+                    raise
             error, state = cut["value"]
             await asyncio.gather(turn_task, return_exceptions=True)
             await self._cut_turn(run_id, turn_id, error, state, metered)
@@ -616,11 +651,43 @@ class PwnAgentWorker:
     async def _cut_turn(
         self, run_id: str, turn_id: int, error: str, state: str, metered: MeteredLLM
     ) -> None:
-        """Shared cleanup for timeout / cost cap / cancel / session change."""
-        try:
-            await self._service.release_tasks(run_id)
-        except Exception:
-            logger.warning("release_tasks failed while cutting turn %s", turn_id, exc_info=True)
+        """Shared cleanup for timeout / cost cap / cancel / session change.
+
+        A pause cut keeps the run's ``in_progress`` tasks as they are (design
+        D1: "conservar tareas ... al continuar retoma donde quedó"): releasing
+        them to ``proposed`` would need an orchestrator re-dispatch before
+        resume could pick them up. A cut whose run is paused at this moment
+        also keeps the tasks (a resume that lands during the cut must not turn
+        it into a release: the resume's own turn picks the tasks up). Every
+        other cut releases like a stop.
+
+        Only the cut produced by the ``cancel_requested`` flag (the pause's
+        own cut; ``"run paused"`` is the loop's step-boundary pause) is
+        relabelled to ``"run paused"``. A timeout, cost cap or session change
+        keeps its own reason even while the run is paused: the person still
+        needs to see why the turn ended.
+        """
+        from pwnproxy.services.pwnagent.autonomy import is_run_paused
+
+        engine_for_pause = self._engine()
+        paused_now = (
+            engine_for_pause is not None
+            and await is_run_paused(engine_for_pause, run_id)
+        )
+        # The pause's own cut (the ``cancel_requested`` flag raised by the
+        # pause) while the run is paused is relabelled "run paused"; every
+        # other cut (a manual cancel with the run NOT paused, a timeout, a
+        # cost cap, a session change) keeps its reason. Tasks are kept when
+        # the run is paused now or when the cut came from the loop's own
+        # step-boundary pause (already labelled "run paused" by the turn
+        # runner, so a resume landing during the cut cannot release them).
+        if error == "turn cancelled" and paused_now:
+            error = "run paused"
+        if not paused_now and error != "run paused":
+            try:
+                await self._service.release_tasks(run_id)
+            except Exception:
+                logger.warning("release_tasks failed while cutting turn %s", turn_id, exc_info=True)
         try:
             await self._service.post_message(
                 run_id,

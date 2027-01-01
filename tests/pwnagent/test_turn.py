@@ -119,6 +119,7 @@ class FakeLoop:
         llm_settings=None,
         model_catalog=None,
         pinned_model_fallback=False,
+        pause_requested=None,
     ):
         self._on_progress = on_progress
         self._on_scope_refused = on_scope_refused

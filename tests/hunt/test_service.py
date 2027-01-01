@@ -131,6 +131,9 @@ class TestCreateRun:
                     "host_request_budget": None,
                     "summary": None,
                     "last_event_id": None,
+                    "pause_by": None,
+                    "pause_reason": None,
+                    "pause_since": None,
                 },
                 (),
             )

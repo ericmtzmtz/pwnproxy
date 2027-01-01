@@ -68,6 +68,33 @@ class HuntRunORM(HuntBase):
     )
     #: Written ONLY at close (``POST /runs/{id}/close``); ``None`` until then.
     summary: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    #: Pause bookkeeping (pwnagent-autonomy D1), written only by the hunt
+    #: service's pause/resume transitions: who paused the run (``person`` today;
+    #: Part B adds ``limit``/``error``), why as a code (``requested`` today;
+    #: Part B adds a limit name/``provider_error``/``configuration_error``),
+    #: and since when (ISO 8601, ``None`` while the run is not paused).
+    pause_by: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
+    pause_reason: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
+    pause_since: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
+
+    __table_args__ = (
+        # One active pwnagent run at a time, enforced by the database itself
+        # (pwnagent-autonomy D1: "una activa se comprueba y se escribe en la
+        # misma transacción, también frente a un kick simultáneo"). A partial
+        # unique index over the constant key: a second concurrent INSERT/UPDATE
+        # collides on IntegrityError instead of racing a prior SELECT. External
+        # (hunt-origin) runs are not constrained; they are not kicked by
+        # pwnagent. Created additively on old databases by
+        # ``HuntStorage._additive_migration``.
+        Index(
+            "uq_hunt_runs_one_active_pwnagent",
+            "origin",
+            unique=True,
+            sqlite_where=text(
+                "origin = 'pwnagent' AND status IN ('running', 'awaiting_approval')"
+            ),
+        ),
+    )
 
 
 class HuntEventORM(HuntBase):
@@ -270,7 +297,41 @@ class HuntStorage:
                     logger.info("Migrated %s table: added %s column", table.name, name)
             if origin_added:
                 await self._backfill_run_origins(conn)
+            await self._ensure_one_active_pwnagent_index(conn)
         return added
+
+    @staticmethod
+    async def _ensure_one_active_pwnagent_index(conn: Any) -> None:
+        """Create the partial unique index on old databases (pwnagent-autonomy).
+
+        ``create_all(checkfirst=True)`` never alters an existing table's
+        indexes, so a pre-existing ``hunt_runs`` needs the index created here.
+        A legacy database that already holds two concurrent active pwnagent
+        runs (possible before this change) must NOT lose rows: the index is
+        skipped with a warning and the service's transaction still checks.
+        """
+        existing = await conn.execute(
+            text(
+                "SELECT name FROM sqlite_master WHERE type = 'index' "
+                "AND name = 'uq_hunt_runs_one_active_pwnagent'"
+            )
+        )
+        if existing.first() is not None:
+            return
+        try:
+            await conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX uq_hunt_runs_one_active_pwnagent "
+                    "ON hunt_runs (origin) WHERE origin = 'pwnagent' "
+                    "AND status IN ('running', 'awaiting_approval')"
+                )
+            )
+        except Exception:
+            logger.warning(
+                "could not create uq_hunt_runs_one_active_pwnagent (legacy "
+                "duplicate active pwnagent runs?); the service check still applies",
+                exc_info=True,
+            )
 
     @staticmethod
     async def _backfill_run_origins(conn: Any) -> None:
