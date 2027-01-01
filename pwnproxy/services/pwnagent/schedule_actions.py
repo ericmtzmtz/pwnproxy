@@ -175,6 +175,7 @@ async def kick_scheduled_run(
     *,
     engine: Any,
     scope: ScopeConfig | None,
+    agents_storage: Any = None,
     on_change: Any = None,
     hook_bus: Any = None,
     session_name: str = "",
@@ -187,15 +188,25 @@ async def kick_scheduled_run(
     session. The run and its kickoff turn are written through the same
     ``on_change`` listener and published on the same topics as the route.
 
+    The run's own copy of mode and limits is resolved from the saved defaults
+    (the same resolver ``POST /pwnagent/kick`` uses): a schedule carries no
+    per-run override. ``agents_storage`` is the global ``agents.db`` storage;
+    ``None`` means the factory values.
+
     Returns:
         :class:`ExecutionResult` with the new run id when the run was created.
     """
+    from pwnproxy.services.pwnagent.run_settings import resolve_run_settings
+
     if _scope_gate_code(scope) is not None:
         return ExecutionResult(acted=False, detail=SCOPE_OFF_REASON)
     listing = await hunt.list_runs(limit=100)
     if any(run["status"] in ACTIVE_RUN_STATUSES for run in listing.item["runs"]):
         return ExecutionResult(acted=False, detail=ACTIVE_RUN_EXISTS_REASON)
-    run_change = await hunt.create_run(origin=HuntRunOrigin.PWNAGENT)
+    run_mode, run_limits = await resolve_run_settings(agents_storage)
+    run_change = await hunt.create_run(
+        origin=HuntRunOrigin.PWNAGENT, run_mode=run_mode, run_limits=run_limits
+    )
     run_id = str(run_change.item["id"])
     # DESIGN D8 (lote 3): ``run_started`` fires ONCE per pwnagent-origin run,
     # right after the commit that creates it -- the kick route emits it the

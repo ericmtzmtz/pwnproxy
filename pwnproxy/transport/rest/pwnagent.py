@@ -146,13 +146,24 @@ _BOARD_SUMMARY_PREVIEW_CHARS = 300
 
 
 class KickRequest(BaseModel):
-    """Body of ``POST /kick`` (D13). Both fields optional; either becomes
-    the run's first human message (see the module docstring)."""
+    """Body of ``POST /kick`` (D13). ``goal``/``title`` optional; either becomes
+    the run's first human message (see the module docstring).
+
+    ``mode`` and ``limits`` are the run's own copy for this run only: omitted
+    takes the saved default (or the factory one), a value here overrides it
+    for this run. Validated in the handler against
+    :mod:`pwnproxy.services.pwnagent.run_limits`; an explicit ``null``, an
+    unknown mode/key or an out-of-range number answers ``422`` with
+    ``{"field", "message"}`` (same shape as ``PUT /limits``) and creates no
+    run.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     goal: str | None = Field(default=None, max_length=8192)
     title: str | None = Field(default=None, max_length=8192)
+    mode: Any = None
+    limits: Any = None
 
 
 class ChatCreateRequest(BaseModel):
@@ -733,13 +744,33 @@ async def kick(
     the reason (spec: "model_policy y aviso de modelos al arrancar").
     """
     context = _resolve_pwnagent_context(request)
+    # Resolve the run's own copy of mode/limits BEFORE any write: an invalid
+    # value answers 422 and creates no run. Only what the body sent is
+    # explicit; everything else follows the saved defaults, then the factory.
+    from pwnproxy.services.pwnagent.run_limits import LimitViolation
+    from pwnproxy.services.pwnagent.run_settings import UNSET, resolve_run_settings
+
+    fields_set = body.model_fields_set if body is not None else set()
+    explicit_mode = body.mode if body is not None and "mode" in fields_set else UNSET
+    explicit_limits = body.limits if body is not None and "limits" in fields_set else UNSET
+    try:
+        run_mode, run_limits = await resolve_run_settings(
+            _kick_storage(request), mode=explicit_mode, limits=explicit_limits
+        )
+    except LimitViolation as exc:
+        raise HTTPException(
+            status_code=422, detail={"field": exc.field, "message": exc.message}
+        ) from None
     listing = await context.hunt.list_runs(limit=100)
     if any(run["status"] in _ACTIVE_STATUSES for run in listing.item["runs"]):
         raise HTTPException(status_code=409, detail=_ACTIVE_RUN_EXISTS_DETAIL)
     policy, unusable = await _build_model_policy(request)
     try:
         run_change = await context.hunt.create_run(
-            origin=HuntRunOrigin.PWNAGENT, model_policy=policy
+            origin=HuntRunOrigin.PWNAGENT,
+            model_policy=policy,
+            run_mode=run_mode,
+            run_limits=run_limits,
         )
     except HuntActiveRunConflict:
         # A concurrent kick won the race between the listing and the insert

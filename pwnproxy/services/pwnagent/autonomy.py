@@ -323,9 +323,14 @@ def build_autonomy(
     """The ``autonomy`` object of one run (contract section 1, part A).
 
     ``run_item`` is the hunt run dict (``status``, ``origin``, ``pause_by``,
-    ``pause_reason``, ``pause_since``, ``end_reason``). An ``external`` run
-    publishes ``autonomy: null`` (contract section 1); :func:`autonomy_for_run`
-    is the caller-facing wrapper that applies that rule.
+    ``pause_reason``, ``pause_since``, ``end_reason``, ``run_mode``,
+    ``run_limits``). An ``external`` run publishes ``autonomy: null`` (contract
+    section 1); :func:`autonomy_for_run` is the caller-facing wrapper that
+    applies that rule.
+
+    ``mode`` and ``limits`` are the run's own copy taken when it was launched
+    (:mod:`pwnproxy.services.pwnagent.run_settings`); both ``None`` for a run
+    created before those columns existed. ``usage`` is still ``None``.
 
     ``end_reason`` is ``{"code", "text"}`` for a terminal run whose stored
     ``end_reason`` code is known, and ``None`` otherwise (an open run, a run
@@ -359,9 +364,9 @@ def build_autonomy(
         "resume_blocked_reason": resume_blocked_reason if is_paused_state else None,
         "pause": pause,
         "end_reason": end_reason,
-        "mode": None,
+        "mode": run_item.get("run_mode"),
         "next_attempt": None,
-        "limits": None,
+        "limits": run_item.get("run_limits"),
         "usage": None,
     }
 

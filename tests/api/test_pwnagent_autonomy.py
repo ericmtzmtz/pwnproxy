@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from pwnproxy.services.hunt.service import HuntService
@@ -43,7 +43,17 @@ def _resume(client, run_id: str):
 
 @pytest.fixture
 def pwnagent_app(api_client, tmp_path):
-    """The real API app over a fresh ``hunt.db`` of session ``demo``."""
+    """The real API app over a fresh ``hunt.db`` of session ``demo``.
+
+    The kick route resolves the global role-catalog storage over
+    ``app.state.agents_storage`` (creating it if absent); this fixture clears
+    that attribute before yielding and restores whatever was there before on
+    teardown (disposing the engine this test's route created), so a
+    temporary ``agents.db`` never leaks into the next test of the process.
+    """
+    previous_agents_storage = getattr(app.state, "agents_storage", None)
+    if hasattr(app.state, "agents_storage"):
+        delattr(app.state, "agents_storage")
     engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'hunt.db').as_posix()}")
 
     async def _init() -> None:
@@ -58,12 +68,24 @@ def pwnagent_app(api_client, tmp_path):
     sm.scope = ScopeConfig({"enabled": True, "in_scope": ["*"]})
     app.state.session_manager = sm
     app.state.hook_bus = HookBus()
-    with api_client(app) as client:
-        yield SimpleNamespace(client=client, sm=sm, engine=engine, tmp_path=tmp_path)
-    asyncio.run(engine.dispose())
-    for attribute in ("session_manager", "hook_bus", "hunt_engine"):
-        if hasattr(app.state, attribute):
-            delattr(app.state, attribute)
+    try:
+        with api_client(app) as client:
+            yield SimpleNamespace(client=client, sm=sm, engine=engine, tmp_path=tmp_path)
+    finally:
+        route_storage = getattr(app.state, "agents_storage", None)
+        if route_storage is not None and route_storage is not previous_agents_storage:
+            route_engine = getattr(route_storage, "engine", None)
+            if route_engine is not None:
+                asyncio.run(route_engine.dispose())
+        if previous_agents_storage is None:
+            if hasattr(app.state, "agents_storage"):
+                delattr(app.state, "agents_storage")
+        else:
+            app.state.agents_storage = previous_agents_storage
+        asyncio.run(engine.dispose())
+        for attribute in ("session_manager", "hook_bus", "hunt_engine"):
+            if hasattr(app.state, attribute):
+                delattr(app.state, attribute)
 
 
 @pytest.fixture
@@ -128,9 +150,15 @@ class TestPauseHappyPath:
                     "since": body["pause_since"],
                 },
                 "end_reason": None,
-                "mode": None,
+                "mode": "ask_me",
                 "next_attempt": None,
-                "limits": None,
+                "limits": {
+                    "cost_usd": 5,
+                    "duration_s": 14400,
+                    "llm_calls": 1000,
+                    "requests_per_host": 1000,
+                    "idle_turns": 5,
+                },
                 "usage": None,
             },
         )
@@ -253,9 +281,15 @@ class TestStateAutonomy:
             "resume_blocked_reason": None,
             "pause": None,
             "end_reason": None,
-            "mode": None,
+            "mode": "ask_me",
             "next_attempt": None,
-            "limits": None,
+            "limits": {
+                "cost_usd": 5,
+                "duration_s": 14400,
+                "llm_calls": 1000,
+                "requests_per_host": 1000,
+                "idle_turns": 5,
+            },
             "usage": None,
         }
 
@@ -591,3 +625,135 @@ class TestOneActiveRunAtATime:
             statuses,
             [r["status"] for r in runs],
         ) == ([201, 409], ["running"])
+
+
+# ── The run's own copy of mode and limits (run_settings) ────────────────────
+
+FACTORY_LIMITS = {
+    "cost_usd": 5,
+    "duration_s": 14400,
+    "llm_calls": 1000,
+    "requests_per_host": 1000,
+    "idle_turns": 5,
+}
+
+
+class TestRunModeAndLimits:
+    """A run keeps its own copy of mode and limits, taken at launch."""
+
+    def test_kick_without_body_uses_the_saved_defaults(self, pwnagent_app, api_client):
+        """Saved defaults (PUT /limits) are the copy a body-less kick keeps; a
+        later PUT of the defaults does not change the existing run."""
+        client = pwnagent_app.client
+        saved = client.put(
+            f"{BASE}/limits", json={"mode": "yolo", "limits": {"llm_calls": 250}}
+        )
+        assert saved.status_code == 200, saved.text
+
+        run_id = _kick(client)["run"]["id"]
+        run = client.get(f"{BASE}/state", params={"run_id": run_id}).json()["run"]
+        assert (
+            run["run_mode"],
+            run["run_limits"],
+            run["autonomy"]["mode"],
+            run["autonomy"]["limits"],
+        ) == (
+            "yolo",
+            {**FACTORY_LIMITS, "llm_calls": 250},
+            "yolo",
+            {**FACTORY_LIMITS, "llm_calls": 250},
+        )
+
+        changed = client.put(
+            f"{BASE}/limits", json={"mode": "ask_me", "limits": {"llm_calls": 5000}}
+        )
+        assert changed.status_code == 200, changed.text
+        after = client.get(f"{BASE}/state", params={"run_id": run_id}).json()["run"]
+        assert (after["run_mode"], after["run_limits"]) == (
+            "yolo",
+            {**FACTORY_LIMITS, "llm_calls": 250},
+        )
+
+    def test_kick_with_mode_and_limits_overrides_only_those(self, pwnagent_app):
+        """Explicit values win for this run only; the saved defaults stay."""
+        client = pwnagent_app.client
+        client.put(f"{BASE}/limits", json={"mode": "yolo", "limits": {"llm_calls": 250}})
+        kicked = _kick(client, mode="ask_me", limits={"cost_usd": 12.5})
+        assert (kicked["run"]["run_mode"], kicked["run"]["run_limits"]) == (
+            "ask_me",
+            {**FACTORY_LIMITS, "cost_usd": 12.5, "llm_calls": 250},
+        )
+        # The saved defaults were not touched by the per-run override.
+        assert client.get(f"{BASE}/limits").json()["mode"] == "yolo"
+
+    @pytest.mark.parametrize(
+        ("body", "field"),
+        [
+            ({"mode": "turbo"}, "mode"),
+            ({"mode": None}, "mode"),
+            ({"limits": {"paused": 1}}, "limits.paused"),
+            ({"limits": {"llm_calls": None}}, "limits.llm_calls"),
+            ({"limits": {"cost_usd": 501}}, "limits.cost_usd"),
+            ({"limits": {"llm_calls": 12.5}}, "limits.llm_calls"),
+            ({"limits": {"cost_usd": True}}, "limits.cost_usd"),
+        ],
+    )
+    def test_invalid_kick_value_is_422_and_creates_no_run(self, pwnagent_app, body, field):
+        client = pwnagent_app.client
+        response = client.post(f"{BASE}/kick", json=body)
+        assert (response.status_code, response.json()["detail"]["field"]) == (422, field)
+        assert client.get(f"{BASE}/turns").status_code == 409
+
+    def test_old_hunt_db_run_publishes_null_mode_and_limits(self, tmp_path, api_client):
+        """A run created before the columns existed has NULL mode and limits."""
+        old_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'old-hunt.db').as_posix()}"
+        )
+
+        async def _seed() -> None:
+            async with old_engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "CREATE TABLE hunt_runs ("
+                        "id VARCHAR(36) NOT NULL, origin VARCHAR(20) NOT NULL DEFAULT 'external', "
+                        "status VARCHAR(20) NOT NULL DEFAULT 'running', "
+                        "started_at VARCHAR(40) NOT NULL DEFAULT '', ended_at VARCHAR(40), "
+                        "model_policy TEXT NOT NULL DEFAULT '{}', host_request_budget INTEGER, "
+                        "summary TEXT, pause_by VARCHAR(20), pause_reason VARCHAR(40), "
+                        "pause_since VARCHAR(40), end_reason VARCHAR(40), PRIMARY KEY (id))"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO hunt_runs (id, origin, status, started_at) "
+                        "VALUES ('old-run', 'pwnagent', 'running', '2026-01-01T00:00:00+00:00')"
+                    )
+                )
+
+        async def _migrate() -> None:
+            await HuntStorage(old_engine).create_table()
+            await PwnAgentStorage(old_engine).create_table()
+
+        asyncio.run(_seed())
+        asyncio.run(_migrate())
+        sm = MagicMock()
+        sm.has_active_session = True
+        sm.active_name = "demo"
+        sm.get_hunt_engine.return_value = old_engine
+        sm.scope = ScopeConfig({"enabled": True, "in_scope": ["*"]})
+        app.state.session_manager = sm
+        app.state.hook_bus = HookBus()
+        try:
+            with api_client(app) as client:
+                state = client.get(f"{BASE}/state", params={"run_id": "old-run"}).json()
+        finally:
+            asyncio.run(old_engine.dispose())
+            for attribute in ("session_manager", "hook_bus", "hunt_engine"):
+                if hasattr(app.state, attribute):
+                    delattr(app.state, attribute)
+        assert (
+            state["run"]["run_mode"],
+            state["run"]["run_limits"],
+            state["run"]["autonomy"]["mode"],
+            state["run"]["autonomy"]["limits"],
+        ) == (None, None, None, None)
