@@ -10,8 +10,9 @@
  */
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
-import { PwnAgentRequestError } from "../calls";
-import type { RunLimitsPatch, RunLimitsResponse } from "./types";
+import { PwnAgentRequestError, runControlError } from "../calls";
+import type { PwnAgentRunResponse } from "../types";
+import type { RunLimitsChangeBody, RunLimitsPatch, RunLimitsResponse } from "./types";
 
 /** `GET /pwnagent/limits`: the current mode, the modes offered and the limits. */
 export async function getRunLimits(): Promise<RunLimitsResponse> {
@@ -35,11 +36,49 @@ export async function putRunLimits(patch: RunLimitsPatch): Promise<RunLimitsResp
 }
 
 /**
+ * `PATCH /pwnagent/runs/{run_id}/limits`: the run's OWN limits, all or
+ * nothing (`docs/api.md` "Run limits and mode"). *limits* holds only the keys
+ * that changed — `mode` never travels here — and `resume: true` also continues
+ * a paused run. Answers `200 {run}`, the same body as pause/resume.
+ *
+ * A `422 {detail: {field, message}}` throws {@link PwnAgentRequestError} (with
+ * `field`, e.g. `limits.cost_usd`); `409 {detail: {code, text}}` (`external_run`,
+ * `run_closed`, `no_limits`, and with `resume`: `other_run_active` carrying
+ * `run_id`, `scope_disabled`, `limit_reached`) and `403`/`404` throw the same
+ * {@link PwnAgentRunControlError} pause/resume throw.
+ */
+export async function patchRunLimits(
+  runId: string,
+  limits: Record<string, number>,
+  resume: boolean,
+): Promise<PwnAgentRunResponse> {
+  const body: RunLimitsChangeBody = { limits, resume };
+  const res = await apiFetch(
+    `${API_BASE}/pwnagent/runs/${encodeURIComponent(runId)}/limits`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  if (!res.ok) {
+    if (res.status === 422) throw await runLimitsUnprocessable(res);
+    throw await runControlError(res);
+  }
+  return (await res.json()) as PwnAgentRunResponse;
+}
+
+/** One refused `422` of the run's limits: the same shape `PUT /limits` answers. */
+async function runLimitsUnprocessable(res: Response): Promise<PwnAgentRequestError> {
+  return limitsError(res);
+}
+
+/**
  * One failed limits answer as {@link PwnAgentRequestError}: `detail` is a
  * sentence, an array of validation items or `{field, message}`. The `422`
  * object is the only one that names a field.
  */
-async function limitsError(res: Response): Promise<PwnAgentRequestError> {
+export async function limitsError(res: Response): Promise<PwnAgentRequestError> {
   const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
   const detail = err?.detail;
   if (detail && typeof detail === "object" && !Array.isArray(detail)) {

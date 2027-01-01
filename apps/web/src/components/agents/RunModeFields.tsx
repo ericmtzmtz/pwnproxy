@@ -38,6 +38,17 @@ export interface RunModeFieldsProps {
   idPrefix: string;
   limitsOpen: boolean;
   onLimitsOpenChange: (open: boolean) => void;
+  /**
+   * Render ONLY the limits: no mode radios and no `<details>` around them (the
+   * «Change limits» dialog of a run, whose mode is fixed at kick). Every field
+   * is on screen then, so a limit error needs nothing opened first.
+   */
+  fieldsOnly?: boolean;
+  /**
+   * Extra line shown under a field's own range, keyed by limit key (the
+   * «Used so far: …» sentence of the run). Keys with no text show nothing.
+   */
+  usedText?: Record<string, string | undefined>;
 }
 
 function LimitField({
@@ -47,6 +58,7 @@ function LimitField({
   errors,
   onChange,
   disabled,
+  usedText,
 }: {
   entry: RunLimitEntry;
   idPrefix: string;
@@ -54,11 +66,17 @@ function LimitField({
   errors: Record<string, string>;
   onChange: (draft: RunLimitsDraft) => void;
   disabled: boolean;
+  usedText?: Record<string, string | undefined>;
 }) {
   const id = `${idPrefix}-${entry.key}`;
   const errorText = errors[entry.key] ?? null;
   const errorId = `${id}-error`;
   const hintId = `${id}-hint`;
+  const used = usedText?.[entry.key];
+  const hasUsed = used !== undefined && used !== "";
+  // The range, the «Used so far» sentence and the error all describe the field
+  // (`data-used-for` marks the sentence inside the hint paragraph).
+  const describedBy = errorText !== null ? `${hintId} ${errorId}` : hintId;
   const value = draft.values[entry.key] ?? "";
   // Only `cost_usd` and the hours-edited duration take decimals on a keyboard.
   const decimal = acceptsDecimals(entry) || entry.key === "duration_s";
@@ -75,17 +93,31 @@ function LimitField({
         value={value}
         disabled={disabled}
         aria-invalid={errorText !== null ? "true" : undefined}
-        aria-describedby={errorText !== null ? `${hintId} ${errorId}` : hintId}
+        aria-describedby={describedBy}
         onInput={(event) => {
           const next = event.currentTarget.value;
           onChange({ ...draft, values: { ...draft.values, [entry.key]: next } });
         }}
         class={`${INPUT_CLS} mt-1`}
       />
+      {/* The range and «Used so far» share one line (wrapping when it does
+          not fit); the not-enforced note follows in warning tokens and may
+          wrap to the next line on its own. */}
       <p id={hintId} class="mt-1 text-[11px] text-muted-500">
         {fieldRange(entry)}
+        {hasUsed && (
+          <>
+            {" · "}
+            <span data-used-for={entry.key} class="text-neutral-300">
+              {used}
+            </span>
+          </>
+        )}
         {NOT_ENFORCED_KEYS.has(entry.key) && (
-          <span class="ml-1 text-warning-200">Saved, not enforced yet.</span>
+          <>
+            {" "}
+            <span class="text-warning-200">Saved, not enforced yet.</span>
+          </>
         )}
       </p>
       {errorText !== null && (
@@ -101,7 +133,8 @@ function LimitField({
  * Controlled mode and limits fields for a run: native radios inside a
  * `<fieldset>` (labelled by the server) and the limits inside a closed
  * `<details>` «Limits». Reusable by «New run» and by Settings; the caller
- * owns the draft and every error.
+ * owns the draft and every error. With `fieldsOnly` the limits render bare
+ * (no radios, no `<details>`), for a dialog that only edits a run's limits.
  */
 export function RunModeFields({
   data,
@@ -112,13 +145,32 @@ export function RunModeFields({
   idPrefix,
   limitsOpen,
   onLimitsOpenChange,
+  fieldsOnly = false,
+  usedText,
 }: RunModeFieldsProps) {
   const modeError = errors.mode ?? null;
   const modeErrorId = `${idPrefix}-mode-error`;
   const limitsId = `${idPrefix}-limits`;
   // The warning belongs to the `yolo` mode the contract names; a mode id the
   // server offered but this component does not know shows only its label.
-  const yoloChosen = draft.mode === "yolo";
+  const yoloChosen = !fieldsOnly && draft.mode === "yolo";
+  const limitFields = (
+    <div class="space-y-2">
+      {data.limits.map((entry) => (
+        <LimitField
+          key={entry.key}
+          entry={entry}
+          idPrefix={idPrefix}
+          draft={draft}
+          errors={errors}
+          onChange={onChange}
+          disabled={disabled}
+          usedText={usedText}
+        />
+      ))}
+    </div>
+  );
+  if (fieldsOnly) return limitFields;
   return (
     <div class="space-y-3">
       <fieldset aria-describedby={modeError !== null ? modeErrorId : undefined}>
@@ -178,6 +230,7 @@ export function RunModeFields({
               errors={errors}
               onChange={onChange}
               disabled={disabled}
+              usedText={usedText}
             />
           ))}
         </div>
