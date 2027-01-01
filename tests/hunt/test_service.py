@@ -9,10 +9,11 @@ and D12 (hooks) of ``openspec/changes/hunt-session-tracking``.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from sqlalchemy import text, update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from pwnproxy.services.hunt import hooks
 from pwnproxy.services.hunt import service as service_module
@@ -1493,13 +1494,9 @@ class TestApprovals:
             await engine.dispose()
 
     @pytest.mark.asyncio
-    async def test_self_cleanup_is_not_a_deciding_actor_and_the_compare_and_set(
-        self, tmp_path, frozen_clock
-    ):
-        """Two rules in one setup: ``self_cleanup`` never decides (ValueError,
-        before touching the row), and a hand-over landing between the read
-        and the conditional UPDATE refuses the orchestrator with 409 — the
-        decision never lands."""
+    async def test_self_cleanup_is_not_a_deciding_actor(self, tmp_path, frozen_clock):
+        """``self_cleanup`` is reserved for an automatic path that does not
+        exist yet: it never decides (ValueError) and the row is untouched."""
         service, engine = await _make_service(tmp_path)
         try:
             run_id = (await service.create_run()).item["id"]
@@ -1514,38 +1511,151 @@ class TestApprovals:
                 await service.decide_approval(
                     approval_id, decision="approved", decided_by="self_cleanup"
                 )
-            # A hand-over that commits between the service's read and its
-            # conditional UPDATE: the read sees ``orchestrator``, the row is
-            # then a person's, and the UPDATE's WHERE decider must reject it
-            # (even though the in-memory check passed) — the decision never
-            # lands and the request stays pending.
-            factory = async_sessionmaker(engine, expire_on_commit=False)
-            handover_committed = False
+            listed = (await service.list_approvals(run_id)).item["approvals"]
+            assert (
+                listed[0]["status"],
+                listed[0]["decider"],
+                listed[0]["decided_by"],
+            ) == ("pending", "orchestrator", None)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_create_approval_refuses_a_decider_that_cannot_decide(
+        self, tmp_path, frozen_clock
+    ):
+        """Only :data:`ACTING_APPROVAL_DECIDERS` may be created: a pending
+        request with ``self_cleanup`` (or a typo) would be decidable by nobody."""
+        service, engine = await _make_service(tmp_path)
+        try:
+            run_id = (await service.create_run()).item["id"]
+            outcomes = []
+            for decider in ("self_cleanup", "nobody", ""):
+                try:
+                    await service.create_approval(
+                        run_id,
+                        action={**WRITE_ENDPOINT, "reason": "r"},
+                        decider=decider,
+                    )
+                except ValueError:
+                    outcomes.append("ValueError")
+                else:
+                    outcomes.append("created")
+            listed = (await service.list_approvals(run_id)).item["approvals"]
+            assert (outcomes, listed, (await service.get_run(run_id)).item["status"]) == (
+                ["ValueError", "ValueError", "ValueError"],
+                [],
+                "running",
+            )
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_not_pending_answers_before_the_decider_check(
+        self, tmp_path, frozen_clock
+    ):
+        """A request the orchestrator already decided answers ``Approval is
+        not pending`` to a person — never "The orchestrator is deciding"."""
+        service, engine = await _make_service(tmp_path)
+        try:
+            run_id = (await service.create_run()).item["id"]
+            approval_id = (
+                await service.create_approval(
+                    run_id,
+                    action={**WRITE_ENDPOINT, "reason": "r"},
+                    decider="orchestrator",
+                )
+            ).item["id"]
+            await service.decide_approval(
+                approval_id, decision="approved", decided_by="orchestrator"
+            )
             with pytest.raises(HuntApprovalConflict) as exc_info:
-                async with factory() as session:
-                    row = await session.get(HuntApprovalORM, approval_id)
-                    assert row is not None and row.decider == "orchestrator"
-                    async with factory() as other:
-                        await other.execute(
+                await service.decide_approval(
+                    approval_id, decision="approved", decided_by="person"
+                )
+            assert str(exc_info.value) == "Approval is not pending"
+            # The mirror: an orchestrator asking about a request a person
+            # already decided also reads "not pending", not "waiting for a person".
+            other_run_id = (await service.create_run()).item["id"]
+            other_id = (
+                await service.create_approval(
+                    other_run_id, action={**WRITE_ENDPOINT, "reason": "r"}
+                )
+            ).item["id"]
+            await service.decide_approval(
+                other_id, decision="rejected", decided_by="person"
+            )
+            with pytest.raises(HuntApprovalConflict) as exc_info:
+                await service.decide_approval(
+                    other_id, decision="approved", decided_by="orchestrator"
+                )
+            assert str(exc_info.value) == "Approval is not pending"
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_hand_over_between_read_and_update_cannot_be_decided_by_the_orchestrator(
+        self, tmp_path, frozen_clock, monkeypatch
+    ):
+        """A hand-over commits between ``decide_approval``'s SELECT and its
+        conditional UPDATE: the in-memory decider check passed on
+        ``orchestrator``, yet the UPDATE's ``WHERE decider = 'orchestrator'``
+        must reject it — the decision never lands and the request stays a
+        person's. A second connection commits the hand-over just before the
+        first ``UPDATE hunt_approvals`` runs."""
+        service, engine = await _make_service(tmp_path)
+        try:
+            run_id = (await service.create_run()).item["id"]
+            approval_id = (
+                await service.create_approval(
+                    run_id,
+                    action={**WRITE_ENDPOINT, "reason": "r"},
+                    decider="orchestrator",
+                )
+            ).item["id"]
+            other_engine = create_async_engine(
+                f"sqlite+aiosqlite:///{(tmp_path / 'hunt.db').as_posix()}"
+            )
+            other_factory = async_sessionmaker(other_engine, expire_on_commit=False)
+            original_execute = AsyncSession.execute
+            fired = {"done": False}
+
+            async def racing_execute(
+                self: AsyncSession, statement: Any, *args: Any, **kwargs: Any
+            ) -> Any:
+                # The hand-over commits right before ``decide_approval``'s
+                # conditional UPDATE: the service's SELECT already saw
+                # ``orchestrator``. Only the first UPDATE hunt_approvals fires
+                # it, once.
+                if (
+                    not fired["done"]
+                    and getattr(statement, "is_update", False)
+                    and "hunt_approvals" in str(statement)
+                ):
+                    # `statement` is an `Update` over HuntApprovalORM; the
+                    # string check narrows to THIS table (the service only
+                    # issues one UPDATE there on this path).
+                    fired["done"] = True
+                    async with other_factory() as other:
+                        await original_execute(
+                            other,
                             update(HuntApprovalORM)
                             .where(HuntApprovalORM.id == approval_id)
-                            .values(decider="person", decider_reason="handed over mid-read")
+                            .values(
+                                decider="person",
+                                decider_reason="handed over mid-read",
+                            ),
                         )
                         await other.commit()
-                        handover_committed = True
-                    result = await session.execute(
-                        update(HuntApprovalORM)
-                        .where(
-                            HuntApprovalORM.id == approval_id,
-                            HuntApprovalORM.status == "pending",
-                            HuntApprovalORM.decider == "orchestrator",
-                        )
-                        .values(status="approved", decided_by="orchestrator")
-                    )
-                    if (result.rowcount or 0) == 0:
-                        await session.rollback()
-                        raise HuntApprovalConflict("Approval is not pending")
-            assert (handover_committed, str(exc_info.value)) == (True, "Approval is not pending")
+                return await original_execute(self, statement, *args, **kwargs)
+
+            monkeypatch.setattr(AsyncSession, "execute", racing_execute)
+            with pytest.raises(HuntApprovalConflict) as exc_info:
+                await service.decide_approval(
+                    approval_id, decision="approved", decided_by="orchestrator"
+                )
+            await other_engine.dispose()
+            assert (fired["done"], str(exc_info.value)) == (True, "Approval is not pending")
             listed = (await service.list_approvals(run_id)).item["approvals"]
             assert (
                 listed[0]["status"],
@@ -1654,6 +1764,9 @@ class TestApprovals:
             can_decide_approval({**base, "decider": "tester"}, is_person=True),
             can_decide_approval({**base, "status": "approved"}, is_person=True),
         ) == (True, False, False, False, True, False)
+
+
+# ── Lazy abandonment sweep (D3.1) ────────────────────────────────────────────
 
 
 class TestLazyAbandonmentSweep:

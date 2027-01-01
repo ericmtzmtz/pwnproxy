@@ -1252,17 +1252,19 @@ class HuntService:
         Args:
             run_id: The run this request belongs to.
             action: Endpoint reference plus why (cleaned and redacted here).
-            decider: Who must decide it: ``person`` (default),
-                ``orchestrator`` or ``self_cleanup``.
+            decider: Who must decide it: ``person`` (default) or
+                ``orchestrator`` — only a decider that can actually decide
+                (:data:`ACTING_APPROVAL_DECIDERS`); ``self_cleanup`` would
+                leave the request decidable by nobody.
             decider_reason: Why, sanitized; ``None`` when not handed over.
 
         Raises:
-            ValueError: Unknown ``decider`` value.
+            ValueError: ``decider`` is not one of :data:`ACTING_APPROVAL_DECIDERS`.
             HuntRunNotFound: Unknown run id (404).
             HuntRunTerminal: The run is already terminal (409).
             HuntApprovalConflict: A ``pending`` approval already exists (409).
         """
-        if decider not in APPROVAL_DECIDER_LABELS:
+        if decider not in ACTING_APPROVAL_DECIDERS:
             raise ValueError(f"unknown approval decider: {decider!r}")
         sanitized_decider_reason = (
             sanitize_text(decider_reason) if decider_reason else None
@@ -1351,7 +1353,8 @@ class HuntService:
         orchestrator, and the orchestrator cannot decide one waiting for a
         person. The check is re-stated in the conditional ``UPDATE``'s WHERE
         (``decider == expected``) so a hand-over landing between the read and
-        the write cannot slip through.
+        the write cannot slip through. A request that is no longer ``pending``
+        answers ``Approval is not pending`` before the decider check.
 
         Race-free like :meth:`pwnproxy.services.cartographer.discard_store.DiscardStore.decide`:
         a conditional ``UPDATE ... WHERE id = ? AND status = 'pending'`` and a
@@ -1377,6 +1380,10 @@ class HuntService:
             row = await session.get(HuntApprovalORM, approval_id)
             if row is None:
                 raise HuntApprovalNotFound(APPROVAL_NOT_FOUND_DETAIL)
+            # "Not pending" answers first: a request already decided (by
+            # whoever) is not someone else's to wait for.
+            if row.status != "pending":
+                raise HuntApprovalConflict(APPROVAL_NOT_PENDING_DETAIL)
             # The stored value may be legacy (an old ``decided_by``); the
             # normalised form is what the compare-and-set below keys on.
             decider = _normalize_decider(row.decider)
