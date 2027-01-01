@@ -27,8 +27,11 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from pwnproxy.services.hunt.service import HuntService
+from pwnproxy.services.hunt.storage import HuntStorage
+from pwnproxy.services.pwnagent import autonomy as autonomy_module
 from pwnproxy.services.pwnagent.run_progress import ProgressMark
-from pwnproxy.services.pwnagent.storage import pwnagent_supervisor
+from pwnproxy.services.pwnagent.storage import PwnAgentStorage, pwnagent_supervisor
 from pwnproxy.services.pwnagent.supervisor import (
     CLASS_DEFINITIVE,
     CLASS_NEUTRAL,
@@ -99,6 +102,18 @@ def _turn(turn_id: int = 1, state: str = "done", error: str | None = None, **ext
         ("failed", "Invalid model 'x#y#z': only one '#' effort suffix is allowed", CLASS_DEFINITIVE),
         ("failed", "Invalid reasoning effort 'max'; expected one of: none, low", CLASS_DEFINITIVE),
         ("failed", "Invalid model_ids 'x'; expected one of: prefixed, bare", CLASS_DEFINITIVE),
+        # no provider / pinned provider not configured -> a configuration problem
+        (
+            "failed",
+            "no LLM provider configured (set an api_key or install/run Ollama)",
+            CLASS_DEFINITIVE,
+        ),
+        ("failed", "pinned provider 'openai' is not configured", CLASS_DEFINITIVE),
+        (
+            "failed",
+            "HTTP 401 from openai; no LLM provider configured (set an api_key or install/run Ollama)",
+            CLASS_DEFINITIVE,
+        ),
         # transient: timeout, 429, 5xx, network, unknown
         ("failed", "provider 'openai' timed out", CLASS_TRANSIENT),
         ("failed", "turn timeout", CLASS_TRANSIENT),
@@ -586,19 +601,63 @@ async def test_state_round_trip_in_temporary_sqlite(tmp_path):
 async def test_load_state_defaults_when_no_row(tmp_path):
     engine = _engine(tmp_path)
     try:
+        await PwnAgentStorage(engine).create_table()
         assert await load_state(engine, "never-seen") == SupervisorState(run_id="never-seen")
     finally:
         await engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_load_state_creates_table_on_old_database(tmp_path):
+async def test_load_state_raises_and_read_state_answers_none_without_the_table(tmp_path):
+    """The table is never created by a read: ``load_state`` raises on an old
+    database and the tolerant ``read_state`` answers ``None`` (unknown, not a
+    zero the run never had). The database is left exactly as it was."""
+    from sqlalchemy.exc import OperationalError
+
+    from pwnproxy.services.pwnagent.supervisor import read_state
+
     engine = _engine(tmp_path)
     try:
         async with engine.begin() as conn:
             await conn.execute(text("CREATE TABLE hunt_tasks (id VARCHAR(36) PRIMARY KEY)"))
-        state = await load_state(engine, "run-old")
-        assert state == SupervisorState(run_id="run-old")
+        with pytest.raises(OperationalError):
+            await load_state(engine, "run-old")
+        assert await read_state(engine, "run-old") is None
+        async with engine.connect() as conn:
+            tables = (
+                await conn.execute(
+                    text("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                )
+            ).scalars().all()
+        assert tables == ["hunt_tasks"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_read_state_answers_none_for_an_unmeasured_run(tmp_path):
+    """No row yet (with the table present): the run was never measured, so the
+    read answers ``None`` and the caller publishes a null counter, not a zero."""
+    from pwnproxy.services.pwnagent.supervisor import read_state
+
+    engine = _engine(tmp_path)
+    try:
+        await PwnAgentStorage(engine).create_table()
+        assert await read_state(engine, "never-seen") is None
+        await save_state(engine, SupervisorState(run_id="run-1", idle_turns=0))
+        assert await read_state(engine, "run-1") == SupervisorState(run_id="run-1")
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_save_state_creates_the_table_on_an_old_database(tmp_path):
+    """The write path is the one that creates the table (additive)."""
+    engine = _engine(tmp_path)
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(text("CREATE TABLE hunt_tasks (id VARCHAR(36) PRIMARY KEY)"))
+        saved = await save_state(engine, SupervisorState(run_id="run-old", idle_turns=2))
         async with engine.connect() as conn:
             count = await conn.scalar(
                 text(
@@ -606,7 +665,72 @@ async def test_load_state_creates_table_on_old_database(tmp_path):
                     "WHERE type = 'table' AND name = 'pwnagent_supervisor'"
                 )
             )
-        assert count == 1
+        assert (count, await load_state(engine, "run-old")) == (1, saved)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ensure_supervisor_table_creates_once_per_engine(tmp_path, monkeypatch):
+    """The poller reads often: the ``create checkfirst`` runs once per engine
+    and a failure is not remembered (the next call retries)."""
+    from sqlalchemy import inspect as sa_inspect
+
+    from pwnproxy.services.pwnagent import supervisor as supervisor_module
+
+    engine = _engine(tmp_path)
+    try:
+        calls = 0
+        original = supervisor_module.pwnagent_supervisor.create
+
+        def counting_create(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(supervisor_module.pwnagent_supervisor, "create", counting_create)
+        await supervisor_module.ensure_supervisor_table(engine)
+        await supervisor_module.ensure_supervisor_table(engine)
+        await supervisor_module.save_state(engine, SupervisorState(run_id="run-1"))
+        await supervisor_module.ensure_supervisor_table(engine)
+        assert calls == 1
+        async with engine.connect() as conn:
+            names = await conn.run_sync(lambda c: sa_inspect(c).get_table_names())
+        assert names == ["pwnagent_supervisor"]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_ensure_supervisor_table_retries_after_a_failure(tmp_path, monkeypatch):
+    """An engine whose creation failed is not marked ensured: the next call
+    tries again (and succeeds once the database accepts it)."""
+    from pwnproxy.services.pwnagent import supervisor as supervisor_module
+
+    engine = _engine(tmp_path)
+    try:
+        attempts = 0
+        original = supervisor_module.pwnagent_supervisor.create
+
+        def failing_once(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("database is locked")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(supervisor_module.pwnagent_supervisor, "create", failing_once)
+        await supervisor_module.ensure_supervisor_table(engine)
+        await supervisor_module.ensure_supervisor_table(engine)
+        await supervisor_module.ensure_supervisor_table(engine)
+        async with engine.connect() as conn:
+            count = await conn.scalar(
+                text(
+                    "SELECT COUNT(*) FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'pwnagent_supervisor'"
+                )
+            )
+        assert (attempts, count) == (2, 1)
     finally:
         await engine.dispose()
 
@@ -627,6 +751,74 @@ async def test_save_state_twice_leaves_one_row(tmp_path):
             ).fetchall()
         assert [tuple(row) for row in rows] == [("run-1", 3)]
         assert await load_state(engine, "run-1") == second
+    finally:
+        await engine.dispose()
+
+
+async def _add_turns(engine, run_id: str, states: list[str]) -> list[int]:
+    """Insert one turn per state for *run_id* (ids assigned in order)."""
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from pwnproxy.services.pwnagent.storage import HuntTurnORM, PwnAgentStorage
+
+    await PwnAgentStorage(engine).create_table()
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    ids: list[int] = []
+    async with factory() as session:
+        for state in states:
+            row = HuntTurnORM(
+                run_id=run_id,
+                state=state,
+                trigger="kickoff",
+                created_at="2027-01-01T12:00:00+00:00",
+            )
+            session.add(row)
+            await session.flush()
+            ids.append(int(row.id))
+        await session.commit()
+    return ids
+
+
+@pytest.mark.asyncio
+async def test_reset_state_advances_the_cursor_to_the_highest_finished_turn(tmp_path):
+    """A resume must not re-judge the paused turn: the cursor moves forward to
+    the highest finished (done/failed/cancelled) turn of the run."""
+    engine = _engine(tmp_path)
+    try:
+        finished = await _add_turns(
+            engine, "run-1", ["done", "failed", "cancelled", "queued", "running"]
+        )
+        await save_state(engine, SupervisorState(run_id="run-1", evaluated_turn_id=1))
+        result = await reset_state(engine, "run-1")
+        # The highest FINISHED turn, never the queued/running ones after it.
+        assert result == SupervisorState(
+            run_id="run-1", evaluated_turn_id=finished[2]
+        )
+        assert await load_state(engine, "run-1") == result
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reset_state_never_moves_the_cursor_backwards(tmp_path):
+    """A cursor already past the run's finished turns stays where it is."""
+    engine = _engine(tmp_path)
+    try:
+        await _add_turns(engine, "run-1", ["done"])
+        await save_state(engine, SupervisorState(run_id="run-1", evaluated_turn_id=50))
+        result = await reset_state(engine, "run-1")
+        assert result == SupervisorState(run_id="run-1", evaluated_turn_id=50)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_reset_state_with_no_finished_turns_keeps_the_cursor(tmp_path):
+    """No row yet (or only queued/running turns): the cursor stays at 0."""
+    engine = _engine(tmp_path)
+    try:
+        await _add_turns(engine, "run-1", ["queued", "running"])
+        assert await reset_state(engine, "run-1") == SupervisorState(run_id="run-1")
     finally:
         await engine.dispose()
 
@@ -673,3 +865,424 @@ def test_table_is_registered_on_pwnagent_metadata():
         "waiting",
         "progress_mark",
     }
+
+
+# ── The autonomy object read by the Web (supervisor ↔ autonomy) ──────────────
+
+NEXT_AT = "2027-01-01T12:01:00+00:00"
+
+
+def _run(**overrides):
+    """A hunt run dict in the shape ``HuntService.get_run().item`` publishes."""
+    base = {
+        "id": "run-1",
+        "origin": "pwnagent",
+        "status": "running",
+        "pause_by": None,
+        "pause_reason": None,
+        "pause_since": None,
+        "end_reason": None,
+        "run_mode": "ask_me",
+        "run_limits": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def _expected_autonomy(**overrides):
+    base = {
+        "state": "running",
+        "state_label": "Running",
+        "can_pause": True,
+        "can_resume": False,
+        "resume_blocked_reason": None,
+        "pause": None,
+        "end_reason": None,
+        "mode": "ask_me",
+        "next_attempt": None,
+        "limits": None,
+        "usage": None,
+    }
+    base.update(overrides)
+    return base
+
+
+CONTINUE_STATE = SupervisorState(
+    run_id="run-1",
+    idle_turns=2,
+    next_kind="continue",
+    next_at=NEXT_AT,
+    next_reason=REASON_NEW_WORK,
+)
+
+RETRY_STATE = SupervisorState(
+    run_id="run-1",
+    retries=3,
+    next_kind="retry",
+    next_at=NEXT_AT,
+    next_reason=REASON_PROVIDER_FAILED,
+)
+
+
+class TestAutonomyNextAttempt:
+    def test_continue_publishes_the_wait_object_when_running_and_idle(self):
+        autonomy = autonomy_module.build_autonomy(
+            _run(), state="running", supervisor=CONTINUE_STATE
+        )
+        assert autonomy == _expected_autonomy(
+            next_attempt={
+                "at": NEXT_AT,
+                "attempt": 2,
+                "max_attempts": None,
+                "kind": "continue",
+                "reason": REASON_NEW_WORK,
+            }
+        )
+
+    def test_retry_publishes_the_wait_object_with_its_cap(self):
+        autonomy = autonomy_module.build_autonomy(
+            _run(), state="running", supervisor=RETRY_STATE
+        )
+        assert autonomy == _expected_autonomy(
+            next_attempt={
+                "at": NEXT_AT,
+                "attempt": 3,
+                "max_attempts": 5,
+                "kind": "retry",
+                "reason": REASON_PROVIDER_FAILED,
+            }
+        )
+
+    def test_yolo_mode_publishes_it_too(self):
+        autonomy = autonomy_module.build_autonomy(
+            _run(run_mode="yolo"), state="running", supervisor=CONTINUE_STATE
+        )
+        assert (autonomy["mode"], autonomy["next_attempt"]["kind"]) == ("yolo", "continue")
+
+    @pytest.mark.parametrize(
+        "state", ["waiting", "pausing", "paused", "closed"]
+    )
+    def test_never_published_outside_running(self, state):
+        run = _run(
+            status="paused" if state in ("paused", "pausing") else "running",
+            pause_by="person",
+            pause_reason="requested",
+        )
+        autonomy = autonomy_module.build_autonomy(
+            run, state=state, supervisor=CONTINUE_STATE
+        )
+        assert (autonomy["state"], autonomy["next_attempt"]) == (state, None)
+
+    def test_never_published_with_a_queued_or_running_turn(self):
+        autonomy = autonomy_module.build_autonomy(
+            _run(), state="running", supervisor=CONTINUE_STATE, has_active_turn=True
+        )
+        assert autonomy["next_attempt"] is None
+
+    @pytest.mark.parametrize("mode", ["supervised", None, "", "auto"])
+    def test_never_published_without_a_supervised_mode(self, mode):
+        autonomy = autonomy_module.build_autonomy(
+            _run(run_mode=mode), state="running", supervisor=CONTINUE_STATE
+        )
+        assert (autonomy["mode"], autonomy["next_attempt"]) == (mode, None)
+
+
+class TestAutonomyIdleTurns:
+    @pytest.mark.parametrize("idle", [0, 3])
+    def test_publishes_the_supervisor_idle_turns_for_ask_me_and_yolo(self, idle):
+        state = SupervisorState(run_id="run-1", idle_turns=idle)
+        for mode in ("ask_me", "yolo"):
+            autonomy = autonomy_module.build_autonomy(
+                _run(run_mode=mode),
+                state="running",
+                usage=autonomy_module.RunUsage(0.0, 0, 0, 0),
+                supervisor=state,
+            )
+            assert autonomy["usage"] == {
+                "cost_usd": 0.0,
+                "cost_unknown_calls": 0,
+                "llm_calls": 0,
+                "duration_s": 0,
+                "idle_turns": idle,
+                "requests": None,
+            }
+
+    def test_null_for_supervised_without_mode_and_without_a_supervisor_state(self):
+        usage = autonomy_module.RunUsage(0.0, 0, 0, 0)
+        supervised = autonomy_module.build_autonomy(
+            _run(run_mode="supervised"),
+            state="running",
+            usage=usage,
+            supervisor=SupervisorState(run_id="run-1", idle_turns=4),
+        )
+        no_mode = autonomy_module.build_autonomy(
+            _run(run_mode=None),
+            state="running",
+            usage=usage,
+            supervisor=SupervisorState(run_id="run-1", idle_turns=4),
+        )
+        unread = autonomy_module.build_autonomy(
+            _run(), state="running", usage=usage, supervisor=None
+        )
+        assert (
+            supervised["usage"]["idle_turns"],
+            no_mode["usage"]["idle_turns"],
+            unread["usage"]["idle_turns"],
+        ) == (None, None, None)
+
+    def test_requests_stays_null(self):
+        autonomy = autonomy_module.build_autonomy(
+            _run(),
+            state="running",
+            usage=autonomy_module.RunUsage(0.0, 0, 0, 0),
+            supervisor=SupervisorState(run_id="run-1", idle_turns=1),
+        )
+        assert autonomy["usage"]["requests"] is None
+
+
+class TestDerivedWaitingState:
+    def test_running_with_the_waiting_flag_and_no_turn_is_waiting(self):
+        autonomy = autonomy_module.build_autonomy(
+            _run(),
+            state=autonomy_module.derive_state_for(
+                "running", running_turn=False, has_active_turn=False, waiting=True
+            ),
+            supervisor=SupervisorState(run_id="run-1", waiting=True),
+        )
+        assert autonomy == _expected_autonomy(state="waiting", state_label="Waiting for a person")
+
+    def test_running_with_a_turn_in_flight_stays_running(self):
+        assert autonomy_module.derive_state_for(
+            "running", running_turn=False, has_active_turn=True, waiting=True
+        ) == "running"
+
+    def test_running_without_the_flag_stays_running(self):
+        assert autonomy_module.derive_state_for(
+            "running", running_turn=False, has_active_turn=False, waiting=False
+        ) == "running"
+
+    def test_derive_state_without_the_waiting_facts_is_unchanged(self):
+        assert autonomy_module.derive_state("running", running_turn=False) == "running"
+
+
+class TestSupervisorPauseTexts:
+    @pytest.mark.parametrize(
+        "reason,text",
+        [
+            ("idle_turns", "No progress limit reached"),
+            ("provider_error", "The model provider keeps failing"),
+            ("configuration_error", "The model configuration is not valid"),
+        ],
+    )
+    def test_pause_text_and_label_and_can_resume(self, reason, text):
+        autonomy = autonomy_module.build_autonomy(
+            _run(status="paused", pause_by="error", pause_reason=reason),
+            state="paused",
+            usage=autonomy_module.RunUsage(0.0, 0, 0, 0),
+        )
+        assert (
+            autonomy["state_label"],
+            autonomy["pause"]["text"],
+            autonomy["pause"]["reason"],
+            autonomy["can_resume"],
+            autonomy["resume_blocked_reason"],
+        ) == (f"Paused: {text}", text, reason, True, None)
+
+    def test_idle_limit_pause_is_a_limit_pause(self):
+        autonomy = autonomy_module.build_autonomy(
+            _run(status="paused", pause_by="limit", pause_reason="idle_turns"),
+            state="paused",
+        )
+        assert (
+            autonomy["state_label"],
+            autonomy["pause"]["text"],
+            autonomy["can_resume"],
+        ) == ("Paused: No progress limit reached", "No progress limit reached", True)
+
+
+# ── autonomy_for_run against a real database ─────────────────────────────────
+
+
+async def _pwnagent_run(engine, **overrides) -> str:
+    from pwnproxy.services.hunt.contracts import HuntRunOrigin
+    from pwnproxy.services.hunt.service import HuntService
+
+    run_id = (
+        await HuntService(engine).create_run(origin=HuntRunOrigin.PWNAGENT, **overrides)
+    ).item["id"]
+    return str(run_id)
+
+
+@pytest.mark.asyncio
+async def test_autonomy_for_run_publishes_next_attempt_and_idle_turns(tmp_path):
+    """The read path: a running ask_me run with no turn and a supervisor row
+    publishes both the wait object and the idle counter."""
+
+    engine = _engine(tmp_path)
+    try:
+        await HuntStorage(engine).create_table()
+        await PwnAgentStorage(engine).create_table()
+        run_id = await _pwnagent_run(engine, run_mode="ask_me")
+        await save_state(
+            engine,
+            SupervisorState(
+                run_id=run_id,
+                idle_turns=3,
+                next_kind="continue",
+                next_at=NEXT_AT,
+                next_reason=REASON_NEW_WORK,
+            ),
+        )
+        run_item = (await HuntService(engine).get_run(run_id)).item
+        autonomy = await autonomy_module.autonomy_for_run(engine, run_item)
+        assert (
+            autonomy["state"],
+            autonomy["next_attempt"],
+            autonomy["usage"]["idle_turns"],
+        ) == (
+            "running",
+            {
+                "at": NEXT_AT,
+                "attempt": 3,
+                "max_attempts": None,
+                "kind": "continue",
+                "reason": REASON_NEW_WORK,
+            },
+            3,
+        )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_autonomy_for_run_hides_next_attempt_while_a_turn_is_queued(tmp_path):
+
+    engine = _engine(tmp_path)
+    try:
+        await HuntStorage(engine).create_table()
+        run_id = await _pwnagent_run(engine, run_mode="ask_me")
+        await _add_turns(engine, run_id, ["queued"])
+        await save_state(
+            engine,
+            SupervisorState(
+                run_id=run_id,
+                next_kind="continue",
+                next_at=NEXT_AT,
+                next_reason=REASON_NEW_WORK,
+            ),
+        )
+        run_item = (await HuntService(engine).get_run(run_id)).item
+        autonomy = await autonomy_module.autonomy_for_run(engine, run_item)
+        assert (autonomy["state"], autonomy["next_attempt"]) == ("running", None)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_autonomy_for_run_derives_waiting_from_the_supervisor_flag(tmp_path):
+
+    engine = _engine(tmp_path)
+    try:
+        await HuntStorage(engine).create_table()
+        run_id = await _pwnagent_run(engine, run_mode="ask_me")
+        await save_state(engine, SupervisorState(run_id=run_id, waiting=True))
+        run_item = (await HuntService(engine).get_run(run_id)).item
+        autonomy = await autonomy_module.autonomy_for_run(engine, run_item)
+        assert (autonomy["state"], autonomy["state_label"], autonomy["can_pause"]) == (
+            "waiting",
+            "Waiting for a person",
+            True,
+        )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_autonomy_for_run_on_an_old_database_reads_without_writing(tmp_path):
+    """The old hunt.db without ``pwnagent_supervisor``: the read publishes no
+    next_attempt and a null idle counter, and the table is never created."""
+
+    engine = _engine(tmp_path)
+    try:
+        await HuntStorage(engine).create_table()
+        await PwnAgentStorage(engine).create_table()
+        run_id = await _pwnagent_run(engine, run_mode="ask_me")
+        await _add_turns(engine, run_id, ["done"])
+        async with engine.begin() as conn:
+            await conn.execute(text("DROP TABLE pwnagent_supervisor"))
+        run_item = (await HuntService(engine).get_run(run_id)).item
+        autonomy = await autonomy_module.autonomy_for_run(engine, run_item)
+        async with engine.connect() as conn:
+            tables = (
+                await conn.execute(
+                    text("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                )
+            ).scalars().all()
+        assert (
+            autonomy["state"],
+            autonomy["next_attempt"],
+            autonomy["usage"]["idle_turns"],
+            "pwnagent_supervisor" in tables,
+        ) == ("running", None, None, False)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resume_run_resets_the_supervisor_counters_and_advances_the_cursor(tmp_path):
+    """A real resume clears the pause's counters and moves the cursor past the
+    turn that caused the pause, so the supervisor does not judge it again."""
+
+    engine = _engine(tmp_path)
+    try:
+        await HuntStorage(engine).create_table()
+        await PwnAgentStorage(engine).create_table()
+        run_id = await _pwnagent_run(engine, run_mode="ask_me")
+        turns = await _add_turns(engine, run_id, ["failed", "queued"])
+        await save_state(
+            engine,
+            SupervisorState(
+                run_id=run_id,
+                evaluated_turn_id=0,
+                idle_turns=4,
+                retries=2,
+                next_kind="continue",
+                next_at=NEXT_AT,
+                next_reason=REASON_NEW_WORK,
+                waiting=True,
+                progress_mark=ProgressMark(evidence_tasks=("t-1",)).to_json(),
+            ),
+        )
+        await HuntService(engine).pause_run(
+            run_id, pause_by="error", pause_reason="configuration_error"
+        )
+        await autonomy_module.resume_run(engine, run_id)
+        after = await load_state(engine, run_id)
+        assert after == SupervisorState(
+            run_id=run_id,
+            evaluated_turn_id=turns[0],
+            progress_mark=ProgressMark(evidence_tasks=("t-1",)).to_json(),
+        )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resume_of_an_already_active_run_does_not_reset_the_supervisor(tmp_path):
+    """A resume that did nothing (the run was already active) never touches the
+    supervisor's counters or its cursor."""
+
+    engine = _engine(tmp_path)
+    try:
+        await HuntStorage(engine).create_table()
+        await PwnAgentStorage(engine).create_table()
+        run_id = await _pwnagent_run(engine, run_mode="ask_me")
+        await _add_turns(engine, run_id, ["failed"])
+        before = SupervisorState(
+            run_id=run_id, evaluated_turn_id=1, idle_turns=4, retries=2, waiting=True
+        )
+        await save_state(engine, before)
+        await autonomy_module.resume_run(engine, run_id)
+        assert await load_state(engine, run_id) == before
+    finally:
+        await engine.dispose()

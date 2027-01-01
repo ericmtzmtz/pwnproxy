@@ -15,8 +15,10 @@ The module has two halves:
   ``pwnagent_supervisor``): :func:`load_state`, :func:`save_state`,
   :func:`reset_state` and :func:`next_attempt_object`.
 
-The supervisor is NOT wired yet: nothing calls it (the worker wiring is a
-later lot). Every timestamp is ISO 8601 UTC with offset
+The worker publishes the state of a run (``autonomy.py`` reads it for the
+``next_attempt`` and ``usage.idle_turns`` fields of the run's autonomy object
+and calls :func:`reset_state` when a paused run is resumed). Every timestamp
+is ISO 8601 UTC with offset
 (:func:`pwnproxy.services.hunt.storage.utc_now_iso`) and is compared as a
 ``datetime``, never as text.
 """
@@ -29,8 +31,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from weakref import WeakSet
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from pwnproxy.services.hunt.service import (
@@ -38,7 +42,7 @@ from pwnproxy.services.hunt.service import (
     APPROVAL_DECIDER_PERSON,
 )
 from pwnproxy.services.hunt.storage import utc_now_iso
-from pwnproxy.services.pwnagent.contracts import TaskStatus, TurnState
+from pwnproxy.services.pwnagent.contracts import TERMINAL_TURN_STATES, TaskStatus, TurnState
 from pwnproxy.services.pwnagent.run_finish import (
     APPROVALS_OPEN_CODE,
     QUESTIONS_OPEN_CODE,
@@ -46,7 +50,7 @@ from pwnproxy.services.pwnagent.run_finish import (
     finish_blockers,
 )
 from pwnproxy.services.pwnagent.run_limits import MODE_ASK_ME, MODE_YOLO
-from pwnproxy.services.pwnagent.storage import pwnagent_supervisor
+from pwnproxy.services.pwnagent.storage import HuntTurnORM, pwnagent_supervisor
 
 logger = logging.getLogger(__name__)
 
@@ -130,8 +134,12 @@ INTERRUPTED_BY_RESTART_ERROR = "interrupted by restart"
 
 #: Configuration errors that are definite whatever else was tried: the text
 #: of ``slots.ts``/the routing table (``Invalid model ...``, ``Invalid
-#: reasoning effort ...``, ``Invalid model_ids ...``) and the reason of a pin
-#: that cannot be routed at all.
+#: reasoning effort ...``, ``Invalid model_ids ...``), the reason of a pin
+#: that cannot be routed at all, a pinned provider the client could not build
+#: (``pinned provider '<x>' is not configured``,
+#: ``pwnproxy.ai.llm.client``) and an empty chain (``no LLM provider
+#: configured (set an api_key or install/run Ollama)``): every one of them
+#: needs a configuration change, no retry fixes it.
 _CONFIGURATION_ERROR_PREFIXES: tuple[str, ...] = (
     "invalid model",
     "invalid reasoning effort",
@@ -140,6 +148,8 @@ _CONFIGURATION_ERROR_PREFIXES: tuple[str, ...] = (
     "unknown effort",
     "unknown provider",
     "model not usable",
+    "no llm provider configured",
+    "pinned provider '",
 )
 
 #: ``resolve_role_llm``'s own unusable reason when nothing pinned anywhere is
@@ -152,6 +162,11 @@ _CONFIGURATION_ERROR_EXACT: frozenset[str] = frozenset(
         "no api key configured",
     }
 )
+
+#: A pinned provider that is named and not the first candidate of the chain
+#: (``pinned provider '<x>' is not configured``) is definite wherever it
+#: sits; only the empty-chain and the pin-of-index-0 texts are prefixes.
+_PINNED_PROVIDER_RE = re.compile(r"^pinned provider '[^']+' is not configured")
 
 #: Triggers whose FIRST idle turn already counts as one: a person or a
 #: kickoff asked for this turn, so an idle answer is the first one, never a
@@ -182,6 +197,8 @@ def _is_configuration_error(error: str) -> bool:
         return False
     if lowered in _CONFIGURATION_ERROR_EXACT:
         return True
+    if _PINNED_PROVIDER_RE.match(lowered):
+        return True
     return any(lowered.startswith(prefix) for prefix in _CONFIGURATION_ERROR_PREFIXES)
 
 
@@ -211,7 +228,8 @@ def classify_turn(state: Any, error: Any) -> str:
           marked ``failed``.
         - ``"definitive"`` -- no retry can fix it: a provider answered 401,
           402, 403 or 404, or the error names a model/key configuration
-          problem.
+          problem (``no LLM provider configured``, a pinned provider that is
+          not configured, ``Invalid model ...``).
         - ``"transient"`` -- any other failure (timeout, 429, 5xx, network,
           unknown text), including a mixed provider chain where ONE of the
           failures was transient.
@@ -589,8 +607,21 @@ def only_person_left(
 # ── Persisted state ─────────────────────────────────────────────────────────
 
 
+#: Engines whose ``pwnagent_supervisor`` table was created already. A
+#: :class:`weakref.WeakSet` (an async engine is hashable and weakrefable) so
+#: a disposed engine leaves with it -- tests build a fresh one per case.
+_ENSURED_ENGINES: WeakSet[AsyncEngine] = WeakSet()
+
+
 async def ensure_supervisor_table(engine: AsyncEngine) -> None:
-    """Create ``pwnagent_supervisor`` on an existing database (additive)."""
+    """Create ``pwnagent_supervisor`` on an existing database (additive).
+
+    The worker polls often and every read used to hit the database with a
+    ``create ... checkfirst``: the creation runs ONCE per engine. An engine
+    whose creation failed is not remembered, so the next call retries it.
+    """
+    if engine in _ENSURED_ENGINES:
+        return
     try:
         async with engine.begin() as conn:
             await conn.run_sync(
@@ -598,6 +629,8 @@ async def ensure_supervisor_table(engine: AsyncEngine) -> None:
             )
     except Exception:  # pragma: no cover - table creation is best effort
         logger.warning("could not create pwnagent_supervisor", exc_info=True)
+        return
+    _ENSURED_ENGINES.add(engine)
 
 
 def _row_to_state(row: Any) -> SupervisorState:
@@ -633,11 +666,18 @@ def _state_values(state: SupervisorState) -> dict[str, Any]:
 async def load_state(engine: AsyncEngine, run_id: str) -> SupervisorState:
     """The supervisor state of *run_id* (the default state when no row).
 
-    An old database without the table gets it created first
-    (:func:`ensure_supervisor_table`): a missing table reads as "never
-    evaluated", never as an error.
+    READ-ONLY: it never creates the table. A read happens on every autonomy
+    object the Web asks for, and a GET must not write; an old database
+    without the table answers the default state ("never evaluated") instead
+    of being mutated. The table is created by the write paths
+    (:func:`save_state`) and by :func:`ensure_supervisor_table` itself.
+
+    Raises:
+        OperationalError: the table does not exist. Callers that publish a
+            field instead of a state catch it (:func:`read_state` answers
+            ``None``) so a missing table reads as "unknown", never as a zero
+            the run never had.
     """
-    await ensure_supervisor_table(engine)
     async with engine.connect() as conn:
         row = (
             await conn.execute(
@@ -646,6 +686,31 @@ async def load_state(engine: AsyncEngine, run_id: str) -> SupervisorState:
         ).first()
     if row is None:
         return default_state(run_id)
+    return _row_to_state(row)
+
+
+async def read_state(engine: AsyncEngine, run_id: str) -> SupervisorState | None:
+    """The stored supervisor state of *run_id*, or ``None`` when there is none.
+
+    The READ path of the Web (``autonomy.py``) and never a write. ``None``
+    means NOT MEASURED, for three different reasons that all publish the same
+    thing: no row yet (the run was never evaluated), a missing table (an old
+    database) or a read failure. The caller then publishes no ``next_attempt``
+    and a ``null`` ``usage.idle_turns`` -- never a zero the run never had
+    (contract section 1: those fields are ``null`` until measured).
+    """
+    try:
+        async with engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    select(pwnagent_supervisor).where(pwnagent_supervisor.c.run_id == run_id)
+                )
+            ).first()
+    except Exception:
+        logger.debug("supervisor state of run %s unreadable", run_id, exc_info=True)
+        return None
+    if row is None:
+        return None
     return _row_to_state(row)
 
 
@@ -674,21 +739,51 @@ async def save_state(engine: AsyncEngine, state: SupervisorState) -> SupervisorS
     return state
 
 
+async def _highest_finished_turn_id(engine: AsyncEngine, run_id: str) -> int:
+    """The id of the highest turn of *run_id* that has already ENDED.
+
+    Only a finished turn (``done``/``failed``/``cancelled``) is judged by the
+    supervisor, so only those move the cursor. A missing table answers 0 (the
+    run has no turn recorded here).
+    """
+    try:
+        async with engine.connect() as conn:
+            value = await conn.scalar(
+                select(func.max(HuntTurnORM.id)).where(
+                    HuntTurnORM.run_id == run_id,
+                    HuntTurnORM.state.in_(tuple(t.value for t in TERMINAL_TURN_STATES)),
+                )
+            )
+    except OperationalError:
+        return 0
+    if value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return 0
+
+
 async def reset_state(engine: AsyncEngine, run_id: str) -> SupervisorState:
     """Clear the counters, the next step and the waiting flag of *run_id*.
 
-    ``evaluated_turn_id`` (the idempotency cursor) and ``progress_mark`` are
-    kept: a reset is a person's action after a pause, not a new run. The
-    returned state is the one now stored.
+    ``evaluated_turn_id`` (the idempotency cursor) moves FORWARD to the
+    highest finished turn of the run, never back: a resume must not re-judge
+    the turn that caused the pause (the supervisor would pause again on the
+    very same definitive failure). ``progress_mark`` is kept -- a reset is a
+    person's action after a pause, not a new run. The returned state is the
+    one now stored.
     """
-    current = await load_state(engine, run_id)
+    current = await read_state(engine, run_id) or default_state(run_id)
+    finished = await _highest_finished_turn_id(engine, run_id)
     fresh = SupervisorState(
         run_id=run_id,
-        evaluated_turn_id=current.evaluated_turn_id,
+        evaluated_turn_id=max(current.evaluated_turn_id, finished),
         progress_mark=current.progress_mark,
     )
     await save_state(engine, fresh)
     return fresh
+
 
 
 def next_attempt_object(state: SupervisorState) -> dict[str, Any] | None:
@@ -758,6 +853,7 @@ __all__ = [
     "next_attempt_object",
     "observe",
     "only_person_left",
+    "read_state",
     "reset_state",
     "save_state",
 ]

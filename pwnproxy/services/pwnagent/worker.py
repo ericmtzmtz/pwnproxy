@@ -30,6 +30,8 @@ import hashlib
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -49,15 +51,42 @@ from pwnproxy.services.pwnagent.brake import (
     post_cost_brake_notice,
 )
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
+from pwnproxy.services.pwnagent.coverage import collect_coverage
 from pwnproxy.services.pwnagent.events_bus import publish_hunt_events
 from pwnproxy.services.pwnagent.limit_guard import PAUSE_BY_LIMIT, LimitReached, reached_limit
 from pwnproxy.services.pwnagent.loop import LoopLimits
 from pwnproxy.services.pwnagent.metering import MeteredLLM, RunLimitReached, TurnCostCapReached
-from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps
+from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps, _open_question_items
 from pwnproxy.services.pwnagent.resume import latest_approval_question
+from pwnproxy.services.pwnagent.run_limits import MODE_ASK_ME, MODE_YOLO
+from pwnproxy.services.pwnagent.run_progress import (
+    ProgressMark,
+    collect_progress,
+    made_progress,
+)
 from pwnproxy.services.pwnagent.run_usage import read_run_usage
 from pwnproxy.services.pwnagent.service import PwnAgentRunTerminal, PwnAgentService
 from pwnproxy.services.pwnagent.session_identity import captured_identities_for_session
+from pwnproxy.services.pwnagent.supervisor import (
+    ACTION_ENQUEUE,
+    ACTION_PAUSE,
+    ACTION_WAIT,
+    CLASS_NEUTRAL,
+    NEXT_KIND_CONTINUE,
+    REASON_NEW_WORK,
+    SupervisorState,
+    backoff_s,
+    classify_turn,
+    decide,
+    ensure_supervisor_table,
+    load_state,
+    observe,
+    only_person_left,
+    save_state,
+)
+from pwnproxy.services.pwnagent.supervisor import (
+    ACTIVE_STATUSES as SUPERVISOR_ACTIVE_STATUSES,
+)
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
 from pwnproxy.services.pwnagent.turn import TurnRunResult, run_turn
 from pwnproxy.services.pwnagent.turn_lock import TurnLock, build_turn_lock
@@ -86,6 +115,11 @@ ORPHANED_APPROVAL_REASON = (
     "The turn ended before the orchestrator decided; ask again if it is still needed"
 )
 
+#: The supervisor's own pace on the idle poll: at most one supervisory pass
+#: per interval, in seconds (monotonic clock). Without it an idle poll would
+#: read every open run's coverage and board on every iteration.
+SUPERVISOR_POLL_INTERVAL_S = 5.0
+
 
 def _db_digest(db_path: str | None) -> str:
     """A short digest of the session's ``hunt.db`` path, or ``""`` when unknown.
@@ -113,6 +147,30 @@ def _limit_cut_text(reached_text: str | None, cut_value: tuple[str, str] | None)
     if cut_value is not None:
         return cut_value[0]
     return "run paused"
+
+
+def _next_is_due(state: SupervisorState) -> bool:
+    """Whether *state* stores a pending step whose ``next_at`` has passed."""
+    if not state.next_at:
+        return False
+    try:
+        due = datetime.fromisoformat(str(state.next_at))
+    except (TypeError, ValueError):
+        return False
+    if due.tzinfo is None:
+        due = due.replace(tzinfo=UTC)
+    return due <= datetime.now(UTC)
+
+
+def _cleared_next(state: SupervisorState) -> SupervisorState:
+    """*state* with the pending ``next_*`` step cleared (nothing due).
+
+    Used after the action the step asked for landed (the turn was enqueued,
+    the run was paused): a second pass must not repeat it. ``idle_turns``,
+    ``retries``, ``waiting``, ``evaluated_turn_id`` and ``progress_mark`` are
+    kept -- only the due step is cleared.
+    """
+    return replace(state, next_kind=None, next_at=None, next_reason=None)
 
 
 def _pending_kind(task_item: Mapping[str, Any]) -> str | None:
@@ -217,6 +275,9 @@ class PwnAgentWorker:
         self._stop = asyncio.Event()
         self._running = False
         self._enqueued_approvals: set[tuple[str, str]] = set()
+        # Monotonic instant of the last supervisor pass on the idle poll
+        # (``_supervise_open_runs``); ``None`` means never ran.
+        self._supervisor_last_pass_at: float | None = None
         # How many model calls the last completed turn sent: set at the end
         # of _execute_turn (the caller reads it to close the turn with
         # ``llm_calls``). A cut turn reports its own count through ``metered``.
@@ -399,6 +460,7 @@ class PwnAgentWorker:
         if change is None:
             await self._reject_orphaned_approvals()
             await self._enqueue_decided_approvals()
+            await self._supervise_open_runs()
             await self._idle_sleep()
             return
         turn = change.item
@@ -629,6 +691,43 @@ class PwnAgentWorker:
                 except PwnAgentRunTerminal:
                     logger.info("run %s already terminal; approval %s left alone", run_id, approval_id)
 
+    async def _supervise_open_runs(self) -> None:
+        """Supervisor pass over this session's open runs on the idle poll.
+
+        Runs when nothing was claimed: it is what covers a process restart
+        (the finished turn of the old process is judged here) and a turn cut
+        without a follow-up. At most one pass every
+        ``SUPERVISOR_POLL_INTERVAL_S`` seconds (monotonic clock): the open-run
+        read is cheap, but each run's board and coverage are not.
+
+        Never supervises after a session switch: the session name is checked
+        before every run (same rule as the rest of the worker).
+        """
+        now = time.monotonic()
+        last = self._supervisor_last_pass_at
+        if last is not None and now - last < SUPERVISOR_POLL_INTERVAL_S:
+            return
+        self._supervisor_last_pass_at = now
+        session_name = self._session_manager.active_name
+        try:
+            runs = (await self._hunt.list_runs(limit=100)).item["runs"]
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("could not list runs to supervise", exc_info=True)
+            return
+        for run in runs:
+            if self._session_changed(session_name):
+                return
+            try:
+                await self._supervise_run(run)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "could not supervise run %s", run.get("id"), exc_info=True
+                )
+
     async def _run_claimed_turn(self, turn: dict[str, Any], *, session_name: str | None) -> None:
         turn_id = int(turn["id"])
         run_id = str(turn["run_id"])
@@ -651,6 +750,15 @@ class PwnAgentWorker:
             # The turn was cut inside _execute_turn (timeout / cost cap /
             # cancel / session change); it already cleaned up after itself.
             logger.info("turn %s cut (%s, %s)", turn_id, cut_state, cut_error)
+            # A cut turn still ended without leaving work in the queue: let
+            # the supervisor judge it (never after a session switch).
+            if not self._session_changed(session_name):
+                try:
+                    run_item = (await self._hunt.get_run(run_id)).item
+                except Exception:
+                    logger.warning("could not read run %s after a cut turn", run_id, exc_info=True)
+                    return
+                await self._supervise_run(run_item)
             return
 
         await self._service.finish_turn(
@@ -678,9 +786,411 @@ class PwnAgentWorker:
         # into a cost-braked run would otherwise get one silent turn and no
         # explanation -- post ONE system notice per plain message for it.
         await post_cost_brake_notice(self._service, run_id, self._config)
+        # The supervisor judges the turn that just ended BEFORE the follow-up
+        # turns are queued: a pause it lands must not be followed by a
+        # ``task_result`` turn (the paused run would cancel it anyway).
+        run_item_supervised = None
+        if not brake_active and not self._session_changed(session_name):
+            try:
+                run_item_supervised = (await self._hunt.get_run(run_id)).item
+            except Exception:
+                logger.warning(
+                    "could not read run %s after a finished turn", run_id, exc_info=True
+                )
+        if run_item_supervised is not None and await self._supervise_run(run_item_supervised):
+            return
         if not brake_active and not result.failed and result.any_task_ended:
             for task_id in result.ended_task_ids:
                 await self._service.enqueue_turn(run_id, trigger="task_result", trigger_ref=task_id)
+
+    # -- supervisor -------------------------------------------------------------
+
+    async def _supervise_run(self, run_item: Mapping[str, Any]) -> bool:
+        """Supervise *run_item*: the last turn ended and nothing woke the run.
+
+        The pure rules and the persisted state live in
+        :mod:`pwnproxy.services.pwnagent.supervisor`; this method only reads
+        what they need and applies the ONE decision they return. It runs after
+        a finished turn (``_run_claimed_turn``) and on the idle poll (so a
+        process restart does not leave a run ``Running`` forever).
+
+        Only pwnagent runs in an enforced mode (``ask_me``/``yolo``) that are
+        ``running``/``awaiting_approval`` are supervised: a ``supervised`` or
+        pre-mode run keeps today's behaviour exactly.
+
+        Returns:
+            ``True`` when this pass paused the run (the caller must not
+            enqueue any follow-up turn), ``False`` otherwise.
+        """
+        if str(run_item.get("origin") or "") != "pwnagent":
+            return False
+        mode = str(run_item.get("run_mode") or "").strip().lower()
+        if mode not in (MODE_ASK_ME, MODE_YOLO):
+            return False
+        status = str(run_item.get("status") or "")
+        if status not in SUPERVISOR_ACTIVE_STATUSES:
+            return False
+        run_id = str(run_item["id"])
+        engine = self._engine()
+        if engine is None:
+            return False
+        session_name = self._session_manager.active_name
+        try:
+            return await self._supervise_run_once(
+                run_item=run_item, run_id=run_id, engine=engine, session_name=session_name
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("supervisor pass for run %s failed", run_id, exc_info=True)
+            return False
+
+    async def _supervise_run_once(
+        self,
+        *,
+        run_item: Mapping[str, Any],
+        run_id: str,
+        engine: AsyncEngine,
+        session_name: str | None,
+    ) -> bool:
+        """One supervisory pass over an eligible run (see :meth:`_supervise_run`)."""
+        # ``load_state`` is read-only and raises on an old database without the
+        # table: create it first (additive, once per engine).
+        await ensure_supervisor_table(engine)
+        turns = (await self._service.list_turns(run_id)).item["turns"]
+        finished = [
+            turn
+            for turn in turns
+            if str(turn.get("state") or "") in ("done", "failed", "cancelled")
+        ]
+        # ``list_turns`` is ordered by id ascending; take the highest id anyway
+        # in case that order ever changes.
+        last_turn = max(finished, key=lambda turn: int(turn["id"]), default=None)
+        state = await load_state(engine, run_id)
+        run_status = str(run_item.get("status") or "")
+
+        # The last finished turn is judged ONCE (idempotent by its id): a
+        # resumed run with an old failing turn must not pause again for it.
+        observed_class = CLASS_NEUTRAL
+        observed_now = False
+        new_state = state
+        if last_turn is not None and int(last_turn["id"]) > state.evaluated_turn_id:
+            progress = await self._turn_progress(run_id=run_id, state=state)
+            if progress is None:
+                # The progress read failed: judge no turn this pass (a broken
+                # read must never read as "no progress" and burn the idle cap).
+                return False
+            progressed, mark = progress
+            new_state = replace(
+                observe(state, turn=last_turn, progressed=progressed),
+                progress_mark=mark,
+            )
+            observed_class = classify_turn(last_turn.get("state"), last_turn.get("error"))
+            observed_now = True
+
+        has_active_turn = any(
+            str(turn.get("state") or "") in ("queued", "running") for turn in turns
+        )
+
+        due = _next_is_due(new_state)
+        # Who is left is read only when a person's answer matters: the previous
+        # pass waited for a person, the run is awaiting an approval, a turn was
+        # just observed, or the stored next step is due. While simply waiting
+        # (``state.waiting``) the coverage is not read again: only what the
+        # person has pending is checked.
+        needs_person_only = False
+        check_person = (
+            state.waiting or run_status == "awaiting_approval" or observed_now or due
+        )
+        if check_person:
+            needs_person_only = await self._only_person_left(
+                run_id=run_id,
+                run_item=run_item,
+                include_coverage=not state.waiting,
+            )
+            if needs_person_only is None:
+                return False  # the board read failed; keep the stored state
+            if state.waiting and not needs_person_only:
+                # The person's work is gone (decided, answered): resume normal
+                # backoff from now instead of waiting forever.
+                new_state = replace(
+                    new_state,
+                    next_kind=NEXT_KIND_CONTINUE,
+                    next_at=self._iso_in(backoff_s(1)),
+                    next_reason=REASON_NEW_WORK,
+                    waiting=False,
+                )
+
+        limits = run_item.get("run_limits")
+        idle_limit: int | None = None
+        if isinstance(limits, Mapping):
+            raw_limit = limits.get("idle_turns")
+            if isinstance(raw_limit, (int, float)) and not isinstance(raw_limit, bool):
+                idle_limit = int(raw_limit)
+
+        action = decide(
+            new_state,
+            last_class=observed_class,
+            idle_limit=idle_limit,
+            mode=str(run_item.get("run_mode") or ""),
+            status=run_status,
+            has_active_turn=has_active_turn,
+            needs_person_only=needs_person_only,
+        )
+
+        if action.action == ACTION_PAUSE:
+            # Pause FIRST and store the state AFTER: a crash between the two
+            # must leave the turn un-evaluated so the next pass pauses again.
+            # A failed pause (refused or unexpected) stores NOTHING, so the
+            # next pass retries it instead of forgetting the turn.
+            paused = await self._pause_by_supervisor(
+                engine=engine,
+                run_id=run_id,
+                by=action.by or "error",
+                reason=action.reason or "",
+                session_name=session_name,
+                state=new_state,
+            )
+            if paused is None:
+                return True
+            await self._save_if_changed(engine, state, paused)
+            return True
+
+        if action.action == ACTION_ENQUEUE:
+            if await self._brake_engaged(engine=engine, run_id=run_id):
+                # An engaged brake behaves like a wait: never enqueue while it
+                # is open or every automatic turn would be cancelled in a loop.
+                waiting_state = replace(
+                    new_state,
+                    next_kind=None,
+                    next_at=None,
+                    next_reason=None,
+                    waiting=True,
+                )
+                await self._save_if_changed(engine, state, waiting_state)
+                return False
+            if not self._scope_allows_work():
+                # The session scope is off / has no include rule: no turn now;
+                # the next attempt is kept so the run resumes once it is open.
+                await self._save_if_changed(engine, state, new_state)
+                return False
+            if await self._has_queueable_turn(run_id=run_id):
+                await self._save_if_changed(engine, state, new_state)
+                return False
+            try:
+                await self._service.enqueue_turn(
+                    run_id, trigger="supervisor", trigger_ref=None
+                )
+            except PwnAgentRunTerminal:
+                await self._save_if_changed(engine, state, new_state)
+                return False
+            cleared = _cleared_next(new_state)
+            await self._save_if_changed(engine, state, cleared)
+            return False
+
+        if action.action == ACTION_WAIT:
+            waiting_state = replace(
+                new_state,
+                next_kind=None,
+                next_at=None,
+                next_reason=None,
+                waiting=True,
+            )
+            await self._save_if_changed(engine, state, waiting_state)
+            return False
+
+        await self._save_if_changed(engine, state, new_state)
+        return False
+
+    async def _brake_engaged(self, *, engine: AsyncEngine, run_id: str) -> bool:
+        """Whether a brake question is open on *run_id* right now.
+
+        A read failure answers "engaged" (weighted safe side): enqueueing on
+        an unknown brake state is what would cancel automatic turns in a loop.
+        """
+        try:
+            status = await brake_status(engine, run_id, self._config)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("could not read the brake of run %s", run_id, exc_info=True)
+            return True
+        return status.engaged
+
+    async def _has_queueable_turn(self, *, run_id: str) -> bool:
+        """Whether *run_id* has a queued or running turn right now."""
+        turns = (await self._service.list_turns(run_id)).item["turns"]
+        return any(
+            str(turn.get("state") or "") in ("queued", "running") for turn in turns
+        )
+
+    def _scope_allows_work(self) -> bool:
+        """Whether the session scope is on with at least one include rule.
+
+        The same judgement ``kick`` applies (:meth:`ScopeConfig.target_gate_code`
+        through :func:`pwnproxy.transport.rest.pwnagent._scope_gate_refusal`),
+        without importing REST: a missing or non-``ScopeConfig`` scope fails
+        closed (off).
+        """
+        scope = self._get_scope()
+        if not isinstance(scope, ScopeConfig):
+            return False
+        return scope.target_gate_code() is None
+
+    async def _only_person_left(
+        self, *, run_id: str, run_item: Mapping[str, Any], include_coverage: bool = True
+    ) -> bool | None:
+        """Whether only a person's work is pending (``None`` when unreadable)."""
+        try:
+            tasks = (await self._service.list_tasks(run_id)).item["tasks"]
+            approvals = [
+                approval
+                for approval in (await self._hunt.list_approvals(run_id)).item["approvals"]
+                if approval.get("status") == "pending"
+            ]
+            questions = await self._open_questions(run_id)
+            coverage = (
+                await self._coverage_dict(run_id=run_id, run_item=run_item)
+                if include_coverage
+                else None
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("could not read the board of run %s", run_id, exc_info=True)
+            return None
+        return only_person_left(
+            tasks=tasks, approvals=approvals, questions=questions, coverage=coverage
+        )
+
+    async def _open_questions(self, run_id: str) -> list[dict[str, Any]]:
+        """The run's open questions (``questions_open`` input of the rules).
+
+        The SAME rule the orchestrator's ``finish_run`` uses
+        (:func:`...orchestrator._open_question_items`): a ``question`` message
+        no message replies to (``in_reply_to``), with a body, and not an
+        approval pause (``payload.approval_id`` -- those are decided by their
+        own route).
+        """
+        collected: list[dict[str, Any]] = []
+        after_id = 0
+        while True:
+            page = (
+                await self._service.list_messages(run_id=run_id, after_id=after_id, limit=200)
+            ).item["messages"]
+            if not page:
+                break
+            collected.extend(page)
+            next_after_id = int(page[-1]["id"])
+            if next_after_id <= after_id:
+                break
+            after_id = next_after_id
+        return _open_question_items(collected)
+
+    async def _coverage_dict(
+        self, *, run_id: str, run_item: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """The coverage object of *run_id* (``None`` when there is no map)."""
+        scope = self._get_scope()
+        if not isinstance(scope, ScopeConfig):
+            return None
+        cartographer = self._get_cartographer()
+        return await collect_coverage(
+            self._service, cartographer, scope, run_id=run_id
+        )
+
+    async def _turn_progress(
+        self, *, run_id: str, state: SupervisorState
+    ) -> tuple[bool, str | None] | None:
+        """``(made_progress, new_mark_json)`` since *state.progress_mark*.
+
+        ``None`` when the read failed: the supervisor then judges no turn.
+        The new mark is returned on every success so the caller stores it and
+        the next turn is compared against it, never against ``None``.
+        """
+        try:
+            before: ProgressMark | None = None
+            if state.progress_mark is not None:
+                before = ProgressMark.from_json(state.progress_mark)
+            scope = self._get_scope()
+            if not isinstance(scope, ScopeConfig):
+                after = ProgressMark()
+            else:
+                after = await collect_progress(
+                    self._service,
+                    self._get_cartographer(),
+                    scope,
+                    run_id=run_id,
+                    hunt=self._hunt,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "could not read the progress of run %s", run_id, exc_info=True
+            )
+            return None
+        return made_progress(before, after), after.to_json()
+
+    async def _save_if_changed(
+        self, engine: AsyncEngine, before: SupervisorState, after: SupervisorState
+    ) -> None:
+        """Persist *after* only when it differs from *before* (the pass runs
+        every ``SUPERVISOR_POLL_INTERVAL_S`` seconds: no write when idle)."""
+        if after == before:
+            return
+        await self._save_state(engine, after)
+
+    async def _save_state(self, engine: AsyncEngine, state: SupervisorState) -> None:
+        """Persist *state* (a failure is logged and never breaks the poll)."""
+        try:
+            await save_state(engine, state)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("could not save the supervisor state of %s", state.run_id, exc_info=True)
+
+    def _iso_in(self, seconds: int) -> str:
+        """The ISO UTC instant *seconds* from now (the supervisor's form)."""
+        return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
+
+    async def _pause_by_supervisor(
+        self,
+        *,
+        engine: AsyncEngine,
+        run_id: str,
+        by: str,
+        reason: str,
+        session_name: str | None,
+        state: SupervisorState,
+    ) -> SupervisorState | None:
+        """Pause *run_id* on the supervisor's decision and publish its events.
+
+        Returns *state* with ``next_*`` cleared once the pause landed, or
+        ``None`` when the state must NOT be stored: the run closed meanwhile
+        (``PauseRefused``) or the pause raised unexpectedly, so the next pass
+        retries it instead of forgetting the turn.
+        """
+        try:
+            outcome = await pause_run(
+                engine,
+                run_id,
+                by=by,
+                reason=reason,
+                task_store=self._task_store,
+                service=self._service,
+            )
+            self._publish_hunt_event_for(session_name)(outcome["events"])
+        except PauseRefused:
+            logger.info("run %s closed before the supervisor paused it", run_id)
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("could not pause run %s from the supervisor", run_id, exc_info=True)
+            return None
+        return _cleared_next(state)
+
 
     async def _finish_safely(self, turn_id: int, *, state: str, error: str | None = None) -> None:
         try:
