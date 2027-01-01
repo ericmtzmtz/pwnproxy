@@ -126,6 +126,33 @@ export function specialistName(role: string | null | undefined, names?: RoleName
 }
 
 /**
+ * How one task's `created_by` reads («Proposed by»), from the author strings
+ * the server publishes (`pwnagent/service.py` `_participant_item` and
+ * `orchestrator.py`): a participant's identity is an opaque uuid (a person),
+ * the loop itself is the fixed tag `agent:orchestrator`, and a task a
+ * specialist proposed carries `agent:<role key>`.
+ *
+ * - `agent:orchestrator` (any case, trimmed) -> "Orchestrator";
+ * - `agent:<role>` -> the specialist's name (`specialistName`);
+ * - a person's id or name -> exactly as given (the id is not ours to pretty
+ *   up; a name typed by a person stays as typed);
+ * - an unknown `kind:value` tag -> shown as is, never guessed;
+ * - empty -> "Unknown".
+ */
+export function proposedByLabel(
+  value: string | null | undefined,
+  names?: RoleNameMap,
+): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "Unknown";
+  if (!raw.toLowerCase().startsWith("agent:")) return raw;
+  const role = raw.slice("agent:".length).trim();
+  if (!role) return raw;
+  if (role.toLowerCase() === "orchestrator") return "Orchestrator";
+  return specialistName(role, names);
+}
+
+/**
  * `unknown` is any status the server sent that this UI does not know yet: it
  * is shown with the server's own words and is neither working nor proposed.
  */

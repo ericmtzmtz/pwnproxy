@@ -4,13 +4,12 @@ import type { PwnAgentParticipant } from "@/api/pwnagent/types";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import { BTN, BTN_DANGER, CHIP_CLS } from "./agentsUi";
 import { taskStatePaint } from "./asks";
-import { taskStateOf } from "./boardModel";
+import { proposedByLabel, taskStateOf } from "./boardModel";
 import { DiscardTaskDialog } from "./DiscardTaskDialog";
 import { isFinishedTask } from "./graphLayout";
 import { TaskReview, WaitingForYou } from "./TaskReview";
 import { visibleSummary } from "./summaryPreview";
 import {
-  createdByLabel,
   participantCapLabel,
   triggerLabel,
   turnStateLabel,
@@ -257,7 +256,7 @@ export function TaskDetail({
     ["Host", task.host || "No host"],
     ["Priority", String(task.priority)],
     ["Created", formatDateTimeShort(task.created_at)],
-    ["Proposed by", createdByLabel(task.created_by)],
+    ["Proposed by", proposedByLabel(task.created_by, roleNames)],
     [
       "Budget",
       task.budget === null ? "No budget" : `${task.budget} requests`,
@@ -382,42 +381,49 @@ export function TaskDetail({
           </section>
         ) : null}
         <TaskReview task={task} roleNames={roleNames} onOpenTask={onOpenTask} />
-        <section aria-label="Move task">
-          <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">State</h3>
-          {canEditBoard ? (
-            <label class="mt-1.5 flex items-center gap-2 text-neutral-300">
-              Move to
-              <select
-                id={`agents-task-move-${task.id}`}
-                name={`agents-task-move-${task.id}`}
-                aria-label={`Move task ${task.title} to a new status`}
-                value={task.status}
-                onInput={(event) =>
-                  onPatchStatus(task, event.currentTarget.value)
-                }
-                class="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 outline-none focus:border-primary-500"
+        {/* A finished task (done or discarded) is terminal on the server
+            (`contracts.py` `_LEGAL_TASK_TRANSITIONS`: both map to the empty
+            set, so a move answers 409 and a discard is not allowed): the
+            whole «State» section is not offered for it — no select with no
+            valid option, no discard button. */}
+        {!isFinishedTask(task) && (
+          <section aria-label="Move task">
+            <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">State</h3>
+            {canEditBoard ? (
+              <label class="mt-1.5 flex items-center gap-2 text-neutral-300">
+                Move to
+                <select
+                  id={`agents-task-move-${task.id}`}
+                  name={`agents-task-move-${task.id}`}
+                  aria-label={`Move task ${task.title} to a new status`}
+                  value={task.status}
+                  onInput={(event) =>
+                    onPatchStatus(task, event.currentTarget.value)
+                  }
+                  class="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 outline-none focus:border-primary-500"
+                >
+                  {moveOptions.map((option) => (
+                    <option key={option.status} value={option.status}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <p class="mt-1.5 text-neutral-400">{state} — read-only in this run.</p>
+            )}
+            {canDiscard && (
+              <button
+                type="button"
+                class={`${BTN_DANGER} mt-1.5`}
+                data-discard-trigger="true"
+                onClick={() => setDiscardFor(task.id)}
               >
-                {moveOptions.map((option) => (
-                  <option key={option.status} value={option.status}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : (
-            <p class="mt-1.5 text-neutral-400">{state} — read-only in this run.</p>
-          )}
-          {canDiscard && (
-            <button
-              type="button"
-              class={`${BTN_DANGER} mt-1.5`}
-              data-discard-trigger="true"
-              onClick={() => setDiscardFor(task.id)}
-            >
-              Discard task…
-            </button>
-          )}
-        </section>
+                Discard task…
+              </button>
+            )}
+          </section>
+        )}
         {canDiscard && discardHandler !== undefined && (
           <DiscardTaskDialog
             key={task.id}

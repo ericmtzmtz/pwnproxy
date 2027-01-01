@@ -34,6 +34,7 @@ import {
   groupBoard,
   isActiveTask,
   orchestratorState,
+  proposedByLabel,
 
   requestsBandLabel,
   specialistLabel,
@@ -142,6 +143,30 @@ test("specialist label keeps acronyms as typed and turns separators into spaces"
   assert.equal(specialistLabel("BOLA-checker"), "BOLA checker");
   assert.equal(specialistLabel("  "), "Unknown specialist");
   assert.equal(specialistLabel(null), "Unknown specialist");
+});
+
+// --- «Proposed by»: created_by from the server ----------------------------
+
+test("proposedByLabel reads the server's created_by: orchestrator tag, agent role, person, unknown", () => {
+  const names = { "api-audit": "API audit", "web-vulns": "Web vulns" };
+  // The fixed tag the orchestrator loop writes (`orchestrator.py:2110`).
+  assert.equal(proposedByLabel("agent:orchestrator", names), "Orchestrator");
+  assert.equal(proposedByLabel("agent:orchestrator"), "Orchestrator");
+  assert.equal(proposedByLabel(" AGENT:Orchestrator ", names), "Orchestrator");
+  // `agent:<role>` -> the specialist's display name, catalog name when known.
+  assert.equal(proposedByLabel("agent:api-audit", names), "API audit");
+  assert.equal(proposedByLabel("agent:api-audit"), "Api audit");
+  // A person: the participant id or the literal "human" stays as given.
+  assert.equal(proposedByLabel("7c0a1c55-1111-4222-8333-444455556666"), "7c0a1c55-1111-4222-8333-444455556666");
+  assert.equal(proposedByLabel("human"), "human");
+  // An unknown kind:value tag is shown as is, never guessed.
+  assert.equal(proposedByLabel("bot:scanner", names), "bot:scanner");
+  assert.equal(proposedByLabel("agent:", names), "agent:");
+  // Empty -> "Unknown".
+  assert.equal(proposedByLabel("", names), "Unknown");
+  assert.equal(proposedByLabel("   "), "Unknown");
+  assert.equal(proposedByLabel(null), "Unknown");
+  assert.equal(proposedByLabel(undefined), "Unknown");
 });
 
 // --- task states ----------------------------------------------------------

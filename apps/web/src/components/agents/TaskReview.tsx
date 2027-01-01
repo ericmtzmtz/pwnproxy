@@ -136,11 +136,13 @@ export function TaskReview({ task, roleNames, onOpenTask }: TaskReviewProps) {
         <section aria-label="Outcome">
           <h3 class={HEAD}>Outcome</h3>
           {/* Neutral: candidate/clean/partial are results, not "in progress";
-              amber (warning) only for a blocked close; an unknown value stays
-              neutral with the server's own text. */}
+              amber (warning) only for a blocked close of a task still open
+              (a discarded task is closed and no longer asks for attention,
+              so its outcome reads neutral); an unknown value stays neutral
+              with the server's own text. */}
           <p
             class={
-              result.id === "blocked"
+              result.id === "blocked" && taskStateOf(task.status).id !== "discarded"
                 ? `mt-1.5 break-words ${taskStatePaint("blocked").text}`
                 : "mt-1.5 break-words text-neutral-100"
             }
