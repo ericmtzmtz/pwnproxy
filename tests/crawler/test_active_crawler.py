@@ -33,6 +33,86 @@ def _scope(patterns: list[str], out: list[str] | None = None) -> ScopeConfig:
     })
 
 
+#: Out-of-scope seed used by :func:`_wait_results_subscribed` as a probe: the
+#: worker's scope is ``*://127.0.0.1*``/``*://localhost*`` (see
+#: ``_spawn_worker``), so this URL is refused and the worker answers
+#: ``crawl.blocked`` without touching its database or starting a crawl.
+_SUBSCRIPTION_PROBE_SEED = "http://scope-probe.invalid/"
+
+
+async def _wait_results_subscribed(
+    proc, event_port, results: list[dict], timeout: float = 15.0
+) -> dict:
+    """Return once events published by the worker reach ``results``.
+
+    ``TcpBridgeClient.start()`` only spawns a background task; neither the
+    connect nor the server-side registration has happened when it returns
+    (``TcpBridgeServer._on_connect`` registers the client in its own task).
+    An event published before that registration is enqueued for *no* client
+    and is lost for good — the worker's first ``crawl.started``/``crawler.flow``
+    can vanish, which is the ``seed missing: set()`` failure seen in CI.
+
+    The worker's bridge lives in a subprocess, so its ``clients`` count cannot
+    be read from here. Instead of trusting a fixed sleep, prove the whole
+    subscription path works by asking the worker to publish something and
+    waiting for it: a ``crawl.start`` with an out-of-scope seed and
+    ``job_id: None`` is refused by the target policy, which makes the worker
+    publish ``crawl.blocked`` and nothing else (no job row: ``job_id`` is
+    ``None``, no crawl task, no ``crawl.*`` start/complete events). That event
+    is consumed as an acknowledgement and dropped from ``results``, so the
+    caller's assertions see exactly the list they would have seen before.
+
+    Raises ``AssertionError`` after ``timeout`` seconds — a subscription that
+    never delivers is a failure, never a reason to continue silently.
+    """
+    assert proc.stdin is not None
+    probe = {
+        "topic": "crawl.start",
+        "data": {
+            "job_id": None,
+            "config": {"seeds": [_SUBSCRIPTION_PROBE_SEED]},
+        },
+    }
+    probe_line = json.dumps(probe).encode() + b"\n"
+
+    # The probe is retried on a timer until one answers: a probe sent while
+    # the client is still unregistered is itself lost (the very race this
+    # helper covers), and the worker's reply says nothing about how many
+    # clients it was published to. Every answered probe produces one
+    # ``crawl.blocked``; all of them are removed from ``results`` so the
+    # caller's assertions see the same list as before.
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    next_probe_at = 0.0
+    entry: dict | None = None
+    while entry is None:
+        blocked = [i for i, e in enumerate(results) if e["topic"] == "crawl.blocked"]
+        if blocked:
+            entry = results[blocked[0]]
+            for index in reversed(blocked):
+                del results[index]
+            break
+        if loop.time() >= next_probe_at:
+            proc.stdin.write(probe_line)
+            await proc.stdin.drain()
+            next_probe_at = loop.time() + 0.25
+        assert loop.time() < deadline, (
+            f"the worker's event bridge never delivered an event to "
+            f"127.0.0.1:{event_port} in {timeout}s "
+            f"(subscription not registered): received "
+            f"{[r['topic'] for r in results]}"
+        )
+        await asyncio.sleep(0.01)
+    # A probe written before the answer can still be queued behind the one
+    # that answered: drain the acks it produces so nothing leaks into the
+    # caller's ``results``.
+    await asyncio.sleep(0.05)
+    for index in reversed(range(len(results))):
+        if results[index]["topic"] == "crawl.blocked":
+            del results[index]
+    return entry
+
+
 async def _make_storage(tmpdir: str | None = None):
     if tmpdir:
         path = Path(tmpdir) / "crawler.db"
@@ -365,7 +445,7 @@ class TestWorkerCrawlE2E:
                 results.append({"topic": topic, "data": data})
             results_bridge = TcpBridgeClient(host="127.0.0.1", port=event_port, on_event=_on_result)
             await results_bridge.start()
-            await asyncio.sleep(0.3)
+            await _wait_results_subscribed(proc, event_port, results)
 
             # Send crawl.start with a seed pointing to a local mock
             # We'll use a simple HTTP server to serve a page with links
@@ -503,7 +583,7 @@ class TestWorkerCrawlE2E:
                 results.append({"topic": topic, "data": data})
             results_bridge = TcpBridgeClient(host="127.0.0.1", port=event_port, on_event=_on_result)
             await results_bridge.start()
-            await asyncio.sleep(0.3)
+            await _wait_results_subscribed(proc, event_port, results)
 
             # Start a crawl against a LOCAL server whose handler sleeps, so the
             # fetch stays in progress (RUNNING) until we stop it.
@@ -1101,7 +1181,7 @@ class TestWorkerCrawlE2EExtended:
                 on_event=lambda t, d: results.append({"topic": t, "data": d}),
             )
             await results_bridge.start()
-            await asyncio.sleep(0.3)
+            await _wait_results_subscribed(proc, event_port, results)
 
             try:
                 _, results = await self._run_crawl(proc, results, {
@@ -1195,7 +1275,7 @@ class TestWorkerCrawlE2EExtended:
                 on_event=lambda t, d: results.append({"topic": t, "data": d}),
             )
             await results_bridge.start()
-            await asyncio.sleep(0.3)
+            await _wait_results_subscribed(proc, event_port, results)
 
             try:
                 _, results = await self._run_crawl(proc, results, {
@@ -1249,7 +1329,7 @@ class TestWorkerCrawlE2EExtended:
                 on_event=lambda t, d: results.append({"topic": t, "data": d}),
             )
             await results_bridge.start()
-            await asyncio.sleep(0.3)
+            await _wait_results_subscribed(proc, event_port, results)
 
             try:
                 _, results = await self._run_crawl(proc, results, {
