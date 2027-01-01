@@ -38,7 +38,12 @@ from pwnproxy.services.agents.resolution import resolve_role_llm
 from pwnproxy.services.agents.storage import AgentRecord, AgentSkillRecord, AgentsStorage
 from pwnproxy.services.hunt.contracts import InvalidCandidateTransition, transition_candidate
 from pwnproxy.services.hunt.sanitize import FieldTooLarge, normalize_host
-from pwnproxy.services.hunt.service import HuntCandidateNotFound, HuntRunTerminal, HuntService
+from pwnproxy.services.hunt.service import (
+    END_REASON_FINISHED,
+    HuntCandidateNotFound,
+    HuntRunTerminal,
+    HuntService,
+)
 from pwnproxy.services.hunt.storage import utc_now_iso
 from pwnproxy.services.pwnagent.brake import record_suggest_stop
 from pwnproxy.services.pwnagent.contracts import (
@@ -49,6 +54,7 @@ from pwnproxy.services.pwnagent.contracts import (
 )
 from pwnproxy.services.pwnagent.evidence_handover import MAX_EVIDENCE_TASKS
 from pwnproxy.services.pwnagent.memory import DIGEST_LIMIT, DIGEST_TEXT_CHARS
+from pwnproxy.services.pwnagent.run_finish import finish_blockers, finish_refusal_text
 from pwnproxy.services.pwnagent.run_limits import MODE_YOLO
 from pwnproxy.services.pwnagent.service import (
     PwnAgentLineReopenConflict,
@@ -199,6 +205,7 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
     "close_task": frozenset({"action", "task_id", "status", "summary"}),
     "note": frozenset({"action", "text"}),
     "suggest_stop": frozenset({"action", "reason"}),
+    "finish_run": frozenset({"action", "summary"}),
 }
 
 #: D3 byte caps (UTF-8), mirroring ``PwnAgentService._FIELD_LIMITS`` -- the
@@ -275,6 +282,11 @@ message from you to the chat.
 the run you believe it is no longer making progress. One suggestion alone \
 changes nothing: only a SECOND consecutive suggest_stop (no other action of \
 yours in between) asks a human to decide whether the run continues.
+- {"action": "finish_run", "summary": <required, max 8192 bytes>} -- closes \
+the run as completed when the work is done: the summary is the run's final \
+report. Use it when the work is complete. It is refused while tasks, \
+reviews, approvals, questions or coverage are pending (the refusal names \
+what is left). Never use it because a limit is near.
 
 Limits: at most 8 actions per turn and at most 3 of them "create_task". \
 Invalid actions are rejected one by one; the rest still run.\
@@ -1631,6 +1643,15 @@ class _TurnContext:
     applied: list[AppliedAction] = field(default_factory=list)
     rejected: list[RejectedAction] = field(default_factory=list)
     dispatched: list[str] = field(default_factory=list)
+    #: True when this turn's own ``finish_run`` closed the run: the rest of
+    #: the reply reads "run closed" and the turn ends as a success.
+    run_finished: bool = False
+    #: Highest message id the digest this turn was built from included
+    #: (the newest row of its newest-first window; ``0`` when it carried
+    #: none). ``finish_run`` refuses while a person
+    #: wrote a message after it: the run must not close before the
+    #: orchestrator has read what the person just said.
+    digest_last_message_id: int = 0
     #: Whether the run is YOLO (``run_mode == "yolo"``): the server answers
     #: the orchestrator's own questions instead of a person, and the turn
     #: makes one follow-up call for it to decide (task 2.12a). ``None`` (a
@@ -2520,6 +2541,121 @@ async def _suggest_stop(ctx: _TurnContext, index: int, item: dict[str, Any]) -> 
     )
 
 
+#: Page size of the full message walk ``_finish_run`` does (``list_messages``
+#: is a forward cursor: a single call returns the OLDEST rows, so the walk
+#: pages through every message until the cursor stops moving).
+_MESSAGE_WALK_PAGE = 500
+
+
+async def _all_run_messages(ctx: _TurnContext) -> list[dict[str, Any]]:
+    """Every message of the run, oldest first, paged through ``after_id``."""
+    collected: list[dict[str, Any]] = []
+    after_id = 0
+    while True:
+        page = (
+            await ctx.deps.pwnagent.list_messages(
+                run_id=ctx.run_id, after_id=after_id, limit=_MESSAGE_WALK_PAGE
+            )
+        ).item["messages"]
+        if not page:
+            return collected
+        collected.extend(page)
+        next_after_id = int(page[-1]["id"])
+        if next_after_id <= after_id:
+            return collected
+        after_id = next_after_id
+
+
+def _open_question_items(messages: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The run's open ``question`` messages among those read from the database.
+
+    A question is open when no message of the run replies to it (``in_reply_to``
+    equal to the question's id -- the only reply the server accepts to answer
+    a question, the same rule the chat UI's ``openQuestions`` applies), it has
+    a body, and it is not an approval pause (``payload.approval_id``: those
+    are decided by their own route and never answered by a reply).
+    """
+    answered = {
+        int(message["in_reply_to"])
+        for message in messages
+        if message.get("in_reply_to") is not None
+    }
+    open_questions: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("kind") != "question":
+            continue
+        if int(message["id"]) in answered:
+            continue
+        payload = message.get("payload")
+        if isinstance(payload, dict) and payload.get("approval_id") is not None:
+            continue
+        body = message.get("body")
+        if not (isinstance(body, str) and body.strip()):
+            continue
+        open_questions.append(message)
+    return open_questions
+
+
+def _person_message_after_digest(
+    digest_last_message_id: int, messages: Sequence[dict[str, Any]]
+) -> bool:
+    """Whether a person wrote a message after the one the digest included."""
+    for message in messages:
+        if message.get("author_kind") != "human":
+            continue
+        message_id = message.get("id")
+        if isinstance(message_id, int) and message_id > digest_last_message_id:
+            return True
+    return False
+
+
+async def _finish_run(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    """Close the run as completed (``finish_run``), when nothing is pending.
+
+    Every read is a fresh database read, never this turn's snapshot: earlier
+    actions of the same reply and specialists may have changed the board.
+    The blockers are :func:`...run_finish.finish_blockers` over the run's
+    tasks, its pending approvals, its open questions and the coverage
+    :func:`_collect_coverage` computes; a refused finish changes nothing.
+    """
+    summary = _required_string(item, "summary")
+    _check_text_size("summary", summary)
+    tasks = (await ctx.deps.pwnagent.list_tasks(ctx.run_id)).item["tasks"]
+    approvals = (await ctx.deps.hunt.list_approvals(ctx.run_id)).item["approvals"]
+    open_approvals = [a for a in approvals if a.get("status") == "pending"]
+    messages = await _all_run_messages(ctx)
+    open_questions = _open_question_items(messages)
+    coverage = await _collect_coverage(
+        ctx.deps, run_id=ctx.run_id, tasks=tasks, scope=ctx.deps.get_scope()
+    )
+    blockers = finish_blockers(
+        tasks=tasks,
+        open_approvals=open_approvals,
+        open_questions=open_questions,
+        coverage=coverage,
+    )
+    if blockers:
+        raise _RejectAction(finish_refusal_text(blockers))
+    if _person_message_after_digest(ctx.digest_last_message_id, messages):
+        raise _RejectAction("a person wrote a new message; read it first")
+    try:
+        change = await ctx.deps.hunt.close_run(
+            ctx.run_id, status="completed", summary=summary, end_reason=END_REASON_FINISHED
+        )
+    except HuntRunTerminal:
+        raise _RunClosed() from None
+    if ctx.deps.publish_hunt_event is not None and change.events:
+        try:
+            ctx.deps.publish_hunt_event(change.events)
+        except Exception:
+            logger.warning(
+                "could not publish the run_closed hunt.event for run %s",
+                ctx.run_id,
+                exc_info=True,
+            )
+    ctx.applied.append(AppliedAction(index=index, action="finish_run", ref=ctx.run_id))
+
+
 async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
     """Validate (closed schema first) and execute one action."""
     if not isinstance(item, dict):
@@ -2548,8 +2684,10 @@ async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
         await _close_task(ctx, index, item)
     elif name == "note":
         await _note(ctx, index, item)
-    else:  # "suggest_stop" -- the only remaining member of ACTION_NAMES
+    elif name == "suggest_stop":
         await _suggest_stop(ctx, index, item)
+    else:  # "finish_run" -- the only remaining member of ACTION_NAMES
+        await _finish_run(ctx, index, item)
 
 
 async def resolve_orchestrator_request(
@@ -2671,6 +2809,13 @@ async def _run_actions(
                 await _record_rejection(ctx, index, action, "run closed")
             # else: the action already applied (create_task whose dispatch
             # half hit the closing run) -- the rest still reads run closed.
+        else:
+            if action == "finish_run" and len(ctx.applied) > applied_before:
+                # ``finish_run`` closed the run itself: every later action of
+                # this reply is rejected as "run closed", and the turn ends as
+                # a success (the run was finished, it did not fail).
+                run_closed = True
+                ctx.run_finished = True
     return run_closed, create_count
 
 
@@ -2904,12 +3049,19 @@ async def run_orchestrator_turn(
                 error="invalid orchestrator output",
             )
 
+    # The digest window carries the NEWEST messages (``list_recent_messages``,
+    # id DESC then reversed), so its last row is the highest id it included.
+    # No message had been posted after it when the digest was built; the max
+    # would be wrong for a run whose window is empty (a person message older
+    # than the newest progress row).
+    digest_last_message_id = int(inputs.messages[-1]["id"]) if inputs.messages else 0
     ctx = _TurnContext(
         deps=deps,
         run_id=run_id,
         role_by_key={agent.key: agent for agent in catalog},
         tasks=[dict(task) for task in inputs.tasks],
         candidates=[dict(candidate) for candidate in inputs.candidates],
+        digest_last_message_id=digest_last_message_id,
         run_mode=run_mode,
     )
     run_closed, create_count = await _run_actions(ctx, actions, first_index=0, create_count=0)
@@ -2929,7 +3081,7 @@ async def run_orchestrator_turn(
             create_count=create_count,
         )
 
-    if run_closed:
+    if run_closed and not ctx.run_finished:
         failed, error = True, "run closed"
     elif actions and not ctx.applied:
         failed, error = True, "all actions rejected"

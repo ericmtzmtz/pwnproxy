@@ -71,9 +71,7 @@ REVIEWS_PENDING_TEXT = (
 )
 APPROVALS_OPEN_TEXT = "Pending approvals still wait for a person."
 QUESTIONS_OPEN_TEXT = "Open questions still wait for a person."
-COVERAGE_GAPS_TEXT = (
-    "Hosts of the application map have no finished task: cover them or explain why not."
-)
+COVERAGE_GAPS_TEXT = "Hosts of the application map have no finished task: cover them."
 
 
 @dataclass(frozen=True)

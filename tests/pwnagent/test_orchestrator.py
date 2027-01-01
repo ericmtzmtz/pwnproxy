@@ -1198,7 +1198,7 @@ class TestInvalidItemsAndLogging:
             result = await _turn(env, llm, run_id)
             messages = await _db_messages(env, run_id)
             expected_names = (
-                "ask_human, close_task, create_task, dispatch_task, note, present, "
+                "ask_human, close_task, create_task, dispatch_task, finish_run, note, present, "
                 "suggest_stop, update_candidate"
             )
             assert result == _expected_result(
@@ -2451,5 +2451,243 @@ class TestYoloOrchestratorDecides:
                     seeded["id"],
                 )
                 assert (await _db_tasks(env, run_id))[0]["status"] == "awaiting_human"
+        finally:
+            await env.close()
+
+
+class TestFinishRunAction:
+    @pytest.mark.asyncio
+    async def test_finish_run_closes_the_run_as_completed_with_end_reason_finished(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for([{"action": "finish_run", "summary": "All hosts covered."}])
+            result = await _turn(env, llm, run_id)
+            run = (await env.hunt.get_run(run_id)).item
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "finish_run", run_id),)
+            )
+            assert (
+                run["status"],
+                run["end_reason"],
+                run["summary"],
+                run["ended_at"] is not None,
+            ) == ("completed", "finished", "All hosts covered.", True)
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_open_task_refuses_and_changes_nothing(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            await _seed_task(env, run_id, status="in_progress")
+            llm, reply = _llm_for([{"action": "finish_run", "summary": "All hosts covered."}])
+            result = await _turn(env, llm, run_id)
+            run = (await env.hunt.get_run(run_id)).item
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(
+                        0,
+                        "finish_run",
+                        "Cannot finish the run: Open tasks remain: finish, discard or assign "
+                        "them before the run can finish. (1)",
+                    ),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (run["status"], run["end_reason"], run["summary"]) == ("running", None, None)
+            assert (await _db_tasks(env, run_id))[0]["status"] == "in_progress"
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_task_created_earlier_in_the_same_reply_blocks_the_finish(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "role": "api-audit",
+                        "title": "audit the api",
+                        "host": "api.example.com",
+                        "acceptance": _ACC,
+                    },
+                    {"action": "finish_run", "summary": "All hosts covered."},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            run = (await env.hunt.get_run(run_id)).item
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(0, "create_task", tasks[0]["id"]),),
+                rejected=(
+                    RejectedAction(
+                        1,
+                        "finish_run",
+                        "Cannot finish the run: Open tasks remain: finish, discard or assign "
+                        "them before the run can finish. (1)",
+                    ),
+                ),
+                failed=False,
+                error=None,
+            )
+            assert (len(tasks), tasks[0]["status"], run["status"]) == (1, "proposed", "running")
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_a_person_message_after_the_digest_blocks_the_finish(self, tmp_path, monkeypatch):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            original_generate = FakeLLMClient.generate
+
+            async def writing_generate(self, *args, **kwargs):
+                await env.pwnagent.post_human_message(
+                    run_id, participant="eric", text="wait, check the admin host"
+                )
+                return await original_generate(self, *args, **kwargs)
+
+            monkeypatch.setattr(FakeLLMClient, "generate", writing_generate)
+            llm, reply = _llm_for([{"action": "finish_run", "summary": "All hosts covered."}])
+            result = await _turn(env, llm, run_id)
+            run = (await env.hunt.get_run(run_id)).item
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(0, "finish_run", "a person wrote a new message; read it first"),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (run["status"], run["end_reason"], run["summary"]) == ("running", None, None)
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_action_after_finish_run_is_rejected_run_closed_and_the_turn_succeeds(
+        self, tmp_path
+    ):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {"action": "finish_run", "summary": "All hosts covered."},
+                    {"action": "note", "text": "after the finish"},
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            run = (await env.hunt.get_run(run_id)).item
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(0, "finish_run", run_id),),
+                rejected=(RejectedAction(1, "note", "run closed"),),
+                failed=False,
+                error=None,
+            )
+            assert (run["status"], run["end_reason"], run["summary"]) == (
+                "completed",
+                "finished",
+                "All hosts covered.",
+            )
+            assert await _db_messages(env, run_id) == []
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_yolo_makes_no_follow_up_after_finishing(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run(run_mode="yolo")
+            reply = _actions_payload(
+                [
+                    {"action": "finish_run", "summary": "All hosts covered."},
+                    {"action": "ask_human", "question": "which account?"},
+                ]
+            )
+            llm = FakeLLMClient([reply])
+            result = await _turn(env, llm, run_id)
+            run = (await env.hunt.get_run(run_id)).item
+            assert len(llm.calls) == 1
+            assert result == _yolo_result(
+                [LLMResponse(text=reply, provider="fake", model="fake-1")],
+                applied=(AppliedAction(0, "finish_run", run_id),),
+                rejected=(RejectedAction(1, "ask_human", "run closed"),),
+            )
+            assert await _db_messages(env, run_id) == []
+            assert (run["status"], run["end_reason"], run["summary"]) == (
+                "completed",
+                "finished",
+                "All hosts covered.",
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_a_person_message_beyond_the_first_page_still_blocks_the_finish(
+        self, tmp_path, monkeypatch
+    ):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            original_generate = FakeLLMClient.generate
+
+            async def writing_generate(self, *args, **kwargs):
+                # More than one page of progress rows posted WHILE the model
+                # is answering (so the digest could not have included them),
+                # then the person's message: only a full walk sees it.
+                for number in range(600):
+                    await env.pwnagent.post_message(
+                        run_id,
+                        author_kind="agent",
+                        author="api-audit",
+                        kind="progress",
+                        body=f"step {number}",
+                    )
+                await env.pwnagent.post_human_message(
+                    run_id, participant="eric", text="wait, check the admin host"
+                )
+                return await original_generate(self, *args, **kwargs)
+
+            monkeypatch.setattr(FakeLLMClient, "generate", writing_generate)
+            # A single oldest-first page of 500 rows would never reach the
+            # person's message: the walk must page through every message.
+            llm, reply = _llm_for([{"action": "finish_run", "summary": "All hosts covered."}])
+            result = await _turn(env, llm, run_id)
+            run = (await env.hunt.get_run(run_id)).item
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(0, "finish_run", "a person wrote a new message; read it first"),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (run["status"], run["end_reason"], run["summary"]) == ("running", None, None)
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_missing_summary_is_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for([{"action": "finish_run"}])
+            result = await _turn(env, llm, run_id)
+            run = (await env.hunt.get_run(run_id)).item
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "finish_run", "invalid action: summary is required"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (run["status"], run["end_reason"]) == ("running", None)
         finally:
             await env.close()

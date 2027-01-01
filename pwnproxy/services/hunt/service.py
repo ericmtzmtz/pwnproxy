@@ -87,6 +87,9 @@ HUNT_STALE_MINUTES = 60
 END_REASON_INACTIVE = "inactive"
 #: ``end_reason`` code of a run closed by a person through ``POST /close``.
 END_REASON_CLOSED_BY_PERSON = "closed_by_person"
+#: ``end_reason`` code of a run the orchestrator finished (its ``finish_run``
+#: action: every task, review, approval, question and coverage gap is done).
+END_REASON_FINISHED = "finished"
 
 #: Fixed, never-echoing 404/409 detail strings (house style, see
 #: ``DISCARD_NOT_FOUND_DETAIL`` in
