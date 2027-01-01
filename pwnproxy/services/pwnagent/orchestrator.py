@@ -1652,6 +1652,9 @@ class _TurnContext:
     role_by_key: dict[str, AgentRecord]
     tasks: list[dict[str, Any]]
     candidates: list[dict[str, Any]]
+    #: The claimed turn executing this reply, when the caller has it; carried
+    #: into every rejected-action event so the log names its turn.
+    turn_id: int | None = None
     applied: list[AppliedAction] = field(default_factory=list)
     rejected: list[RejectedAction] = field(default_factory=list)
     dispatched: list[str] = field(default_factory=list)
@@ -1701,7 +1704,7 @@ async def _record_rejection(ctx: _TurnContext, index: int, action: str, reason: 
     """Append one rejection and mirror it into ``hunt_events`` (D5)."""
     ctx.rejected.append(RejectedAction(index=index, action=action, reason=reason))
     await ctx.deps.pwnagent.log_rejected_action(
-        ctx.run_id, detail=f"orchestrator_rejected: {action}: {reason}"
+        ctx.run_id, detail=f"orchestrator_rejected: {action}: {reason}", turn_id=ctx.turn_id
     )
 
 
@@ -1718,6 +1721,7 @@ async def _record_ignored_fields(ctx: _TurnContext, action: str, keys: Sequence[
     await ctx.deps.pwnagent.log_rejected_action(
         ctx.run_id,
         detail=f"orchestrator_ignored_field: {action}: {shown}{more} unknown field(s) ignored",
+        turn_id=ctx.turn_id,
     )
 
 
@@ -3006,6 +3010,7 @@ async def run_orchestrator_turn(
     trigger: str,
     trigger_ref: str | None,
     max_parallel_tasks: int,
+    turn_id: int | None = None,
 ) -> OrchestratorTurnResult:
     """Run one orchestrator turn: digest, one LLM call, validated actions.
 
@@ -3076,6 +3081,8 @@ async def run_orchestrator_turn(
         trigger_ref: Id of the message/task/approval that triggered it.
         max_parallel_tasks: Configured ceiling on concurrently running
             specialist loops, reported in the digest ``capacity`` section.
+        turn_id: The claimed turn's id, when the caller has it; published on
+            every rejected-action event of this turn.
 
     Returns:
         Applied/rejected actions, dispatched task ids, every paid
@@ -3179,6 +3186,7 @@ async def run_orchestrator_turn(
     ctx = _TurnContext(
         deps=deps,
         run_id=run_id,
+        turn_id=turn_id,
         role_by_key={agent.key: agent for agent in catalog},
         tasks=[dict(task) for task in inputs.tasks],
         candidates=[dict(candidate) for candidate in inputs.candidates],

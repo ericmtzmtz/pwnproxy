@@ -1255,6 +1255,48 @@ class TestInvalidItemsAndLogging:
             assert await _rejection_details(env, run_id) == [
                 "orchestrator_rejected: note: invalid action: text is required"
             ]
+            events = (await env.hunt.list_events(run_id=run_id, limit=500)).item["events"]
+            assert [
+                event["payload"]
+                for event in events
+                if isinstance(event.get("payload"), dict) and "detail" in event["payload"]
+            ] == [
+                {
+                    "detail": "orchestrator_rejected: note: invalid action: text is required",
+                    "turn_id": None,
+                }
+            ]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_rejection_during_a_turn_publishes_the_turn_id(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            await env.pwnagent.enqueue_turn(run_id, trigger="manual")
+            turn_id = (await env.pwnagent.claim_turn()).item["id"]
+            llm, _reply = _llm_for([{"action": "note"}])
+            await run_orchestrator_turn(
+                env.deps,
+                llm,
+                run_id=run_id,
+                trigger="manual",
+                trigger_ref=None,
+                max_parallel_tasks=3,
+                turn_id=turn_id,
+            )
+            events = (await env.hunt.list_events(run_id=run_id, limit=500)).item["events"]
+            assert [
+                event["payload"]
+                for event in events
+                if isinstance(event.get("payload"), dict) and "detail" in event["payload"]
+            ] == [
+                {
+                    "detail": "orchestrator_rejected: note: invalid action: text is required",
+                    "turn_id": turn_id,
+                }
+            ]
         finally:
             await env.close()
 
