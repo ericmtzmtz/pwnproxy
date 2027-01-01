@@ -229,6 +229,12 @@ class HuntTurnORM(PwnAgentBase):
     #: the same shape as a ``threading.Event`` would be in-process, but
     #: durable across the request that set it and whatever later reads it.
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    #: ISO 8601 UTC instant of the last mid-turn checkpoint (``None`` until
+    #: the worker's first one). While a turn runs the worker periodically
+    #: lands its metered figures here so a crash mid-turn keeps them; the
+    #: cold-start recovery then stamps ``ended_at`` with this value so the
+    #: downtime is not counted as working time. Additive migration.
+    last_seen_at: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
 
     __table_args__ = (
         Index(

@@ -13,7 +13,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from pwnproxy.services.hunt import service as hunt_service_module
 from pwnproxy.services.hunt.sanitize import FieldTooLarge
@@ -30,7 +30,7 @@ from pwnproxy.services.pwnagent.service import (
     PwnAgentTurnConflict,
     PwnAgentTurnNotFound,
 )
-from pwnproxy.services.pwnagent.storage import PwnAgentStorage
+from pwnproxy.services.pwnagent.storage import HuntTurnORM, PwnAgentStorage
 
 
 class _Clock:
@@ -401,6 +401,89 @@ class TestFinishTurn:
             turn_id = (await service.claim_turn()).item["id"]
             with pytest.raises(ValueError):
                 await service.finish_turn(turn_id, state="not-a-real-state")
+        finally:
+            await engine.dispose()
+
+
+class TestCheckpointTurn:
+    @pytest.mark.asyncio
+    async def test_checkpoints_a_running_turn_and_stamps_last_seen_at(
+        self, tmp_path, frozen_clock
+    ):
+        """A running turn's metered figures land on the row with the checkpoint
+        instant, and nothing else about the row moves (no state change, no
+        ended_at, no hunt event, no system message)."""
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id = await _make_run(hunt)
+            await service.enqueue_turn(run_id, trigger="kickoff")
+            turn_id = (await service.claim_turn()).item["id"]
+            events_before = (
+                await hunt.list_events(run_id=run_id)
+            ).item["events"]
+            messages_before = (await service.list_messages(run_id=run_id)).item["messages"]
+
+            changed = await service.checkpoint_turn(
+                turn_id, cost=0.25, cost_unknown_calls=2, llm_calls=4
+            )
+
+            assert changed is True
+            turn = (await service.get_turn(turn_id)).item
+            assert (
+                turn["state"],
+                turn["cost"],
+                turn["cost_unknown_calls"],
+                turn["llm_calls"],
+                turn["ended_at"],
+            ) == ("running", 0.25, 2, 4, None)
+            # ``last_seen_at`` is not part of the published turn shape; read the
+            # row directly to confirm the checkpoint instant was stamped, and
+            # that it equals the newest tick of the frozen clock (the call
+            # timestamping this checkpoint).
+            async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+                row = await db.get(HuntTurnORM, turn_id)
+            assert row is not None
+            assert row.last_seen_at == frozen_clock.iso(frozen_clock.calls)
+            # Silent by design: no system message, no hunt event.
+            assert (
+                (await service.list_messages(run_id=run_id)).item["messages"]
+                == messages_before
+            )
+            assert (
+                await hunt.list_events(run_id=run_id)
+            ).item["events"] == events_before
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_on_a_finished_turn_changes_nothing(
+        self, tmp_path, frozen_clock
+    ):
+        """A conditional ``UPDATE ... WHERE state = 'running'``: a turn that is
+        already done/failed/cancelled is left exactly as it is and the answer
+        is ``False``."""
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id = await _make_run(hunt)
+            await service.enqueue_turn(run_id, trigger="kickoff")
+            turn_id = (await service.claim_turn()).item["id"]
+            await service.finish_turn(
+                turn_id, state="done", cost=1.0, cost_unknown_calls=1, llm_calls=9
+            )
+            finished = (await service.get_turn(turn_id)).item
+
+            assert (
+                await service.checkpoint_turn(
+                    turn_id, cost=99.0, cost_unknown_calls=99, llm_calls=99
+                )
+            ) is False
+            # Unknown turn id: same False, nothing created or raised.
+            assert (
+                await service.checkpoint_turn(
+                    999_999, cost=1.0, cost_unknown_calls=1, llm_calls=1
+                )
+            ) is False
+            assert (await service.get_turn(turn_id)).item == finished
         finally:
             await engine.dispose()
 

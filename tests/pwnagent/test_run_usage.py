@@ -12,7 +12,10 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from pwnproxy.services.hunt.service import HuntService
+from pwnproxy.services.hunt.storage import HuntStorage
 from pwnproxy.services.pwnagent.run_usage import RunUsage, read_run_usage
+from pwnproxy.services.pwnagent.service import PwnAgentService
 from pwnproxy.services.pwnagent.storage import HuntTurnORM, PwnAgentStorage
 
 
@@ -44,8 +47,10 @@ def _at(seconds: int) -> str:
     return (_BASE + timedelta(seconds=seconds)).isoformat()
 
 
-async def _engine(tmp_path):
+async def _engine(tmp_path, *, with_hunt: bool = False):
     engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'hunt.db').as_posix()}")
+    if with_hunt:
+        await HuntStorage(engine).create_table()
     await PwnAgentStorage(engine).create_table()
     return engine
 
@@ -314,5 +319,78 @@ class TestReadRunUsage:
                 engine, "run-1", now=datetime(2026, 12, 31, 12, 0, 42, tzinfo=UTC)
             )
             assert usage.duration_s == 42
+        finally:
+            await engine.dispose()
+
+
+class TestCheckpointRecovery:
+    """A turn killed mid-flight: its checkpointed figures survive, and the
+    working time stops at ``last_seen_at`` instead of at the next boot."""
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_then_recovery_keeps_figures_and_stops_time_at_last_seen_at(
+        self, tmp_path
+    ):
+        engine = await _engine(tmp_path, with_hunt=True)
+        try:
+            service = PwnAgentService(engine)
+            run_id = (await HuntService(engine).create_run()).item["id"]
+            await service.enqueue_turn(run_id, trigger="kickoff")
+            turn_id = (await service.claim_turn()).item["id"]
+            # Checkpoint at a known instant, then the server dies.
+            checkpoint_at = "2026-12-31T12:00:40+00:00"
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            async with factory() as session:
+                row = await session.get(HuntTurnORM, turn_id)
+                assert row is not None
+                row.started_at = _at(0)
+                row.last_seen_at = checkpoint_at
+                row.cost = 0.75
+                row.cost_unknown_calls = 2
+                row.llm_calls = 7
+                await session.commit()
+
+            await service.recover_interrupted()
+
+            # A day later the clock would have counted ~86400 seconds of
+            # downtime; the turn must count only up to its last checkpoint.
+            usage = await read_run_usage(
+                engine, run_id, now=datetime(2027, 1, 1, 12, 0, 40, tzinfo=UTC)
+            )
+            assert usage == RunUsage(
+                cost_usd=0.75,
+                cost_unknown_calls=2,
+                llm_calls=7,
+                duration_s=40,
+            )
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_recovery_without_a_checkpoint_counts_zero_seconds(self, tmp_path):
+        engine = await _engine(tmp_path, with_hunt=True)
+        try:
+            service = PwnAgentService(engine)
+            run_id = (await HuntService(engine).create_run()).item["id"]
+            await service.enqueue_turn(run_id, trigger="kickoff")
+            turn_id = (await service.claim_turn()).item["id"]
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            async with factory() as session:
+                row = await session.get(HuntTurnORM, turn_id)
+                assert row is not None
+                row.started_at = _at(0)
+                await session.commit()
+
+            await service.recover_interrupted()
+
+            usage = await read_run_usage(
+                engine, run_id, now=datetime(2027, 1, 1, 12, 0, 40, tzinfo=UTC)
+            )
+            assert usage == RunUsage(
+                cost_usd=0.0,
+                cost_unknown_calls=0,
+                llm_calls=0,
+                duration_s=0,
+            )
         finally:
             await engine.dispose()

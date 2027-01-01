@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
@@ -61,6 +62,13 @@ logger = logging.getLogger(__name__)
 #: around ``claim_turn()``, never around the turn it claimed, and the DB's
 #: conditional ``UPDATE`` is what guarantees one winner.
 TURN_LOCK_TTL_S = 5.0
+
+#: Seconds between mid-turn usage checkpoints when no new model call landed
+#: (the observer also checkpoints immediately whenever ``metered.calls``
+#: changed, so a busy turn writes more often). Short enough that a crash
+#: loses little working time, long enough that an idle turn is not writing
+#: to the database on every poll.
+CHECKPOINT_INTERVAL_S = 15.0
 
 
 def _db_digest(db_path: str | None) -> str:
@@ -610,8 +618,35 @@ class PwnAgentWorker:
             from pwnproxy.services.pwnagent.autonomy import is_run_paused
 
             nonlocal flag_seen_unpaused
+            last_checkpointed_calls = 0
+            last_checkpoint_at = time.monotonic()
             while not turn_task.done():
                 await asyncio.sleep(self._poll_interval_s)
+                # Durability checkpoint: land the turn's metered figures so a
+                # crash mid-turn does not lose them. Written only when a new
+                # model call landed or after the interval, and before the
+                # cancel/pause checks so those keep their exact behaviour. A
+                # failing checkpoint never cuts the turn.
+                calls_now = metered.calls
+                if calls_now != last_checkpointed_calls or (
+                    time.monotonic() - last_checkpoint_at >= CHECKPOINT_INTERVAL_S
+                ):
+                    # The attempt counts either way: a failing checkpoint
+                    # must not turn into one write attempt per poll, and the
+                    # next one is due on the next new call or the interval.
+                    last_checkpointed_calls = calls_now
+                    last_checkpoint_at = time.monotonic()
+                    try:
+                        await self._service.checkpoint_turn(
+                            turn_id,
+                            cost=metered.known_cost_usd,
+                            cost_unknown_calls=metered.unknown_calls,
+                            llm_calls=calls_now,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "could not checkpoint turn %s", turn_id, exc_info=True
+                        )
                 if self._session_changed(session_name):
                     cut["value"] = ("session changed", "cancelled")
                     turn_task.cancel()

@@ -1059,6 +1059,47 @@ class PwnAgentService:
         )
         return change
 
+    async def checkpoint_turn(
+        self,
+        turn_id: int,
+        *,
+        cost: float | None,
+        cost_unknown_calls: int,
+        llm_calls: int,
+    ) -> bool:
+        """Land a running turn's metered figures mid-flight (crash safety).
+
+        One conditional ``UPDATE ... WHERE id = ? AND state = 'running'``
+        that writes the figures and stamps ``last_seen_at`` with the current
+        instant. Silent by design: no notification, no hunt event, no change
+        object -- it is a durability checkpoint, not a state transition.
+
+        ``read_run_usage`` already ignores the figures of a ``running`` row
+        (it reads them from the live meter instead), so a checkpoint can
+        never be counted twice. The figures only start counting when the
+        cold-start :meth:`recover_interrupted` flips the row to ``failed``:
+        it stamps ``ended_at`` with ``last_seen_at`` so the downtime between
+        the last checkpoint and the next boot is not counted as work.
+
+        Returns:
+            ``True`` when a row was updated (the turn was still ``running``),
+            ``False`` otherwise -- a finished turn is left untouched.
+        """
+        async with self._factory() as session:
+            result = await session.execute(
+                update(HuntTurnORM)
+                .where(HuntTurnORM.id == turn_id, HuntTurnORM.state == TurnState.RUNNING.value)
+                .values(
+                    cost=cost,
+                    cost_unknown_calls=cost_unknown_calls,
+                    llm_calls=llm_calls,
+                    last_seen_at=utc_now_iso(),
+                )
+            )
+            changed = _rowcount(result) > 0
+            await session.commit()
+        return changed
+
     async def get_turn(self, turn_id: int) -> PwnAgentChange:
         """One turn by id; 404 if unknown."""
         async with self._factory() as session:
@@ -2825,7 +2866,12 @@ class PwnAgentService:
             for turn_row in running_turns:
                 turn_row.state = TurnState.FAILED.value
                 turn_row.error = INTERRUPTED_BY_RESTART_ERROR
-                turn_row.ended_at = now
+                # Working time stops at the last mid-turn checkpoint, never
+                # at this boot: the downtime between the crash and now must
+                # not be counted as work. Without a checkpoint the turn
+                # counts 0 seconds (``ended_at = started_at``), and only a
+                # row with neither timestamp falls back to *now*.
+                turn_row.ended_at = turn_row.last_seen_at or turn_row.started_at or now
                 # Outbound notice (D10): a turn marked failed by the restart
                 # recovery is a failed turn too, recorded in this transaction.
                 try:

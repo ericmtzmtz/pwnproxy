@@ -1362,6 +1362,100 @@ async def _notification_rows(engine) -> list[dict]:
     ]
 
 
+class TestUsageCheckpoint:
+    @pytest.mark.asyncio
+    async def test_running_turn_writes_a_checkpoint(self, make_env, monkeypatch):
+        """While a turn runs, the observer lands the metered figures on the
+        running row (cost/calls/unknown + last_seen_at) without ending it."""
+        _install_fake_loop(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+
+        async def slow_orchestrator(deps, llm, *, run_id, trigger, trigger_ref, max_parallel_tasks):
+            # One model call through the metered client, then hold the turn
+            # open long enough for the observer to checkpoint it.
+            await llm.generate(LLMRequest(messages=[LLMMessage(role="user", content="hi")]))
+            await asyncio.sleep(0.2)
+            return OrchestratorTurnResult(
+                applied=(), rejected=(), dispatched_task_ids=(),
+                responses=(_resp(cost=0.02),), failed=False, error=None
+            )
+
+        monkeypatch.setattr(turn_module, "run_orchestrator_turn", slow_orchestrator)
+        worker = _make_worker(env, llm=FakeLLMClient([_resp(cost=0.02)]))
+        turn_id = await _enqueue(env, "kickoff")
+        seen: list[tuple[int, float | None, int]] = []
+
+        async def observed(
+            turn_id: int, *, cost: float | None, cost_unknown_calls: int, llm_calls: int
+        ) -> bool:
+            seen.append((turn_id, cost, llm_calls))
+            return True
+
+        monkeypatch.setattr(env.service, "checkpoint_turn", observed)
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, turn_id, "done"))
+        finally:
+            await worker.stop()
+
+        assert seen == [(turn_id, 0.02, 1)]
+        turn = (await env.service.get_turn(turn_id)).item
+        assert (
+            turn["state"],
+            turn["error"],
+            turn["cost"],
+            turn["llm_calls"],
+            turn["ended_at"] is not None,
+        ) == ("done", None, 0.02, 1, True)
+
+    @pytest.mark.asyncio
+    async def test_a_failing_checkpoint_does_not_cut_the_turn(self, make_env, monkeypatch):
+        """A checkpoint that raises is logged and skipped; the turn still
+        runs to ``done`` with its cost landed by ``finish_turn``."""
+        _install_fake_loop(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+
+        async def slow_orchestrator(deps, llm, *, run_id, trigger, trigger_ref, max_parallel_tasks):
+            await llm.generate(LLMRequest(messages=[LLMMessage(role="user", content="hi")]))
+            await asyncio.sleep(0.2)
+            return OrchestratorTurnResult(
+                applied=(), rejected=(), dispatched_task_ids=(),
+                responses=(_resp(cost=0.02),), failed=False, error=None
+            )
+
+        monkeypatch.setattr(turn_module, "run_orchestrator_turn", slow_orchestrator)
+        calls: list[int] = []
+
+        async def broken_checkpoint(
+            turn_id: int, *, cost: float | None, cost_unknown_calls: int, llm_calls: int
+        ) -> bool:
+            calls.append(turn_id)
+            raise RuntimeError("checkpoint write broke")
+
+        monkeypatch.setattr(env.service, "checkpoint_turn", broken_checkpoint)
+        worker = _make_worker(env, llm=FakeLLMClient([_resp(cost=0.02)]))
+        turn_id = await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, turn_id, "done"))
+        finally:
+            await worker.stop()
+
+        assert calls == [turn_id]
+        turn = (await env.service.get_turn(turn_id)).item
+        assert (
+            turn["state"],
+            turn["error"],
+            turn["cost"],
+            turn["llm_calls"],
+        ) == ("done", None, 0.02, 1)
+
+
 class TestColdStart:
     @pytest.mark.asyncio
     async def test_on_session_activated_recovers_and_starts_polling(self, make_env, monkeypatch):
