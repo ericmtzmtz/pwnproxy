@@ -14,7 +14,7 @@ import pytest
 from pwnproxy.ai.llm.errors import LLMError, LLMTimeout
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse
 from pwnproxy.ai.llm.testing import FakeLLMClient
-from pwnproxy.services.pwnagent.metering import MeteredLLM, TurnCostCapReached
+from pwnproxy.services.pwnagent.metering import MeteredLLM, RunLimitReached, TurnCostCapReached
 
 
 def _request() -> LLMRequest:
@@ -196,3 +196,97 @@ class TestCap:
         """Loops/orchestrator turn LLMError into a model-visible result; the
         cap must sail past every ``except LLMError`` up to the turn."""
         assert not issubclass(TurnCostCapReached, LLMError)
+
+    def test_the_run_limit_error_is_not_an_llm_error(self):
+        """Same reasoning as ``TurnCostCapReached``: a run limit must abort
+        the turn and reach the worker, not become a model-visible result."""
+        assert not issubclass(RunLimitReached, LLMError)
+        try:
+            raise RunLimitReached("llm_calls", "run limit reached: llm_calls")
+        except RunLimitReached as error:
+            assert error.key == "llm_calls"
+
+
+class TestBeforeCallHook:
+    @pytest.mark.asyncio
+    async def test_a_refusing_hook_sends_nothing_and_counts_nothing(self):
+        """A hook that raises refuses the call: the wrapped client is never
+        invoked, the call is not counted, and the error propagates."""
+        inner = FakeLLMClient([_response(cost=0.25), _response(cost=0.25)])
+        seen: list[int] = []
+
+        async def before_call() -> None:
+            seen.append(metered.calls)
+            raise RunLimitReached("llm_calls", "run limit reached: llm_calls")
+
+        metered = MeteredLLM(inner, cap_usd=10.0, before_call=before_call)
+        with pytest.raises(RunLimitReached) as exc_info:
+            await metered.generate(_request())
+        assert exc_info.value.key == "llm_calls"
+        assert (seen, metered.calls, len(inner.calls), metered.known_cost_usd) == (
+            [0],
+            0,
+            0,
+            None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_two_concurrent_calls_with_a_one_more_call_hook_send_exactly_one(self):
+        """The hook reads ``metered.calls`` and allows one more call. Two
+        calls racing would both pass if hook + check + count were not
+        serialised; with the gate exactly one is sent and the other is
+        refused by the hook (RunLimitReached, not the turn cap)."""
+        inner = FakeLLMClient([_response(cost=0.25)])  # enough for exactly one call
+        metered: MeteredLLM
+
+        async def before_call() -> None:
+            if metered.calls >= 1:
+                raise RunLimitReached("llm_calls", "run limit reached: llm_calls")
+
+        metered = MeteredLLM(inner, cap_usd=10.0, before_call=before_call)
+        results = await asyncio.gather(
+            metered.generate(_request()),
+            metered.generate(_request()),
+            return_exceptions=True,
+        )
+        refused = [result for result in results if isinstance(result, RunLimitReached)]
+        ok = [result for result in results if isinstance(result, LLMResponse)]
+        assert (len(refused), len(ok), metered.calls, len(inner.calls)) == (1, 1, 1, 1)
+
+    @pytest.mark.asyncio
+    async def test_the_model_call_is_not_serialised_by_the_gate(self):
+        """The hook + check + count are serialised, the model call is NOT:
+        a second call enters the client while the first is still hanging
+        there, so concurrent specialists still overlap in the provider."""
+
+        class _BarrierStub:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.both_inside = asyncio.Event()
+                self._first_inside = asyncio.Event()
+
+            async def generate(self, request, *, workflow="", operation="", agent=""):
+                self.calls += 1
+                if self.calls == 1:
+                    self._first_inside.set()
+                    await self.both_inside.wait()
+                else:
+                    await self._first_inside.wait()
+                    self.both_inside.set()
+                return _response(cost=0.25)
+
+        stub = _BarrierStub()
+        hook_calls = 0
+
+        async def before_call() -> None:
+            nonlocal hook_calls
+            hook_calls += 1
+
+        metered = MeteredLLM(stub, cap_usd=10.0, before_call=before_call)
+        # Deadlock would be a failure: wait_for keeps the test bounded.
+        results = await asyncio.wait_for(
+            asyncio.gather(metered.generate(_request()), metered.generate(_request())),
+            timeout=1.0,
+        )
+        assert (hook_calls, stub.calls, metered.calls) == (2, 2, 2)
+        assert [result.cost_usd for result in results] == [0.25, 0.25]

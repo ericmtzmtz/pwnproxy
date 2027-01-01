@@ -9,6 +9,17 @@ Three measures, all computed from the tables -- no new columns:
 human reply to a ``{brake: "cost"}`` question (several replies to the SAME
 question still count once -- each confirmation opens one more tranche).
 
+Only runs WITHOUT their own limits are measured this way (see below). A run
+whose ``hunt_runs.run_limits`` is a JSON object carrying a numeric
+``cost_usd`` limit has its own limit that will pause it instead: for such a
+run the cost brake is retired -- ``due`` is never ``"cost"`` and
+``cost_limit_usd`` is the run's own ``run_limits["cost_usd"]`` (the
+``max_cost_per_run_usd`` figure and confirmation tranches are NOT used).
+Its ``turns`` and ``suggest_stop`` brakes are unchanged, and an already open
+brake question keeps ``engaged`` exactly as before. A run with ``run_limits``
+NULL (or not an object, or without a cost limit) keeps the behaviour above
+exactly.
+
 **Turns without a human.** Count of turns whose trigger is AUTOMATIC
 (:data:`~pwnproxy.services.pwnagent.contracts.AUTOMATIC_TRIGGERS`:
 ``task_result``, ``approval_decided``, ``scheduled``, ``external_message``),
@@ -74,9 +85,10 @@ from dataclasses import dataclass
 from typing import Literal
 
 from sqlalchemy import func, or_, select
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from pwnproxy.services.hunt.storage import HuntApprovalORM
+from pwnproxy.services.hunt.service import _decoded_run_limits
+from pwnproxy.services.hunt.storage import HuntApprovalORM, HuntRunORM
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
 from pwnproxy.services.pwnagent.contracts import (
     AUTOMATIC_TRIGGERS,
@@ -296,8 +308,33 @@ async def resolve_brake_questions(engine: AsyncEngine, run_id: str) -> BrakeReso
     )
 
 
+async def _own_cost_limit_usd(session: AsyncSession, run_id: str) -> float | None:
+    """The run's own ``cost_usd`` limit from ``hunt_runs.run_limits``, or ``None``.
+
+    ``None`` when the run has no stored limits (NULL column, pre-column row),
+    the decoded value is not a JSON object, or it carries no numeric
+    ``cost_usd``. Decoded with the same :func:`_decoded_run_limits` the hunt
+    service uses to publish the run, so both read the same object.
+    """
+    raw = await session.scalar(
+        select(HuntRunORM.run_limits).where(HuntRunORM.id == run_id)
+    )
+    decoded = _decoded_run_limits(raw)
+    if decoded is None:
+        return None
+    value = decoded.get("cost_usd")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig) -> BrakeStatus:
     """Compute *run_id*'s brake state against *config* (read-only).
+
+    A run whose own ``hunt_runs.run_limits`` carries a ``cost_usd`` limit no
+    longer trips the cost brake: ``due`` is never ``"cost"`` and
+    ``cost_limit_usd`` is that own limit (its own limit pauses it instead).
+    ``turns`` and an already open question (``engaged``) are unchanged.
 
     Args:
         engine: The session's shared hunt/pwnagent engine.
@@ -308,10 +345,10 @@ async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig)
     # confirmed) is decided in ONE place shared by every consumer:
     # resolve_brake_questions.
     resolution = await resolve_brake_questions(engine, run_id)
-    cost_limit_usd = config.max_cost_per_run_usd * (1 + resolution.confirmations)
 
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory() as session:
+        own_cost_limit_usd = await _own_cost_limit_usd(session, run_id)
         spent_raw = await session.scalar(
             select(func.coalesce(func.sum(HuntTurnORM.cost), 0.0)).where(
                 HuntTurnORM.run_id == run_id
@@ -366,6 +403,13 @@ async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig)
         turns_without_human = int(await session.scalar(turns_query) or 0)
 
     open_question_id = resolution.open_question_id
+    if own_cost_limit_usd is not None:
+        # The run carries its own cost limit (``hunt_runs.run_limits``): the
+        # old cost brake is retired -- its limit will pause the run instead.
+        # ``due`` is never "cost" and ``cost_limit_usd`` is the run's own.
+        cost_limit_usd = own_cost_limit_usd
+    else:
+        cost_limit_usd = config.max_cost_per_run_usd * (1 + resolution.confirmations)
 
     if open_question_id is not None:
         return BrakeStatus(
@@ -377,7 +421,7 @@ async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig)
             turns_without_human=turns_without_human,
         )
     due: BrakeKind | None = None
-    if spent_usd >= cost_limit_usd:
+    if own_cost_limit_usd is None and spent_usd >= cost_limit_usd:
         due = "cost"
     elif turns_without_human >= config.max_turns_without_human:
         due = "turns"

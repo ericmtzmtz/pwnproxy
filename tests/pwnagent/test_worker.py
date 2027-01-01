@@ -9,6 +9,7 @@ and the poll loop runs for real through a real ``TaskStore``.
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import dataclass, field
 
 import pytest
@@ -21,6 +22,7 @@ from pwnproxy.ai.llm.testing import FakeLLMClient
 from pwnproxy.services.agents.storage import AgentsStorage
 from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntStorage
+from pwnproxy.services.pwnagent import autonomy as autonomy_module
 from pwnproxy.services.pwnagent import turn as turn_module
 from pwnproxy.services.pwnagent import worker as worker_module
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
@@ -523,6 +525,10 @@ async def _has_brake_question(env: _Env) -> bool:
 
 async def _turn_state(env: _Env, turn_id: int, expected: str) -> bool:
     return (await env.service.get_turn(turn_id)).item["state"] == expected
+
+
+async def _manual_turn_done(env: _Env) -> bool:
+    return any(t["trigger"] == "manual" and t["state"] == "done" for t in await _turns(env))
 
 
 class TestFollowUpTurns:
@@ -1644,3 +1650,412 @@ class TestApprovalEventWiring:
         assert event_payload == {"approval_id": approvals[0]["id"], "run_id": env.run_id}
         item = (await env.service.get_task(task_id)).item
         assert (item["status"], item["waiting"]["kind"]) == ("awaiting_human", "approval")
+
+
+# ── section 4 part B: a run over its own limits pauses itself ────────────────
+
+
+async def _set_run_limits(env: _Env, run_limits: dict | None) -> None:
+    """Write ``hunt_runs.run_limits`` and mark the run pwnagent-origin.
+
+    There is no service setter: ``run_limits`` is written at launch by the
+    kick, and the shared fixture opens the run with the ``external`` default.
+    A run a person launched from PwnAgent is ``origin = "pwnagent"``.
+    """
+    from pwnproxy.services.hunt.storage import HuntRunORM
+
+    factory = async_sessionmaker(env.engine, expire_on_commit=False)
+    async with factory() as session:
+        row = await session.get(HuntRunORM, env.run_id)
+        row.run_limits = None if run_limits is None else json.dumps(run_limits)
+        row.origin = "pwnagent"
+        await session.commit()
+
+
+async def _paused_events(env: _Env) -> list[dict]:
+    return [
+        e
+        for e in (await env.hunt.list_events(run_id=env.run_id)).item["events"]
+        if e["event_type"] == "run_paused"
+    ]
+
+
+async def _system_bodies(env: _Env) -> list[str]:
+    return [m["body"] for m in await _messages(env) if m["author_kind"] == "system"]
+
+
+async def _event_set(event: asyncio.Event) -> bool:
+    return event.is_set()
+
+
+def _spending_calls():
+    """A ``run_turn`` double sending one metered call per step, up to six.
+
+    Returns the list of calls it made, so a test can prove exactly how many
+    requests reached the model.
+    """
+
+    async def run(deps, llm, **kwargs):
+        request = LLMRequest(messages=[LLMMessage(role="user", content="hi")])
+        for _ in range(6):
+            await llm.generate(request)
+        return turn_module.TurnRunResult(
+            failed=False, error=None, cost_usd=llm.known_cost_usd,
+            cost_unknown_calls=llm.unknown_calls, model=llm.model, any_task_ended=False,
+        )
+
+    return run
+
+
+class TestRunLimitsPauseTheRun:
+    @pytest.mark.asyncio
+    async def test_llm_calls_limit_sends_exactly_n_calls_and_pauses(self, make_env, monkeypatch):
+        """Limit ``llm_calls = 2``: exactly 2 calls are sent, the run is
+        paused with ``pause_by = "limit"`` / reason ``llm_calls``, the turn is
+        cancelled with the limit's text, the task stays ``in_progress``, one
+        ``run_paused`` event and one system message."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+        await _set_run_limits(env, {"llm_calls": 2})
+        llm = FakeLLMClient([_resp(cost=0.01) for _ in range(10)])
+        monkeypatch.setattr(worker_module, "run_turn", _spending_calls())
+        worker = _make_worker(env, llm=llm)
+        turn_id = await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, turn_id, "cancelled"))
+        finally:
+            await worker.stop()
+
+        run = (await env.hunt.get_run(env.run_id)).item
+        turn = (await env.service.get_turn(turn_id)).item
+        assert (run["status"], run["pause_by"], run["pause_reason"]) == (
+            "paused",
+            "limit",
+            "llm_calls",
+        )
+        assert (turn["state"], turn["error"], turn["llm_calls"]) == (
+            "cancelled",
+            "Model call limit reached",
+            2,
+        )
+        assert len(llm.calls) == 2
+        assert (await env.service.get_task(task_id)).item["status"] == "in_progress"
+        assert [(e["event_type"], e["payload"]["pause_by"], e["payload"]["pause_reason"])
+                for e in await _paused_events(env)] == [("run_paused", "limit", "llm_calls")]
+        assert await _system_bodies(env) == ["Model call limit reached"]
+
+    @pytest.mark.asyncio
+    async def test_cost_limit_across_two_turns_counts_the_previous_turn(
+        self, make_env, monkeypatch
+    ):
+        """``cost_usd = 0.05`` and 0.03 per call: the first turn sends its
+        calls (0.06 by the end, still under nothing yet) and finishes; the
+        second turn's very first call is refused -- the first turn's spend is
+        what pushes the run to the limit."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+        await _set_run_limits(env, {"cost_usd": 0.05})
+
+        request = LLMRequest(messages=[LLMMessage(role="user", content="hi")])
+
+        async def two_call_turn(deps, llm, **kwargs):
+            await llm.generate(request)
+            await llm.generate(request)
+            return turn_module.TurnRunResult(
+                failed=False, error=None, cost_usd=llm.known_cost_usd,
+                cost_unknown_calls=llm.unknown_calls, model=llm.model, any_task_ended=False,
+            )
+
+        monkeypatch.setattr(worker_module, "run_turn", two_call_turn)
+        llm = FakeLLMClient([_resp(cost=0.03) for _ in range(6)])
+        worker = _make_worker(env, llm=llm, max_cost_per_turn_usd=1000.0)
+        first = await _enqueue(env, "kickoff")
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, first, "done"))
+            second = await _enqueue(env, "manual")
+            await _wait_until(lambda: _turn_state(env, second, "cancelled"))
+        finally:
+            await worker.stop()
+
+        run = (await env.hunt.get_run(env.run_id)).item
+        turn = (await env.service.get_turn(second)).item
+        assert (run["status"], run["pause_by"], run["pause_reason"]) == (
+            "paused",
+            "limit",
+            "cost_usd",
+        )
+        # First turn: two calls of 0.03 = 0.06 already over the 0.05 limit, but
+        # the check only runs BEFORE each call (the second call's check saw
+        # 0.03). Second turn: its first call's check sees 0.06 >= 0.05 and the
+        # call is refused: that turn sends zero calls and cuts with the text.
+        assert (turn["error"], turn["llm_calls"]) == ("Cost limit reached", 0)
+        assert [t["state"] for t in await _turns(env)] == ["done", "cancelled"]
+        assert len(llm.calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_orchestrators_first_call_over_the_limit_is_never_sent(
+        self, make_env, monkeypatch
+    ):
+        """A limit already reached before the turn starts refuses the very
+        first model call the orchestrator would send."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        # One finished turn of 0.03 already on the books: the limit is reached.
+        from pwnproxy.services.pwnagent.storage import HuntTurnORM as _Turn
+
+        factory = async_sessionmaker(env.engine, expire_on_commit=False)
+        async with factory() as session:
+            session.add(
+                _Turn(
+                    run_id=env.run_id, state="done", trigger="kickoff",
+                    cost=0.03, cost_unknown_calls=0, llm_calls=1,
+                    started_at="2026-01-01T00:00:00+00:00",
+                    ended_at="2026-01-01T00:00:01+00:00",
+                )
+            )
+            await session.commit()
+        await _set_run_limits(env, {"cost_usd": 0.03})
+
+        llm = FakeLLMClient([_resp(cost=0.01)])
+
+        async def orchestrator_that_calls(deps, llm_, **kwargs):
+            await llm_.generate(LLMRequest(messages=[LLMMessage(role="user", content="hi")]))
+            return OrchestratorTurnResult(
+                applied=(), rejected=(), dispatched_task_ids=(),
+                responses=(), failed=False, error=None,
+            )
+
+        monkeypatch.setattr(turn_module, "run_orchestrator_turn", orchestrator_that_calls)
+        worker = _make_worker(env, llm=llm)
+        turn_id = await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, turn_id, "cancelled"))
+        finally:
+            await worker.stop()
+
+        assert llm.calls == []  # nothing reached the provider
+        run = (await env.hunt.get_run(env.run_id)).item
+        assert (run["status"], run["pause_by"], run["pause_reason"]) == (
+            "paused",
+            "limit",
+            "cost_usd",
+        )
+        assert (await env.service.get_turn(turn_id)).item["error"] == "Cost limit reached"
+
+    @pytest.mark.asyncio
+    async def test_a_run_without_limits_is_unaffected(self, make_env, monkeypatch):
+        """No ``run_limits`` (older run): the hook passes every call through."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+        llm = FakeLLMClient([_resp(cost=0.01) for _ in range(10)])
+        monkeypatch.setattr(worker_module, "run_turn", _spending_calls())
+        worker = _make_worker(env, llm=llm)
+        turn_id = await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, turn_id, "done"))
+        finally:
+            await worker.stop()
+
+        run = (await env.hunt.get_run(env.run_id)).item
+        assert (run["status"], run["run_limits"]) == ("running", None)
+        assert (await env.service.get_turn(turn_id)).item["state"] == "done"
+        assert len(llm.calls) == 6
+        assert await _paused_events(env) == []
+
+    @pytest.mark.asyncio
+    async def test_raising_the_limit_and_resuming_continues_the_same_task(
+        self, make_env, monkeypatch
+    ):
+        """After the pause the person raises ``llm_calls`` and resumes: the
+        same task is still on the board, the run continues with a fresh turn
+        and the resumed turn is the one that finishes it."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+        await _set_run_limits(env, {"llm_calls": 1})
+        llm = FakeLLMClient([_resp(cost=0.01) for _ in range(10)])
+        monkeypatch.setattr(worker_module, "run_turn", _spending_calls())
+        worker = _make_worker(env, llm=llm)
+        first = await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, first, "cancelled"))
+            # A limit that is no longer reached (raised well past usage).
+            await _set_run_limits(env, {"llm_calls": 100})
+            await autonomy_module.resume_run(env.engine, env.run_id, service=env.service)
+            await _wait_until(lambda: _manual_turn_done(env))
+        finally:
+            await worker.stop()
+
+        run = (await env.hunt.get_run(env.run_id)).item
+        assert (run["status"], run["pause_by"]) == ("running", None)
+        turns = await _turns(env)
+        assert [(t["trigger"], t["state"]) for t in turns] == [
+            ("kickoff", "cancelled"),
+            ("manual", "done"),
+        ]
+        # The pause cut never released the task (it stays the same in_progress
+        # row the resume continues from) and the resumed turn sent calls again.
+        assert (await env.service.get_task(task_id)).item["status"] == "in_progress"
+        assert (await env.service.get_turn(turns[1]["id"])).item["llm_calls"] == 6
+
+    @pytest.mark.asyncio
+    async def test_unreadable_usage_on_the_first_check_sends_nothing(
+        self, make_env, monkeypatch
+    ):
+        """A first limit check that cannot measure the run refuses the call:
+        the run must not spend unmeasured."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+        await _set_run_limits(env, {"llm_calls": 5})
+
+        async def broken_usage(*args, **kwargs):
+            raise RuntimeError("usage store down")
+
+        monkeypatch.setattr(worker_module, "read_run_usage", broken_usage)
+        llm = FakeLLMClient([_resp(cost=0.01) for _ in range(10)])
+        monkeypatch.setattr(worker_module, "run_turn", _spending_calls())
+        worker = _make_worker(env, llm=llm)
+        turn_id = await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _turn_state(env, turn_id, "cancelled"))
+        finally:
+            await worker.stop()
+
+        assert llm.calls == []
+        turn = (await env.service.get_turn(turn_id)).item
+        assert (turn["state"], turn["error"]) == ("cancelled", "Run usage could not be read")
+
+    @pytest.mark.asyncio
+    async def test_two_parallel_specialists_reaching_the_limit_pause_once(
+        self, make_env, monkeypatch
+    ):
+        """Two specialist loops of a turn reach the run limit together.
+
+        ``pause_run`` is held open by an Event when the first loop's hook
+        reaches the limit: the pause is a separate shielded task, so the turn
+        cancelling its loops (the observer's cut, or a sibling's
+        ``RunLimitReached``) cannot cancel the pause in flight nor start a
+        second one. The run must end ``paused`` with ``by = "limit"``, one
+        ``run_paused`` event, one system notice, both tasks still
+        ``in_progress``.
+        """
+        loop_cls = _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        first = await _task(env)
+        second = await _task(env)
+        # One call already spent by a finished turn: the next call reaches
+        # the llm_calls limit of 1.
+        await _set_run_limits(env, {"llm_calls": 1})
+        from pwnproxy.services.pwnagent.storage import HuntTurnORM as _Turn
+
+        factory = async_sessionmaker(env.engine, expire_on_commit=False)
+        async with factory() as session:
+            session.add(
+                _Turn(
+                    run_id=env.run_id, state="done", trigger="kickoff",
+                    cost=0.01, cost_unknown_calls=0, llm_calls=1,
+                    started_at="2026-01-01T00:00:00+00:00",
+                    ended_at="2026-01-01T00:00:01+00:00",
+                )
+            )
+            await session.commit()
+
+        pause_started = asyncio.Event()
+        release_pause = asyncio.Event()
+        real_pause_run = worker_module.pause_run
+        pause_calls: list[dict] = []
+
+        async def slow_pause_run(engine, run_id, **kwargs):
+            pause_calls.append(dict(kwargs))
+            pause_started.set()
+            await release_pause.wait()
+            return await real_pause_run(engine, run_id, **kwargs)
+
+        monkeypatch.setattr(worker_module, "pause_run", slow_pause_run)
+
+        request = LLMRequest(messages=[LLMMessage(role="user", content="hi")])
+        llm = FakeLLMClient([_resp(cost=0.01) for _ in range(10)])
+
+        # The worker wraps the client in a MeteredLLM whose ``before_call`` is
+        # the run-limit hook. The loops call the METERED client (not the raw
+        # one) so the limit check is actually exercised.
+        metered: list = []
+        real_metered = worker_module.MeteredLLM
+
+        class _CapturingMetered(real_metered):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                metered.append(self)
+
+        monkeypatch.setattr(worker_module, "MeteredLLM", _CapturingMetered)
+
+        both_started = asyncio.Event()
+        state = {"started": 0}
+
+        async def reach_limit_loop() -> None:
+            state["started"] += 1
+            if state["started"] == 2:
+                both_started.set()
+            await both_started.wait()
+            # The gate admits one call at a time: the first hook creates the
+            # pause task (held open) and awaits it shielded; the turn gets
+            # cancelled from outside while ``pause_run`` is still in flight.
+            await metered[0].generate(request)
+
+        for task_id in (first, second):
+            loop_cls.behaviors[task_id] = {"result": _done(), "during": reach_limit_loop}
+
+        worker = _make_worker(env, llm=llm)
+        turn_id = await _enqueue(env, "kickoff")
+
+        await worker.start()
+        try:
+            await _wait_until(lambda: _event_set(pause_started))
+            # Cut the turn from outside (the observer path) while pause_run
+            # is still held open: the pause task must survive the cancel.
+            await env.service.request_turn_cancel(env.run_id)
+            await asyncio.sleep(0.2)
+            release_pause.set()
+            await _wait_until(lambda: _turn_state(env, turn_id, "cancelled"))
+        finally:
+            await worker.stop()
+
+        run = (await env.hunt.get_run(env.run_id)).item
+        assert (run["status"], run["pause_by"], run["pause_reason"]) == (
+            "paused",
+            "limit",
+            "llm_calls",
+        )
+        assert [c["by"] for c in pause_calls] == ["limit"]
+        assert [(e["event_type"], e["payload"]["pause_reason"])
+                for e in await _paused_events(env)] == [("run_paused", "llm_calls")]
+        assert await _system_bodies(env) == ["Model call limit reached"]
+        assert (await env.service.get_task(first)).item["status"] == "in_progress"
+        assert (await env.service.get_task(second)).item["status"] == "in_progress"

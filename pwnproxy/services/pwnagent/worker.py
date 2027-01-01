@@ -36,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from pwnproxy.services.agents.storage import AgentsStorage
 from pwnproxy.services.hunt.service import HuntService
+from pwnproxy.services.pwnagent.autonomy import PauseRefused, pause_run
 from pwnproxy.services.pwnagent.brake import (
     brake_status,
     engage_brake,
@@ -43,10 +44,12 @@ from pwnproxy.services.pwnagent.brake import (
 )
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
 from pwnproxy.services.pwnagent.events_bus import publish_hunt_events
+from pwnproxy.services.pwnagent.limit_guard import PAUSE_BY_LIMIT, LimitReached, reached_limit
 from pwnproxy.services.pwnagent.loop import LoopLimits
-from pwnproxy.services.pwnagent.metering import MeteredLLM, TurnCostCapReached
+from pwnproxy.services.pwnagent.metering import MeteredLLM, RunLimitReached, TurnCostCapReached
 from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps
 from pwnproxy.services.pwnagent.resume import latest_approval_question
+from pwnproxy.services.pwnagent.run_usage import read_run_usage
 from pwnproxy.services.pwnagent.service import PwnAgentRunTerminal, PwnAgentService
 from pwnproxy.services.pwnagent.session_identity import captured_identities_for_session
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
@@ -81,6 +84,22 @@ def _db_digest(db_path: str | None) -> str:
     if not db_path:
         return ""
     return hashlib.sha256(str(db_path).encode("utf-8")).hexdigest()[:12]
+
+
+def _limit_cut_text(reached_text: str | None, cut_value: tuple[str, str] | None) -> str:
+    """The cut error and system text of a turn cut by one of the run's limits.
+
+    When the hook reached a limit in this turn (or the first check could not
+    measure the run), its text wins whatever the pause attempt did
+    (``PauseRefused``, a pause that failed, or a pause ran first): the turn's
+    error and its one system notice are that text. Without one (the worker
+    saw the run paused first) the observer's own reason stands.
+    """
+    if reached_text is not None:
+        return reached_text
+    if cut_value is not None:
+        return cut_value[0]
+    return "run paused"
 
 
 def _pending_kind(task_item: Mapping[str, Any]) -> str | None:
@@ -564,7 +583,112 @@ class PwnAgentWorker:
         or ``(None, error, state)`` when it was cut -- in which case the
         cleanup (release, system message, finish) has already happened.
         """
-        metered = MeteredLLM(self._llm, cap_usd=self._config.max_cost_per_turn_usd)
+        # The limit verdict of this turn (section 4 part B): ``reached`` is the
+        # limit the hook hit (so the cut records its text even when the
+        # observer sees the pause first); ``check_ok`` says a check of this
+        # turn already read the limits and usage; ``pause_task`` is the ONE
+        # pause attempt of the turn (every caller that reaches the limit
+        # awaits it, and so does every exit path of the turn before cutting).
+        limits_state: dict[str, Any] = {"reached": None, "check_ok": False, "pause_task": None}
+
+        async def _pause_the_run(reached: LimitReached) -> None:
+            """The turn's one pause attempt: pause, announce, say why not."""
+            try:
+                engine = self._engine()
+                if engine is None:
+                    raise RuntimeError("no hunt engine to pause the run")
+                outcome = await pause_run(
+                    engine,
+                    run_id,
+                    by=PAUSE_BY_LIMIT,
+                    reason=reached.key,
+                    task_store=self._task_store,
+                    service=self._service,
+                )
+                self._publish_hunt_event_for(session_name)(outcome["events"])
+            except PauseRefused:
+                # The run was closed meanwhile: nothing to pause, the turn is
+                # still cut by the limit.
+                logger.info("run %s closed while reaching its %s limit", run_id, reached.key)
+            except Exception:
+                logger.warning(
+                    "could not pause run %s at its %s limit", run_id, reached.key, exc_info=True
+                )
+
+        def _pause_task_or_start(reached: LimitReached) -> asyncio.Task[None]:
+            """The turn's pause task: created once, shielded from its callers.
+
+            A separate task, never awaited inline: a sibling specialist
+            reaching the limit at the same moment must not be able to cancel
+            this one in the middle of ``pause_run`` (run_turn cancels every
+            loop when one raises), so the pause and its announcement always
+            complete.
+            """
+            task: asyncio.Task[None] | None = limits_state["pause_task"]
+            if task is None:
+                task = asyncio.create_task(_pause_the_run(reached))
+                limits_state["pause_task"] = task
+            return task
+
+        async def _check_run_limits() -> None:
+            """``MeteredLLM.before_call``: pause the run before a call over its limit.
+
+            Reads the run's CURRENT ``run_limits`` (a later change applies at
+            once) and the run's measured usage, including the live meter of
+            this turn. Reached: awaits the turn's pause task (shielded, so
+            this caller being cancelled never cancels the pause) and raises
+            :class:`RunLimitReached` so the call is never sent. A first check
+            that cannot read raises instead (an unmeasurable run must not
+            spend); a failed check after a good one lets the call through.
+            """
+            reached: LimitReached | None
+            try:
+                run_item = (await self._hunt.get_run(run_id)).item
+                limits = run_item.get("run_limits")
+                if not limits:
+                    limits_state["check_ok"] = True
+                    return
+                engine = self._engine()
+                if engine is None:
+                    raise RuntimeError("no hunt engine to measure the run limits")
+                usage = await read_run_usage(engine, run_id, metered=metered)
+                reached = reached_limit(usage, limits)
+            except Exception as exc:
+                if not limits_state["check_ok"]:
+                    logger.warning(
+                        "could not check the run limits of run %s before a model call", run_id,
+                        exc_info=True,
+                    )
+                    limits_state["reached"] = "Run usage could not be read"
+                    raise RunLimitReached("usage_unreadable", "Run usage could not be read") from exc
+                logger.warning(
+                    "run limit check of run %s failed; the call goes through", run_id, exc_info=True
+                )
+                return
+            limits_state["check_ok"] = True
+            if reached is None:
+                return
+            limits_state["reached"] = reached.text
+            pause_task = _pause_task_or_start(reached)
+            await asyncio.shield(pause_task)
+            raise RunLimitReached(reached.key, reached.text)
+
+        async def _settle_pause_task() -> None:
+            """Wait for the turn's pause task (if any) before cutting the turn.
+
+            Every exit path waits for the pause to land before ``_cut_turn``,
+            so the cut sees the run already paused (tasks kept for resume).
+            ``shield`` again: the caller may be exiting because it was
+            cancelled, and the pause must still complete.
+            """
+            task: asyncio.Task[None] | None = limits_state["pause_task"]
+            if task is None:
+                return
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
+
+        metered = MeteredLLM(
+            self._llm, cap_usd=self._config.max_cost_per_turn_usd, before_call=_check_run_limits
+        )
 
         async def _list_identities(scope: Any) -> list[dict[str, Any]]:
             """Captured session identity labels per in-scope origin (digest)."""
@@ -690,12 +814,26 @@ class PwnAgentWorker:
             )
             self._last_turn_calls = metered.calls
             return result, None, None
+        except RunLimitReached:
+            # The turn reached the run's own limit before a call was sent: the
+            # pause task paused the run (the observer may already have cut the
+            # turn as "run paused"). The turn waits for its task and for the
+            # pause to land, then cuts with the limit's text, posting that
+            # notice once; the run is paused, so the tasks stay in_progress for
+            # resume.
+            await asyncio.gather(turn_task, return_exceptions=True)
+            await _settle_pause_task()
+            error = _limit_cut_text(limits_state["reached"], cut.get("value"))
+            await self._cut_turn(run_id, turn_id, error, "cancelled", metered)
+            return None, error, "cancelled"
         except TurnCostCapReached:
+            await _settle_pause_task()
             await self._cut_turn(run_id, turn_id, "turn cost cap", "failed", metered)
             return None, "turn cost cap", "failed"
         except TimeoutError:
             turn_task.cancel()
             await asyncio.gather(turn_task, return_exceptions=True)
+            await _settle_pause_task()
             await self._cut_turn(run_id, turn_id, "turn timeout", "failed", metered)
             return None, "turn timeout", "failed"
         except asyncio.CancelledError:
@@ -711,10 +849,19 @@ class PwnAgentWorker:
                 else:
                     raise
             error, state = cut["value"]
+            # The observer may see the limit pause first and cut the turn
+            # before the hook's RunLimitReached surfaces: when a limit was
+            # reached in this turn, that text is the error and the one cut
+            # notice, whichever order the two arrived in.
+            error = _limit_cut_text(limits_state["reached"], (error, state))
             await asyncio.gather(turn_task, return_exceptions=True)
+            await _settle_pause_task()
             await self._cut_turn(run_id, turn_id, error, state, metered)
             return None, error, state
         finally:
+            # Never leave the turn's pause attempt dangling: a turn ending
+            # for any reason (including the observer's cut) waits for it.
+            await _settle_pause_task()
             watcher.cancel()
             await asyncio.gather(watcher, return_exceptions=True)
 

@@ -11,11 +11,15 @@ orchestrator convert ``LLMError`` into a result the model can react to,
 whereas a spent cap must abort the whole turn and surface to the worker as
 a failed turn (``error = "turn cost cap"``, D4). Inheriting from plain
 ``Exception`` is what keeps it out of every ``except LLMError`` handler.
+:class:`RunLimitReached` (raised by the optional ``before_call`` hook) is
+also NOT an ``LLMError`` for the same reason: a run over its own limit must
+abort the turn and reach the worker, which pauses the run.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 
 from pwnproxy.ai.llm.errors import LLMTimeout
 from pwnproxy.ai.llm.models import LLMRequest, LLMResponse
@@ -26,16 +30,38 @@ class TurnCostCapReached(Exception):
     """The turn already spent its cap; raised before the next call is sent."""
 
 
+class RunLimitReached(Exception):
+    """The run reached one of its own limits; raised before the next call is sent.
+
+    Not an ``LLMError``, for the same reason as :class:`TurnCostCapReached`:
+    loops and the orchestrator turn an ``LLMError`` into a result the model can
+    react to, whereas a reached limit must abort the whole turn and surface to
+    the worker (which pauses the run). Inheriting from plain ``Exception`` is
+    what keeps it out of every ``except LLMError`` handler.
+
+    Attributes:
+        key: The limit's name (the ``run_limits`` key, e.g. ``"cost_usd"``,
+            ``"llm_calls"``). Who raises it decides which key.
+    """
+
+    def __init__(self, key: str, message: str | None = None) -> None:
+        self.key = key
+        super().__init__(message if message is not None else f"run limit reached: {key}")
+
+
 class MeteredLLM:
     """An ``AgentLLM`` that adds up what one turn spends.
 
-    One instance per turn, wrapping the turn's real client. Calls are
-    expected to be sequential (one specialist loop at a time reads the
-    properties); the pre-call check and the wrapped call are not atomic
-    against concurrent loops sharing one instance, so under heavy
-    concurrency the cap can overshoot by the calls already in flight --
-    it can never undershoot, because every completed call is counted the
-    moment its response arrives, before the caller sees it.
+    One instance per turn, wrapping the turn's real client; several
+    specialist loops of the same turn share it and call :meth:`generate`
+    concurrently. Only the pre-call gate -- the optional ``before_call``
+    hook, the cap check and the call count -- is serialised with an
+    ``asyncio.Lock``, so two concurrent calls can never both pass at
+    ``cap - epsilon``. The model call itself runs OUTSIDE the lock: calls
+    still overlap in the provider, a slow call never blocks another, and
+    the count is incremented the moment a call is admitted (before it is
+    sent and while still holding the gate), so the hook of the next call
+    reads a count that includes every call already admitted.
 
     A response with ``cost_usd is None`` ("no data", never free -- see
     :class:`~pwnproxy.ai.llm.models.LLMResponse`) increments
@@ -53,15 +79,30 @@ class MeteredLLM:
             the known spend so far is already ``>= cap_usd``, the call is
             refused with :class:`TurnCostCapReached` and the wrapped
             client is never invoked.
+        before_call: Optional async hook awaited first on every call, inside
+            the gate: the run's own limit check. Raising it (typically
+            :class:`RunLimitReached`) refuses the call -- the wrapped client
+            is never invoked, the call is not counted and the exception
+            propagates untouched.
     """
 
-    def __init__(self, llm: AgentLLM, *, cap_usd: float) -> None:
+    def __init__(
+        self,
+        llm: AgentLLM,
+        *,
+        cap_usd: float,
+        before_call: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         self._llm = llm
         self._cap_usd = cap_usd
+        self._before_call = before_call
         self._known_cost_usd: float | None = None
         self._unknown_calls = 0
         self._calls = 0
         self._model: str | None = None
+        # Serialises the pre-call gate only (hook + cap check + count); the
+        # model call runs outside it so calls still overlap in the provider.
+        self._gate = asyncio.Lock()
 
     @property
     def known_cost_usd(self) -> float | None:
@@ -101,6 +142,9 @@ class MeteredLLM:
         """Forward one call, counting its cost the moment it answers.
 
         Raises:
+            RunLimitReached: Whatever the ``before_call`` hook raised -- the
+                call is refused BEFORE the cap check, not counted, and the
+                wrapped client is never invoked.
             TurnCostCapReached: The known spend already reached the cap --
                 raised BEFORE the wrapped client is called.
             asyncio.CancelledError, LLMTimeout: Re-raised after counting
@@ -110,12 +154,15 @@ class MeteredLLM:
                 untouched (and counts nothing: no answer, no cost). It DOES
                 count in :attr:`calls`: the call was sent.
         """
-        spent = self._known_cost_usd if self._known_cost_usd is not None else 0.0
-        if spent >= self._cap_usd:
-            raise TurnCostCapReached(
-                f"turn cost cap reached: ${spent:.4f} known spend >= ${self._cap_usd:.4f} cap"
-            )
-        self._calls += 1
+        async with self._gate:
+            if self._before_call is not None:
+                await self._before_call()
+            spent = self._known_cost_usd if self._known_cost_usd is not None else 0.0
+            if spent >= self._cap_usd:
+                raise TurnCostCapReached(
+                    f"turn cost cap reached: ${spent:.4f} known spend >= ${self._cap_usd:.4f} cap"
+                )
+            self._calls += 1
         try:
             response = await self._llm.generate(
                 request, workflow=workflow, operation=operation, agent=agent

@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from pwnproxy.services.hunt import service as hunt_service_module
 from pwnproxy.services.hunt.service import HuntService
-from pwnproxy.services.hunt.storage import HuntApprovalORM, HuntStorage
+from pwnproxy.services.hunt.storage import HuntApprovalORM, HuntRunORM, HuntStorage
 from pwnproxy.services.pwnagent import service as pwnagent_service_module
 from pwnproxy.services.pwnagent.brake import (
     COST_BRAKE_NOTICE_MARK,
@@ -58,6 +58,19 @@ async def _make(tmp_path) -> tuple[PwnAgentService, HuntService, object, str]:
     hunt = HuntService(engine)
     run_id = (await hunt.create_run()).item["id"]
     return PwnAgentService(engine), hunt, engine, run_id
+
+
+async def _set_run_limits(engine, run_id: str, run_limits: dict | None) -> None:
+    """Write the run's own limits column (``hunt_runs.run_limits``) directly,
+    as the launch does (JSON text or NULL)."""
+    import json
+
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        row = await session.get(HuntRunORM, run_id)
+        assert row is not None
+        row.run_limits = None if run_limits is None else json.dumps(run_limits)
+        await session.commit()
 
 
 async def _run_one_turn(
@@ -893,6 +906,122 @@ class TestCostBrakeNotice:
             status = await brake_status(engine, run_id, config)
             assert (status.cost_limit_usd, status.engaged, status.due) == (10.0, False, None)
             assert await post_cost_brake_notice(service, run_id, config) == []
+        finally:
+            await engine.dispose()
+
+
+# ── runs with their own limits (hunt_runs.run_limits) ───────────────────────
+
+
+class TestRunWithOwnLimits:
+    @pytest.mark.asyncio
+    async def test_a_run_with_its_own_cost_limit_never_trips_the_old_cost_brake(
+        self, tmp_path, frozen_clock
+    ):
+        """Its own limit will pause it: spend over ``max_cost_per_run_usd``
+        (5.0) is not due "cost" any more, and ``cost_limit_usd`` is the run's
+        own ``run_limits["cost_usd"]`` (2.5), not the config figure."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await _set_run_limits(
+                engine,
+                run_id,
+                {
+                    "cost_usd": 2.5,
+                    "duration_s": 14400,
+                    "llm_calls": 1000,
+                    "requests_per_host": 1000,
+                    "idle_turns": 5,
+                },
+            )
+            await _run_one_turn(service, run_id, cost=2.5)
+            await _run_one_turn(service, run_id, cost=2.5)
+            status = await brake_status(engine, run_id, _config())
+            assert status == BrakeStatus(
+                engaged=False,
+                question_id=None,
+                due=None,
+                spent_usd=5.0,
+                cost_limit_usd=2.5,
+                turns_without_human=0,
+            )
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_the_same_run_still_trips_the_turns_brake(self, tmp_path, frozen_clock):
+        """The run's own cost limit retires the cost brake only: ``turns``
+        is unchanged and still due at three automatic turns."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await _set_run_limits(
+                engine,
+                run_id,
+                {
+                    "cost_usd": 0.5,
+                    "duration_s": 14400,
+                    "llm_calls": 1000,
+                    "requests_per_host": 1000,
+                    "idle_turns": 5,
+                },
+            )
+            for _ in range(3):
+                await _run_one_turn(service, run_id, trigger="task_result", cost=0.25)
+            status = await brake_status(engine, run_id, _config())
+            assert (status.due, status.turns_without_human, status.spent_usd) == (
+                "turns",
+                3,
+                0.75,
+            )
+            assert status.cost_limit_usd == 0.5
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_run_without_limits_still_trips_the_cost_brake(
+        self, tmp_path, frozen_clock
+    ):
+        """The control: the same spend on a run whose ``run_limits`` is NULL
+        keeps today's behaviour -- due "cost" at the config limit."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await _set_run_limits(engine, run_id, None)
+            await _run_one_turn(service, run_id, cost=2.5)
+            await _run_one_turn(service, run_id, cost=2.5)
+            status = await brake_status(engine, run_id, _config())
+            assert (status.due, status.spent_usd, status.cost_limit_usd) == ("cost", 5.0, 5.0)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_an_already_open_cost_question_keeps_engaged(self, tmp_path, frozen_clock):
+        """A cost question asked BEFORE the limits were stored stays open
+        (``engaged``) with the run's own limit figure."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            config = _config()
+            await _run_one_turn(service, run_id, cost=5.0)
+            question = await engage_brake(
+                service, await brake_status(engine, run_id, config), run_id
+            )
+            await _set_run_limits(
+                engine,
+                run_id,
+                {
+                    "cost_usd": 2.5,
+                    "duration_s": 14400,
+                    "llm_calls": 1000,
+                    "requests_per_host": 1000,
+                    "idle_turns": 5,
+                },
+            )
+            status = await brake_status(engine, run_id, config)
+            assert (status.engaged, status.question_id, status.due, status.cost_limit_usd) == (
+                True,
+                int(question.item["id"]),
+                None,
+                2.5,
+            )
         finally:
             await engine.dispose()
 
