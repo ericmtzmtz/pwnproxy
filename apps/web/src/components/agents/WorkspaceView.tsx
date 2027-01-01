@@ -14,7 +14,7 @@ import {
   redispatchPwnAgentTask,
   resumePwnAgentRun,
 } from "@/api/pwnagent/calls";
-import type { PwnAgentTask, PwnAgentTaskStatus } from "@/api/pwnagent/types";
+import type { PwnAgentRunItem, PwnAgentTask, PwnAgentTaskStatus } from "@/api/pwnagent/types";
 import { formatDateTimeShort } from "@/utils/formatTimestamp";
 import { ActivityView } from "./ActivityView";
 import { AddTaskDialog, type AddTaskInput } from "./AddTaskDialog";
@@ -27,6 +27,8 @@ import { FindingsStrip } from "./FindingsStrip";
 import { OrchestratorLine } from "./OrchestratorStrip";
 import { ParticipantsTurns, TaskDetail } from "./RightPanel";
 import { RunInsights } from "./RunInsights";
+import { RunLimitsDialog } from "./RunLimitsDialog";
+import { changeLimitsVisibility } from "./runChangeModel";
 import { StatusRegions } from "./StatusRegions";
 import { RunControls } from "./RunControls";
 import { runControlError, runControlView } from "./runControl";
@@ -348,6 +350,14 @@ export function WorkspaceView({
   const [taskOpen, setTaskOpen] = useState(false);
   const [turnOpen, setTurnOpen] = useState(false);
   const [endOpen, setEndOpen] = useState(false);
+  const [limitsOpen, setLimitsOpen] = useState(false);
+  // The button follows the server's `autonomy`; the dialog stays MOUNTED while
+  // it is open: a run that reaches a limit goes `pausing` while the person
+  // types, and unmounting then would throw the draft away.
+  const limitsView = changeLimitsVisibility(autonomy, limitsOpen);
+  // The button that opened the dialog, to give focus back to it when the
+  // dialog closes and the button is still there.
+  const changeLimitsRef = useRef<HTMLButtonElement | null>(null);
 
   // Pending approvals THIS page waits for: the one shared rule
   // `approvalWaitsForYou` (decidable, or a person's decision this token
@@ -936,6 +946,19 @@ export function WorkspaceView({
       fail(shown.text);
       return;
     }
+    void Promise.resolve(onRunsChanged()).catch(() => {});
+  };
+
+  /**
+   * A saved limit change answered `{run}`: the same run applied, notified and
+   * refreshed as a pause/resume, without ever waiting on the runs list. A
+   * late answer of another run (switch, unmount) is dropped the same way.
+   */
+  const onLimitsSaved = (saved: PwnAgentRunItem, resumed: boolean): void => {
+    if (!aliveRef.current || saved.id !== runIdRef.current) return;
+    ws.applyRun(saved);
+    notify(resumed ? "Limits saved. Run continued." : "Limits saved.");
+    void ws.refresh();
     void Promise.resolve(onRunsChanged()).catch(() => {});
   };
 
@@ -1573,7 +1596,7 @@ export function WorkspaceView({
           {/* One row at the foot: findings + tasks done + actions. The notice
               measures this bar's height so it floats above it, never over the
               results or the buttons. */}
-          <div ref={attachBottomBar} class="flex flex-none flex-col">
+          <div ref={attachBottomBar} data-foot-actions="true" class="flex flex-none flex-col">
             <FindingsStrip
               candidates={candidates}
               loading={candidatesLoading}
@@ -1607,6 +1630,19 @@ export function WorkspaceView({
                 onPause={onPause}
                 onResume={onResume}
               />
+              {limitsView.showButton && (
+                <button
+                  ref={changeLimitsRef}
+                  type="button"
+                  class={BTN}
+                  data-change-limits="true"
+                  aria-haspopup="dialog"
+                  aria-expanded={limitsOpen ? "true" : "false"}
+                  onClick={() => setLimitsOpen(true)}
+                >
+                  Change limits
+                </button>
+              )}
               {caps.canEndRun && (
                 <button type="button" class={BTN_DANGER} onClick={() => setEndOpen(true)}>
                   End run
@@ -1620,7 +1656,7 @@ export function WorkspaceView({
       {/* The floating notice and its modal: fixed size, never in the flow,
           never focused, only a click opens the modal. Hidden while the
           AddTask/Turn/End dialogs are open so they never stack on a dialog. */}
-      {!taskOpen && !turnOpen && !endOpen && (
+      {!taskOpen && !turnOpen && !endOpen && !limitsOpen && (
         <AskNotice
           asks={asks}
           index={safeAskIndex}
@@ -1702,6 +1738,31 @@ export function WorkspaceView({
         onClose={() => setEndOpen(false)}
         onClosed={handleClosed}
       />
+      {limitsView.mountDialog && ws.state !== null && (
+        <RunLimitsDialog
+          open={limitsOpen}
+          onClose={() => {
+            setLimitsOpen(false);
+            // The button that opened it takes focus back while it is still on
+            // screen; a run that went `pausing` hid it, and the closest
+            // remaining control of the foot bar (Run a turn / End run, which
+            // live in the same row) does instead so focus never falls to
+            // `body`.
+            const button = changeLimitsRef.current;
+            if (limitsOpen && button !== null) {
+              if (button.isConnected) button.focus();
+              else {
+                const bar = button.closest("[data-foot-actions]");
+                (bar ?? document).querySelector<HTMLElement>("button:not([disabled])")?.focus();
+              }
+            }
+          }}
+          run={ws.state.run}
+          isCurrentRun={() => aliveRef.current}
+          onSaved={onLimitsSaved}
+          onOpenRun={onOpenRun}
+        />
+      )}
       <p class="sr-only" aria-live="polite">
         {selectedTask ? `Selected task ${selectedTask.title}` : ""}
       </p>
