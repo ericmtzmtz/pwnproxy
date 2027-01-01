@@ -53,6 +53,11 @@ interface ToolPermissionsProps {
   disabled?: boolean;
   /** Reports whether a tool save is in flight, so the page can block its other actions. */
   onSavingChange?: (saving: boolean) => void;
+  /**
+   * Reports whether the grants draft has unsaved changes, so the page can
+   * warn that a version restore would discard them.
+   */
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 /**
@@ -172,6 +177,7 @@ export function ToolPermissions({
   onSaved,
   disabled = false,
   onSavingChange,
+  onDirtyChange,
 }: ToolPermissionsProps) {
   const [catalog, setCatalog] = useState<PwnToolsCatalog | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -297,6 +303,16 @@ export function ToolPermissions({
   const searching = query.trim() !== "";
   /** The bar stays pinned while any of these is true. */
   const pinned = dirty || saving || saveError !== null || notice !== null;
+
+  // Tell the page whether the grants draft is unsaved (a version restore
+  // would discard it). Unmounting a role clears the flag: the panel that
+  // owned the draft is gone.
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the callback
+    // identity is the caller's (often an inline arrow); only `dirty` matters.
+  }, [dirty, roleKey]);
   const barRef = useRef<HTMLDivElement>(null);
   /** Measured height of the pinned bar; the spacer matches it so the last row is never covered. */
   const [barHeight, setBarHeight] = useState(56);
