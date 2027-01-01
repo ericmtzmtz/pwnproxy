@@ -26,6 +26,9 @@ row; pwnagent never gets its own database file):
   ``create_table`` always creates it).
 - ``hunt_host_requests`` -- requests measured per run and host, with a cap
   (``host_requests.py``): ``sent`` plus ``reserved`` against the run's budget.
+- ``pwnagent_task_steps`` -- what a specialist task did, one row per assistant
+  message of an attempt (``task_steps.py``): kept after the conversation in
+  ``hunt_tasks.agent_state`` is dropped. Unique ``(task_id, attempt, step)``.
 
 Patterns follow :mod:`pwnproxy.services.hunt.storage` exactly: dedicated
 metadata (:class:`PwnAgentBase`, never shares the app's own ``Base.metadata``
@@ -347,6 +350,34 @@ pwnagent_background_jobs = Table(
 )
 
 
+# ── Task steps ──────────────────────────────────────────────────────────────
+#: What a specialist task did, one row per assistant message of one attempt
+#: (see :mod:`pwnproxy.services.pwnagent.task_steps`). A plain Core table on
+#: the pwnagent metadata so ``PwnAgentStorage.create_table`` creates it; old
+#: databases get it on the first WRITE from the lazy
+#: :func:`pwnproxy.services.pwnagent.task_steps.ensure_task_steps_table` (a
+#: read of a database without it answers an empty list and writes nothing).
+#: ``step`` is the 1-based ordinal of the message inside that attempt's
+#: conversation; ``at`` is the ISO 8601 UTC instant of the first write of the
+#: step; ``text`` is the assistant's own words (``NULL`` when empty); ``calls``
+#: is the JSON list of the step's tool calls. ``seq`` is the only ordering the
+#: reader uses (it is stable across attempts and tasks).
+pwnagent_task_steps = Table(
+    "pwnagent_task_steps",
+    PwnAgentBase.metadata,
+    Column("seq", Integer, primary_key=True, autoincrement=True),
+    Column("run_id", String(36), nullable=False, default=""),
+    Column("task_id", String(64), nullable=False, default=""),
+    Column("attempt", Integer, nullable=False, default=1),
+    Column("step", Integer, nullable=False, default=0),
+    Column("at", String(40), nullable=False, default=""),
+    Column("text", Text, nullable=True, default=None),
+    Column("calls", Text, nullable=False, default="[]"),
+    Index("uq_pwnagent_task_steps_task_attempt_step", "task_id", "attempt", "step", unique=True),
+    Index("ix_pwnagent_task_steps_task_id_seq", "task_id", "seq"),
+)
+
+
 #: Every pwnagent table, in creation order. ``__table__`` types as the
 #: generic ``FromClause`` on a declarative base (not every ``FromClause`` is
 #: named), but each of these classes is a plain, single, non-polymorphic
@@ -439,6 +470,9 @@ class PwnAgentStorage:
         import pwnproxy.services.pwnagent.host_requests  # noqa: F401  (registers hunt_host_requests)
         import pwnproxy.services.pwnagent.reports  # noqa: F401  (registers hunt_reports)
         import pwnproxy.services.pwnagent.self_cleanup  # noqa: F401  (registers hunt_created_resources)
+        # ``pwnagent_task_steps`` is a plain Core Table of this module's own
+        # metadata, so it needs no deferred import here: it is already
+        # registered on ``PwnAgentBase.metadata`` by the time create_table runs.
 
         async with self._engine.begin() as conn:
             await conn.run_sync(
