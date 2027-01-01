@@ -7,10 +7,10 @@ import { errorMessage } from "./agentsState";
 import { specialistName, type RoleNameMap } from "./boardModel";
 import {
   NO_DATA,
-  NO_RATIO,
   PROPOSAL_COLUMNS,
   costText,
   costUnknownNote,
+  costUnknownNoteTitle,
   coverageHeadline,
   gapRows,
   gapsShowingNote,
@@ -144,10 +144,11 @@ export function RunInsights({ runId, roleNames }: RunInsightsProps) {
         {/*
           One column by default; side by side once the drawer itself is at
           least 960 px wide (container query, not the viewport): gaps keep a
-          fixed ~264 px and the metrics table takes the rest, so the 22
-          columns get the room the gap list was wasting.
+          fixed 240 px and the metrics table takes the rest. The table has 16
+          columns (Role, 7 or 8 task counters, Cost, Reviewed, Refuted, 5
+          proposal counters), so the gap list leaves it the room to fit.
         */}
-        <div class="grid min-h-0 flex-1 grid-cols-1 gap-3 @[960px]:grid-cols-[264px_minmax(0,1fr)]">
+        <div class="grid min-h-0 flex-1 grid-cols-1 gap-3 @[960px]:grid-cols-[240px_minmax(0,1fr)]">
           <CoveragePanel state={coverage} onRetry={loadCoverage} />
           <MetricsPanel state={metrics} roleNames={roleNames} onRetry={loadMetrics} />
         </div>
@@ -274,12 +275,16 @@ function MetricsPanel({
               Tasks, cost, reviews and proposals per role in this run. A covered host only
               means it has a finished task.
             </caption>
+            {/*
+              16 columns: Role (1) + task counters (7, or 8 with Unknown) +
+              Cost (1) + Reviewed (1) + Refuted (1) + proposal counters (5).
+              The bare `<col>`s below match that order one by one.
+            */}
             <colgroup>
-              <col class="w-36" />
+              <col class="w-28" />
               {taskColumns.map((column) => (
                 <col key={column.key} />
               ))}
-              <col />
               <col />
               <col />
               <col />
@@ -292,7 +297,7 @@ function MetricsPanel({
                 <th
                   scope="col"
                   rowSpan={2}
-                  class={`${TH_LEFT} sticky left-0 z-30 w-36 bg-neutral-900 align-bottom`}
+                  class={`${TH_LEFT} sticky left-0 z-30 w-28 bg-neutral-900 align-middle`}
                 >
                   Role
                 </th>
@@ -303,17 +308,29 @@ function MetricsPanel({
                 >
                   Tasks
                 </th>
-                <th scope="colgroup" class={`${GROUP_HEAD} ${GROUP_START}`}>Cost</th>
-                <th scope="colgroup" colSpan={3} class={`${GROUP_HEAD} ${GROUP_START}`}>Reviews</th>
+                {/*
+                  Cost spans both header rows: it is the only column of its
+                  group, so its name appears once, never twice. It is sticky
+                  by itself because the sticky header row it would inherit
+                  from only covers the first header row.
+                */}
+                <th
+                  scope="col"
+                  rowSpan={2}
+                  class={`${TH_NUM} ${GROUP_START} sticky top-0 z-20 bg-neutral-900 align-middle`}
+                >
+                  Cost
+                </th>
+                <th scope="colgroup" colSpan={2} class={`${GROUP_HEAD} ${GROUP_START}`}>Reviews</th>
                 <th scope="colgroup" colSpan={PROPOSAL_COLUMNS.length} class={`${GROUP_HEAD} ${GROUP_START}`}>
                   Proposals
                 </th>
               </tr>
               {/*
                 No `whitespace-nowrap` here: a header may break onto two lines
-                at its own space when the drawer narrows ("Refuted" above "%"),
-                while a single-word label ("Candidate") still wants its own
-                width and the data cells below it keep the numbers on one line.
+                at its own space when the drawer narrows, while a single-word
+                label ("Candidate") still wants its own width and the data
+                cells below it keep the numbers on one line.
               */}
               <tr>
                 {taskColumns.map((column, index) => (
@@ -326,12 +343,8 @@ function MetricsPanel({
                     {column.label}
                   </th>
                 ))}
-                <th scope="col" class={`${TH_NUM} ${GROUP_START}`}>Cost</th>
                 <th scope="col" class={`${TH_NUM} ${GROUP_START}`}>Reviewed</th>
                 <th scope="col" class={TH_NUM}>Refuted</th>
-                <th scope="col" class={TH_NUM}>
-                  Refuted <span class="whitespace-nowrap">%</span>
-                </th>
                 {PROPOSAL_COLUMNS.map((column, index) => (
                   <th
                     key={column.key}
@@ -374,14 +387,15 @@ function RoleRow({
   const proposals = proposalCells(row.proposals);
   const review = reviewCells(row);
   const unknownNote = costUnknownNote(row.cost_unknown_calls);
+  const unknownTitle = costUnknownNoteTitle(row.cost_unknown_calls);
   return (
     <tr class="border-t border-neutral-800">
       <th
         scope="row"
-        class={`${TH_LEFT} sticky left-0 z-10 w-36 bg-neutral-950 py-1 font-medium normal-case tracking-normal text-neutral-100`}
+        class={`${TH_LEFT} sticky left-0 z-10 w-28 bg-neutral-950 py-1 font-medium normal-case tracking-normal text-neutral-100`}
         title={name}
       >
-        <span class="block truncate">{name}</span>
+        <span class="block break-words">{name}</span>
       </th>
       {tasks.map((cell, index) => (
         <td
@@ -391,19 +405,19 @@ function RoleRow({
           {cell.text}
         </td>
       ))}
-      <td
-        class={`${GROUP_START} whitespace-nowrap px-1 py-1 text-right tabular-nums text-neutral-100`}
-      >
+      <td class={`${NUM_TD} ${GROUP_START} text-neutral-100`}>
         {costText(row.cost)}
-        {unknownNote !== null && (
-          <span class="block text-[11px] text-muted-600">{unknownNote}</span>
+        {unknownNote !== null && unknownTitle !== null && (
+          <>
+            <span class="block text-[10.5px] text-muted-600" aria-hidden="true">
+              {unknownNote}
+            </span>
+            <span class="sr-only">{unknownTitle}</span>
+          </>
         )}
       </td>
       <td class={`${tdClass(review.reviewed)} ${GROUP_START}`}>{review.reviewed.text}</td>
-      <td class={tdClass(review.refuted)}>{review.refuted.text}</td>
-      <td class={`${NUM_TD} ${review.percent === NO_RATIO ? "text-muted-600" : "text-neutral-100"}`}>
-        {review.percent}
-      </td>
+      <td class={tdClass(review.refuted)}>{review.refutedWithPercent}</td>
       {proposals.map((cell, index) => (
         <td
           key={PROPOSAL_COLUMNS[index].key}
@@ -430,16 +444,16 @@ const SCROLL_REGION = "focus-visible:outline-2 focus-visible:outline-offset-2 fo
  * line, spans its own columns and names the group by itself.
  */
 const GROUP_HEAD =
-  "whitespace-nowrap px-1 py-1 text-left text-[11px] font-semibold text-neutral-400";
+  "whitespace-nowrap px-1 py-1 text-left text-[10.5px] font-semibold text-neutral-400";
 /** A thin vertical divider at the first column of a group. */
 const GROUP_START = "border-l border-neutral-700";
 /**
- * A header cell: sentence case (no uppercase, no tracking) that may wrap onto
- * two lines when a column is tight — "Refuted %" breaks at its space and every
- * single-word label stays on one line — with small inline padding so the 22
- * columns fit in about 880 px. The data cell right after it is one 12 px line
- * plus 4 px of vertical padding (24 px), so a row stays below 30 px.
+ * A header cell: sentence case (no uppercase, no tracking), `font-normal` and
+ * 10.5 px tabular figures so the 16 columns fit in ~860 px, aligned like the
+ * numbers below it (`text-right` for counters, `text-left` only for Role) and
+ * `align-middle` so every cell of a row shares one line. It may wrap onto two
+ * lines at its own space when a column is tight.
  */
-const TH_LEFT = "px-1 py-1 text-left align-bottom text-[11px] font-semibold leading-tight text-neutral-400";
+const TH_LEFT = "px-1 py-1 text-left align-middle text-[10.5px] font-normal leading-tight tabular-nums text-neutral-400";
 const TH_NUM = `${TH_LEFT} text-right`;
 const NUM_TD = "whitespace-nowrap px-1 py-1 text-right tabular-nums";

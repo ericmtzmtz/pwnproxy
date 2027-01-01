@@ -76,6 +76,8 @@ export interface TaskColumn {
   key: keyof RoleCounters;
   label: string;
   hint: string;
+  /** The full name for `aria-label` when {@link label} is an abbreviation. */
+  fullLabel?: string;
 }
 
 /** The eight task counters of the contract, in the order the table paints them. */
@@ -95,6 +97,8 @@ export const PROPOSAL_COLUMNS: ReadonlyArray<{
   key: keyof RoleProposalCounters;
   label: string;
   hint: string;
+  /** The full name for `aria-label` when `label` is an abbreviation. */
+  fullLabel?: string;
 }> = [
   { key: "proposed", label: "Proposed", hint: "Leads this role proposed" },
   { key: "approved", label: "Approved", hint: "Leads ever dispatched" },
@@ -171,30 +175,60 @@ export function costText(cost: number | null | undefined): string {
 }
 
 /**
- * The "calls without a price" note under the cost, or `null` when there are
- * none (or the server did not count them). `cost_unknown_calls: null` means the
- * server has no ledger row for this role: it is not "0 calls without a price".
- * One call reads "call", never "1 calls".
+ * The compact "calls without a price" note under the cost, or `null` when there
+ * are none (or the server did not count them). `cost_unknown_calls: null` means
+ * the server has no ledger row for this role: it is not "0 calls without a
+ * price". It is the short form ("+1 unpriced") so the note never widens the
+ * table; {@link costUnknownNoteTitle} carries the full sentence for `title`
+ * and screen readers.
  */
 export function costUnknownNote(unknownCalls: number | null | undefined): string | null {
-  if (unknownCalls === null || unknownCalls === undefined) return null;
-  if (unknownCalls <= 0) return null;
-  const noun = unknownCalls === 1 ? "call" : "calls";
-  return `+ ${unknownCalls} ${noun} without a price`;
+  if (!hasUnpricedCalls(unknownCalls)) return null;
+  return `+${unknownCalls} unpriced`;
 }
 
-/** The refuted ratio cell: the percent, or "—" when `refuted_percent` is `null`. */
+/**
+ * The full "calls without a price" sentence, or `null` when there is nothing to
+ * note. One call reads "call", never "1 calls".
+ */
+export function costUnknownNoteTitle(unknownCalls: number | null | undefined): string | null {
+  if (!hasUnpricedCalls(unknownCalls)) return null;
+  const noun = unknownCalls === 1 ? "call" : "calls";
+  return `+${unknownCalls} ${noun} without a price`;
+}
+
+function hasUnpricedCalls(unknownCalls: number | null | undefined): unknownCalls is number {
+  return unknownCalls !== null && unknownCalls !== undefined && unknownCalls > 0;
+}
+
+/** The refuted ratio text: the percent, or "—" when `refuted_percent` is `null`. */
 export function refutedPercentText(percent: number | null | undefined): string {
   if (percent === null || percent === undefined) return NO_RATIO;
   return `${percent}%`;
+}
+
+/**
+ * The "Refuted" cell of one role row: the server's count verbatim ("0", "1"),
+ * and its own `refuted_percent` right after it ("1 (100%)") only when the
+ * server sent a percent. A `null`/absent percent adds nothing — never a
+ * placeholder like "(—)" and never a percent derived from `refuted` and
+ * `reviewed` here. A missing count is "No data", never `0`.
+ */
+export function refutedCellText(
+  refuted: number | null | undefined,
+  percent: number | null | undefined,
+): string {
+  const count = counterCell(refuted).text;
+  if (percent === null || percent === undefined) return count;
+  return `${count} (${percent}%)`;
 }
 
 /** A reviewed/refuted cell pair of one role row. */
 export interface ReviewCells {
   reviewed: CounterCell;
   refuted: CounterCell;
-  /** `refuted_percent` as text, "—" when the server left it `null`. */
-  percent: string;
+  /** The one Refuted cell: the count, plus the server's percent when it sent one. */
+  refutedWithPercent: string;
 }
 
 /** The review cells of one role row. */
@@ -204,7 +238,7 @@ export function reviewCells(
   return {
     reviewed: counterCell(row?.reviewed),
     refuted: counterCell(row?.refuted),
-    percent: refutedPercentText(row?.refuted_percent),
+    refutedWithPercent: refutedCellText(row?.refuted, row?.refuted_percent),
   };
 }
 

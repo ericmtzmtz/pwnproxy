@@ -15,6 +15,8 @@ import {
   coverageHeadline,
   costText,
   costUnknownNote,
+  costUnknownNoteTitle,
+  refutedCellText,
   gapRows,
   gapsShowingNote,
   proposalCells,
@@ -158,13 +160,24 @@ test("costText shows a positive sub-half-cent cost as <$0.01, never $0.00", () =
   assert.notEqual(costText(0.004), "$0.00");
 });
 
-test("costUnknownNote appears only when the server counted uncosted calls", () => {
-  assert.equal(costUnknownNote(3), "+ 3 calls without a price");
+test("costUnknownNote appears only when the server counted uncosted calls, short form for the table", () => {
+  assert.equal(costUnknownNote(3), "+3 unpriced");
   assert.equal(costUnknownNote(0), null);
-  assert.equal(costUnknownNote(1), "+ 1 call without a price");
-  assert.equal(costUnknownNote(2), "+ 2 calls without a price");
+  assert.equal(costUnknownNote(1), "+1 unpriced");
+  assert.equal(costUnknownNote(2), "+2 unpriced");
   assert.equal(costUnknownNote(null), null);
   assert.equal(costUnknownNote(undefined), null);
+  assert.equal(costUnknownNote(-1), null);
+});
+
+test("costUnknownNoteTitle carries the full sentence for title and screen readers, one call reads call", () => {
+  assert.equal(costUnknownNoteTitle(3), "+3 calls without a price");
+  assert.equal(costUnknownNoteTitle(1), "+1 call without a price");
+  assert.equal(costUnknownNoteTitle(0), null);
+  assert.equal(costUnknownNoteTitle(null), null);
+  assert.equal(costUnknownNoteTitle(undefined), null);
+  // The short note never replaces the full sentence: both exist together.
+  assert.notEqual(costUnknownNote(2), costUnknownNoteTitle(2));
 });
 
 test("refutedPercentText is an em dash when refuted_percent is null, never 0%", () => {
@@ -175,23 +188,44 @@ test("refutedPercentText is an em dash when refuted_percent is null, never 0%", 
   assert.notEqual(refutedPercentText(null), "0%");
 });
 
+test("refutedCellText reads count and the server's own percent, never computes one", () => {
+  assert.equal(refutedCellText(1, 100.0), "1 (100%)");
+  assert.equal(refutedCellText(0, 0.0), "0 (0%)");
+  // No server percent: just the count, never a placeholder and never a derived ratio.
+  assert.equal(refutedCellText(2, null), "2");
+  assert.equal(refutedCellText(0, null), "0");
+  assert.equal(refutedCellText(1, undefined), "1");
+  // Missing count is "No data", never 0.
+  assert.equal(refutedCellText(null, null), "No data");
+  assert.equal(refutedCellText(undefined, 50.0), "No data (50%)");
+  assert.notEqual(refutedCellText(2, null), "2 (0%)");
+});
+
 test("reviewCells pairs reviewed, refuted and the ratio, No data for missing counts", () => {
   const full = reviewCells({ reviewed: 2, refuted: 1, refuted_percent: 50.0 });
   assert.deepEqual(
-    { reviewed: full.reviewed.text, refuted: full.refuted.text, percent: full.percent },
-    { reviewed: "2", refuted: "1", percent: "50%" },
+    {
+      reviewed: full.reviewed.text,
+      refuted: full.refuted.text,
+      refutedWithPercent: full.refutedWithPercent,
+    },
+    { reviewed: "2", refuted: "1", refutedWithPercent: "1 (50%)" },
   );
   const empty = reviewCells({ reviewed: 0, refuted: 0, refuted_percent: null });
   assert.deepEqual(
-    { reviewed: empty.reviewed.text, refuted: empty.refuted.text, percent: empty.percent },
-    { reviewed: "0", refuted: "0", percent: NO_RATIO },
+    {
+      reviewed: empty.reviewed.text,
+      refuted: empty.refuted.text,
+      refutedWithPercent: empty.refutedWithPercent,
+    },
+    { reviewed: "0", refuted: "0", refutedWithPercent: "0" },
   );
   assert.equal(empty.reviewed.zero, true);
   assert.equal(empty.refuted.zero, true);
   const missing = reviewCells(null);
   assert.equal(missing.reviewed.text, NO_DATA);
   assert.equal(missing.refuted.text, NO_DATA);
-  assert.equal(missing.percent, NO_RATIO);
+  assert.equal(missing.refutedWithPercent, NO_DATA);
 });
 
 test("sortedRoles orders by the display name the catalog gives, then by key", () => {
