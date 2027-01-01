@@ -171,6 +171,11 @@ _SCOPE_END = "<<<PWNPROXY-SCOPE-END>>>"
 #: pwnagent-autonomy D1: the tool message an unexecuted call of a paused
 #: response gets, so the saved history never carries an unanswered call.
 PAUSE_NOT_EXECUTED_MESSAGE = "error: not executed; run paused"
+#: Answer given to an approved call whose verdict NOW needs a person
+#: (``requires_person``) while the approval did not come from one
+#: (``ResumeInput.by_person is False``): the call is not executed and the
+#: model keeps going with the rest, as with a rejection.
+PERSON_APPROVAL_REQUIRED_MESSAGE = "error: this request needs a person's approval; not executed"
 #: Answer given to a call that was interrupted while running after being
 #: approved: it may have reached the target, so it is never re-executed and
 #: the model is told to check the current state first.
@@ -239,16 +244,42 @@ class LoopOutcome(str, enum.Enum):
 
 
 @dataclass(frozen=True)
+class PendingApproval:
+    """What the approver needs to answer a paused ``ask`` call.
+
+    ``requires_person`` is True when the verdict was an ``ask_person`` policy
+    (design D8): the question always goes to a person, even autonomously.
+    ``reason`` is the winning term's reason (policy text, hook refusal, or
+    the ceiling's), ``None`` when the role's own ``ask`` mode decided it.
+    ``method``/``url`` are the request as the permission fold resolved it
+    (never a second read of the stored flow): ``method`` is ``None`` when the
+    method is ambiguous/unknown and ``url`` is ``None`` when the call named no
+    target. A local tool has both ``None``. ``reason``/``method``/``url`` are
+    the values the checkpoint stored (already redacted) or the live verdict's.
+    """
+
+    requires_person: bool
+    reason: str | None = None
+    method: str | None = None
+    url: str | None = None
+
+
+@dataclass(frozen=True)
 class ResumeInput:
     """How a paused loop (``pending`` in ``agent_state``) is resumed.
 
     ``kind`` must match the pending kind: ``approved``/``rejected`` for an
     approval wait, ``answer`` for a human question. ``text`` is the deciding
     human's reason (rejected) or answer (answer); unused for ``approved``.
+    ``by_person`` is True when the approval was given by a person (the default
+    and the only behaviour before it existed); False records an approval that
+    did NOT come from a person, so a call that now needs a person is answered
+    with an error and never executed.
     """
 
     kind: Literal["approved", "rejected", "answer"]
     text: str = ""
+    by_person: bool = True
 
 
 @dataclass(frozen=True)
@@ -268,6 +299,10 @@ class LoopResult:
     requests: tuple[str, ...] = ()
     reason: str | None = None  # BLOCKED
     pending_call: LLMToolCall | None = None  # NEEDS_APPROVAL
+    #: What the approver needs to answer the paused ``ask`` (NEEDS_APPROVAL):
+    #: whether a person must decide, the verdict's reason and the request as
+    #: the permission fold resolved it. ``None`` for every other outcome.
+    pending_approval: PendingApproval | None = None
     question: str | None = None  # NEEDS_HUMAN
     #: Lot 2b (task 2b.6): why the task waits for a person -- ``"account"``
     #: when the specialist asked with ``ask_human needs="account"`` (the
@@ -375,6 +410,12 @@ class _PendingState:
     offered: tuple[str, ...]
     step: int
     started: bool = False
+    #: What the approver needs to answer an ``approval`` pause (``None`` for
+    #: a ``human`` pause and for an approval checkpoint saved before this
+    #: existed; :func:`_pending_approval_from_dict` reads that as "a person
+    #: decides"). Survives the checkpoint so a re-report of the same wait
+    #: returns the same values.
+    pending_approval: PendingApproval | None = None
 
 
 @dataclass
@@ -446,6 +487,8 @@ class _ProcessOutcome:
     reason: str | None = None
     pause_index: int | None = None
     tool_outputs: tuple[tuple[str, str], ...] = ()
+    #: Set on ``pause_approval``: what the approver needs to answer the ask.
+    pending_approval: PendingApproval | None = None
 
 
 #: The tool names whose raw content the caller reads back for the request
@@ -676,6 +719,7 @@ def _waiting_kind_from_call(call: LLMToolCall) -> str | None:
 
 
 def _pending_to_dict(pending: _PendingState) -> dict[str, Any]:
+    approval = pending.pending_approval
     return {
         "kind": pending.kind,
         "call": pending.call.model_dump(),
@@ -687,7 +731,56 @@ def _pending_to_dict(pending: _PendingState) -> dict[str, Any]:
         "offered": list(pending.offered),
         "step": pending.step,
         "started": pending.started,
+        "pending_approval": (
+            {
+                "requires_person": approval.requires_person,
+                "reason": approval.reason,
+                "method": approval.method,
+                "url": approval.url,
+            }
+            if approval is not None
+            else None
+        ),
     }
+
+
+#: What an approval pause decodes to when the checkpoint carries no readable
+#: ``pending_approval`` (an old checkpoint, or malformed data): the safe side
+#: is that a person decides, with nothing else known about the request.
+_UNKNOWN_PENDING_APPROVAL = PendingApproval(requires_person=True)
+
+
+def _pending_approval_from_dict(raw: Any) -> PendingApproval | None:
+    """Decode one ``pending_approval`` value (``None`` when the field is absent).
+
+    Anything that is not a well-formed object decodes to
+    :data:`_UNKNOWN_PENDING_APPROVAL` (``requires_person=True`` with the rest
+    ``None``): a person decides when the data cannot be trusted. A key is
+    absent -> unknown safe default; a present key with the wrong type is
+    malformed (never a guess that could lower the gate).
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        return _UNKNOWN_PENDING_APPROVAL
+
+    def read_str(key: str) -> str | None:
+        value = raw.get(key)
+        return value if isinstance(value, str) and value else None
+
+    requires_person = raw.get("requires_person")
+    if not isinstance(requires_person, bool):
+        return _UNKNOWN_PENDING_APPROVAL
+    for key in ("reason", "method", "url"):
+        value = raw.get(key)
+        if value is not None and not isinstance(value, str):
+            return _UNKNOWN_PENDING_APPROVAL
+    return PendingApproval(
+        requires_person=requires_person,
+        reason=read_str("reason"),
+        method=read_str("method"),
+        url=read_str("url"),
+    )
 
 
 def _pending_from_dict(raw: Any) -> _PendingState:
@@ -703,6 +796,11 @@ def _pending_from_dict(raw: Any) -> _PendingState:
         _PendingCall(call=LLMToolCall.model_validate(item["call"]), args_sha256=str(item["args_sha256"]))
         for item in remaining_raw
     )
+    stored = _pending_approval_from_dict(raw.get("pending_approval"))
+    if kind == "approval" and stored is None:
+        # An old approval checkpoint (saved before ``pending_approval``
+        # existed): the safe reading is that a person decides.
+        stored = _UNKNOWN_PENDING_APPROVAL
     return _PendingState(
         kind=kind,
         call=LLMToolCall.model_validate(raw["call"]),
@@ -712,6 +810,7 @@ def _pending_from_dict(raw: Any) -> _PendingState:
         offered=tuple(str(tool) for tool in raw.get("offered", [])),
         step=int(raw["step"]),
         started=bool(raw.get("started", False)),
+        pending_approval=stored,
     )
 
 
@@ -1245,6 +1344,7 @@ class SpecialistLoop:
         requests: tuple[str, ...] = (),
         reason: str | None = None,
         pending_call: LLMToolCall | None = None,
+        pending_approval: PendingApproval | None = None,
         question: str | None = None,
         waiting_kind: str | None = None,
         criteria: tuple[dict[str, str], ...] | None = None,
@@ -1260,6 +1360,7 @@ class SpecialistLoop:
             requests=requests,
             reason=reason,
             pending_call=pending_call,
+            pending_approval=pending_approval,
             question=question,
             waiting_kind=waiting_kind,
             criteria=criteria,
@@ -2057,6 +2158,12 @@ class SpecialistLoop:
                     executed=tuple(executed),
                     pause_index=index,
                     tool_outputs=tuple(tool_outputs),
+                    pending_approval=PendingApproval(
+                        requires_person=permission.requires_person,
+                        reason=permission.reason,
+                        method=permission.method,
+                        url=permission.url,
+                    ),
                 )
             if name == ASK_HUMAN_TOOL:
                 return _ProcessOutcome(
@@ -2140,6 +2247,7 @@ class SpecialistLoop:
         executed: tuple[str, ...],
         offered: tuple[str, ...],
         step: int,
+        pending_approval: PendingApproval | None = None,
     ) -> _PendingState:
         current = works[pause_index]
         return _PendingState(
@@ -2153,12 +2261,21 @@ class SpecialistLoop:
             executed_tools=executed,
             offered=offered,
             step=step,
+            pending_approval=pending_approval if kind == "approval" else None,
         )
 
     def _pause_result(self, state: _LoopState, ctx: _RunContext, pending: _PendingState) -> LoopResult:
         if pending.kind == "approval":
+            # The stored values survive the checkpoint: a re-report of the
+            # same wait returns the same object (a checkpoint saved before
+            # ``pending_approval`` existed decodes to "a person decides").
+            approval = pending.pending_approval or _UNKNOWN_PENDING_APPROVAL
             return self._make_result(
-                state, ctx, LoopOutcome.NEEDS_APPROVAL, pending_call=pending.call
+                state,
+                ctx,
+                LoopOutcome.NEEDS_APPROVAL,
+                pending_call=pending.call,
+                pending_approval=approval,
             )
         return self._make_result(
             state,
@@ -2409,6 +2526,26 @@ class SpecialistLoop:
                                 ok=False,
                             )
                         elif (
+                            permission is not None
+                            and permission.requires_person
+                            and not resume.by_person
+                        ):
+                            # The approval that resumed this call did NOT come
+                            # from a person and the verdict NOW needs one
+                            # (design D8): never execute it. Answer the model
+                            # with the fixed error and go on with the rest, the
+                            # same way a rejection does.
+                            self._append_tool_message(
+                                state, call, PERSON_APPROVAL_REQUIRED_MESSAGE
+                            )
+                            await self._emit_post_tool(
+                                task_id=task_id,
+                                run_id=run_id,
+                                role=role,
+                                tool=call.name,
+                                ok=False,
+                            )
+                        elif (
                             definition.tool_class == "request"
                             and budget is not None
                             and state.request_calls >= budget
@@ -2568,6 +2705,7 @@ class SpecialistLoop:
                 executed=outcome.executed,
                 offered=pending.offered,
                 step=pending.step,
+                pending_approval=outcome.pending_approval,
             )
             blocked_save = await self._try_save(state, task_id, ctx)
             if blocked_save is not None:
@@ -3057,6 +3195,7 @@ class SpecialistLoop:
                     executed=outcome.executed,
                     offered=offered,
                     step=step_number,
+                    pending_approval=outcome.pending_approval,
                 )
                 blocked_save = await self._try_save(state, task_id, ctx)
                 if blocked_save is not None:

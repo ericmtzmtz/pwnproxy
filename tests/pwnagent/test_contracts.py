@@ -179,6 +179,7 @@ class TestActionVocabulary:
                     "close_task",
                     "note",
                     "suggest_stop",
+                    "finish_run",
                 }
             )
             == ACTION_NAMES

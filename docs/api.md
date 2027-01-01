@@ -2314,8 +2314,10 @@ resume.
 whether a turn of the run is still `running`.
 
 `end_reason` is `{"code", "text"}` once the run has ended and its reason is known:
-`closed_by_person` (closed with the `full` token) or `inactive` (ended by the sweep after a period
-without activity). It is `null` while the run is open, when it ended before this field existed and
+`closed_by_person` (closed with the `full` token), `inactive` (ended by the sweep after a period
+without activity) or `finished` (the orchestrator closed it as `completed` with its `finish_run`
+action; refused while a task, review, approval, question or coverage gap is pending, or a person's
+message is unread). It is `null` while the run is open, when it ended before this field existed and
 when an external agent closed its own run. The run itself carries the raw code in `end_reason`.
 
 `mode` and `limits` (`{key: value}`, always the five keys) are the run's **own copy**, taken when
@@ -2477,7 +2479,9 @@ and published for now.
 | `GET /api/v1/pwnagent/limits` | — (any token) | `200 {mode, modes, limits}` |
 | `PUT /api/v1/pwnagent/limits` | `{mode?, limits?: {key: number \| null}}` (token `full`; `agent` → `403`) | the same body as `GET` |
 
-- `mode` is `ask_me` (factory default) or `yolo`; `modes` lists both as `{id, label}`.
+- `mode` is `ask_me` (factory default) or `yolo`; `modes` lists both as `{id, label}`. In `yolo` the
+  orchestrator's own questions are answered by the server ("no person available") and it decides
+  in the same turn. Approvals of sensitive calls still go to a person in both modes.
 - `limits` is a list in display order. Each entry carries its effective value, its factory value,
   its bounds and the modes that require it:
 

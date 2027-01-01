@@ -102,6 +102,7 @@ _ACTIVE_STATUSES = (HuntStatus.RUNNING.value, HuntStatus.AWAITING_APPROVAL.value
 _END_REASON_TEXTS: dict[str, str] = {
     "inactive": "Ended after a period without activity",
     "closed_by_person": "Closed by a person",
+    "finished": "The orchestrator finished the run",
 }
 
 
