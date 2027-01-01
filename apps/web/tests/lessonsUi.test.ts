@@ -74,6 +74,10 @@ interface Stub {
   editCalls: Array<{ id: number; body: unknown }>;
   /** When set, the next `editLesson` waits on this promise before answering. */
   editGate: Promise<void> | null;
+  /** When set, the next `activateLesson` waits on this promise before answering. */
+  activateGate: Promise<void> | null;
+  /** Gates `deleteLesson` by requested id: that id holds until its gate opens. */
+  deleteGates: Record<number, Promise<void>>;
   /** Result of `activateLesson`; `lesson` may be a function of the requested id. */
   activateAnswer:
     | { ok: true; lesson: unknown | ((id: number) => unknown) }
@@ -93,6 +97,8 @@ const stub: Stub = {
   editAnswer: { ok: false, status: 422, message: "unset" },
   editCalls: [],
   editGate: null,
+  activateGate: null,
+  deleteGates: {},
   activateAnswer: { ok: false, status: 422, message: "unset" },
   activateCalls: [],
   archiveLesson: null,
@@ -131,6 +137,7 @@ const LESSON_CALLS_STUB =
       "export async function activateLesson(id) {",
       "  const s = globalThis.__lessonsUiStub;",
       "  s.activateCalls.push(id);",
+      "  if (s.activateGate) { const gate = s.activateGate; s.activateGate = null; await gate; }",
       "  const a = s.activateAnswer;",
       "  if (!a.ok) throw err(a.status, a.message);",
       // `lesson` may be a function of the requested id (bulk cases).
@@ -142,7 +149,10 @@ const LESSON_CALLS_STUB =
       "  return s.archiveLesson;",
       "}",
       "export async function deleteLesson(id) {",
-      "  globalThis.__lessonsUiStub.deleteCalls.push(id);",
+      "  const s = globalThis.__lessonsUiStub;",
+      "  s.deleteCalls.push(id);",
+      "  const gate = s.deleteGates[id];",
+      "  if (gate) await gate;",
       "}",
     ].join("\n"),
   );
@@ -226,6 +236,8 @@ function reset(next: Partial<Stub> = {}): void {
   stub.archiveLesson = null;
   stub.editAnswer = { ok: false, status: 422, message: "unset" };
   stub.editGate = null;
+  stub.activateGate = null;
+  stub.deleteGates = {};
   stub.activateAnswer = { ok: false, status: 422, message: "unset" };
   Object.assign(stub, next);
 }
@@ -705,6 +717,130 @@ test("saving an edit that leaves the filter focuses the neighbour row, not the g
     () => win.document.activeElement === row122 || win.document.activeElement === listHead,
     "focus to land on the neighbour row (not on a removed Edit button)",
   );
+  unmount(host);
+});
+
+test("a late approve answer after a filter change leaves the new list, focus and requests alone", async () => {
+  let openGate: (() => void) | null = null;
+  const gate = new Promise<void>((resolve) => {
+    openGate = resolve;
+  });
+  reset({
+    // A full page of 50 proposed rows: "Load more" is offered (the page was full).
+    listAnswers: [
+      { data: Array.from({ length: 50 }, (_, i) => lesson({ id: i + 1, text: `OLD ROW ${i + 1}` })) },
+      // The Active list holds one row and is not a full page: no "Load more".
+      { data: [lesson({ id: 901, text: "NEW LIST ROW", status: "active" })] },
+    ],
+    activateAnswer: { ok: true, lesson: lesson({ id: 1, status: "active", approved_by: "human" }) },
+    activateGate: gate,
+  });
+  const host = mount();
+  await waitForText(host, "OLD ROW 1");
+  assert.ok(buttonByText(host, "Load more"), "the full page offers Load more");
+  // Approve lesson 1 of the Proposed list; its answer is held.
+  const row1 = host.querySelector("[data-lesson-row='1']")!;
+  (Array.from(row1.querySelectorAll("button")).find(
+    (b) => (b.textContent ?? "").trim() === "Approve",
+  ) as HTMLButtonElement).click();
+  await waitFor(() => stub.activateCalls.length === 1, "the approve request to be in flight");
+  // The filter changes to Active before the answer lands: a fresh list answers.
+  buttonByText(host, "Active")!.click();
+  await waitForText(host, "NEW LIST ROW");
+  const listCallsBefore = stub.listCalls.length;
+  const newRow = host.querySelector("[data-lesson-row='901']") as HTMLElement;
+  newRow.focus();
+  assert.equal(win.document.activeElement, newRow, "focus is on the new list's row");
+  // The late answer says lesson 1 is now active. It is not in the list on
+  // screen (the Active list replaced it), so nothing may change: the new row
+  // stays, focus does not move, and no list is asked again.
+  openGate!();
+  await waitForText(host, "Lesson approved: the agents can now recall it.");
+  const rows = Array.from(host.querySelectorAll("[data-lesson-row]")).map((el) =>
+    el.getAttribute("data-lesson-row"),
+  );
+  assert.deepEqual(rows, ["901"], "the new list is untouched by the late answer");
+  assert.equal(win.document.activeElement, newRow, "focus did not move");
+  assert.equal(stub.listCalls.length, listCallsBefore, "no extra list request");
+  assert.equal((host.textContent ?? "").includes("Loading lessons"), false, "the list was not reloaded");
+  unmount(host);
+});
+
+test("two deletes in flight keep the third row and focus it, without reloading the list", async () => {
+  let openFirst: (() => void) | null = null;
+  let openSecond: (() => void) | null = null;
+  const firstGate = new Promise<void>((resolve) => {
+    openFirst = resolve;
+  });
+  const secondGate = new Promise<void>((resolve) => {
+    openSecond = resolve;
+  });
+  reset({
+    listAnswers: [
+      {
+        data: [
+          lesson({ id: 71, text: "FIRST OF THREE" }),
+          lesson({ id: 72, text: "SECOND OF THREE" }),
+          lesson({ id: 73, text: "THIRD OF THREE" }),
+        ],
+      },
+    ],
+    // Delete lesson 1 and, before its answer, lesson 2: both answers are held
+    // and land in that order.
+    deleteGates: { 71: firstGate, 72: secondGate },
+  });
+  const host = mount();
+  await waitForText(host, "THIRD OF THREE");
+  const armAndConfirm = async (id: number): Promise<void> => {
+    const row = host.querySelector(`[data-lesson-row='${id}']`)!;
+    const del = Array.from(row.querySelectorAll("button")).find(
+      (b) => (b.textContent ?? "").trim() === "Delete",
+    ) as HTMLButtonElement;
+    del.click();
+    // The button arms first: "Confirm delete" is the second click.
+    await waitFor(
+      () =>
+        Array.from(host.querySelector(`[data-lesson-row='${id}']`)!.querySelectorAll("button")).some(
+          (b) => (b.textContent ?? "").trim() === "Confirm delete",
+        ),
+      `the delete of ${id} to be armed`,
+    );
+    const confirm = Array.from(
+      host.querySelector(`[data-lesson-row='${id}']`)!.querySelectorAll("button"),
+    ).find((b) => (b.textContent ?? "").trim() === "Confirm delete") as HTMLButtonElement;
+    confirm.click();
+  };
+  await armAndConfirm(71);
+  await waitFor(() => stub.deleteCalls.length === 1, "the first delete in flight");
+  await armAndConfirm(72);
+  await waitFor(() => stub.deleteCalls.length === 2, "the second delete in flight");
+  // The first answer lands: rows 2 and 3 remain, focus goes to the neighbour (2).
+  openFirst!();
+  await waitFor(
+    () => host.querySelector("[data-lesson-row='71']") === null,
+    "the first deleted row to leave",
+  );
+  assert.ok(host.querySelector("[data-lesson-row='72']"), "the second row is still listed");
+  assert.ok(host.querySelector("[data-lesson-row='73']"), "the third row is still listed");
+  // The second answer lands: only row 3 remains and focus ends on it.
+  openSecond!();
+  await waitFor(
+    () => host.querySelector("[data-lesson-row='72']") === null,
+    "the second deleted row to leave",
+  );
+  const row73 = host.querySelector("[data-lesson-row='73']");
+  await waitFor(
+    () => win.document.activeElement === row73,
+    "focus to end on the surviving third row",
+  );
+  const rows = Array.from(host.querySelectorAll("[data-lesson-row]")).map((el) =>
+    el.getAttribute("data-lesson-row"),
+  );
+  assert.deepEqual(rows, ["73"], "the surviving row is the third");
+  // One row is left: the visible list never emptied, so the first page is not
+  // asked again and nothing paints "Loading lessons".
+  assert.equal(stub.listCalls.length, 1, "no extra list request");
+  assert.equal((host.textContent ?? "").includes("Loading lessons"), false, "the list was not reloaded");
   unmount(host);
 });
 

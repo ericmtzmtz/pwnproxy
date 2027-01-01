@@ -129,6 +129,15 @@ export function LessonsPage() {
   const debounceTimer = useRef<number | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   /**
+   * The list on screen now, readable from a late answer without a stale
+   * closure: `applyLessons` writes it and `setLessons` synchronously, so a
+   * decision taken after an await (a filter change, a second answer) reads the
+   * rows that are actually shown and not the ones of the render of the click.
+   */
+  const lessonsRef = useRef<Lesson[]>([]);
+  /** Whether "Load more" was offered by the last list answer. */
+  const moreRef = useRef(false);
+  /**
    * Where focus goes once the next render has painted: a lesson row, the list
    * head, or the Edit button of a lesson (when its editor closes).
    */
@@ -144,13 +153,6 @@ export function LessonsPage() {
   const editingIdRef = useRef<number | null>(null);
   /** The page title: the focus fallback when the list has no row left. */
   const titleRef = useRef<HTMLHeadingElement | null>(null);
-  /**
-   * The list after the last mutation, kept in sync synchronously: `setLessons`
-   * is flushed by Preact on a microtask, so a timeout reading render-time state
-   * would still see the pre-mutation list. `settleRow`/`delete` update this and
-   * `refillIfEmptied` reads it, so a refill happens the moment the list empties.
-   */
-  const settledRef = useRef<{ count: number; more: boolean }>({ count: 0, more: false });
 
   useEffect(() => {
     mounted.current = true;
@@ -210,6 +212,17 @@ export function LessonsPage() {
   const appliedFilters: LessonFilters = { ...filters, query: appliedQuery };
 
   /**
+   * Put a list on screen and keep `lessonsRef` in step with it: `setLessons` is
+   * flushed by Preact on a microtask, so a late answer reading render state
+   * would see the rows of the render that started the action. Every write to
+   * the list goes through here.
+   */
+  const applyLessons = (next: Lesson[]): void => {
+    lessonsRef.current = next;
+    setLessons(next);
+  };
+
+  /**
    * Load the first page for `appliedFilters`: the one path used by the effect
    * on a filter change and by Retry after a failed load. A newer request bumps
    * the ticket, so an older answer (or its failure) is dropped.
@@ -220,16 +233,16 @@ export function LessonsPage() {
     setPhase("loading");
     setError(null);
     setLoadMoreError(null);
-    setLessons([]);
+    applyLessons([]);
     setMoreAvailable(false);
-    settledRef.current = { count: 0, more: false };
+    moreRef.current = false;
     void (async () => {
       try {
         const res = await listLessons(listParams(asked, PAGE_SIZE, 0));
         if (!mounted.current || ticket !== listTicket.current) return;
-        setLessons(res.data);
+        applyLessons(res.data);
         setMoreAvailable(pageFull(res.data.length, PAGE_SIZE));
-        settledRef.current = { count: res.data.length, more: pageFull(res.data.length, PAGE_SIZE) };
+        moreRef.current = pageFull(res.data.length, PAGE_SIZE);
         setPhase("ready");
       } catch (err) {
         if (!mounted.current || ticket !== listTicket.current) return;
@@ -254,12 +267,9 @@ export function LessonsPage() {
     try {
       const res = await listLessons(listParams(appliedFilters, PAGE_SIZE, lessons.length));
       if (!mounted.current || ticket !== listTicket.current) return;
-      setLessons((prev) => appendLessons(prev, res.data));
+      applyLessons(appendLessons(lessonsRef.current, res.data));
       setMoreAvailable(pageFull(res.data.length, PAGE_SIZE));
-      settledRef.current = {
-        count: appendLessons(lessons, res.data).length,
-        more: pageFull(res.data.length, PAGE_SIZE),
-      };
+      moreRef.current = pageFull(res.data.length, PAGE_SIZE);
     } catch (err) {
       if (!mounted.current || ticket !== listTicket.current) return;
       setLoadMoreError(failureText(err, "Failed to load more lessons."));
@@ -305,9 +315,10 @@ export function LessonsPage() {
 
   /** The row that should take focus after `removedId` leaves the list. */
   const nextFocusTarget = (removedId: number): { kind: "row"; id: number } | { kind: "top" } => {
-    const index = lessons.findIndex((lesson) => lesson.id === removedId);
+    const list = lessonsRef.current;
+    const index = list.findIndex((lesson) => lesson.id === removedId);
     if (index === -1) return { kind: "top" };
-    const neighbour = lessons[index + 1] ?? lessons[index - 1];
+    const neighbour = list[index + 1] ?? list[index - 1];
     return neighbour ? { kind: "row", id: neighbour.id } : { kind: "top" };
   };
 
@@ -346,18 +357,18 @@ export function LessonsPage() {
    * still match, or drop it (focusing the neighbour) when they do not. A row
    * that is not in the list (a late answer after a filter change) changes
    * nothing and steals no focus. Returns whether the row was kept, decided
-   * from the list on screen now (the `setLessons` updater runs later, on
-   * Preact's microtask, so it cannot answer the caller).
+   * from the list in `lessonsRef` (`setLessons` is flushed later, on Preact's
+   * microtask, so state cannot answer the caller).
    */
   const settleRow = (fresh: Lesson): boolean => {
-    if (!rowStillListed(lessons, fresh.id)) return false;
+    const list = lessonsRef.current;
+    if (!rowStillListed(list, fresh.id)) return false;
     if (!matchesFilters(fresh, appliedFiltersRef.current)) {
       focusAfterRender.current = nextFocusTarget(fresh.id);
-      setLessons((prev) => prev.filter((item) => item.id !== fresh.id));
-      settledRef.current = { ...settledRef.current, count: settledRef.current.count - 1 };
+      applyLessons(list.filter((item) => item.id !== fresh.id));
       return false;
     }
-    setLessons((prev) => prev.map((lesson) => (lesson.id === fresh.id ? fresh : lesson)));
+    applyLessons(list.map((lesson) => (lesson.id === fresh.id ? fresh : lesson)));
     return true;
   };
 
@@ -367,8 +378,7 @@ export function LessonsPage() {
    * page again instead of painting "no lessons" over rows the server still has.
    */
   const refillIfEmptied = (): void => {
-    const { count, more } = settledRef.current;
-    if (count === 0 && more) loadFirstPage();
+    if (lessonsRef.current.length === 0 && moreRef.current) loadFirstPage();
   };
 
   const onRowAction = async (lesson: Lesson, action: "activate" | "archive" | "delete"): Promise<void> => {
@@ -387,10 +397,10 @@ export function LessonsPage() {
           setDraft(null);
           setDraftProblem(null);
         }
-        if (rowStillListed(lessons, lesson.id)) {
+        const list = lessonsRef.current;
+        if (rowStillListed(list, lesson.id)) {
           focusAfterRender.current = nextFocusTarget(lesson.id);
-          setLessons((prev) => prev.filter((item) => item.id !== lesson.id));
-          settledRef.current = { ...settledRef.current, count: settledRef.current.count - 1 };
+          applyLessons(list.filter((item) => item.id !== lesson.id));
         }
         setNotice("Lesson deleted.");
         refillIfEmptied();
