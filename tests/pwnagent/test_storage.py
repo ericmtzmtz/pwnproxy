@@ -38,6 +38,8 @@ EXPECTED_TABLES = {
     "pwnagent_background_jobs",
     # Self-cleanup memory: resources a run created with a POST.
     "hunt_created_resources",
+    # Requests measured per run and host, with a cap.
+    "hunt_host_requests",
 }
 
 #: Hunt's own four tables -- D1's additive pass must coexist with these in

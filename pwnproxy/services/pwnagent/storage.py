@@ -24,6 +24,8 @@ row; pwnagent never gets its own database file):
 - ``pwnagent_background_jobs`` -- the ``TaskStore`` task ids a run launched,
   so a pause cancels exactly those (declared here, not in ``autonomy.py``, so
   ``create_table`` always creates it).
+- ``hunt_host_requests`` -- requests measured per run and host, with a cap
+  (``host_requests.py``): ``sent`` plus ``reserved`` against the run's budget.
 
 Patterns follow :mod:`pwnproxy.services.hunt.storage` exactly: dedicated
 metadata (:class:`PwnAgentBase`, never shares the app's own ``Base.metadata``
@@ -229,6 +231,12 @@ class HuntTurnORM(PwnAgentBase):
     #: the same shape as a ``threading.Event`` would be in-process, but
     #: durable across the request that set it and whatever later reads it.
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    #: ISO 8601 UTC instant of the last mid-turn checkpoint (``None`` until
+    #: the worker's first one). While a turn runs the worker periodically
+    #: lands its metered figures here so a crash mid-turn keeps them; the
+    #: cold-start recovery then stamps ``ended_at`` with this value so the
+    #: downtime is not counted as working time. Additive migration.
+    last_seen_at: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
 
     __table_args__ = (
         Index(
@@ -428,6 +436,7 @@ class PwnAgentStorage:
         touched :mod:`pwnproxy.services.pwnagent.reports` (that module imports
         this one at module level, hence the deferred import).
         """
+        import pwnproxy.services.pwnagent.host_requests  # noqa: F401  (registers hunt_host_requests)
         import pwnproxy.services.pwnagent.reports  # noqa: F401  (registers hunt_reports)
         import pwnproxy.services.pwnagent.self_cleanup  # noqa: F401  (registers hunt_created_resources)
 
@@ -452,6 +461,9 @@ class PwnAgentStorage:
             How many columns were added (0 when the schema was already current).
         """
         added = 0
+        from pwnproxy.services.pwnagent.host_requests import (
+            HuntHostRequestORM,  # registers hunt_host_requests
+        )
         from pwnproxy.services.pwnagent.reports import HuntReportORM  # registers hunt_reports
         from pwnproxy.services.pwnagent.self_cleanup import (
             HuntCreatedResourceORM,  # registers hunt_created_resources
@@ -461,6 +473,7 @@ class PwnAgentStorage:
             *_ALL_TABLES,
             cast(Table, HuntReportORM.__table__),
             cast(Table, HuntCreatedResourceORM.__table__),
+            cast(Table, HuntHostRequestORM.__table__),
         )
         async with self._engine.begin() as conn:
             for table in tables:
