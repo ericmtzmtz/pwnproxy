@@ -568,3 +568,11 @@ html[data-collapsed="true"] #sidebar-collapse-toggle .sb-icon-show { display: in
   pointer-events: none;
 }
 #sidebar-tooltip[hidden] { display: none; }
+
+/* Role model picker: the open model list sits under the Model field, inside
+   the Provider + Model block. `--llm-model-bottom` is set by LlmFields from
+   the Model box's measured offset (the field moves when a note appears). */
+.llm-model-list {
+  top: calc(var(--llm-model-bottom, 0px) + 4px);
+}
+

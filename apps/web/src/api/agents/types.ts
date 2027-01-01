@@ -5,7 +5,12 @@
  * Note: `tools` is the storage's `tool -> mode` map
  * (`AgentsStorage.list_tools` returns `dict[str, str]`), both in the
  * detail shape and in the `PUT /{key}/tools` answer.
+ *
+ * The model fields (`llm`, `legacy_pin`, `model_route`) come from contract
+ * `openspec/changes/pwnagent-framework-gaps/contracts/role-models-api.md`.
  */
+
+import type { LlmSettings, ModelRoute } from "@/api/ai/types";
 
 export type AgentToolMode = "allow" | "ask" | "deny";
 
@@ -13,9 +18,22 @@ export interface AgentSummary {
   key: string;
   name: string;
   enabled: boolean;
+  /**
+   * Legacy text pin (`provider/model#effort`). Kept for the transition; the
+   * new role UI reads `llm` and `model_route` and never writes this field.
+   */
   model: string | null;
   version: number;
   tools_count: number;
+  /**
+   * What the role itself has saved. `null` only on a server without the
+   * model routes (they do not exist yet) — the panel then says so.
+   */
+  llm?: LlmSettings | null;
+  /** Original text of a pin that could not be translated; ask for another. */
+  legacy_pin?: string | null;
+  /** What will really be used. Painted as-is; never recomputed here. */
+  model_route?: ModelRoute | null;
 }
 
 export interface AgentListResponse {
@@ -42,6 +60,9 @@ export interface AgentDetail {
   updated_at: string;
   skills: AgentSkill[];
   tools: Record<string, AgentToolMode>;
+  llm?: LlmSettings | null;
+  legacy_pin?: string | null;
+  model_route?: ModelRoute | null;
 }
 
 export interface AgentVersionItem {
@@ -60,16 +81,24 @@ export interface AgentCreateRequest {
   name: string;
   description?: string;
   system_prompt?: string;
-  /** Empty means no pin; otherwise `provider/model[#effort]`. */
-  model?: string;
+  /**
+   * The role's model, effort and thinking. All four fields travel; omitted is
+   * the same as all four `null`. The legacy `model` text field is never sent
+   * by the new UI (sending both answers `422 conflicting_fields`).
+   */
+  llm?: LlmSettings;
 }
 
 export interface AgentUpdateRequest {
   name?: string;
   description?: string;
   system_prompt?: string;
-  /** `""` clears the pin; otherwise `provider/model[#effort]`. */
-  model?: string;
+  /**
+   * All four fields or omitted. Omitted, nothing about the model changes —
+   * which is how saving the description of a role with a `legacy_pin` keeps
+   * the pin.
+   */
+  llm?: LlmSettings;
   enabled?: boolean;
 }
 
