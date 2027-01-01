@@ -42,7 +42,7 @@ def _resume(client, run_id: str):
 
 
 @pytest.fixture
-def pwnagent_app(api_client, tmp_path):
+def pwnagent_app(api_client, tmp_path, monkeypatch):
     """The real API app over a fresh ``hunt.db`` of session ``demo``.
 
     The kick route resolves the global role-catalog storage over
@@ -50,7 +50,15 @@ def pwnagent_app(api_client, tmp_path):
     that attribute before yielding and restores whatever was there before on
     teardown (disposing the engine this test's route created), so a
     temporary ``agents.db`` never leaks into the next test of the process.
+
+    It also points ``PWNPROXY_CONFIG_DIR`` at a per-test directory before
+    anything resolves a storage: the saved run limits live in the shared
+    per-process config directory, so without this a limits PUT here would
+    leak into the next test file's factory defaults.
     """
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(config_dir))
     previous_agents_storage = getattr(app.state, "agents_storage", None)
     if hasattr(app.state, "agents_storage"):
         delattr(app.state, "agents_storage")
