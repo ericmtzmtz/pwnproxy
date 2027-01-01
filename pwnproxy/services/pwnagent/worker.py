@@ -570,10 +570,12 @@ class PwnAgentWorker:
             )
         )
         cut: dict[str, tuple[str, str]] = {}
+        flag_seen_unpaused = False
 
         async def _watch() -> None:
             from pwnproxy.services.pwnagent.autonomy import is_run_paused
 
+            nonlocal flag_seen_unpaused
             while not turn_task.done():
                 await asyncio.sleep(self._poll_interval_s)
                 if self._session_changed(session_name):
@@ -581,7 +583,8 @@ class PwnAgentWorker:
                     turn_task.cancel()
                     return
                 engine = self._engine()
-                if engine is not None and await is_run_paused(engine, run_id):
+                paused_now = engine is not None and await is_run_paused(engine, run_id)
+                if paused_now:
                     # pwnagent-autonomy D1: a pause cuts the in-flight model
                     # call right away; the loop's request grace lets an
                     # already-sent request finish. The cut keeps the run's
@@ -594,10 +597,22 @@ class PwnAgentWorker:
                 except Exception:
                     logger.warning("cancel observer could not read turn %s", turn_id, exc_info=True)
                     continue
-                if current["cancel_requested"]:
+                if not current["cancel_requested"]:
+                    flag_seen_unpaused = False
+                    continue
+                if flag_seen_unpaused:
+                    # The flag is still set on the poll after the one that saw
+                    # it on a run that was not paused: a manual cancel. (A
+                    # pause's own flag is cut by the pause check above; a resume
+                    # that cleared it in between means the turn keeps running.)
                     cut["value"] = ("turn cancelled", "cancelled")
                     turn_task.cancel()
                     return
+                # The flag is set but the run is not paused: either a manual
+                # cancel, or a resume in progress (resume_run sets the run to
+                # running before it clears the pause's flag). Cut only on the
+                # next poll if the flag is still set then.
+                flag_seen_unpaused = True
 
         watcher = asyncio.create_task(_watch())
         try:
@@ -616,17 +631,12 @@ class PwnAgentWorker:
         except asyncio.CancelledError:
             if "value" not in cut:
                 # The loop itself saw the pause at a step boundary and raised
-                # CancelledError (nobody cancelled the task from outside): it
-                # is a pause cut too, not an external cancellation.
-                from pwnproxy.services.pwnagent.autonomy import is_run_paused
-
-                engine_now = self._engine()
-                if (
-                    engine_now is not None
-                    and turn_task.done()
-                    and turn_task.cancelled()
-                    and await is_run_paused(engine_now, run_id)
-                ):
+                # CancelledError: nobody cancelled the task from outside (the
+                # awaited shield never propagates a cancel into turn_task), so
+                # ``turn_task.cancelled()`` proves the turn ended itself. The
+                # run need not still be paused: a resume landing after that
+                # boundary must not turn the pause cut into a release.
+                if turn_task.done() and turn_task.cancelled():
                     cut["value"] = ("run paused", "cancelled")
                 else:
                     raise
@@ -668,8 +678,9 @@ class PwnAgentWorker:
         # pause) while the run is paused is relabelled "run paused"; every
         # other cut (a manual cancel with the run NOT paused, a timeout, a
         # cost cap, a session change) keeps its reason. Tasks are kept when
-        # the run is paused now (a resume landing during the cut included) or
-        # when the cut came from the loop's own step-boundary pause.
+        # the run is paused now or when the cut came from the loop's own
+        # step-boundary pause (already labelled "run paused" by the turn
+        # runner, so a resume landing during the cut cannot release them).
         if error == "turn cancelled" and paused_now:
             error = "run paused"
         if not paused_now and error != "run paused":

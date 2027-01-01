@@ -524,7 +524,10 @@ async def test_resume_landing_during_the_cut_keeps_the_tasks(env, monkeypatch):
         await autonomy_module.pause_run(
             env.engine, env.run_id, by="person", reason="requested", service=env.service
         )
-        # Resume while the cut is still in flight (the loop takes 0.3s to stop).
+        # Resume while the cut is still in flight: wait for the cut to have
+        # started first (the loop takes 0.3s to stop), or the resume lands
+        # before the watcher even notices the pause and leaves the turn running.
+        await asyncio.wait_for(_HangingLoop.instances[0].cancelled.wait(), 10)
         await autonomy_module.resume_run(env.engine, env.run_id, service=env.service)
         await _wait_until(lambda: _turn_state_is(env, turn_id, "cancelled"))
     finally:
@@ -636,3 +639,156 @@ async def test_cancel_requested_cut_while_paused_is_relabelled_run_paused(env, m
     turn = (await env.service.get_turn(turn_id)).item
     task = (await env.service.get_task(task_id)).item
     assert (turn["error"], task["status"]) == ("run paused", "in_progress")
+
+
+@pytest.mark.asyncio
+async def test_flag_seen_on_an_unpaused_run_and_cleared_before_the_next_poll_keeps_the_turn(
+    env, monkeypatch
+):
+    """A resume clears the pause's ``cancel_requested`` flag right after it
+    sets the run back to ``running``. A watcher that reads the flag in that
+    gap waits one poll; the flag is gone by then, so the turn keeps running
+    and the tasks stay ``in_progress``."""
+    _HangingLoop.instances = []
+    monkeypatch.setattr(turn_module, "SpecialistLoop", _HangingLoop)
+    _install_fake_orchestrator(monkeypatch)
+    task_id = await _in_progress_task(env)
+    worker = _make_worker(env, turn_timeout_s=60.0)
+    original_get_turn = worker._service.get_turn
+    flag_reads = 0
+    cleared = asyncio.Event()
+
+    async def flag_then_cleared_on_first_read(turn_id: int):
+        # A resume in progress: the run is already ``running`` while the
+        # turn's flag is still set (it is cleared right after). The real
+        # watcher is the first reader that sees the flag on an unpaused run.
+        nonlocal flag_reads
+        change = await original_get_turn(turn_id)
+        if flag_reads == 0 and await _loop_started():
+            flag_reads = 1
+            await env.service.request_turn_cancel(env.run_id)
+            assert (await env.hunt.resume_run(env.run_id)).item["status"] == "running"
+            own = await original_get_turn(turn_id)
+            own.item["cancel_requested"] = True
+            await env.service.clear_turn_cancel_request(env.run_id)
+            cleared.set()
+            return own
+        return change
+
+    monkeypatch.setattr(worker._service, "get_turn", flag_then_cleared_on_first_read)
+    turn_id = (await env.service.enqueue_turn(env.run_id, trigger="kickoff")).item["id"]
+
+    await worker.start()
+    try:
+        await _wait_until(lambda: _loop_started())
+        await asyncio.wait_for(cleared.wait(), 10)
+        # Several polls after the flag was cleared: the turn is still running
+        # and its loop was never cancelled.
+        await asyncio.sleep(0.5)
+    finally:
+        await worker.stop()
+
+    turn = (await env.service.get_turn(turn_id)).item
+    task = (await env.service.get_task(task_id)).item
+    assert (
+        turn["state"],
+        turn["error"],
+        task["status"],
+        _HangingLoop.instances[0].cancelled.is_set(),
+    ) == (
+        "running",
+        None,
+        "in_progress",
+        False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_manual_cancel_whose_flag_stays_set_ends_turn_cancelled_and_releases(env, monkeypatch):
+    """A manual cancel on an unpaused run: the flag stays set on the next
+    poll, so the turn ends ``cancelled`` with the "turn cancelled" reason and
+    the tasks are released to ``proposed``."""
+    _HangingLoop.instances = []
+    monkeypatch.setattr(turn_module, "SpecialistLoop", _HangingLoop)
+    _install_fake_orchestrator(monkeypatch)
+    task_id = await _in_progress_task(env)
+    worker = _make_worker(env, turn_timeout_s=60.0)
+    turn_id = (await env.service.enqueue_turn(env.run_id, trigger="kickoff")).item["id"]
+
+    await worker.start()
+    try:
+        await _wait_until(lambda: _loop_started())
+        await env.service.request_turn_cancel(env.run_id)
+        await _wait_until(lambda: _turn_state_is(env, turn_id, "cancelled"))
+    finally:
+        await worker.stop()
+
+    turn = (await env.service.get_turn(turn_id)).item
+    task = (await env.service.get_task(task_id)).item
+    assert (turn["state"], turn["error"], task["status"]) == (
+        "cancelled",
+        "turn cancelled",
+        "proposed",
+    )
+
+
+class _PauseBoundaryLoop:
+    """Specialist loop double: its first instance waits for the test's signal,
+    then behaves like the loop at its pause boundary -- raises
+    ``CancelledError`` itself (nobody cancelled the task from outside); later
+    instances answer a plain successful turn."""
+
+    instances: list[_PauseBoundaryLoop] = []
+
+    def __init__(self, **kwargs) -> None:
+        self.kwargs = kwargs
+        self.started = asyncio.Event()
+        self.raised = asyncio.Event()
+        self.raise_pause_cut = len(type(self).instances) == 0
+        type(self).instances.append(self)
+
+    async def run(self, task_id: str, *, resume=None) -> LoopResult:
+        self.started.set()
+        if not self.raise_pause_cut:
+            return LoopResult(outcome=LoopOutcome(kind="done"), cost_usd=0.0)
+        await self.raised.wait()
+        raise asyncio.CancelledError()
+
+
+@pytest.mark.asyncio
+async def test_loop_raised_pause_cut_after_a_resume_keeps_the_tasks(env, monkeypatch):
+    """B: the loop raised ``CancelledError`` at its pause boundary, then a
+    resume landed before the worker handled it. The turn is a pause cut (nobody
+    cancelled the task from outside), so the tasks stay ``in_progress`` and the
+    worker keeps processing the next queued turn."""
+    _PauseBoundaryLoop.instances = []
+    monkeypatch.setattr(turn_module, "SpecialistLoop", _PauseBoundaryLoop)
+    _install_fake_orchestrator(monkeypatch)
+    task_id = await _in_progress_task(env)
+    worker = _make_worker(env, turn_timeout_s=60.0)
+    turn_id = (await env.service.enqueue_turn(env.run_id, trigger="kickoff")).item["id"]
+
+    await worker.start()
+    try:
+        await _wait_until(_boundary_loop_started)
+        loop = _PauseBoundaryLoop.instances[0]
+        await autonomy_module.pause_run(
+            env.engine, env.run_id, by="person", reason="requested", service=env.service
+        )
+        await autonomy_module.resume_run(env.engine, env.run_id, service=env.service)
+        loop.raised.set()
+        await _wait_until(lambda: _turn_state_is(env, turn_id, "cancelled"))
+    finally:
+        await worker.stop()
+
+    turn = (await env.service.get_turn(turn_id)).item
+    task = (await env.service.get_task(task_id)).item
+    assert (turn["state"], turn["error"], task["status"]) == (
+        "cancelled",
+        "run paused",
+        "in_progress",
+    )
+
+
+async def _boundary_loop_started() -> bool:
+    return bool(_PauseBoundaryLoop.instances) and _PauseBoundaryLoop.instances[0].started.is_set()
