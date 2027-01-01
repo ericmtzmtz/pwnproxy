@@ -1950,7 +1950,7 @@ its `event_type` (even `stopped_on_proof`, which is also a *run* status reachabl
 | `orchestrator`, `discovery`, `checker`, `scorer`, `chain_builder`, `impact`, `reporter` | `started`, `progress`, `budget_spent`, `finding_candidate`, `discarded`, `stopped_on_proof`, `error` |
 
 `role: "system"` and the event types the server reserves for its own announcements
-(`awaiting_approval`, `approval_decided`, `chain_proposed`, `chain_updated`, `run_closed`,
+(`awaiting_approval`, `approval_decided`, `approval_handed_over`, `chain_proposed`, `chain_updated`, `run_closed`,
 `run_abandoned`) are **not** in those vocabularies — a client posting one is `422`, same mechanism.
 `payload` is a free-form object (`<= 8 KB`); `request_count > 0` **requires** `target_host` (`422`
 otherwise) and only feeds the [declared budget](#budget-declared-not-enforced) — pwnproxy never
@@ -2033,9 +2033,19 @@ curl -X POST http://127.0.0.1:17171/api/v1/hunt/runs/$RUN_ID/approvals \
 Any token scope may **request** an approval — only **deciding** one is restricted. The run moves to
 `status: "awaiting_approval"` and a second pending request on the same run is `409` (one at a
 time). `GET /runs/{run_id}/approvals` lists them (envelope `{approvals}`); each row is
-`{id, run_id, action, status, requested_at, decided_at, decided_by, decision_reason}`, `status` one
-of `pending`, `approved`, `rejected`, `cancelled` (`cancelled` only when the run closes or is
-abandoned while still pending).
+`{id, run_id, action, status, requested_at, decided_at, decider, decider_reason, decider_label,
+can_decide, decided_by, decided_by_label, decision_reason}`, `status` one of `pending`, `approved`,
+`rejected`, `cancelled` (`cancelled` only when the run closes or is abandoned while still pending).
+
+| Field | Meaning |
+|---|---|
+| `decider` | Who must decide it: `person` (the default, and what older rows read) or `orchestrator`. `decider_label` is its display text |
+| `decider_reason` | Why it was handed to that decider, or `null` |
+| `can_decide` | Whether **this** caller can decide it now: pending, waiting for a person, and a `full` token. Clients show the buttons from this field |
+| `decided_by` | Who did: `person`, `orchestrator` or `self_cleanup`; `null` while pending. `full` and `tester` in older rows read `person`. `decided_by_label` is its display text |
+
+Nothing in the server requests an `orchestrator` decision yet, so today every request waits for a
+person.
 
 ```bash
 curl -X POST http://127.0.0.1:17171/api/v1/hunt/approvals/$APPROVAL_ID/decision \
@@ -2050,7 +2060,7 @@ of [Status codes](#status-codes), which never names the missing scope. The run r
 run paused. There is no MCP tool for this route by design — a client that requested an approval
 polls `GET .../approvals` or the session-wide `GET /events` (for the `approval_decided` event) to
 learn the outcome; there is no push for a client with no socket. An unknown approval id is
-`404`; deciding one that is no longer `pending` is `409`.
+`404`; deciding one that is no longer `pending`, or one the orchestrator is deciding, is `409`.
 
 **pwnagent reuses this route.** When a specialist tool runs in `ask` mode (see
 [PwnAgent](#pwnagent-the-in-process-agent-harness)), the loop pauses instead of executing: the
