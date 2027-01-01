@@ -205,8 +205,8 @@ export interface RunStateView {
  * clock. `paused` freezes the readout: a paused run is not working, so its
  * elapsed text does not grow with the clock (`runTimeView` answers
  * `ticks: false`). `frozenElapsedSeconds` is the figure to print while
- * paused — the server's `autonomy.usage.elapsed_seconds` when it sends one,
- * else the figure computed once at the pause (`autonomy.pause.since`) — and
+ * paused — the server's `autonomy.usage.duration_s` when it sends one, else
+ * the figure computed once at the pause (`autonomy.pause.since`) — and
  * `null` when there is none ("No data", never a counting clock).
  */
 export interface RunTimeData {
@@ -337,17 +337,16 @@ export function runStateView(input: RunStateInput): RunStateView {
 
 /**
  * The elapsed figure a paused run prints, without a clock: the server's
- * `autonomy.usage.elapsed_seconds` when it is a real number, else the figure
- * from the pause's own `since` stamp (which needs no clock either), else
- * `null` ("No data"). Never a count-up: a paused run is not working.
+ * `autonomy.usage.duration_s` (working time, `docs/api.md` "Pause and
+ * resume") when it is a real number, else the figure from the pause's own
+ * `since` stamp (which needs no clock either), else `null` ("No data").
+ * Never a count-up: a paused run is not working.
  */
 function frozenElapsed(run: HuntRunItem, autonomy: RunAutonomy | null): number | null {
   if (!autonomy) return null;
   const usage = autonomy.usage;
-  if (usage && typeof usage === "object" && "elapsed_seconds" in usage) {
-    const value = (usage as { elapsed_seconds?: unknown }).elapsed_seconds;
-    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.trunc(value);
-  }
+  const value = usage && typeof usage === "object" ? usage.duration_s : null;
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.trunc(value);
   const since = autonomy.pause?.since ?? null;
   if (!since) return null;
   return elapsedSeconds(run.started_at, since, 0);
