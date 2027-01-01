@@ -1,5 +1,6 @@
 import typer
 
+from apps.terminal.cli.agents import app as agents_app
 from apps.terminal.cli.api import app as api_app
 from apps.terminal.cli.cartographer import app as cartographer_app
 from apps.terminal.cli.config import app as config_app
@@ -21,6 +22,7 @@ app = typer.Typer(
 )
 
 app.command()(start)
+app.add_typer(agents_app, name="agents", help="Export and import agent roles as files")
 app.add_typer(api_app, name="api", help="Show or rotate the local API token")
 app.add_typer(config_app, name="config", help="Back up and restore the configuration")
 app.add_typer(history_app, name="history", help="Query proxy traffic history")
