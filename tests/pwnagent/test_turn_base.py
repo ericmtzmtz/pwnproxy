@@ -206,17 +206,19 @@ class TestCostUnknownCallsColumn:
                 for row in (await conn.execute(text("PRAGMA table_info(hunt_turns)"))).fetchall()
             }
         assert "cost_unknown_calls" in columns
+        assert "llm_calls" in columns
 
         factory = async_sessionmaker(engine, expire_on_commit=False)
         async with factory() as session:
             row = await session.get(HuntTurnORM, 1)
             assert row is not None
-            assert (row.cost, row.cost_unknown_calls) == (1.5, 0)
+            assert (row.cost, row.cost_unknown_calls, row.llm_calls) == (1.5, 0, 0)
             row.cost_unknown_calls = 3
+            row.llm_calls = 5
             await session.commit()
             reread = await session.get(HuntTurnORM, 1)
             assert reread is not None
-            assert reread.cost_unknown_calls == 3
+            assert (reread.cost_unknown_calls, reread.llm_calls) == (3, 5)
         await engine.dispose()
 
 

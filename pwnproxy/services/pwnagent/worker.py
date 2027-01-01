@@ -177,6 +177,10 @@ class PwnAgentWorker:
         self._stop = asyncio.Event()
         self._running = False
         self._enqueued_approvals: set[tuple[str, str]] = set()
+        # How many model calls the last completed turn sent: set at the end
+        # of _execute_turn (the caller reads it to close the turn with
+        # ``llm_calls``). A cut turn reports its own count through ``metered``.
+        self._last_turn_calls = 0
 
     # -- lifecycle ------------------------------------------------------------
 
@@ -513,6 +517,7 @@ class PwnAgentWorker:
             state="failed" if result.failed else "done",
             cost=result.cost_usd,
             cost_unknown_calls=result.cost_unknown_calls,
+            llm_calls=self._last_turn_calls,
             model=result.model,
             error=result.error,
         )
@@ -648,6 +653,7 @@ class PwnAgentWorker:
             result = await asyncio.wait_for(
                 asyncio.shield(turn_task), timeout=self._config.turn_timeout_s
             )
+            self._last_turn_calls = metered.calls
             return result, None, None
         except TurnCostCapReached:
             await self._cut_turn(run_id, turn_id, "turn cost cap", "failed", metered)
@@ -736,6 +742,7 @@ class PwnAgentWorker:
                 state=state,
                 cost=metered.known_cost_usd,
                 cost_unknown_calls=metered.unknown_calls,
+                llm_calls=metered.calls,
                 model=metered.model,
                 error=error,
             )

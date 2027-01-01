@@ -97,6 +97,7 @@ class TestEnqueueTurn:
                     "ended_at": None,
                     "cost": None,
                     "cost_unknown_calls": 0,
+                    "llm_calls": 0,
                     "model": None,
                     "error": None,
                     "cancel_requested": False,
@@ -357,6 +358,35 @@ class TestFinishTurn:
                 await service.finish_turn(
                     turn_id, state="done", cost_unknown_calls=-1
                 )
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_llm_calls_is_stored_and_published(self, tmp_path, frozen_clock):
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id = await _make_run(hunt)
+            await service.enqueue_turn(run_id, trigger="kickoff")
+            turn_id = (await service.claim_turn()).item["id"]
+            assert (await service.get_turn(turn_id)).item["llm_calls"] == 0
+            change = await service.finish_turn(
+                turn_id, state="done", cost=0.25, cost_unknown_calls=1, llm_calls=4
+            )
+            assert change.item["llm_calls"] == 4
+            assert (await service.get_turn(turn_id)).item["llm_calls"] == 4
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_negative_llm_calls_raises_value_error(self, tmp_path, frozen_clock):
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id = await _make_run(hunt)
+            await service.enqueue_turn(run_id, trigger="kickoff")
+            turn_id = (await service.claim_turn()).item["id"]
+            with pytest.raises(ValueError, match="llm_calls"):
+                await service.finish_turn(turn_id, state="done", llm_calls=-1)
+            assert (await service.get_turn(turn_id)).item["state"] == "running"
         finally:
             await engine.dispose()
 

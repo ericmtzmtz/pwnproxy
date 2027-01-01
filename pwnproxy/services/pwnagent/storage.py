@@ -215,6 +215,11 @@ class HuntTurnORM(PwnAgentBase):
     #: $X, plus N unpriced calls". Added after the original D3 table (an
     #: additive migration, like ``cancel_requested`` below).
     cost_unknown_calls: Mapped[int] = mapped_column(Integer, default=0)
+    #: How many model calls this turn sent (counted right before sending,
+    #: so failed/cancelled/timed-out calls are included). Added after the
+    #: original D3 table (an additive migration, like
+    #: ``cost_unknown_calls`` above).
+    llm_calls: Mapped[int] = mapped_column(Integer, default=0)
     model: Mapped[str | None] = mapped_column(String(128), nullable=True, default=None)
     error: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     #: NOT in design.md's D3 table spec: this change's own addition. D4/D17

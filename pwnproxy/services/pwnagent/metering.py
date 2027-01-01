@@ -60,12 +60,23 @@ class MeteredLLM:
         self._cap_usd = cap_usd
         self._known_cost_usd: float | None = None
         self._unknown_calls = 0
+        self._calls = 0
         self._model: str | None = None
 
     @property
     def known_cost_usd(self) -> float | None:
         """Sum of reported costs, or ``None`` until some call reports one."""
         return self._known_cost_usd
+
+    @property
+    def calls(self) -> int:
+        """How many model calls were handed to the wrapped client.
+
+        Counted right BEFORE sending, so a call that failed, was cancelled
+        or timed out still counts (the provider may have charged it); a
+        call refused by the cap never reached the client and does not count.
+        """
+        return self._calls
 
     @property
     def unknown_calls(self) -> int:
@@ -96,13 +107,15 @@ class MeteredLLM:
                 the call as unknown spend -- the provider may have charged
                 it anyway, and an unanswered call must never read as free.
             Exception: Whatever else the wrapped client raises propagates
-                untouched (and counts nothing: no answer, no cost).
+                untouched (and counts nothing: no answer, no cost). It DOES
+                count in :attr:`calls`: the call was sent.
         """
         spent = self._known_cost_usd if self._known_cost_usd is not None else 0.0
         if spent >= self._cap_usd:
             raise TurnCostCapReached(
                 f"turn cost cap reached: ${spent:.4f} known spend >= ${self._cap_usd:.4f} cap"
             )
+        self._calls += 1
         try:
             response = await self._llm.generate(
                 request, workflow=workflow, operation=operation, agent=agent
