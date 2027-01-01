@@ -533,9 +533,12 @@ async def resume_run(
     - Already active (``running``/``awaiting_approval``): idempotent, answers
       the current item and enqueues nothing new (the scope gate is not run: an
       active run already has a turn, the pause is not what stands in its way).
-    - ``pausing``: cancels the pause -- the run returns to its active state
-      and the turn still running is left alone (its cut is only flagged, and
-      the flag is cleared so the observer does not cut it after all).
+    - ``pausing``: cancels the pause -- the run returns to its active state.
+      If the worker had not cut the turn yet the turn keeps running (the
+      pause's flag is cleared so the observer does not cut it after all); if
+      the cut had already begun, that turn ends ``cancelled`` ("run paused")
+      and the new turn continues the same tasks from their checkpoint, so no
+      work is lost.
     - ``paused``: ``awaiting_approval`` if a pending approval remains, else
       ``running``; the tasks kept ``in_progress`` by the pause cut are picked
       up by a new turn (``scan_tasks_to_run`` rule 1 resumes each loop from

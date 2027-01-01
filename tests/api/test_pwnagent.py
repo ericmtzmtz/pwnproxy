@@ -515,32 +515,23 @@ class TestTurns:
             {"detail": "Run is braked; answer the brake question in chat first"},
         )
 
-    def test_stop_cancels_queued(self, pwnagent_app):
+    def test_stop_route_is_gone_404_and_queued_turn_untouched(self, pwnagent_app):
+        """The stop route was removed (pause/resume replace it): the path
+        answers the exact FastAPI 404 for an existing run and its queued
+        turn stays ``queued`` -- nothing cancelled, nothing flagged."""
         client = pwnagent_app.client
         run_id = _kick(client)["run"]["id"]
         response = client.post(f"{BASE}/runs/{run_id}/stop")
-        turns = client.get(f"{BASE}/turns", params={"run_id": run_id}).json()
-        assert (response.status_code, response.json(), turns["data"][0]["state"]) == (
-            200,
-            {"cancelled_queued": True, "flagged_running": False},
-            "cancelled",
+        turns = client.get(f"{BASE}/turns", params={"run_id": run_id}).json()["data"]
+        assert (
+            response.status_code,
+            response.json(),
+            [(t["state"], t["cancel_requested"]) for t in turns],
+        ) == (
+            404,
+            {"detail": "Not Found"},
+            [("queued", False)],
         )
-
-    def test_stop_flags_running(self, pwnagent_app):
-        client = pwnagent_app.client
-        run_id = _kick(client)["run"]["id"]
-        asyncio.run(PwnAgentService(pwnagent_app.engine).claim_turn())
-        response = client.post(f"{BASE}/runs/{run_id}/stop")
-        turns = client.get(f"{BASE}/turns", params={"run_id": run_id}).json()
-        assert (response.status_code, response.json(), turns["data"][0]["cancel_requested"]) == (
-            200,
-            {"cancelled_queued": False, "flagged_running": True},
-            True,
-        )
-
-    def test_stop_unknown_run_is_404(self, pwnagent_app):
-        response = pwnagent_app.client.post(f"{BASE}/runs/nope/stop")
-        assert response.status_code == 404, response.text
 
 
 # ── Participants ─────────────────────────────────────────────────────────────
