@@ -37,6 +37,8 @@ import { TaskGraph } from "./TaskGraph";
 import { TurnDialog } from "./TurnDialog";
 import {
   approvalAskId,
+  approvalDecidable,
+  approvalWaitsForYou,
   askDeparture,
   askId,
   buildAsks,
@@ -346,8 +348,13 @@ export function WorkspaceView({
   const [turnOpen, setTurnOpen] = useState(false);
   const [endOpen, setEndOpen] = useState(false);
 
+  // Pending approvals THIS page waits for: the one shared rule
+  // `approvalWaitsForYou` (decidable, or a person's decision this token
+  // cannot make, shown read-only). An orchestrator's request is not this
+  // page's «Waiting for you»: no count, no notice, no ask (`buildAsks` agrees,
+  // and so does the Activity banner).
   const pendingApprovals = useMemo(
-    () => ws.approvals.filter((approval) => approval.status === "pending"),
+    () => ws.approvals.filter((approval) => approvalWaitsForYou(approval)),
     [ws.approvals],
   );
   // Everything the run waits on the person for: approvals first, then
@@ -581,6 +588,22 @@ export function WorkspaceView({
   useEffect(() => {
     for (const approval of ws.approvals) knownApprovalsRef.current.set(approval.id, approval);
   }, [ws.approvals]);
+  // The approval the modal was last showing as an ask: if the server flips it
+  // to `can_decide: false` while still pending, it leaves `asks` and the
+  // modal keeps its fresh row read-only instead of claiming nothing waits.
+  const modalApprovalIdRef = useRef<number | null>(null);
+  if (askModalOpen && selectedAsk !== null && selectedAsk.kind === "approval") {
+    modalApprovalIdRef.current = selectedAsk.approval.id;
+  } else if (!askModalOpen) {
+    modalApprovalIdRef.current = null;
+  }
+  const pendingReadOnly = useMemo(() => {
+    const id = modalApprovalIdRef.current;
+    if (!askModalOpen || id === null) return null;
+    const row = ws.approvals.find((approval) => approval.id === id) ?? null;
+    if (row === null) return null;
+    return row.status === "pending" && !approvalDecidable(row) ? row : null;
+  }, [askModalOpen, ws.approvals]);
   const knownQuestionsRef = useRef<Map<string, QuestionAsk>>(new Map());
   useEffect(() => {
     for (const question of asks.questions) knownQuestionsRef.current.set(question.taskId, question);
@@ -1653,6 +1676,7 @@ export function WorkspaceView({
           setQuestionElsewhere(null);
         }}
         questionElsewhere={questionElsewhere}
+        pendingReadOnly={pendingReadOnly}
         onOpenTask={(taskId) => openTask(taskId)}
         onAnswer={onAnswer}
         messages={chatMessages}

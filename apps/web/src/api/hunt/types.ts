@@ -97,7 +97,24 @@ export interface HuntApprovalItem {
   status: string;
   requested_at: string;
   decided_at: string | null;
+  /**
+   * Who MUST decide it: `person` (the default) or `orchestrator`
+   * (`docs/api.md` «Approvals»). `decider_label` is its display text and
+   * `decider_reason` says why it was handed over, or null.
+   */
+  decider?: string | null;
+  decider_label?: string | null;
+  decider_reason?: string | null;
+  /**
+   * Whether THIS caller can decide it now (pending, waiting for a person and
+   * a `full` token). The server owns the rule: the UI shows Approve/Reject
+   * from this field alone and never derives it from `decider`, `status` or
+   * the token. Missing means no (no buttons).
+   */
+  can_decide?: boolean;
+  /** Who did decide it: `person`, `orchestrator` or `self_cleanup`; null while pending. */
   decided_by: string | null;
+  decided_by_label?: string | null;
   decision_reason: string | null;
 }
 

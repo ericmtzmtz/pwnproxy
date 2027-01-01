@@ -29,6 +29,11 @@ function approval(id: number, status = "pending"): HuntApprovalItem {
     status,
     action: { method: "POST", host: "juice.test:3000", route_template: "/api/BasketItems", reason: "why" },
     requested_at: "2026-12-31T10:00:00Z",
+    // What the server publishes for a pending approval of a person's full token.
+    decider: "person",
+    decider_label: "Person",
+    decider_reason: null,
+    can_decide: status === "pending",
   } as HuntApprovalItem;
 }
 

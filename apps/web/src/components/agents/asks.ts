@@ -218,11 +218,99 @@ export function openQuestions(
 }
 
 /**
+ * Whether THIS page may show Approve/Reject for an approval: the server's
+ * `can_decide` flag, and nothing else.
+ *
+ * `can_decide` is `true` only when the request is still `pending`, a person is
+ * the expected decider and the caller holds a `full` token
+ * (`pwnproxy/services/hunt/service.py` `can_decide_approval`). The page never
+ * derives that from `decider`, `status` or its own token — a missing or
+ * non-boolean value counts as NO (buttons are not drawn).
+ */
+export function approvalDecidable(approval: Pick<HuntApprovalItem, "can_decide"> | null | undefined): boolean {
+  return approval?.can_decide === true;
+}
+
+/**
+ * The line the detail modal prints under «Who decides» for an approval the
+ * caller cannot decide: the server's own `decider_label` and, when it sends
+ * one, its `decider_reason` (verbatim, as text). Null when the server names no
+ * decider at all — nothing is invented here.
+ */
+export function deciderNote(approval: HuntApprovalItem): { label: string; reason: string | null } | null {
+  const label = typeof approval.decider_label === "string" ? approval.decider_label.trim() : "";
+  if (label === "") return null;
+  const reason =
+    typeof approval.decider_reason === "string" && approval.decider_reason.trim() !== ""
+      ? approval.decider_reason
+      : null;
+  return { label, reason };
+}
+
+/**
+ * Whether a pending approval the caller cannot decide (`can_decide: false`)
+ * is STILL this page's to WAIT FOR, shown read-only instead of vanishing.
+ *
+ * `can_decide_approval` (`pwnproxy/services/hunt/service.py`) is false for two
+ * very different reasons:
+ *   - the request waits for the ORCHESTRATOR (`decider: "orchestrator"`): not
+ *     this person's to wait for — no notice, no count;
+ *   - the request waits for a PERSON, but THIS caller's token is not a `full`
+ *     one (the MCP's `agent` token): the decision IS a person's; the page
+ *     just cannot make it. Hiding it in silence would lose a request the
+ *     person still has to decide on. That case keeps its old place in
+ *     «Waiting for you», read-only (no buttons — the server would answer 403).
+ *
+ * Only called with `can_decide !== true`; the person's side is read from the
+ * server's own `decider` (never derived for the buttons, see
+ * `approvalDecidable`).
+ */
+export function approvalWaitsForPersonReadOnly(
+  approval: Pick<HuntApprovalItem, "can_decide" | "decider" | "status"> | null | undefined,
+): boolean {
+  return (
+    approval !== null &&
+    approval !== undefined &&
+    approval.status === "pending" &&
+    approval.decider === "person" &&
+    !approvalDecidable(approval)
+  );
+}
+
+/**
+ * The ONE rule for an approval this page shows as «waiting for you»: it is
+ * pending AND either this caller may decide it (`can_decide: true`) or it is
+ * a person's decision this token cannot make (shown read-only, never hidden).
+ * An orchestrator's request is neither — no count in the header, no notice,
+ * no approval ask, no Activity banner. Shared by `buildAsks`, the Workspace
+ * count and the Activity banner so the three never disagree.
+ */
+export function approvalWaitsForYou(
+  approval: Pick<HuntApprovalItem, "can_decide" | "decider" | "status"> | null | undefined,
+): boolean {
+  return (
+    approvalWaitsForPersonReadOnly(approval) ||
+    (approval !== null &&
+      approval !== undefined &&
+      approval.status === "pending" &&
+      approvalDecidable(approval))
+  );
+}
+
+
+/**
  * Everything the run is waiting on the person for, in the order it is read:
  * PENDING APPROVALS FIRST (as the server lists them, oldest first), then the
  * tasks in `awaiting_human` (most urgent first: `priority`, then oldest).
  * Approvals only when the page may decide them: a read-only or external run
- * keeps its current rules and gets no approval ask.
+ * keeps its current rules and gets no approval ask. Within that:
+ *   - `can_decide: true` -> the approval ask with Approve/Reject;
+ *   - `can_decide: false` on an ORCHESTRATOR's request -> not this person's
+ *     to wait for: no count, no notice, no ask;
+ *   - `can_decide: false` on a PERSON's request (the caller's token is not a
+ *     `full` one, see `approvalWaitsForPersonReadOnly`) -> kept as an ask,
+ *     READ-ONLY: still counts and still opens the notice/modal, with no
+ *     buttons (the server would answer 403) and its «Who decides» note.
  *
  * A task's question text is its newest REAL OPEN question message
  * (`openQuestions`: never an approval pause, never one already answered) —
@@ -251,6 +339,10 @@ export function buildAsks(
     const seen = new Set<number>();
     for (const approval of approvals) {
       if (approval.status !== "pending" || seen.has(approval.id)) continue;
+      // One rule (approvalWaitsForYou): decidable now, or a person's decision
+      // this token cannot make (read-only, never hidden). An orchestrator's
+      // request is neither (not this person's to wait for).
+      if (!approvalWaitsForYou(approval)) continue;
       seen.add(approval.id);
       approvalAsks.push({ kind: "approval", approval });
     }

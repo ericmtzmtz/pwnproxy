@@ -14,11 +14,15 @@ import {
   actionReason,
   actionSummary,
   approvalAskId,
+  approvalDecidable,
+  approvalWaitsForPersonReadOnly,
+  approvalWaitsForYou,
   askDeparture,
   askId,
   askTitle,
   buildAsks,
   composerKeyAction,
+  deciderNote,
   departureLatchAfter,
   positionLabel,
   questionAskId,
@@ -42,6 +46,12 @@ function approval(id: number, over: Partial<HuntApprovalItem> = {}): HuntApprova
     status: "pending",
     action: { method: "POST", host: "juice.test:3000", route_template: "/api/BasketItems", reason: "why" },
     requested_at: "2026-12-31T10:00:00Z",
+    // A pending approval of a person's `full` token, as the server publishes
+    // it: the tests that want the opposite say so with can_decide: false.
+    decider: "person",
+    decider_label: "Person",
+    decider_reason: null,
+    can_decide: true,
     ...over,
   } as HuntApprovalItem;
 }
@@ -426,6 +436,200 @@ test("questionSummary and questionText: the task's own words, with a plain fallb
 test("askId: approvals and questions never share an id", () => {
   const asks = buildAsks([approval(1)], [task("1", "awaiting_human", { question: "Q?" })], true);
   assert.deepEqual(asks.all.map(askId), ["a:1", "q:1"]);
+});
+
+/* ---- can_decide: the server says who may decide ----- */
+
+test("approvalDecidable: only the literal `can_decide: true` decides; false, missing and non-boolean are NO", () => {
+  assert.equal(approvalDecidable(approval(1, { can_decide: true })), true);
+  assert.equal(approvalDecidable(approval(1, { can_decide: false })), false);
+  assert.equal(approvalDecidable(approval(1, { can_decide: undefined })), false); // field absent
+  assert.equal(approvalDecidable(approval(1, { can_decide: null })), false);
+  // Truthy lookalikes never pass: the server sends a boolean or nothing.
+  assert.equal(approvalDecidable(approval(1, { can_decide: "true" as unknown as boolean })), false);
+  assert.equal(approvalDecidable(approval(1, { can_decide: 1 as unknown as boolean })), false);
+  assert.equal(approvalDecidable(null), false);
+  assert.equal(approvalDecidable(undefined), false);
+  // Never derived from `decider` or `status`: pending + person without the flag is NO.
+  assert.equal(
+    approvalDecidable(
+      approval(1, {
+        status: "pending",
+        decider: "person",
+        decider_label: "Person",
+        can_decide: undefined,
+      }),
+    ),
+    false,
+  );
+});
+
+test("approvalWaitsForYou: the ONE rule for Workspace count/notice, buildAsks ask and the Activity banner", () => {
+  // Decidable now: yes.
+  assert.equal(approvalWaitsForYou(approval(1, { can_decide: true })), true);
+  // A person's decision this token cannot make: yes (shown read-only).
+  assert.equal(
+    approvalWaitsForYou(approval(1, { can_decide: false, decider: "person" })),
+    true,
+  );
+  assert.equal(
+    approvalWaitsForYou(approval(1, { can_decide: undefined, decider: "person" })),
+    true,
+  );
+  // An orchestrator's request: never (no count, no notice, no Activity banner).
+  assert.equal(
+    approvalWaitsForYou(approval(1, { can_decide: false, decider: "orchestrator" })),
+    false,
+  );
+  assert.equal(
+    approvalWaitsForYou(approval(1, { can_decide: undefined, decider: "orchestrator" })),
+    false,
+  );
+  // A decided approval is never waiting, whatever its flags say.
+  assert.equal(
+    approvalWaitsForYou(approval(1, { status: "approved", can_decide: true, decider: "person" })),
+    false,
+  );
+  // No decider at all with can_decide false: does not invent a person.
+  assert.equal(
+    approvalWaitsForYou(approval(1, { can_decide: false, decider: undefined })),
+    false,
+  );
+  assert.equal(approvalWaitsForYou(null), false);
+  assert.equal(approvalWaitsForYou(undefined), false);
+});
+
+test("buildAsks: a pending approval with can_decide false (orchestrator) does not count and does not open the notice", () => {
+  const asks = buildAsks(
+    [
+      approval(1, { can_decide: false, decider: "orchestrator", decider_label: "Orchestrator" }),
+      approval(2, { can_decide: true }),
+      approval(3, { can_decide: undefined, decider: "orchestrator", decider_label: "Orchestrator" }),
+      approval(4, { can_decide: false, decider: "orchestrator", decider_label: "Orchestrator" }),
+    ],
+    [],
+    true,
+  );
+  assert.deepEqual(
+    asks.approvals.map((a) => a.approval.id),
+    [2],
+  );
+  assert.deepEqual(asks.all.map(askId), ["a:2"]);
+});
+
+test("buildAsks: only orchestrator (non-decidable) pending approvals -> nothing waiting for you at all", () => {
+  const asks = buildAsks(
+    [
+      approval(1, { can_decide: false, decider: "orchestrator" }),
+      approval(2, { can_decide: undefined, decider: "orchestrator" }),
+    ],
+    [],
+    true,
+  );
+  assert.deepEqual(asks.all, []);
+  assert.equal(asks.all.length, 0);
+});
+
+test("buildAsks: an orchestrator approval with an awaiting_human question still shows the question ask", () => {
+  const asks = buildAsks(
+    [approval(1, { can_decide: false, decider: "orchestrator" })],
+    [task("t-q", "awaiting_human", { question: "Which basket?" })],
+    true,
+    true,
+  );
+  assert.deepEqual(asks.all.map(askId), ["q:t-q"]);
+  assert.deepEqual(asks.approvals, []);
+});
+
+test("approvalWaitsForPersonReadOnly: only a PERSON's pending decision with can_decide false (a token without full) is kept read-only", () => {
+  // A person's decision this token cannot make: kept, read-only.
+  const personNoToken = approval(1, { can_decide: false, decider: "person", decider_label: "Person" });
+  assert.equal(approvalWaitsForPersonReadOnly(personNoToken), true);
+  // Orchestrator's: not this person's to wait for.
+  assert.equal(
+    approvalWaitsForPersonReadOnly(approval(1, { can_decide: false, decider: "orchestrator" })),
+    false,
+  );
+  // Decidable now: not read-only.
+  assert.equal(
+    approvalWaitsForPersonReadOnly(approval(1, { can_decide: true, decider: "person" })),
+    false,
+  );
+  // A decided one: never waits.
+  assert.equal(
+    approvalWaitsForPersonReadOnly(approval(1, { status: "approved", can_decide: false, decider: "person" })),
+    false,
+  );
+  // No decider published at all: does not invent one.
+  assert.equal(approvalWaitsForPersonReadOnly(approval(1, { can_decide: false, decider: undefined })), false);
+  assert.equal(approvalWaitsForPersonReadOnly(null), false);
+  assert.equal(approvalWaitsForPersonReadOnly(undefined), false);
+});
+
+test("buildAsks: can_decide false on a PERSON's decision (token without full) is KEPT read-only, not hidden", () => {
+  const asks = buildAsks(
+    [
+      approval(1, { can_decide: false, decider: "person", decider_label: "Person" }),
+      approval(2, { can_decide: true }),
+      approval(3, { can_decide: false, decider: "orchestrator", decider_label: "Orchestrator" }),
+    ],
+    [],
+    true,
+  );
+  assert.deepEqual(
+    asks.approvals.map((a) => a.approval.id),
+    [1, 2],
+  );
+  assert.deepEqual(asks.all.map(askId), ["a:1", "a:2"]);
+});
+
+test("buildAsks: a pending approval without can_decide but decider person (token without full) is also kept read-only", () => {
+  const asks = buildAsks(
+    [approval(1, { can_decide: undefined, decider: "person", decider_label: "Person" })],
+    [],
+    true,
+  );
+  assert.deepEqual(asks.all.map(askId), ["a:1"]);
+});
+
+test("deciderNote: the server's decider_label verbatim, its decider_reason only when it sends one", () => {
+  assert.deepEqual(
+    deciderNote(
+      approval(1, {
+        decider: "orchestrator",
+        decider_label: "Orchestrator",
+        decider_reason: "destructive replay  <b>as text</b>",
+        can_decide: false,
+      }),
+    ),
+    { label: "Orchestrator", reason: "destructive replay  <b>as text</b>" },
+  );
+  // A pending handover to the orchestrator often carries no reason yet.
+  assert.deepEqual(
+    deciderNote(approval(1, { decider_label: "Orchestrator", decider_reason: null })),
+    { label: "Orchestrator", reason: null },
+  );
+  assert.deepEqual(
+    deciderNote(approval(1, { decider_label: "Orchestrator", decider_reason: "  \n " })),
+    { label: "Orchestrator", reason: null },
+  );
+  // No label from the server: nothing is invented for «Who decides».
+  assert.equal(deciderNote(approval(1, { decider_label: undefined })), null);
+  assert.equal(deciderNote(approval(1, { decider_label: null })), null);
+  assert.equal(deciderNote(approval(1, { decider_label: "  " })), null);
+  // A decided approval names who did it in a DIFFERENT field (`decided_by_label`);
+  // `decider_label` absent -> nothing shown even with `decided_by_label` present.
+  assert.equal(
+    deciderNote(
+      approval(1, {
+        status: "approved",
+        decided_by: "person",
+        decided_by_label: "Person",
+        decider_label: undefined,
+      }),
+    ),
+    null,
+  );
 });
 
 /* ---- Selection by identity, not position ---- */
