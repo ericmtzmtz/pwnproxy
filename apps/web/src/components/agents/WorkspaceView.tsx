@@ -122,6 +122,7 @@ function affectsFindings(msg: WsMessage): boolean {
     eventType === "budget_spent" ||
     eventType === "awaiting_approval" ||
     eventType === "approval_decided" ||
+    eventType === "approval_handed_over" ||
     eventType === "chain_proposed" ||
     eventType === "chain_updated" ||
     eventType === "run_closed" ||

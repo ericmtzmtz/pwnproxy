@@ -530,6 +530,42 @@ test("buildAsks: only orchestrator (non-decidable) pending approvals -> nothing 
   assert.equal(asks.all.length, 0);
 });
 
+test("buildAsks: the SAME approval handed over (orchestrator -> person, can_decide true, with reason) opens the notice", () => {
+  // While the orchestrator decides it: no notice, no count.
+  const before = buildAsks(
+    [
+      approval(7, {
+        can_decide: false,
+        decider: "orchestrator",
+        decider_label: "Orchestrator",
+        decider_reason: null,
+      }),
+    ],
+    [],
+    true,
+  );
+  assert.deepEqual(before.all, []);
+  // After `HuntService.hand_over_approval`: same id, decider person, a person's
+  // full token may decide it and the server sends the reason -> the ask is new.
+  const after = buildAsks(
+    [
+      approval(7, {
+        can_decide: true,
+        decider: "person",
+        decider_label: "Person",
+        decider_reason: "the orchestrator cannot decide this one",
+      }),
+    ],
+    [],
+    true,
+  );
+  assert.deepEqual(after.all.map(askId), ["a:7"]);
+  assert.deepEqual(
+    after.all.map((ask) => (ask.kind === "approval" ? ask.approval.decider_reason : null)),
+    ["the orchestrator cannot decide this one"],
+  );
+});
+
 test("buildAsks: an orchestrator approval with an awaiting_human question still shows the question ask", () => {
   const asks = buildAsks(
     [approval(1, { can_decide: false, decider: "orchestrator" })],

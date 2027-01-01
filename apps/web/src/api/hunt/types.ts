@@ -35,7 +35,7 @@ export interface HuntRunsResponse {
 /**
  * One row of the session-wide event cursor (`GET /hunt/events`).
  * `role: "system"` is reserved for the server's own announcements
- * (`awaiting_approval`, `approval_decided`, `chain_proposed`,
+ * (`awaiting_approval`, `approval_decided`, `approval_handed_over`, `chain_proposed`,
  * `chain_updated`, `run_closed`, `run_abandoned`).
  */
 export interface HuntEvent {

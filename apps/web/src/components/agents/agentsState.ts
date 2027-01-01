@@ -109,6 +109,7 @@ export function chatScrollAction(
 const SYSTEM_EVENT_TYPES = new Set([
   "awaiting_approval",
   "approval_decided",
+  "approval_handed_over",
   "chain_proposed",
   "chain_updated",
   "run_closed",
@@ -384,6 +385,7 @@ const EVENT_TYPE_LABELS: LabelMap = {
   error: "Error",
   awaiting_approval: "Awaiting approval",
   approval_decided: "Approval decided",
+  approval_handed_over: "Approval handed to you",
   chain_proposed: "Chain proposed",
   chain_updated: "Chain updated",
   run_closed: "Run closed",

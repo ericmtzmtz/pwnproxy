@@ -26,6 +26,7 @@ import {
   isNothingWant,
   isUrgentWant,
   mergeWant,
+  wantForNotice,
   type LoadWant,
 } from "../src/components/agents/workspaceLoad.ts";
 import { resolveReadWaiters } from "../src/components/agents/runRules.ts";
@@ -76,6 +77,25 @@ test("a system hunt.event asks for approvals plus state (an approval must not hi
     chat: false,
   });
   assert.deepEqual([isFullWant(APPROVALS_WANT), isUrgentWant(APPROVALS_WANT)], [false, true]);
+});
+
+test("an approval_handed_over hunt.event asks for APPROVALS_WANT", () => {
+  // The server emits this event when a request the orchestrator was deciding
+  // is handed back to the person (`HuntService.hand_over_approval`), with
+  // `{approval_id, decider: "person", decider_reason}`. Without it the view
+  // re-reads approvals only on the 30 s relay.
+  const got = wantForNotice(
+    {
+      type: "hunt.event",
+      data: {
+        run_id: "run-1",
+        event_type: "approval_handed_over",
+        payload: { approval_id: 7, decider: "person", decider_reason: "takes over" },
+      },
+    },
+    undefined,
+  );
+  assert.deepEqual(got, APPROVALS_WANT);
 });
 
 test("the full read is state, approvals, board, turns and chat catch-up", () => {
