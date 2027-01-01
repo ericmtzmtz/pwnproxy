@@ -32,9 +32,10 @@ export interface TaskBoardProps {
   /** True while the run is live: the cards' clock ticks only then. */
   live: boolean;
   /**
-   * True when the server's autonomy says the run is paused (or pausing): its
-   * in_progress tasks are held for the resume and read «Paused», never
-   * «Working», and their age does not tick.
+   * True when the server's autonomy says the run is paused: its in_progress
+   * tasks are held for the resume and read «Paused», never «Working», their
+   * age does not tick, and the column and agent counts say «N paused», never
+   * «N working». While `pausing` this stays false: they are still working.
    */
   paused?: boolean;
   /** Catalog display names by role key (`listAgents`), for specialist names. */
@@ -315,6 +316,7 @@ function AreaColumn({
   // inside the scroll, measured from the notice's real box: the column keeps
   // its full height and a column whose content fits shows no scrollbar.
   const { ref, endPadding } = useObstacleEndPadding<HTMLDivElement>(obstacle);
+  const summary = columnSummary(column, paused);
   return (
     <section
       aria-label={column.area.label}
@@ -323,8 +325,8 @@ function AreaColumn({
     >
       <header class="flex flex-none flex-wrap items-baseline gap-x-2 gap-y-0.5 px-1 pb-1">
         <h2 class="text-sm font-semibold text-neutral-50">{column.area.label}</h2>
-        <span class="ml-auto text-right text-[11px] text-muted-500" title={columnSummary(column)}>
-          {columnSummary(column)}
+        <span class="ml-auto text-right text-[11px] text-muted-500" title={summary}>
+          {summary}
         </span>
       </header>
       <div
@@ -457,6 +459,7 @@ function AgentRow({
   const counts = [
     agent.needsYou > 0 ? `${agent.needsYou} needs you` : "",
     agent.working > 0 ? `${agent.working} working` : "",
+    agent.paused > 0 ? `${agent.paused} paused` : "",
     agent.blocked > 0 ? `${agent.blocked} blocked` : "",
     agent.proposed > 0 ? `${agent.proposed} proposed` : "",
     agent.done > 0 ? `${agent.done} done` : "",

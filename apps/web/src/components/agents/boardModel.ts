@@ -431,10 +431,12 @@ export interface AgentSummary {
   role: string;
   label: string;
   area: BoardArea;
-  /** Open cards (needs you, working, blocked, proposed, unknown), in reading order. */
+  /** Open cards (needs you, working, paused, blocked, proposed, unknown), in reading order. */
   active: PwnAgentTask[];
   needsYou: number;
   working: number;
+  /** `in_progress` tasks of a paused run: kept for the resume, not working. */
+  paused: number;
   blocked: number;
   proposed: number;
   unknown: number;
@@ -448,14 +450,15 @@ export interface AgentGrouping {
   empty: boolean;
 }
 
-/** Open-work rank of an agent: needs you, working, blocked, proposed, unknown, then finished only. */
+/** Open-work rank of an agent: needs you, working, paused, blocked, proposed, unknown, then finished only. */
 function agentRank(agent: AgentSummary): number {
   if (agent.needsYou > 0) return 0;
   if (agent.working > 0) return 1;
-  if (agent.blocked > 0) return 2;
-  if (agent.proposed > 0) return 3;
-  if (agent.unknown > 0) return 4;
-  return 5;
+  if (agent.paused > 0) return 2;
+  if (agent.blocked > 0) return 3;
+  if (agent.proposed > 0) return 4;
+  if (agent.unknown > 0) return 5;
+  return 6;
 }
 
 const AREA_INDEX: Record<BoardAreaId, number> = Object.fromEntries(
@@ -463,9 +466,11 @@ const AREA_INDEX: Record<BoardAreaId, number> = Object.fromEntries(
 ) as Record<BoardAreaId, number>;
 
 /**
- * Open cards per agent (role): needs you first, then working, blocked,
+ * Open cards per agent (role): needs you first, then working, paused, blocked,
  * proposed, unknown, and the agents with only finished tasks last; ties go by
  * area in BOARD_AREAS order and then by name. Discarded is counted apart.
+ * `paused` reads an `in_progress` task of a paused run as `paused`, never as
+ * `working` (the same flag `taskStateOf` takes for the cards).
  */
 export function groupAgents(tasks: PwnAgentTask[], paused = false): AgentGrouping {
   const byRole = new Map<string, PwnAgentTask[]>();
@@ -486,6 +491,7 @@ export function groupAgents(tasks: PwnAgentTask[], paused = false): AgentGroupin
       active,
       needsYou: states.filter((s) => s === "needs_you").length,
       working: states.filter((s) => s === "working").length,
+      paused: states.filter((s) => s === "paused").length,
       blocked: states.filter((s) => s === "blocked").length,
       proposed: states.filter((s) => s === "proposed").length,
       unknown: states.filter((s) => s === "unknown").length,
@@ -547,9 +553,13 @@ export function stateBreakdown(
  * empty. The "N done" is counted here, so a column whose only finished tasks
  * are folded carries the count ONCE: the fold toggle reads "Finished" instead
  * of repeating "1 done".
+ *
+ * `paused` (the server's autonomy says the run is paused) reads the `in_progress`
+ * tasks of the column as "N paused", never "N working"; while `pausing` it stays
+ * false and they keep counting as working.
  */
-export function columnSummary(column: BoardColumn): string {
-  const parts = stateBreakdown(column.active, OPEN_STATE_ORDER).split(" · ").filter(Boolean);
+export function columnSummary(column: BoardColumn, paused = false): string {
+  const parts = stateBreakdown(column.active, OPEN_STATE_ORDER, paused).split(" · ").filter(Boolean);
   if (column.done.length > 0) parts.push(`${column.done.length} done`);
   if (column.discarded.length > 0) parts.push(`${column.discarded.length} discarded`);
   return parts.join(" · ");

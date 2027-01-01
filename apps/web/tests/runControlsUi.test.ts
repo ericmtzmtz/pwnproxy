@@ -321,6 +321,38 @@ function errorBox(host: HTMLElement): HTMLElement | null {
   return host.querySelector("[data-status-error='true']");
 }
 
+/** The board's orchestrator line (OrchestratorStrip). */
+function orchestratorLine(host: HTMLElement): HTMLElement | null {
+  return host.querySelector("[data-orchestrator-line='true']");
+}
+
+/** Click the board's "Agent" grouping toggle. */
+function switchToAgentMode(host: HTMLElement): void {
+  const button = buttonByText(host, "Agent");
+  assert.ok(button, "the Agent grouping button");
+  button.click();
+}
+
+/** A run turn as the server sends it (only the fields the strip reads). */
+function turn(state: string, error: string | null = null) {
+  return {
+    id: 1,
+    run_id: RUN_ID,
+    state,
+    trigger: "message",
+    error,
+    cost: null,
+    cost_unknown_calls: 0,
+    started_at: "2026-12-31T00:00:00Z",
+    ended_at: "2026-12-31T00:01:00Z",
+  };
+}
+
+/** The one task fixture with overrides (a different status or role per test). */
+function taskWith(over: Record<string, unknown> = {}) {
+  return { ...TASK, ...over };
+}
+
 interface MountOpts {
   runId?: string;
   runStatus?: string;
@@ -1658,5 +1690,272 @@ test("leaving pausing stops the poll", async () => {
     () => intervals.filter((t) => t.ms === 3000).length === 0,
     "the 3 s poll to be cleared when the run leaves pausing",
   );
+  unmount(host);
+});
+
+/* ------------------------------------------------------------------------- */
+/* The orchestrator line: red belongs to a failed turn, never to a cancelled */
+/* ------------------------------------------------------------------------- */
+
+/** The span that carries the last turn's error text inside the line. */
+function turnErrorSpan(host: HTMLElement): HTMLElement {
+  const line = orchestratorLine(host);
+  assert.ok(line, "the orchestrator line");
+  const span = Array.from(line.querySelectorAll("span")).find((s) =>
+    (s.textContent ?? "").startsWith("· "),
+  ) as HTMLElement | undefined;
+  assert.ok(span, "the turn error span inside the orchestrator line");
+  return span;
+}
+
+test("a cancelled turn's text is neutral, never red (red is for failures only)", async () => {
+  resetTransport();
+  const text = "Cancelled when the run was paused";
+  transport.answers.push({
+    method: "GET",
+    path: "state",
+    status: 200,
+    body: stateOf({ status: "paused", autonomy: PAUSED_AUTONOMY }, [TASK]),
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "board",
+    status: 200,
+    body: { data: [TASK] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "turns",
+    status: 200,
+    body: { data: [turn("cancelled", text)] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "chat",
+    status: 200,
+    body: { data: [] },
+    sticky: true,
+  });
+
+  const host = mount({ runStatus: "paused" });
+  await waitFor(() => orchestratorLine(host) !== null, "the orchestrator line to render");
+  const line = orchestratorLine(host)!;
+  // The state word is «Last turn cancelled» (the server's turn state in words).
+  assert.equal((line.textContent ?? "").includes("Last turn cancelled"), true);
+  // Its text is still shown, as plain text...
+  const span = turnErrorSpan(host);
+  assert.equal((span.textContent ?? "").trim(), `· ${text}`);
+  // ...but it is NOT painted as a failure: no danger class at all.
+  assert.equal(span.className.includes("text-danger"), false, "a cancelled turn's text is not red");
+  // Negative control: the neutral token IS what it carries.
+  assert.equal(span.className.includes("text-neutral-300"), true);
+  unmount(host);
+});
+
+test("a failed turn's text stays red", async () => {
+  resetTransport();
+  const text = "The provider refused the call";
+  transport.answers.push({
+    method: "GET",
+    path: "state",
+    status: 200,
+    body: stateOf({ autonomy: autonomy() }, [TASK]),
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "board",
+    status: 200,
+    body: { data: [TASK] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "turns",
+    status: 200,
+    body: { data: [turn("failed", text)] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "chat",
+    status: 200,
+    body: { data: [] },
+    sticky: true,
+  });
+
+  const host = mount();
+  await waitFor(() => orchestratorLine(host) !== null, "the orchestrator line to render");
+  const line = orchestratorLine(host)!;
+  assert.equal((line.textContent ?? "").includes("Last turn failed"), true);
+  const span = turnErrorSpan(host);
+  assert.equal((span.textContent ?? "").trim(), `· ${text}`);
+  assert.equal(span.className.includes("text-danger-300"), true, "a failed turn's text stays red");
+  assert.equal(span.className.includes("text-neutral-300"), false);
+  unmount(host);
+});
+
+/* ------------------------------------------------------------------------- */
+/* Paused run: the column and agent counts say «paused», never «working»     */
+/* ------------------------------------------------------------------------- */
+
+/** Header sub-line of the one area column ("1 paused", "1 working"...). */
+function columnSubLine(host: HTMLElement): string {
+  const header = host.querySelector("[data-area='testing'] header");
+  assert.ok(header, "the Testing column header");
+  const count = Array.from(header.querySelectorAll("span")).find((s) =>
+    /^\d+ /.test((s.textContent ?? "").trim()),
+  );
+  assert.ok(count, "the column's count sub-line");
+  return (count.textContent ?? "").trim();
+}
+
+/** The counts text of the api-audit agent row in the Agent view. */
+function agentCounts(host: HTMLElement): string {
+  const header = host.querySelector("[data-agent='api-audit'] header");
+  assert.ok(header, "the api-audit agent row");
+  const count = Array.from(header.querySelectorAll("span")).find((s) =>
+    /(working|paused|needs you|blocked|proposed|done|discarded)/.test(s.textContent ?? ""),
+  );
+  assert.ok(count, "the agent's counts");
+  return (count.textContent ?? "").trim();
+}
+
+function pausedBoardTransport(task: unknown[]): void {
+  transport.answers.push({
+    method: "GET",
+    path: "state",
+    status: 200,
+    body: stateOf({ status: "paused", autonomy: PAUSED_AUTONOMY }, task),
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "board",
+    status: 200,
+    body: { data: task },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "turns",
+    status: 200,
+    body: { data: [] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "chat",
+    status: 200,
+    body: { data: [] },
+    sticky: true,
+  });
+}
+
+test("paused run: the column and its agent say «1 paused», never «1 working»", async () => {
+  resetTransport();
+  pausedBoardTransport([taskWith()]);
+  const host = mount({ runStatus: "paused" });
+  await waitFor(() => (host.textContent ?? "").includes("Check the login form"), "the board to render");
+
+  // Area view: the Testing column header.
+  assert.equal(columnSubLine(host), "1 paused");
+  assert.equal((host.querySelector("[data-area='testing'] header")!.textContent ?? "").includes("working"), false);
+
+  // Agent view: the same task counted once, and it says paused too.
+  switchToAgentMode(host);
+  await waitFor(() => host.querySelector("[data-agent='api-audit']") !== null, "the Agent view to render");
+  assert.equal(agentCounts(host), "1 paused");
+  unmount(host);
+});
+
+test("negative control: running (no pause) the same column and agent say «1 working»", async () => {
+  resetTransport();
+  transport.answers.push({
+    method: "GET",
+    path: "state",
+    status: 200,
+    body: stateOf({ autonomy: autonomy() }, [taskWith()]),
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "board",
+    status: 200,
+    body: { data: [taskWith()] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "turns",
+    status: 200,
+    body: { data: [] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "chat",
+    status: 200,
+    body: { data: [] },
+    sticky: true,
+  });
+
+  const host = mount();
+  await waitFor(() => (host.textContent ?? "").includes("Check the login form"), "the board to render");
+  assert.equal(columnSubLine(host), "1 working");
+  switchToAgentMode(host);
+  await waitFor(() => host.querySelector("[data-agent='api-audit']") !== null, "the Agent view to render");
+  assert.equal(agentCounts(host), "1 working");
+  unmount(host);
+});
+
+test("pausing: the task is still being worked on, so column and agent still say «1 working»", async () => {
+  resetTransport();
+  const PAUSING_AUTONOMY = autonomy({
+    state: "pausing",
+    state_label: "Pausing",
+    can_pause: false,
+    can_resume: true,
+    resume_blocked_reason: null,
+    pause: null,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "state",
+    status: 200,
+    body: stateOf({ autonomy: PAUSING_AUTONOMY }, [taskWith()]),
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "board",
+    status: 200,
+    body: { data: [taskWith()] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "turns",
+    status: 200,
+    body: { data: [] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "chat",
+    status: 200,
+    body: { data: [] },
+    sticky: true,
+  });
+
+  const host = mount();
+  await waitFor(() => (host.textContent ?? "").includes("Check the login form"), "the board to render");
+  assert.equal(columnSubLine(host), "1 working");
+  switchToAgentMode(host);
+  await waitFor(() => host.querySelector("[data-agent='api-audit']") !== null, "the Agent view to render");
+  assert.equal(agentCounts(host), "1 working");
   unmount(host);
 });
