@@ -12,13 +12,28 @@ import {
   updateAgent,
   updateAgentSkill,
 } from "@/api/agents/calls";
+import { getAgentDefaults, listAiProviders } from "@/api/ai/calls";
+import { LlmRequestError } from "@/api/ai/errorDetail";
 import type {
   AgentDetail,
   AgentSkill,
   AgentSummary,
   AgentVersionItem,
 } from "@/api/agents/types";
+import type { AgentDefaultsResponse, AiProvider } from "@/api/ai/types";
 import { formatTimestamp } from "@/utils/formatTimestamp";
+import { LlmFields } from "./LlmFields";
+import {
+  EMPTY_LLM,
+  decideCreate,
+  decideUpdate,
+  draftFromLlm,
+  routeIgnoredText,
+  routeIsStale,
+  routeOriginText,
+  routeText,
+  type LlmDraft,
+} from "./llmFieldsModel";
 import { RoleCard } from "./RoleCard";
 import { ToolPermissions } from "./ToolPermissions";
 
@@ -54,6 +69,38 @@ function errorText(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback;
 }
 
+/** The field a `422` from the contract names, or `null` (list/string detail). */
+function fieldOf(err: unknown): string | null {
+  return err instanceof LlmRequestError ? err.field : null;
+}
+
+function routesErrorMessage(err: unknown): string {
+  const detail = errorText(err, "The model routes are not available.");
+  return `The model routes (/ai/providers, /ai/agent-defaults) answered: ${detail}`;
+}
+
+/** The "Will use" line of the panel (saved route; flagged when the draft moved). */
+function routeSummary(detail: AgentDetail, draft: LlmDraft, saved: LlmDraft): string {
+  const route = detail.model_route ?? null;
+  if (route === null) return "The server did not report what this role will use.";
+  const line = routeText(route);
+  const stale = routeIsStale(route, draft, saved);
+  const flag = stale ? " (unsaved changes — saving may change it)" : "";
+  if (!route.usable) {
+    return `${line} — not usable: ${route.reason ?? "no reason given"}${flag}`;
+  }
+  return `${line}${flag}`;
+}
+
+/** Second line: where each part comes from, plus any ignored inherited value. */
+function routeSummaryDetail(detail: AgentDetail): string {
+  const route = detail.model_route ?? null;
+  if (route === null) return "";
+  const parts = [routeOriginText(route), ...routeIgnoredText(route)];
+  if (route.listed === false) parts.push("This model is not in the provider's list.");
+  return parts.join(" · ");
+}
+
 function skillDraftOf(skill: AgentSkill): SkillDraft {
   return {
     name: skill.name,
@@ -85,15 +132,28 @@ export function RolesPage() {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
-  const [model, setModel] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [savingRole, setSavingRole] = useState(false);
+
+  // The model fields: the draft the form edits, and the saved `llm` it started
+  // from (untouched → the PUT omits `llm`). `llmFieldError` puts a refusal
+  // next to its control instead of only in the banner.
+  const [llmDraft, setLlmDraft] = useState<LlmDraft>(EMPTY_LLM);
+  const [llmSaved, setLlmSaved] = useState<LlmDraft>(EMPTY_LLM);
+  const [llmFieldError, setLlmFieldError] = useState<{ field: string | null; message: string } | null>(
+    null,
+  );
+
+  // Provider/model options and the PwnAgent defaults: the `/ai/*` routes.
+  const [aiProviders, setAiProviders] = useState<AiProvider[] | null>(null);
+  const [aiDefaults, setAiDefaults] = useState<AgentDefaultsResponse | null>(null);
+  const [aiRoutesError, setAiRoutesError] = useState<string | null>(null);
 
   const [newRoleKey, setNewRoleKey] = useState("");
   const [newRoleName, setNewRoleName] = useState("");
   const [newRoleDescription, setNewRoleDescription] = useState("");
   const [newRoleSystemPrompt, setNewRoleSystemPrompt] = useState("");
-  const [newRoleModel, setNewRoleModel] = useState("");
+  const [newRoleLlmDraft, setNewRoleLlmDraft] = useState<LlmDraft>(EMPTY_LLM);
   const [newRoleKeyTouched, setNewRoleKeyTouched] = useState(false);
   const [creatingRole, setCreatingRole] = useState(false);
 
@@ -126,13 +186,35 @@ export function RolesPage() {
     setName(next.name);
     setDescription(next.description);
     setSystemPrompt(next.system_prompt);
-    setModel(next.model ?? "");
     setEnabled(next.enabled);
     setSkillDrafts(
       Object.fromEntries(next.skills.map((skill) => [skill.id, skillDraftOf(skill)])),
     );
     setConfirmDeleteId(null);
+    const saved = draftFromLlm(next.llm ?? null, next.legacy_pin ?? null);
+    setLlmSaved(saved);
+    setLlmDraft(saved);
+    setLlmFieldError(null);
   }, []);
+
+  // `/ai/providers` + `/ai/agent-defaults`: when both fail with 404/5xx/network,
+  // the panel says so once (with Retry) and the rest of the role stays editable.
+  const loadAiRoutes = useCallback(async (): Promise<void> => {
+    try {
+      const [providers, defaults] = await Promise.all([listAiProviders(), getAgentDefaults()]);
+      setAiProviders(providers.providers);
+      setAiDefaults(defaults);
+      setAiRoutesError(null);
+    } catch (err) {
+      setAiProviders(null);
+      setAiDefaults(null);
+      setAiRoutesError(routesErrorMessage(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAiRoutes();
+  }, [loadAiRoutes]);
 
   const reloadDetail = useCallback(
     async (key: string): Promise<void> => {
@@ -188,6 +270,8 @@ export function RolesPage() {
     setVersions([]);
     setError(null);
     setNotice(null);
+    setLlmFieldError(null);
+    setNewRoleLlmDraft(EMPTY_LLM);
     setNewRoleKeyTouched(false);
     setPanelOpen(true);
   };
@@ -205,6 +289,14 @@ export function RolesPage() {
       );
       return;
     }
+    // Untouched model fields → no `llm` in the body (the role is all Default).
+    const decision = decideCreate(newRoleLlmDraft);
+    if (decision.block) {
+      setLlmFieldError({ field: decision.block.field, message: decision.block.message });
+      setError(decision.block.message);
+      return;
+    }
+    setLlmFieldError(null);
     setCreatingRole(true);
     setError(null);
     setNotice(null);
@@ -214,13 +306,13 @@ export function RolesPage() {
         name: roleName,
         description: newRoleDescription,
         system_prompt: newRoleSystemPrompt,
-        model: newRoleModel.trim(),
+        ...(decision.llm !== undefined ? { llm: decision.llm } : {}),
       });
       setNewRoleKey("");
       setNewRoleName("");
       setNewRoleDescription("");
       setNewRoleSystemPrompt("");
-      setNewRoleModel("");
+      setNewRoleLlmDraft(EMPTY_LLM);
       setNewRoleKeyTouched(false);
       await refreshList();
       setCreating(false);
@@ -228,6 +320,9 @@ export function RolesPage() {
       await reloadDetail(fresh.key);
       setNotice(`Role "${fresh.name}" created.`);
     } catch (err) {
+      if (fieldOf(err) !== null) {
+        setLlmFieldError({ field: fieldOf(err), message: errorText(err, "Failed to create the role.") });
+      }
       setError(errorText(err, "Failed to create the role."));
     } finally {
       setCreatingRole(false);
@@ -237,6 +332,15 @@ export function RolesPage() {
   const onSaveRole = async (ev: Event): Promise<void> => {
     ev.preventDefault();
     if (!detail) return;
+    // Untouched → the body omits `llm` (a legacy_pin survives a description
+    // edit); touched → all four fields, unless the draft cannot be sent yet.
+    const decision = decideUpdate(llmDraft, llmSaved);
+    if (decision.block) {
+      setLlmFieldError({ field: decision.block.field, message: decision.block.message });
+      setError(decision.block.message);
+      return;
+    }
+    setLlmFieldError(null);
     setSavingRole(true);
     setError(null);
     setNotice(null);
@@ -245,13 +349,16 @@ export function RolesPage() {
         name: name.trim(),
         description,
         system_prompt: systemPrompt,
-        model: model.trim(),
         enabled,
+        ...(decision.llm !== undefined ? { llm: decision.llm } : {}),
       });
       applyDetail(fresh);
       await refreshList();
       setNotice(`Role saved (version ${fresh.version}).`);
     } catch (err) {
+      if (fieldOf(err) !== null) {
+        setLlmFieldError({ field: fieldOf(err), message: errorText(err, "Failed to save the role.") });
+      }
       setError(errorText(err, "Failed to save the role."));
     } finally {
       setSavingRole(false);
@@ -385,16 +492,21 @@ export function RolesPage() {
           class={`${FIELD_CLS} font-mono text-xs`}
         />
       </label>
-      <label class={FIELD_LABEL_CLS}>
-        Model pin
-        <input
-          type="text"
-          placeholder="provider/model[#effort] — empty means no pin"
-          value={newRoleModel}
-          onInput={(e) => setNewRoleModel(e.currentTarget.value)}
-          class={FIELD_CLS}
-        />
-      </label>
+      <section class="border-t border-neutral-800 pt-3">
+        <h3 class="text-sm font-medium text-neutral-50">Model</h3>
+        <div class="mt-2">
+          <LlmFields
+            draft={newRoleLlmDraft}
+            onDraft={setNewRoleLlmDraft}
+            saved={EMPTY_LLM}
+            providers={aiProviders}
+            defaults={aiDefaults}
+            routesError={aiRoutesError}
+            onRetry={() => void loadAiRoutes()}
+            fieldError={llmFieldError}
+          />
+        </div>
+      </section>
       <button type="submit" disabled={creatingRole} class={BTN_PRIMARY_CLS}>
         {creatingRole ? "Creating…" : "Create role"}
       </button>
@@ -413,9 +525,17 @@ export function RolesPage() {
             </a>
           </p>
         </div>
-        <button type="button" onClick={onOpenNewRole} class={BTN_PRIMARY_CLS}>
-          + New role
-        </button>
+        <div class="flex items-center gap-3">
+          <a
+            href="/settings#agent-models"
+            class="text-xs font-medium text-primary-300 hover:underline"
+          >
+            Default models
+          </a>
+          <button type="button" onClick={onOpenNewRole} class={BTN_PRIMARY_CLS}>
+            + New role
+          </button>
+        </div>
       </div>
 
       {!panelOpen && error !== null && (
@@ -519,27 +639,30 @@ export function RolesPage() {
                     class={`${FIELD_CLS} font-mono text-xs`}
                   />
                 </label>
-                <div class="space-y-2">
-                  <label class={FIELD_LABEL_CLS}>
-                    Model pin
-                    <input
-                      type="text"
-                      placeholder="provider/model[#effort] — empty clears the pin"
-                      value={model}
-                      onInput={(e) => setModel(e.currentTarget.value)}
-                      class={FIELD_CLS}
+                <section class="border-t border-neutral-800 pt-3">
+                  <h3 class="text-sm font-medium text-neutral-50">Model</h3>
+                  <div class="mt-2">
+                    <LlmFields
+                      draft={llmDraft}
+                      onDraft={setLlmDraft}
+                      saved={llmSaved}
+                      providers={aiProviders}
+                      defaults={aiDefaults}
+                      routesError={aiRoutesError}
+                      onRetry={() => void loadAiRoutes()}
+                      fieldError={llmFieldError}
                     />
-                  </label>
-                  <label class="flex items-center gap-2 pb-1.5 text-xs font-medium text-neutral-300">
-                    <input
-                      type="checkbox"
-                      checked={enabled}
-                      onChange={(e) => setEnabled(e.currentTarget.checked)}
-                      class="h-4 w-4"
-                    />
-                    Enabled
-                  </label>
-                </div>
+                  </div>
+                </section>
+                <label class="flex items-center gap-2 pb-1.5 text-xs font-medium text-neutral-300">
+                  <input
+                    type="checkbox"
+                    checked={enabled}
+                    onChange={(e) => setEnabled(e.currentTarget.checked)}
+                    class="h-4 w-4"
+                  />
+                  Enabled
+                </label>
                 <button type="submit" disabled={busy} class={BTN_PRIMARY_CLS}>
                   {savingRole ? "Saving…" : "Save role"}
                 </button>
@@ -549,6 +672,15 @@ export function RolesPage() {
                   Versions: {versions.map((v) => `v${v.version}`).join(", ")} (latest first)
                 </p>
               )}
+              <section class="border-t border-neutral-800 pt-3" aria-label="Model in use">
+                <h3 class="text-sm font-medium text-neutral-50">In use</h3>
+                <p class="mt-1 text-xs text-neutral-300">
+                  {routeSummary(detail, llmDraft, llmSaved)}
+                </p>
+                <p class="mt-0.5 text-[11px] text-neutral-400">
+                  {routeSummaryDetail(detail)}
+                </p>
+              </section>
 
               <section class="border-t border-neutral-800 pt-3">
                 <h3 class="text-sm font-medium text-neutral-50">

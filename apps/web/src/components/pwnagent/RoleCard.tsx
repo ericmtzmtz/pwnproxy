@@ -1,11 +1,17 @@
 /** @jsxImportSource preact */
 import type { AgentSummary } from "@/api/agents/types";
+import { cardRouteLine } from "./llmFieldsModel";
 import { categoryOf, roleInitials } from "./rolesCategory";
 
 /**
  * One role in the catalog grid: a real `<button>` so it is reachable and
  * activatable from the keyboard. Everything shown comes from `AgentSummary`
  * — there is no skill count in the list route, so the card never invents one.
+ *
+ * The model line is the one of `model_route` (what will really be used). A
+ * route that is not usable adds a mark with its `title`; the line keeps its
+ * height either way. A role with no `model_route` (or a kept `legacy_pin`)
+ * shows nothing rather than "Default".
  */
 interface RoleCardProps {
   agent: AgentSummary;
@@ -15,6 +21,10 @@ interface RoleCardProps {
 export function RoleCard({ agent, onSelect }: RoleCardProps) {
   const category = categoryOf(agent.key);
   const enabledLabel = agent.enabled ? "Enabled" : "Disabled";
+  const route = agent.model_route ?? null;
+  const line = cardRouteLine(route);
+  const modelName = line.model;
+
   return (
     <button
       type="button"
@@ -51,11 +61,18 @@ export function RoleCard({ agent, onSelect }: RoleCardProps) {
         {enabledLabel}
       </span>
 
-      {agent.model !== null && (
-        <span class="block truncate font-mono text-xs text-neutral-400" title={agent.model}>
-          {agent.model}
-        </span>
-      )}
+      <span class="flex h-4 min-w-0 items-center gap-1.5 text-xs" title={line.title ?? undefined}>
+        {modelName !== null ? (
+          <span class="min-w-0 truncate font-mono text-neutral-400" title={modelName}>
+            {modelName}
+          </span>
+        ) : null}
+        {line.mark !== null ? (
+          <span class="flex-none rounded border border-warning-800/60 bg-warning-900/20 px-1 text-[10px] font-semibold text-warning-300">
+            {line.mark}
+          </span>
+        ) : null}
+      </span>
 
       <span class="block border-t border-neutral-800 pt-3 text-xs text-neutral-400">
         v{agent.version} · {agent.tools_count} tools · {enabledLabel}

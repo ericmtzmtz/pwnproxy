@@ -2,6 +2,7 @@
 import Base from "@/layouts/Base.astro";
 import Card from "@/ui/Card.astro";
 import { PluginsSection } from "@/components/plugins/PluginsSection";
+import { AgentDefaultsSection } from "@/components/pwnagent/AgentDefaultsSection";
 ---
 
 <Base title="Settings" page="/settings">
@@ -25,6 +26,14 @@ import { PluginsSection } from "@/components/plugins/PluginsSection";
       <div id="proxy-details" aria-busy="true">
         <p class="text-xs text-muted-500">Loading…</p>
       </div>
+    </Card>
+  </div>
+
+  <div class="mt-6 max-w-xl">
+    <Card>
+      <!-- PwnAgent role defaults (`/ai/agent-defaults`). The section owns the
+           `#agent-models` anchor the Roles header links to. -->
+      <AgentDefaultsSection client:load />
     </Card>
   </div>
 </Base>

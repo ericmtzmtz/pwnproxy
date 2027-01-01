@@ -1,5 +1,6 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
+import { llmErrorFromResponse } from "@/api/ai/errorDetail";
 import type {
   AgentCreateRequest,
   AgentDetail,
@@ -14,30 +15,21 @@ import type {
   PwnToolsCatalog,
 } from "./types";
 
-async function errorDetail(res: Response): Promise<string> {
-  const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
-  const detail = err?.detail;
-  if (typeof detail === "string" && detail) return detail;
-  if (Array.isArray(detail)) {
-    const msgs = detail
-      .map((item) =>
-        item && typeof item === "object" && "msg" in item ? String(item.msg) : "",
-      )
-      .filter(Boolean);
-    if (msgs.length > 0) return msgs.join("; ");
-  }
-  return `Request failed (${res.status})`;
-}
-
+/**
+ * Failure of an agent route. Carries the HTTP status, and the field a `422`
+ * names (contract section 3: `{reason, field, message}`), so the panel can put
+ * the message next to its field. The three `detail` shapes are read by
+ * `@/api/ai/errorDetail` — shared with the model routes.
+ */
 async function getJson<T>(path: string): Promise<T> {
   const res = await apiFetch(`${API_BASE}${path}`);
-  if (!res.ok) throw new Error(await errorDetail(res));
+  if (!res.ok) throw await llmErrorFromResponse(res);
   return res.json() as Promise<T>;
 }
 
 async function sendJson<T>(path: string, init: RequestInit): Promise<T> {
   const res = await apiFetch(`${API_BASE}${path}`, init);
-  if (!res.ok) throw new Error(await errorDetail(res));
+  if (!res.ok) throw await llmErrorFromResponse(res);
   return res.json() as Promise<T>;
 }
 
@@ -101,7 +93,7 @@ export async function deleteAgentSkill(key: string, skillId: number): Promise<vo
     `${API_BASE}/agents/${encodeURIComponent(key)}/skills/${skillId}`,
     { method: "DELETE" },
   );
-  if (!res.ok && res.status !== 204) throw new Error(await errorDetail(res));
+  if (!res.ok && res.status !== 204) throw await llmErrorFromResponse(res);
 }
 
 export async function setAgentTools(
