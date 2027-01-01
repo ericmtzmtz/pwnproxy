@@ -4,6 +4,7 @@ import Card from "@/ui/Card.astro";
 import { PluginsSection } from "@/components/plugins/PluginsSection";
 import { AgentDefaultsSection } from "@/components/pwnagent/AgentDefaultsSection";
 import { NotificationsSection } from "@/components/notifications/NotificationsSection";
+import { ExternalToolsSection } from "@/components/settings/ExternalToolsSection";
 ---
 
 <Base title="Settings" page="/settings">
@@ -43,6 +44,14 @@ import { NotificationsSection } from "@/components/notifications/NotificationsSe
       <!-- Outbound notifications (D10). The section owns the `#notifications`
            anchor. Read with any token; writes need scope “full”. -->
       <NotificationsSection client:load />
+    </Card>
+  </div>
+
+  <div class="mt-6 max-w-xl">
+    <Card>
+      <!-- External tools (web_search and mcp.*). The section owns the
+           `#external-tools` anchor. Read with any token; accept needs scope “full”. -->
+      <ExternalToolsSection client:load />
     </Card>
   </div>
 </Base>

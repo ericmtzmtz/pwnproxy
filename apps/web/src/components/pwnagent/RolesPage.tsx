@@ -22,6 +22,7 @@ import type {
   AgentSummary,
   AgentVersionItem,
 } from "@/api/agents/types";
+import { CatalogTabs } from "./CatalogTabs";
 import { RoleVersions } from "./RoleVersions";
 import { restoreNotice } from "./roleVersionsModel";
 import type { AgentDefaultsResponse, AiProvider } from "@/api/ai/types";
@@ -575,6 +576,7 @@ export function RolesPage() {
 
   return (
     <div>
+      <CatalogTabs current="roles" />
       <div class="mb-6 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 class="text-xl font-bold text-neutral-50">Roles</h1>

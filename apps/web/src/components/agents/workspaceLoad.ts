@@ -5,7 +5,8 @@
  * (`pwnagent.board`, `pwnagent.turn`, `pwnagent.message`, `pwnagent.presence`
  * and the system `hunt.event`s). Each of those can move the run's state
  * (`pwnagent.state`), and the approvals list (`awaiting_approval`,
- * `approval_decided`) is NOT carried by `hunt.event` alone: when a task pauses
+ * `approval_decided`, `approval_handed_over`) is NOT carried by `hunt.event`
+ * alone: when a task pauses
  * for an approval, `turn._apply_result` calls `hunt.create_approval` and
  * publishes no hunt event — what arrives, in this order, is a
  * `pwnagent.message` (`kind: "question"`, `payload.approval_id`) and a

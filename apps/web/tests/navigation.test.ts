@@ -43,7 +43,7 @@ test("groups and order are exact", () => {
   assert.equal(groupHeadingId("Target"), "nav-target-heading");
 });
 
-test("every page has a nav entry (roles maps to Agents)", () => {
+test("every page has a nav entry (roles, lessons and schedules map to Agents)", () => {
   const pagesDir = fileURLToPath(new URL("../src/pages", import.meta.url));
   const routes: string[] = [];
   const walk = (dir: string, prefix: string) => {
@@ -56,8 +56,9 @@ test("every page has a nav entry (roles maps to Agents)", () => {
   };
   walk(pagesDir, "");
   assert.deepEqual(routes.sort(), [
-    "/", "/agents", "/agents/roles", "/bruteforce", "/cartographer", "/crawler", "/interceptor",
-    "/intruder", "/proxy", "/repeater", "/reports", "/scanners", "/scope", "/settings",
+    "/", "/agents", "/agents/lessons", "/agents/roles", "/agents/schedules", "/bruteforce", "/cartographer",
+    "/crawler", "/interceptor", "/intruder", "/proxy", "/repeater", "/reports", "/scanners",
+    "/scope", "/settings",
   ]);
   for (const route of routes) assert.notEqual(activeHrefFor(route), null, route);
 });
@@ -68,12 +69,15 @@ test("icons are unique per item and defined", () => {
   for (const icon of icons) assert.ok(NAV_ICONS[icon]?.length, icon);
 });
 
-test("active href: exact match and /agents/roles", () => {
+test("active href: exact match and the /agents subpages", () => {
   assert.equal(activeHrefFor("/scanners"), "/scanners");
   assert.equal(activeHrefFor("/agents"), "/agents");
   assert.equal(activeHrefFor("/agents/roles"), "/agents");
+  assert.equal(activeHrefFor("/agents/lessons"), "/agents");
+  assert.equal(activeHrefFor("/agents/schedules"), "/agents");
   assert.equal(activeHrefFor("/nope"), null);
   assert.equal(isActiveItem(NAV_ITEMS.find((i) => i.href === "/agents")!, "/agents/roles"), true);
+  assert.equal(isActiveItem(NAV_ITEMS.find((i) => i.href === "/agents")!, "/agents/lessons"), true);
 });
 
 test("sidebar markup: aria, nav label, popover and badge ids", () => {

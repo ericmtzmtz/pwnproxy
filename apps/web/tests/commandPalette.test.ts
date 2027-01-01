@@ -20,15 +20,22 @@ import { NAV_ITEMS } from "../src/navigation/nav.ts";
 
 const base = buildCommands();
 
-test("every nav item from nav.ts is a goto command in display order, plus Settings and Agent roles", () => {
+test("every nav item from nav.ts is a goto command in display order, plus Settings and the three Agent settings pages", () => {
   const go = base.filter((c) => c.group === "Go to");
   const hrefs = go.map((c) => c.href);
   // The list is read from nav.ts, never copied: adding a section adds a command.
   for (const item of NAV_ITEMS) assert.ok(hrefs.includes(item.href), `missing ${item.href}`);
   assert.equal(go[0]!.href, "/");
-  assert.equal(go.at(-1)!.href, "/agents/roles");
-  assert.equal(go.filter((c) => c.href === "/agents/roles").length, 1);
+  // The three Agent pages close the list, in order after the Agent roles row.
+  assert.deepEqual(go.slice(-3).map((c) => [c.href, c.label]), [
+    ["/agents/roles", "Agent roles"],
+    ["/agents/lessons", "Agent lessons"],
+    ["/agents/schedules", "Agent schedules"],
+  ]);
   assert.equal(go.filter((c) => c.href === "/settings").length, 1);
+  for (const href of ["/agents/roles", "/agents/lessons", "/agents/schedules"]) {
+    assert.equal(go.filter((c) => c.href === href).length, 1, href);
+  }
   // No duplicates anywhere.
   const ids = filterCommands(base, "e").map((c) => c.id);
   assert.equal(new Set(ids).size, ids.length);
@@ -76,6 +83,23 @@ test("matching is by words, case-insensitive, in any order, with short synonyms"
   // Word order does not matter: "role agent" still finds Agent roles.
   const r3 = filterCommands(base, "role agent").map((c) => c.id);
   assert.ok(r3.includes("goto:/agents/roles"), JSON.stringify(r3));
+  // "lessons" and "schedules" each lead with their own Agent page.
+  assert.equal(filterCommands(base, "lessons")[0]!.id, "goto:/agents/lessons");
+  assert.equal(filterCommands(base, "schedules")[0]!.id, "goto:/agents/schedules");
+  // Synonyms with no label word: "learned" reaches Agent lessons, "cron" and
+  // "recurring" reach Agent schedules.
+  assert.ok(filterCommands(base, "learned").some((c) => c.id === "goto:/agents/lessons"));
+  assert.ok(filterCommands(base, "cron").some((c) => c.id === "goto:/agents/schedules"));
+  assert.ok(filterCommands(base, "recurring").some((c) => c.id === "goto:/agents/schedules"));
+  // Negative: neither row answers to a word that is not its own.
+  assert.equal(filterCommands(base, "lessons").some((c) => c.id === "goto:/agents/schedules"), false);
+  assert.equal(filterCommands(base, "schedules").some((c) => c.id === "goto:/agents/lessons"), false);
+  // The three Agent pages share the "agent" word: typing it reaches all three,
+  // the label's first word still ranking ahead of the keyword-only matches.
+  const agent = filterCommands(base, "agent").map((c) => c.id);
+  for (const id of ["goto:/agents/roles", "goto:/agents/lessons", "goto:/agents/schedules"]) {
+    assert.ok(agent.includes(id), id);
+  }
   // A word that matches nothing keeps only the typed-text traffic action and
   // no static section at all.
   assert.deepEqual(filterCommands(base, "zzzqqq").map((c) => c.id), ["traffic:search"]);
@@ -142,6 +166,8 @@ test("every section label typed in full (lowercase) puts that section first on s
   const sections = [
     ...NAV_ITEMS.map((item) => ({ label: item.label, href: item.href })),
     { label: "Agent roles", href: "/agents/roles" },
+    { label: "Agent lessons", href: "/agents/lessons" },
+    { label: "Agent schedules", href: "/agents/schedules" },
   ];
   for (const { label, href } of sections) {
     const query = label.toLowerCase();

@@ -118,6 +118,7 @@ test("event types, roles, triggers, turn states and task statuses are in words",
   assert.equal(eventTypeLabel("progress"), "Progress");
   assert.equal(eventTypeLabel("awaiting_approval"), "Awaiting approval");
   assert.equal(eventTypeLabel("approval_decided"), "Approval decided");
+  assert.equal(eventTypeLabel("approval_handed_over"), "Approval handed to you");
   assert.equal(eventTypeLabel("run_closed"), "Run closed");
   assert.equal(eventTypeLabel("new_event"), "New event");
   assert.equal(eventTypeLabel(""), "Unknown event");
@@ -688,6 +689,7 @@ test("terminal statuses, system event types and error messages", () => {
   for (const type of [
     "awaiting_approval",
     "approval_decided",
+    "approval_handed_over",
     "chain_proposed",
     "chain_updated",
     "run_closed",
