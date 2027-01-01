@@ -19,7 +19,8 @@ to the old path. The rule these tests pin:
 
 Every test runs against a temporary sessions root, config dir, backup
 folder and HOME: nothing touches ``~/.pwnproxy`` and no listener binds the
-17170-17180 range (the proxy port is a free ephemeral port).
+17170-17180 range (the proxy port is a free port from 20000-29999, see
+``_free_port``).
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import asyncio
 import contextlib
 import http.server
 import json
+import random
 import socket
 import sqlite3
 import threading
@@ -42,10 +44,26 @@ from pwnproxy.services.session.storage import TokenStorage
 
 
 def _free_port() -> int:
-    """A port nobody listens on right now (ephemeral; the test binds it next)."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    """A bindable port for the worker, from a static range OUTSIDE the ephemeral ones.
+
+    An ephemeral port (``bind(..., 0)``) is lent by the kernel to this process
+    and released again while the worker restarts under test; the kernel is
+    then free to hand the same number to another process (another pytest
+    worker sharing the machine), which is how "Port 36325 is already in use"
+    happened. So pick at random inside 20000-29999: outside Linux's ephemeral
+    range (32768-60999), outside Windows' (49152-65535) and away from the
+    product's 17170-17180, and try candidates until one binds on 127.0.0.1.
+    """
+    tried: list[int] = []
+    for candidate in random.sample(range(20000, 30000), 50):
+        with socket.socket() as sock:
+            try:
+                sock.bind(("127.0.0.1", candidate))
+            except OSError:
+                tried.append(candidate)
+                continue
+            return candidate
+    raise AssertionError(f"no free port in 20000-29999 after 50 tries (tried {tried})")
 
 
 class _QuietHandler(http.server.BaseHTTPRequestHandler):

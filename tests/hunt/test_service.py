@@ -135,6 +135,8 @@ class TestCreateRun:
                     "pause_reason": None,
                     "pause_since": None,
                     "end_reason": None,
+                    "run_mode": None,
+                    "run_limits": None,
                 },
                 (),
             )

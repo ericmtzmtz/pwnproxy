@@ -1246,6 +1246,44 @@ class PwnAgentService:
             result.append(target)
         return await self._with_waiting_all(result)
 
+    async def _run_statuses(self, run_ids: list[str]) -> dict[str, str]:
+        """``{run_id: status}`` for a batch of runs, ONE query."""
+        unique = sorted({str(run_id) for run_id in run_ids if run_id})
+        if not unique:
+            return {}
+        async with self._factory() as session:
+            rows = (
+                await session.execute(
+                    select(HuntRunORM.id, HuntRunORM.status).where(HuntRunORM.id.in_(unique))
+                )
+            ).all()
+        return {str(run_id): str(status) for run_id, status in rows}
+
+    async def _with_redispatch_all(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Attach ``can_redispatch``/``redispatch_blocked_reason`` to every task.
+
+        ONE run-status query for the whole list, and only when the list has at
+        least one ``blocked`` task: ``refusal_code`` checks the task first, so
+        the run's status is only read for ``blocked`` items (a board without
+        them does not touch ``hunt_runs`` at all -- a legacy session without
+        that table still lists its board). One decision function for both
+        values (:func:`pwnproxy.services.pwnagent.redispatch.redispatch_decision`).
+        """
+        from pwnproxy.services.pwnagent.redispatch import redispatch_decision
+
+        blocked_run_ids = [
+            str(item.get("run_id") or "")
+            for item in items
+            if str(item.get("status") or "") == "blocked"
+        ]
+        statuses = await self._run_statuses(blocked_run_ids)
+        for item in items:
+            run_status = statuses.get(str(item.get("run_id") or ""), "")
+            can, reason = redispatch_decision(str(item.get("status") or ""), run_status)
+            item["can_redispatch"] = can
+            item["redispatch_blocked_reason"] = reason
+        return items
+
     async def _with_waiting_all(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Attach ``waiting`` to a list of tasks with ONE message query."""
         from pwnproxy.services.pwnagent.proposals import WAITING_KINDS, waiting_map
@@ -1278,7 +1316,7 @@ class PwnAgentService:
                 item["waiting"] = None
             else:
                 item["waiting"] = computed.get(str(item["id"]))
-        return items
+        return await self._with_redispatch_all(items)
 
     async def create_task(
         self,
@@ -2034,6 +2072,80 @@ class PwnAgentService:
         )
         change = PwnAgentChange(
             item=await self._with_review_inverse(_task_item(row)), events=(*events, *sweep_events)
+        )
+        await self._notify("task", change)
+        if row.parent_id:
+            await self.notify_task(row.parent_id)
+        return change
+
+    async def redispatch_task(self, task_id: str) -> PwnAgentChange:
+        """Return a ``blocked`` task to ``proposed`` keeping its progress.
+
+        The person-facing relaunch: status ``blocked`` -> ``proposed`` (legal in
+        the D3 table), ``agent_state`` kept so the specialist loop resumes from
+        its checkpoint. A ``blocked`` review keeps its kind: this only moves
+        the status; ``summary``/``closed_at``/``role_version`` are untouched.
+
+        Atomic with a conditional UPDATE ``WHERE status = 'blocked'``: a
+        concurrent double call has exactly one winner (rowcount 1); the loser
+        raises :class:`~pwnproxy.services.pwnagent.redispatch.RedispatchRefused`
+        with ``not_blocked``. The run being terminal refuses with ``run_closed``
+        (checked through :meth:`_require_run_open`: D17).
+
+        Raises:
+            PwnAgentTaskNotFound: Unknown task id (404).
+            RedispatchRefused: ``not_blocked`` or ``run_closed`` (409).
+        """
+        from pwnproxy.services.pwnagent.redispatch import (
+            NOT_BLOCKED_CODE,
+            RedispatchRefused,
+            refusal_code,
+        )
+
+        async with self._factory() as session:
+            row = await session.get(HuntTaskORM, task_id)
+            if row is None:
+                raise PwnAgentTaskNotFound(TASK_NOT_FOUND_DETAIL)
+            run_id = row.run_id
+            task_status = row.status
+        run_change = await self._hunt_service.get_run(run_id)
+        refusal = refusal_code(task_status, str(run_change.item["status"]))
+        if refusal is not None:
+            raise RedispatchRefused(refusal)
+        now = utc_now_iso()
+        async with self._factory() as session:
+            result = await session.execute(
+                update(HuntTaskORM)
+                .where(
+                    HuntTaskORM.id == task_id,
+                    HuntTaskORM.status == TaskStatus.BLOCKED.value,
+                )
+                .values(status=TaskStatus.PROPOSED.value, updated_at=now)
+            )
+            if _rowcount(result) == 0:
+                await session.rollback()
+                # Lost the race (a concurrent call moved it) or it stopped
+                # being blocked between the read above and this UPDATE.
+                raise RedispatchRefused(NOT_BLOCKED_CODE)
+            await session.commit()
+            row = await session.get(HuntTaskORM, task_id)
+            assert row is not None
+        events = await self._emit_hunt_event(
+            run_id,
+            role=role_to_hunt_role(row.role),
+            event_type="progress",
+            payload={
+                "task_id": task_id,
+                "status": TaskStatus.PROPOSED.value,
+                "agent_role": row.role,
+                "redispatched": True,
+            },
+        )
+        change = PwnAgentChange(
+            item=await self._with_review_inverse(
+                _task_item(row, report_id=await self._report_id_of(task_id))
+            ),
+            events=(*events, *run_change.events),
         )
         await self._notify("task", change)
         if row.parent_id:

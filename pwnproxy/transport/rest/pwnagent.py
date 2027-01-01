@@ -1,7 +1,7 @@
 """REST surface of pwnagent (D13): kick, state, chat, board, turns, stop.
 
-Eleven routes under ``/api/v1/pwnagent`` over the active session's
-``hunt.db`` -- the SAME engine hunt itself uses, so
+Routes under ``/api/v1/pwnagent`` over the active session's ``hunt.db`` --
+the SAME engine hunt itself uses, so
 :class:`~pwnproxy.services.pwnagent.service.PwnAgentService` and
 :class:`~pwnproxy.services.hunt.service.HuntService` are built over one
 engine per request (:func:`_resolve_pwnagent_context`, mirroring
@@ -146,13 +146,24 @@ _BOARD_SUMMARY_PREVIEW_CHARS = 300
 
 
 class KickRequest(BaseModel):
-    """Body of ``POST /kick`` (D13). Both fields optional; either becomes
-    the run's first human message (see the module docstring)."""
+    """Body of ``POST /kick`` (D13). ``goal``/``title`` optional; either becomes
+    the run's first human message (see the module docstring).
+
+    ``mode`` and ``limits`` are the run's own copy for this run only: omitted
+    takes the saved default (or the factory one), a value here overrides it
+    for this run. Validated in the handler against
+    :mod:`pwnproxy.services.pwnagent.run_limits`; an explicit ``null``, an
+    unknown mode/key or an out-of-range number answers ``422`` with
+    ``{"field", "message"}`` (same shape as ``PUT /limits``) and creates no
+    run.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     goal: str | None = Field(default=None, max_length=8192)
     title: str | None = Field(default=None, max_length=8192)
+    mode: Any = None
+    limits: Any = None
 
 
 class ChatCreateRequest(BaseModel):
@@ -733,13 +744,33 @@ async def kick(
     the reason (spec: "model_policy y aviso de modelos al arrancar").
     """
     context = _resolve_pwnagent_context(request)
+    # Resolve the run's own copy of mode/limits BEFORE any write: an invalid
+    # value answers 422 and creates no run. Only what the body sent is
+    # explicit; everything else follows the saved defaults, then the factory.
+    from pwnproxy.services.pwnagent.run_limits import LimitViolation
+    from pwnproxy.services.pwnagent.run_settings import UNSET, resolve_run_settings
+
+    fields_set = body.model_fields_set if body is not None else set()
+    explicit_mode = body.mode if body is not None and "mode" in fields_set else UNSET
+    explicit_limits = body.limits if body is not None and "limits" in fields_set else UNSET
+    try:
+        run_mode, run_limits = await resolve_run_settings(
+            _kick_storage(request), mode=explicit_mode, limits=explicit_limits
+        )
+    except LimitViolation as exc:
+        raise HTTPException(
+            status_code=422, detail={"field": exc.field, "message": exc.message}
+        ) from None
     listing = await context.hunt.list_runs(limit=100)
     if any(run["status"] in _ACTIVE_STATUSES for run in listing.item["runs"]):
         raise HTTPException(status_code=409, detail=_ACTIVE_RUN_EXISTS_DETAIL)
     policy, unusable = await _build_model_policy(request)
     try:
         run_change = await context.hunt.create_run(
-            origin=HuntRunOrigin.PWNAGENT, model_policy=policy
+            origin=HuntRunOrigin.PWNAGENT,
+            model_policy=policy,
+            run_mode=run_mode,
+            run_limits=run_limits,
         )
     except HuntActiveRunConflict:
         # A concurrent kick won the race between the listing and the insert
@@ -1075,6 +1106,51 @@ async def patch_board_task(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     _publish_hunt_events(request, session_id=context.session_name, events=change.events)
     return board_task_payload(change.item)
+
+
+@router.post("/board/{task_id}/redispatch")
+async def redispatch_board_task(
+    request: Request,
+    task_id: str,
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _full: None = Depends(require_scope("full")),
+):
+    """Relaunch a ``blocked`` task: ``blocked -> proposed``, progress kept.
+
+    Token ``full``. No body. Answers ``200 {"task": ...}`` (the same task object
+    every board route serializes, now ``proposed`` with ``agent_state`` kept).
+    When the run is active (``running``/``awaiting_approval``) a ``manual``
+    turn is queued, the same one a chat message queues today; when the run is
+    paused the task is left ready and no turn is queued (resume continues it).
+
+    Errors: ``404`` unknown task; ``409`` ``{code, text}`` -- ``not_blocked``
+    (the task is not ``blocked``) or ``run_closed`` (its run ended); ``403``
+    without the ``full`` token; ``409`` without an active session (the sibling
+    routes' gate).
+    """
+    from pwnproxy.services.pwnagent.redispatch import RedispatchRefused
+
+    context = _resolve_pwnagent_context(request)
+    try:
+        change = await context.service.redispatch_task(task_id)
+    except PwnAgentTaskNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RedispatchRefused as exc:
+        raise HTTPException(status_code=409, detail=exc.detail()) from exc
+    run_id = str(change.item["run_id"])
+    run_change = await context.hunt.get_run(run_id)
+    events: list[dict[str, Any]] = [*change.events, *run_change.events]
+    if run_change.item["status"] in _ACTIVE_STATUSES:
+        try:
+            turn_change = await context.service.enqueue_turn(
+                run_id, trigger="manual", trigger_ref=task_id
+            )
+        except PwnAgentRunTerminal:
+            turn_change = None
+        if turn_change is not None:
+            events.extend(turn_change.events)
+    _publish_hunt_events(request, session_id=context.session_name, events=tuple(events))
+    return {"task": board_task_payload(change.item)}
 
 
 @router.post("/board/proposals", status_code=201)

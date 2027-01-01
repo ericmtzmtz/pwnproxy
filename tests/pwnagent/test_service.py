@@ -482,6 +482,9 @@ class TestCreateTask:
                     "proposal": None,
                     "discard_reason": None,
                     "waiting": None,
+                    # Redispatch: the task is not blocked.
+                    "can_redispatch": False,
+                    "redispatch_blocked_reason": "Task is not blocked",
                 },
                 1,
             )

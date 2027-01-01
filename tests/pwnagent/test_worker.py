@@ -1296,6 +1296,18 @@ class TestNotificationDelivery:
                 return _sent_count(sent) >= 2
 
             await _wait_until(_sent_two)
+
+            async def _both_sent() -> bool:
+                # The fake HTTP handler sees the request BEFORE the row is saved
+                # ``sent``: under load the second row is still ``sending`` right
+                # after the count reaches 2, so wait for the persisted state too.
+                rows_now = await _notification_rows(env.engine)
+                return [(r["status"], r["attempts"]) for r in rows_now] == [
+                    ("sent", 1),
+                    ("sent", 1),
+                ]
+
+            await _wait_until(_both_sent)
             # let a couple more rounds run: nothing is re-sent
             await asyncio.sleep(0.15)
             assert len(sent) == 2
