@@ -19,7 +19,9 @@ from pwnproxy.services.hunt.storage import HuntRunORM, HuntStorage
 from pwnproxy.services.pwnagent.run_limits import LimitViolation
 from pwnproxy.services.pwnagent.run_limits_change import (
     RunLimitsRefused,
+    _apply_run_limits,
     change_run_limits,
+    restore_run_limits,
 )
 from pwnproxy.services.pwnagent.storage import HuntTurnORM, PwnAgentStorage
 
@@ -290,5 +292,55 @@ class TestChangeRunLimits:
             result = await change_run_limits(engine, run_id, {"llm_calls": 50})
             assert result["llm_calls"] == 50
             assert result["cost_usd"] == _DEFAULTS["cost_usd"]
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_restore_keeps_a_concurrent_change_to_the_same_key(self, tmp_path):
+        """``restore_run_limits`` puts back exactly what the change wrote and
+        never a key another writer changed in the meantime."""
+        engine = await _engine(tmp_path)
+        try:
+            run_id = await _make_run(engine, run_limits=dict(_DEFAULTS))
+            previous, written = await _apply_run_limits(
+                engine, run_id, {"cost_usd": 9}
+            )
+            # Another writer changes the SAME key after our change: the stored
+            # value is no longer what we wrote, so the undo must leave it.
+            await change_run_limits(engine, run_id, {"cost_usd": 42})
+            restored = await restore_run_limits(engine, run_id, previous, written)
+            assert restored["cost_usd"] == 42
+            assert await _stored_limits(engine, run_id) == restored
+
+            # With the key untouched, the undo puts the previous value back.
+            previous, written = await _apply_run_limits(
+                engine, run_id, {"llm_calls": 50}
+            )
+            restored = await restore_run_limits(engine, run_id, previous, written)
+            expected = dict(restored)
+            expected["llm_calls"] = _DEFAULTS["llm_calls"]
+            assert restored["llm_calls"] == _DEFAULTS["llm_calls"]
+            assert await _stored_limits(engine, run_id) == expected
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_several_limits_violated_at_once_report_limits_cost_usd(self, tmp_path):
+        """All three judged limits are violated at once: the reported one is
+        the first in the fixed order, not a set's arbitrary iteration order."""
+        engine = await _engine(tmp_path)
+        try:
+            run_id = await _make_run(engine, run_limits=dict(_DEFAULTS))
+            await _add_turn(
+                engine, run_id=run_id, state="done",
+                started_at=_at(0), ended_at=_at(10), cost=0.375, llm_calls=10,
+            )
+            # cost_usd, duration_s and llm_calls are all equal to or below the
+            # usage (0.375, 10, 10).
+            with pytest.raises(LimitViolation) as exc:
+                await change_run_limits(
+                    engine, run_id, {"cost_usd": 0.1, "duration_s": 1, "llm_calls": 10}
+                )
+            assert exc.value.field == "limits.cost_usd"
         finally:
             await engine.dispose()

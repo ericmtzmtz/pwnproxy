@@ -2280,6 +2280,20 @@ Order of checks, both routes: `404` unknown run → `external_run` → `run_clos
 `scope_disabled` (resume only, and only when the run is paused). An external run is not a
 PwnAgent run, so its `external_run` wins even when it is terminal.
 
+**Change the limits of an existing run**: `PATCH /api/v1/pwnagent/runs/{run_id}/limits` (`full`
+token), body `{"limits": {"cost_usd": 10}, "resume": false}`, answers `200 {run}` like pause and
+resume.
+
+- `limits` is a non-empty object with any of the five limit keys. Keys that are not sent keep
+  their value. The mode of an existing run cannot be changed: `mode` in the body is a `422`.
+- It is all or nothing: one invalid key changes nothing.
+- A sent `cost_usd`, `duration_s` or `llm_calls` must be **greater** than what the run already
+  used; otherwise `422` `{detail: {field, message}}`, the same shape as `PUT /limits`.
+- `resume: true` changes the limits and continues the run. If it cannot continue, the limits go
+  back to their previous values and the answer is the resume's own error.
+- `409` `{detail: {code, text}}`: `external_run`, `run_closed`, `no_limits` (a run created before
+  limits existed) and, with `resume: true`, the resume codes above. `404` for an unknown run.
+
 **The `autonomy` object** (on the run in `GET /state` and in both pause/resume answers;
 `null` for an external run):
 

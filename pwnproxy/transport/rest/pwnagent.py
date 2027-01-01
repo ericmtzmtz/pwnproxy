@@ -265,6 +265,24 @@ class ParticipantCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
 
+class RunLimitsChangeRequest(BaseModel):
+    """Body of ``PATCH /pwnagent/runs/{run_id}/limits`` (autonomy contract section 5).
+
+    ``limits`` is the sent subset of the five limits (validated in the handler
+    against :mod:`pwnproxy.services.pwnagent.run_limits`; a bad key or value
+    answers ``422`` with ``{"field", "message"}``, the same shape as
+    ``PUT /limits``). ``resume`` is a strict boolean: ``true`` changes the
+    limits and resumes the run as one operation. Unknown top-level keys (for
+    example ``mode``: the mode of an existing run is never changed) answer
+    ``422``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    limits: Any
+    resume: bool = Field(default=False, strict=True)
+
+
 # ── Publishing (D14): one builder, used by REST and by the worker wiring ────
 
 _TOPIC_BY_KIND: dict[ChangeKind, str] = {
@@ -1334,6 +1352,25 @@ def _pause_conflict(exc: Any) -> HTTPException:
     return HTTPException(status_code=409, detail=exc.detail())
 
 
+async def _resume_outcome(context: _PwnAgentContext, run_id: str) -> dict[str, Any]:
+    """Run the resume service for *run_id* with the route's own arguments.
+
+    The single place both ``POST /runs/{run_id}/resume`` and
+    ``PATCH /runs/{run_id}/limits`` (``resume: true``) go through, so the
+    scope gate and the service are wired the same way in both. Answers the
+    outcome dict of :func:`autonomy.resume_run` (``run``, ``events``,
+    ``resume_change``); the caller maps the errors.
+    """
+    from pwnproxy.services.pwnagent.autonomy import resume_run as _resume_run
+
+    return await _resume_run(
+        context.engine,
+        run_id,
+        scope_gate=lambda: _scope_gate_refusal(context, job=None),
+        service=context.service,
+    )
+
+
 @router.post("/runs/{run_id}/pause")
 async def pause_run(
     request: Request,
@@ -1408,16 +1445,10 @@ async def resume_run(
     checked when the run is already active); ``403`` without ``full``.
     """
     from pwnproxy.services.pwnagent.autonomy import PauseRefused
-    from pwnproxy.services.pwnagent.autonomy import resume_run as _resume_run
 
     context = _resolve_pwnagent_context(request)
     try:
-        outcome = await _resume_run(
-            context.engine,
-            run_id,
-            scope_gate=lambda: _scope_gate_refusal(context, job=None),
-            service=context.service,
-        )
+        outcome = await _resume_outcome(context, run_id)
     except HuntRunNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PauseRefused as exc:
@@ -1426,6 +1457,83 @@ async def resume_run(
         request, session_id=context.session_name, events=outcome["events"]
     )
     return {"run": outcome["run"]}
+
+
+@router.patch("/runs/{run_id}/limits")
+async def change_run_limits_route(
+    request: Request,
+    run_id: str,
+    body: RunLimitsChangeRequest,
+    _shape: None = Depends(_prevalidated_body(RunLimitsChangeRequest)),
+    _participant: dict[str, Any] | None = Depends(_participant_for_write),
+    _full: None = Depends(require_scope("full")),
+):
+    """Change some limits of an existing pwnagent run (contract section 5).
+
+    Token ``full``. Body ``{"limits": {...}, "resume": false}``: ``limits`` is a
+    non-empty object of limit key to number, merged into the run's own saved
+    copy (keys not sent keep their value) and never touching its ``mode``;
+    ``resume`` is a strict boolean. Answers ``200 {run}`` -- the same item the
+    pause/resume routes answer (its ``autonomy`` carries the new ``limits``).
+
+    ``resume: true`` changes the limits and resumes the run in one operation:
+    the limits are written first and then the resume route's own service call
+    runs. If the resume is refused or fails, the limits this call changed go
+    back to their previous values (a key another writer changed meanwhile is
+    left alone) and the error is the one the resume would answer.
+
+    Errors: ``422`` ``{field, message}`` for a bad sent value, an empty
+    ``limits`` object, a limit not greater than what the run already used, a
+    non-boolean ``resume`` or an unknown key (``mode`` among them); ``404``
+    unknown run; ``409`` ``{code, text}`` -- ``external_run``, ``run_closed``,
+    ``no_limits`` (from the limits change), or ``other_run_active`` /
+    ``scope_disabled`` (from the resume); ``403`` without ``full``.
+    """
+    from pwnproxy.services.pwnagent.autonomy import PauseRefused
+    from pwnproxy.services.pwnagent.run_limits import LimitViolation
+    from pwnproxy.services.pwnagent.run_limits_change import (
+        RunLimitsRefused,
+        _apply_run_limits,
+        restore_run_limits,
+    )
+
+    context = _resolve_pwnagent_context(request)
+    try:
+        previous, written = await _apply_run_limits(context.engine, run_id, body.limits)
+    except HuntRunNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RunLimitsRefused as exc:
+        raise HTTPException(status_code=409, detail=exc.detail()) from exc
+    except LimitViolation as exc:
+        raise HTTPException(
+            status_code=422, detail={"field": exc.field, "message": exc.message}
+        ) from exc
+
+    events: tuple[dict[str, Any], ...] = ()
+    if body.resume:
+        try:
+            outcome = await _resume_outcome(context, run_id)
+        except Exception as exc:  # noqa: BLE001 - re-raised after the undo below
+            # The limits are already written and the resume did not happen:
+            # put back what this call changed (a key another writer changed
+            # meanwhile is left alone) and re-raise the resume's own error.
+            await restore_run_limits(context.engine, run_id, previous, written)
+            if isinstance(exc, PauseRefused):
+                raise _pause_conflict(exc) from None
+            if isinstance(exc, HuntRunNotFound):
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise
+        events = outcome["events"]
+        item = outcome["run"]
+    else:
+        from pwnproxy.services.pwnagent.autonomy import _with_autonomy
+
+        run_change = await context.hunt.get_run(run_id)
+        events = run_change.events
+        item = await _with_autonomy(context.engine, run_change.item)
+
+    _publish_hunt_events(request, session_id=context.session_name, events=events)
+    return {"run": item}
 
 
 # ── Participants (D10) ───────────────────────────────────────────────────────
