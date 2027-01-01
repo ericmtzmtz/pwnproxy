@@ -52,6 +52,7 @@ from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.pwnagent import lifecycle
 from pwnproxy.services.pwnagent.brake import brake_status
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
+from pwnproxy.services.pwnagent.events_bus import publish_hunt_events
 from pwnproxy.services.pwnagent.schedules import ExecutionResult
 from pwnproxy.services.pwnagent.service import (
     PwnAgentRunTerminal,
@@ -59,7 +60,6 @@ from pwnproxy.services.pwnagent.service import (
 )
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.services.session.target_policy import TARGET_SCOPE_OFF
-from pwnproxy.shared.bus.topics import HUNT_EVENT
 
 logger = logging.getLogger(__name__)
 
@@ -90,24 +90,6 @@ NO_TASK_STORE_REASON = "skipped: no task store"
 
 #: The trigger a due ``turn`` schedule raises (D9/D11, automatic).
 SCHEDULED_TRIGGER = "scheduled"
-
-
-def _publish_events(
-    hook_bus: Any, *, session_id: str, events: tuple[dict[str, Any], ...]
-) -> None:
-    """Publish every mirrored ``hunt_events`` row on ``hunt.event`` (D14).
-
-    The same best-effort contract as :func:`pwnproxy.transport.rest.pwnagent.
-    _publish_hunt_events`: a committed change stands even if the bus is
-    unavailable or raises.
-    """
-    if hook_bus is None:
-        return
-    for event in events:
-        try:
-            hook_bus.publish(HUNT_EVENT, {"session_id": session_id, **event})
-        except Exception:
-            logger.warning("hunt.event could not be published", exc_info=True)
 
 
 def _scope_gate_code(scope: ScopeConfig | None) -> str | None:
@@ -179,7 +161,7 @@ async def enqueue_scheduled_turn(
         change = await service.enqueue_turn(resolved, trigger=SCHEDULED_TRIGGER, trigger_ref=None)
     except PwnAgentRunTerminal:
         return ExecutionResult(acted=False, detail=TERMINAL_RUN_REASON)
-    _publish_events(
+    publish_hunt_events(
         hook_bus,
         session_id=session_name,
         events=(*run_change.events, *change.events),
@@ -227,7 +209,7 @@ async def kick_scheduled_run(
     # live in the session's one hunt.db).
     service = PwnAgentService(engine, on_change=on_change)
     turn_change = await service.enqueue_turn(run_id, trigger="kickoff", trigger_ref=None)
-    _publish_events(
+    publish_hunt_events(
         hook_bus,
         session_id=session_name,
         events=(*listing.events, *turn_change.events),

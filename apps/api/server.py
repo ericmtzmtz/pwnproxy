@@ -361,6 +361,7 @@ async def install_pwnagent_worker_wiring(
             list_findings=findings_reader.digest_rows,
             external_provider=external_provider,
             list_finding_evidence=findings_reader.evidence_rows,
+            hook_bus=hook_bus,
         )  # the presence roster is NOT handed to the worker (see docstring)
         app.state.pwnagent_worker = worker
         await worker.on_session_activated()

@@ -405,6 +405,14 @@ class OrchestratorDeps:
     #: provider uses its own configured model; the ledger records
     #: ``fallback_from``). Default False: never fall back silently.
     pinned_model_fallback: bool = False
+    #: Publisher of mirrored ``hunt_events`` rows on the ``hunt.event`` bus
+    #: (D14): the same shape as
+    #: :func:`~pwnproxy.services.pwnagent.events_bus.publish_hunt_events`,
+    #: called with the events a turn's write just mirrored (the service layer
+    #: must not import the transport to reach the bus). The worker passes
+    #: ``publish_hunt_events`` bound to the session's ``hook_bus``. ``None``
+    #: (the default, for hand-built deps in tests) publishes nothing.
+    publish_hunt_event: Callable[[tuple[dict[str, Any], ...]], None] | None = None
 
 
 @dataclass(frozen=True)

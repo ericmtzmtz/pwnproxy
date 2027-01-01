@@ -65,7 +65,7 @@ from pwnproxy.services.hunt.service import (
     HuntRunTerminal,
     HuntService,
 )
-from pwnproxy.shared.bus.topics import HUNT_EVENT
+from pwnproxy.services.pwnagent.events_bus import publish_hunt_events
 from pwnproxy.shared.db import FlowRecord
 from pwnproxy.shared.findings.storage import FindingStorage
 from pwnproxy.transport.rest.auth import require_scope
@@ -453,20 +453,15 @@ def _publish_hunt_events(
     effect of an otherwise unrelated read, and every one of those
     ``run_abandoned`` rows needs to reach the live room too. Payload is
     ``{session_id, **event}`` — the event's own ``id`` (never ``event_id``,
-    D5) is what the client's gap detection keys on. Delivery is best effort:
-    a bus failure is logged and the already committed request still answers
-    normally (mirrors
-    :func:`pwnproxy.transport.rest.cartographer_discards._publish_discards_changed`).
+    D5) is what the client's gap detection keys on. Delegates to
+    :func:`~pwnproxy.services.pwnagent.events_bus.publish_hunt_events`
+    (best effort: a bus failure is logged and the already committed request
+    still answers normally).
     """
     bus = getattr(request.app.state, "hook_bus", None)
     if bus is None:
         return
-    for event in events:
-        payload = {"session_id": session_id, **event}
-        try:
-            bus.publish(HUNT_EVENT, payload)
-        except Exception:
-            logger.warning("hunt.event could not be published", exc_info=True)
+    publish_hunt_events(bus, session_id=session_id, events=events)
 
 
 # ── Runs ─────────────────────────────────────────────────────────────────────

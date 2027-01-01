@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -22,6 +23,7 @@ from pwnproxy.services.agents.storage import AgentsStorage
 from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntStorage
 from pwnproxy.services.pwnagent import turn
+from pwnproxy.services.pwnagent.events_bus import publish_hunt_events
 from pwnproxy.services.pwnagent.loop import (
     LoopLimits,
     LoopOutcome,
@@ -39,6 +41,23 @@ from pwnproxy.services.session.manager import ScopeConfig
 ROLE = "api-audit"
 
 
+class RecordingBus:
+    """``HookBus`` double: records every ``(topic, payload)`` published."""
+
+    def __init__(self) -> None:
+        self.published: list[tuple[str, dict[str, Any]]] = []
+
+    def publish(self, topic: str, payload: dict[str, Any]) -> None:
+        self.published.append((topic, payload))
+
+
+class ExplodingBus:
+    """``HookBus`` double whose ``publish`` always raises."""
+
+    def publish(self, topic: str, payload: dict[str, Any]) -> None:
+        raise RuntimeError("bus is down")
+
+
 @dataclass
 class _Env:
     service: PwnAgentService
@@ -46,13 +65,14 @@ class _Env:
     deps: OrchestratorDeps
     run_id: str
     engines: tuple[AsyncEngine, ...] = ()
+    bus: Any = None
 
     async def dispose(self) -> None:
         for engine in self.engines:
             await engine.dispose()
 
 
-async def _make_env(tmp_path, *, subdir: str = "env") -> _Env:
+async def _make_env(tmp_path, *, subdir: str = "env", bus: Any = None) -> _Env:
     base = tmp_path / subdir
     base.mkdir(parents=True, exist_ok=True)
     engine = create_async_engine(f"sqlite+aiosqlite:///{(base / 'hunt.db').as_posix()}")
@@ -65,13 +85,26 @@ async def _make_env(tmp_path, *, subdir: str = "env") -> _Env:
     service = PwnAgentService(engine)
     run_id = (await hunt.create_run()).item["id"]
     scope = ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []})
+    publisher = (
+        None
+        if bus is None
+        else (lambda events: publish_hunt_events(bus, session_id="demo", events=events))
+    )
     deps = OrchestratorDeps(
         pwnagent=service,
         hunt=hunt,
         agents=agents,
         get_scope=lambda: scope,
+        publish_hunt_event=publisher,
     )
-    return _Env(service=service, hunt=hunt, deps=deps, run_id=run_id, engines=(engine, agents_engine))
+    return _Env(
+        service=service,
+        hunt=hunt,
+        deps=deps,
+        run_id=run_id,
+        engines=(engine, agents_engine),
+        bus=bus,
+    )
 
 
 @pytest_asyncio.fixture
@@ -637,6 +670,161 @@ class TestApplyResult:
         questions = [m for m in await _messages(env) if m["kind"] == "question"]
         assert questions == []
         assert result.any_task_ended is False
+
+    @pytest.mark.asyncio
+    async def test_needs_approval_publishes_hunt_event_once_in_order(
+        self, make_env, monkeypatch
+    ):
+        """D14: the approval's mirrored ``awaiting_approval`` row reaches
+        ``hunt.event`` exactly once, after the approval exists and before
+        the ``pwnagent.message`` question that names its id and the board's
+        ``awaiting_human`` wait publish."""
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        bus = RecordingBus()
+        env = await make_env(bus=bus)
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        # The service publishes its own board/message changes through
+        # ``on_change`` (as the wiring does); attach it here so the whole
+        # publication order of one approval pause is captured on the bus.
+        from pwnproxy.transport.rest.pwnagent import make_pwnagent_on_change
+
+        listener = make_pwnagent_on_change(bus, "demo")
+        original_notify = env.service._notify  # noqa: SLF001 - test seam
+
+        async def _notify(kind, change):  # noqa: ANN001 - mirrors ChangeListener
+            await original_notify(kind, change)
+            await listener(kind, change)
+
+        monkeypatch.setattr(env.service, "_notify", _notify)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(
+                    id="c9", name="repeater_send", arguments={"url": "https://x/"}
+                ),
+            )
+        }
+        bus.published.clear()
+
+        result = await _run(env)
+
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert len(approvals) == 1
+        approval_id = approvals[0]["id"]
+        questions = [m for m in await _messages(env) if m["kind"] == "question"]
+        assert len(questions) == 1
+        summary = [
+            (
+                topic,
+                payload.get("event_type")
+                if topic == "hunt.event"
+                else payload["kind"]
+                if topic == "pwnagent.message"
+                else payload["status"],
+            )
+            for topic, payload in bus.published
+        ]
+        # 1) the approval's own event, once and first; 2) the question naming
+        # its id; 3) the board patch that leaves the task awaiting_human.
+        assert summary == [
+            ("hunt.event", "awaiting_approval"),
+            ("pwnagent.message", "question"),
+            ("pwnagent.board", "awaiting_human"),
+        ]
+        assert (
+            bus.published[0][1]["session_id"],
+            bus.published[0][1]["payload"],
+        ) == ("demo", {"approval_id": approval_id, "run_id": env.run_id})
+        assert bus.published[1][1]["payload"]["approval_id"] == approval_id
+        assert bus.published[2][1]["id"] == task_id
+        assert result.any_task_ended is False
+
+    @pytest.mark.asyncio
+    async def test_needs_approval_bus_failure_still_pauses_the_task(
+        self, make_env, monkeypatch
+    ):
+        """A bus that raises never fails the turn: the approval, the
+        question and the ``awaiting_human`` wait all still land."""
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env(bus=ExplodingBus())
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+            )
+        }
+
+        result = await _run(env)
+
+        item = (await env.service.get_task(task_id)).item
+        assert (item["status"], item["waiting"]["kind"]) == ("awaiting_human", "approval")
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [a["status"] for a in approvals] == ["pending"]
+        questions = [m for m in await _messages(env) if m["kind"] == "question"]
+        assert [m["payload"]["approval_id"] for m in questions] == [approvals[0]["id"]]
+        assert result.failed is False
+        assert result.any_task_ended is False
+
+    @pytest.mark.asyncio
+    async def test_needs_approval_conflict_publishes_nothing(self, make_env, monkeypatch):
+        """When ``create_approval`` conflicts no approval was created, so
+        nothing reaches the bus."""
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        bus = RecordingBus()
+        env = await make_env(bus=bus)
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        await env.hunt.create_approval(env.run_id, action={"method": "other_tool"})
+        bus.published.clear()
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+            )
+        }
+
+        result = await _run(env)
+
+        item = (await env.service.get_task(task_id)).item
+        assert (item["status"], item["summary"]) == ("blocked", APPROVAL_QUEUE_BUSY_SUMMARY)
+        assert bus.published == []
+        assert result.any_task_ended is False
+
+    @pytest.mark.asyncio
+    async def test_needs_approval_without_publisher_publishes_nothing(self, make_env, monkeypatch):
+        """Hand-built deps with no publisher (``None``): the pause still
+        happens and nothing is published anywhere."""
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        assert env.deps.publish_hunt_event is None
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+            )
+        }
+
+        await _run(env)
+
+        item = (await env.service.get_task(task_id)).item
+        assert (item["status"], item["waiting"]["kind"]) == ("awaiting_human", "approval")
 
     @pytest.mark.asyncio
     async def test_needs_human_posts_question_then_pauses(self, make_env, monkeypatch):
