@@ -139,9 +139,16 @@ export interface WorkspaceViewProps {
   onNewRun: () => void;
   /**
    * Go to another run of the session: the "Open that run" button a refused
-   * resume offers when the server says another run holds the active slot.
+   * resume offers (in the error box, and next to the blocking resume note).
    */
   onOpenRun: (runId: string) => void;
+  /**
+   * The run the page's runs list knows to hold the active slot (its one
+   * `activeBlockingRun`), or null when none is known: with a blocked resume
+   * (the server's `resume_blocked_reason`) it adds «Open that run» beside the
+   * note. Never asked for here, and never a run on screen.
+   */
+  blockingRunId: string | null;
   /**
    * The compact run state (word, tone, detail, metrics) for the page header:
    * the workspace owns tasks, turns and approvals, so it derives it here and
@@ -201,6 +208,7 @@ export function WorkspaceView({
   onLayoutChange,
   onNewRun,
   onOpenRun,
+  blockingRunId,
   onRunState,
   openTaskRequest = null,
   notice,
@@ -1507,6 +1515,12 @@ export function WorkspaceView({
               <RunControls
                 view={control}
                 runId={runId}
+                blockedRunId={
+                  control.resumeNote !== null && blockingRunId !== null && blockingRunId !== runId
+                    ? blockingRunId
+                    : null
+                }
+                onOpenRun={onOpenRun}
                 onPause={onPause}
                 onResume={onResume}
               />

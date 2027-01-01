@@ -327,6 +327,7 @@ interface MountOpts {
   notice?: string | null;
   error?: string | null;
   onOpenRun?: (runId: string) => void;
+  blockingRunId?: string | null;
   onFail?: (text: string) => void;
   onNotify?: (text: string) => void;
   onRunsChanged?: () => void | Promise<void>;
@@ -348,6 +349,7 @@ function viewProps(opts: MountOpts) {
     onLayoutChange: () => {},
     onNewRun: () => {},
     onOpenRun: opts.onOpenRun ?? (() => {}),
+    blockingRunId: opts.blockingRunId ?? null,
     onRunState: () => {},
     notice: opts.notice ?? null,
     error: opts.error ?? null,
@@ -1096,7 +1098,7 @@ test("a failing onRunsChanged is not reported as a failure of the pause", async 
   unmount(host);
 });
 
-test("focus stays on the slot across the Pause -> Continue swap (aria-disabled never drops it, and it is not stolen)", async () => {
+test("the same button node is kept and stays focused across Pause -> Continue", async () => {
   resetTransport();
   transport.answers.push({
     method: "GET",
@@ -1158,8 +1160,11 @@ test("focus stays on the slot across the Pause -> Continue swap (aria-disabled n
   assert.equal(win.document.activeElement, busy);
   release();
   await waitFor(() => buttonByText(host, "Continue") !== undefined, "Continue after the answer");
-  // The replaced slot took the focus (the person's focus was on Pause).
-  assert.equal(win.document.activeElement, buttonByText(host, "Continue")!);
+  // ONE button node for both: it never unmounted, so the focus the press
+  // gave it is still there — no blur, no focus() put back by hand.
+  const after = buttonByText(host, "Continue")!;
+  assert.equal(after, pause, "the button is the SAME DOM node after the swap");
+  assert.equal(win.document.activeElement, after);
   unmount(host);
 });
 
@@ -1448,6 +1453,149 @@ test("pausing re-reads only state every 3 s, never overlaps, and stops when the 
     () => intervals.filter((t) => t.ms === 3000).length === 0,
     "the 3 s poll to be cleared on unmount",
   );
+});
+
+/** The run controls row (footer of the workspace). */
+function blockedRow(host: HTMLElement): HTMLButtonElement | null {
+  return controlsHost(host)?.querySelector("[data-open-blocking-run='true']") ?? null;
+}
+
+/** A paused run whose resume is refused by the server (`can_resume: false`). */
+function blockedAutonomy() {
+  return autonomy({
+    state: "paused",
+    state_label: "Paused",
+    can_pause: false,
+    can_resume: false,
+    resume_blocked_reason: "Another run is active; finish or pause it first",
+    pause: { reason: "requested", text: "Paused by a person", since: null },
+  });
+}
+
+function stubPausedBlocked(runId = RUN_ID): void {
+  transport.answers.push({
+    method: "GET",
+    path: "state",
+    status: 200,
+    body: stateOf({ status: "paused", autonomy: blockedAutonomy() }, [TASK]),
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "board",
+    status: 200,
+    body: { data: [TASK] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "turns",
+    status: 200,
+    body: { data: [] },
+    sticky: true,
+  });
+  transport.answers.push({
+    method: "GET",
+    path: "chat",
+    status: 200,
+    body: { data: [] },
+    sticky: true,
+  });
+}
+
+test("blocked resume with the blocking run known: the note offers Open that run and opens it", async () => {
+  resetTransport();
+  stubPausedBlocked();
+  const opened: string[] = [];
+  const host = mount({
+    runStatus: "paused",
+    blockingRunId: OTHER_RUN_ID,
+    onOpenRun: (id) => opened.push(id),
+  });
+  await ready(host);
+  // The server's sentence is shown verbatim and no Continue is offered.
+  const row = controlsHost(host)!;
+  const note = row.querySelector("[data-resume-note='true']")!;
+  assert.equal((note.textContent ?? "").trim(), "Another run is active; finish or pause it first");
+  assert.equal(buttonByText(host, "Continue"), undefined);
+  assert.equal(buttonByText(host, "Pause"), undefined);
+  // The button sits next to the note, in the same controls row.
+  const open = blockedRow(host)!;
+  assert.ok(open, "Open that run next to the note");
+  assert.equal(row.contains(open), true);
+  assert.equal((open.textContent ?? "").trim(), "Open that run");
+  open.click();
+  assert.deepEqual(opened, [OTHER_RUN_ID]);
+  // Opening it asks nothing of the server here (the page navigates) and the
+  // run list was never read for the id: it came from the list already held.
+  assert.deepEqual(
+    transport.calls.filter((c) => /\/runs\/?(\?|$)/.test(c.path) || c.path === "runs"),
+    [],
+  );
+  unmount(host);
+});
+
+test("blocked resume with NO blocking run known: only the server's sentence, no button", async () => {
+  resetTransport();
+  stubPausedBlocked();
+  const opened: string[] = [];
+  const host = mount({
+    runStatus: "paused",
+    blockingRunId: null,
+    onOpenRun: (id) => opened.push(id),
+  });
+  await ready(host);
+  const row = controlsHost(host)!;
+  assert.equal(
+    (row.querySelector("[data-resume-note='true']")!.textContent ?? "").trim(),
+    "Another run is active; finish or pause it first",
+  );
+  assert.equal(blockedRow(host), null);
+  assert.equal(buttonByText(host, "Open that run"), undefined);
+  assert.deepEqual(opened, []);
+  unmount(host);
+});
+
+test("blocked resume whose blocking run is this same run: no cascade button on itself", async () => {
+  resetTransport();
+  stubPausedBlocked();
+  const opened: string[] = [];
+  const host = mount({
+    runStatus: "paused",
+    blockingRunId: RUN_ID,
+    onOpenRun: (id) => opened.push(id),
+  });
+  await ready(host);
+  assert.equal(blockedRow(host), null);
+  assert.deepEqual(opened, []);
+  unmount(host);
+});
+
+test("a running run with the list's active run known offers no Open that run (only a blocked pause note does)", async () => {
+  resetTransport();
+  stubPausedBlocked();
+  // Not blocked: a running run, an active run in the list (`blockingRunId`),
+  // no resume note -> the button never appears on a run that is not blocked.
+  transport.answers = transport.answers.filter((a) => a.path !== "state");
+  transport.answers.push({
+    method: "GET",
+    path: "state",
+    status: 200,
+    body: stateOf({ status: "running", autonomy: autonomy() }, [TASK]),
+    sticky: true,
+  });
+  const opened: string[] = [];
+  const host = mount({
+    runStatus: "running",
+    blockingRunId: OTHER_RUN_ID,
+    onOpenRun: (id) => opened.push(id),
+  });
+  await ready(host);
+  assert.equal(buttonByText(host, "Pause") !== undefined, true);
+  assert.equal(blockedRow(host), null);
+  assert.equal(buttonByText(host, "Open that run"), undefined);
+  assert.deepEqual(opened, []);
+  unmount(host);
 });
 
 test("leaving pausing stops the poll", async () => {
