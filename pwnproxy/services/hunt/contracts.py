@@ -149,6 +149,7 @@ SERVER_EVENT_TYPES: frozenset[str] = frozenset(
     {
         "awaiting_approval",
         "approval_decided",
+        "approval_handed_over",
         "chain_proposed",
         "chain_updated",
         "run_closed",

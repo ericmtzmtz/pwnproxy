@@ -945,7 +945,12 @@ class TestApprovals:
                 "status": "approved",
                 "requested_at": "<ts>",
                 "decided_at": "<ts>",
-                "decided_by": "full",
+                "decider": "person",
+                "decider_reason": None,
+                "decider_label": "Person",
+                "decided_by": "person",
+                "decided_by_label": "Person",
+                "can_decide": False,
                 "decision_reason": None,
             },
             "running",
@@ -1052,6 +1057,29 @@ class TestApprovals:
         assert (response.status_code, response.json()) == (
             422, {"detail": "action exceeds the 2048-byte limit"},
         )
+
+    def test_can_decide_is_false_for_the_agent_token_and_true_for_full(
+        self, hunt_app, agent_headers
+    ):
+        """The same pending request, listed by the agent token and by a person:
+        ``can_decide`` is the server's answer, and the agent token cannot
+        decide (403) even though the list says a person could."""
+        client = hunt_app.client
+        run_id = _create_run(client)["id"]
+        created = client.post(f"{BASE}/runs/{run_id}/approvals", json=_approval_body()).json()
+        by_agent = client.get(f"{BASE}/runs/{run_id}/approvals", headers=agent_headers).json()
+        by_person = client.get(f"{BASE}/runs/{run_id}/approvals").json()
+        agent_decision = client.post(
+            f"{BASE}/approvals/{created['id']}/decision",
+            json={"decision": "approved"},
+            headers=agent_headers,
+        )
+        assert (
+            created["can_decide"],
+            by_agent["approvals"][0]["can_decide"],
+            by_person["approvals"][0]["can_decide"],
+            agent_decision.status_code,
+        ) == (True, False, True, 403)
 
 
 # ── Budget (D6: declared, not measured or enforced) ─────────────────────────

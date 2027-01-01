@@ -97,6 +97,25 @@ CANDIDATE_NOT_FOUND_DETAIL = "Chain candidate not found"
 APPROVAL_NOT_FOUND_DETAIL = "Approval not found"
 APPROVAL_ALREADY_PENDING_DETAIL = "A pending approval already exists for this run"
 APPROVAL_NOT_PENDING_DETAIL = "Approval is not pending"
+APPROVAL_HANDOVER_NOT_ALLOWED_DETAIL = (
+    "Only a request the orchestrator is deciding can be handed over to a person"
+)
+#: Who is expected to decide an approval. Only ``person`` and ``orchestrator``
+#: may decide it through :meth:`HuntService.decide_approval`; ``self_cleanup``
+#: is a reserved value for an automatic cleanup path that is not built yet.
+APPROVAL_DECIDER_PERSON = "person"
+APPROVAL_DECIDER_ORCHESTRATOR = "orchestrator"
+APPROVAL_DECIDER_SELF_CLEANUP = "self_cleanup"
+#: Deciders that may actually decide a request (:meth:`decide_approval`).
+ACTING_APPROVAL_DECIDERS: frozenset[str] = frozenset(
+    {APPROVAL_DECIDER_PERSON, APPROVAL_DECIDER_ORCHESTRATOR}
+)
+#: Human labels published beside each decider value (``decider_label``).
+APPROVAL_DECIDER_LABELS: dict[str, str] = {
+    APPROVAL_DECIDER_PERSON: "Person",
+    APPROVAL_DECIDER_ORCHESTRATOR: "Orchestrator",
+    APPROVAL_DECIDER_SELF_CLEANUP: "Self-cleanup",
+}
 #: Confirmation-gate details (D18, finding gate D20): fixed strings naming
 #: the missing piece, so the caller can fix it without guessing what was
 #: rejected.
@@ -279,8 +298,72 @@ def _candidate_item(row: HuntChainCandidateORM) -> dict[str, Any]:
     }
 
 
+def _normalize_decider(value: str | None) -> str | None:
+    """Published form of a stored ``decider``.
+
+    ``None`` stays ``None`` (legacy rows before the column existed); the three
+    known values pass through; anything else (an old ``decided_by`` such as
+    ``"full"``, a typo, a hand-edited row) reads as ``"person"`` — the
+    conservative side, since only a person could ever have decided before.
+    """
+    if value is None:
+        return None
+    if value in APPROVAL_DECIDER_LABELS:
+        return value
+    return APPROVAL_DECIDER_PERSON
+
+
+def _decider_label(decider: str | None) -> str | None:
+    """Human label of a normalised decider (``None`` when no decider)."""
+    if decider is None:
+        return None
+    return APPROVAL_DECIDER_LABELS[decider]
+
+
+def _normalize_decided_by(value: str | None) -> str | None:
+    """Published and written form of ``decided_by``.
+
+    ``None`` stays ``None`` (nobody decided yet); the acting deciders pass
+    through; any other stored value — the old token scope ``"full"``, a
+    legacy ``"tester"`` — reads as ``"person"``: the token scope that could
+    decide was always a person's.
+    """
+    if value is None:
+        return None
+    if value in ACTING_APPROVAL_DECIDERS:
+        return value
+    return APPROVAL_DECIDER_PERSON
+
+
+def _decider_conflict_detail(decider: str | None, actor: str) -> str:
+    """409 detail for a decision nobody is allowed to make (fixed strings)."""
+    if actor == APPROVAL_DECIDER_ORCHESTRATOR:
+        return "This request is waiting for a person."
+    if decider == APPROVAL_DECIDER_ORCHESTRATOR:
+        return "The orchestrator is deciding this request."
+    return APPROVAL_NOT_PENDING_DETAIL
+
+
+def can_decide_approval(item: Mapping[str, Any], *, is_person: bool) -> bool:
+    """Whether the caller may decide this approval right now.
+
+    True only when the request is still ``pending``, a person is the expected
+    decider, and the caller IS a person (a ``full`` token). An ``agent``
+    token never may (D4), and neither may a person for a request handed to
+    the orchestrator. The same rule :meth:`HuntService.decide_approval`
+    enforces, published so the UI can gray out the buttons without guessing.
+    """
+    return (
+        item.get("status") == "pending"
+        and _normalize_decider(item.get("decider")) == APPROVAL_DECIDER_PERSON
+        and is_person
+    )
+
+
 def _approval_item(row: HuntApprovalORM) -> dict[str, Any]:
     """Published shape of one approval request (D7 "approval" shared form)."""
+    decider = _normalize_decider(row.decider)
+    decided_by = _normalize_decided_by(row.decided_by)
     return {
         "id": row.id,
         "run_id": row.run_id,
@@ -288,7 +371,11 @@ def _approval_item(row: HuntApprovalORM) -> dict[str, Any]:
         "status": row.status,
         "requested_at": row.requested_at,
         "decided_at": row.decided_at,
-        "decided_by": row.decided_by,
+        "decider": decider,
+        "decider_reason": row.decider_reason,
+        "decider_label": _decider_label(decider),
+        "decided_by": decided_by,
+        "decided_by_label": _decider_label(decided_by),
         "decision_reason": row.decision_reason,
     }
 
@@ -1146,7 +1233,14 @@ class HuntService:
 
     # -- approvals ----------------------------------------------------------
 
-    async def create_approval(self, run_id: str, *, action: Mapping[str, Any]) -> HuntChange:
+    async def create_approval(
+        self,
+        run_id: str,
+        *,
+        action: Mapping[str, Any],
+        decider: str = APPROVAL_DECIDER_PERSON,
+        decider_reason: str | None = None,
+    ) -> HuntChange:
         """Request a human decision before a sensitive action (D4, D7).
 
         A friendly pre-check (a plain ``SELECT``) answers the common "already
@@ -1155,11 +1249,24 @@ class HuntService:
         concurrent case (mirrors
         :meth:`pwnproxy.services.cartographer.discard_store.DiscardStore.create`).
 
+        Args:
+            run_id: The run this request belongs to.
+            action: Endpoint reference plus why (cleaned and redacted here).
+            decider: Who must decide it: ``person`` (default),
+                ``orchestrator`` or ``self_cleanup``.
+            decider_reason: Why, sanitized; ``None`` when not handed over.
+
         Raises:
+            ValueError: Unknown ``decider`` value.
             HuntRunNotFound: Unknown run id (404).
             HuntRunTerminal: The run is already terminal (409).
             HuntApprovalConflict: A ``pending`` approval already exists (409).
         """
+        if decider not in APPROVAL_DECIDER_LABELS:
+            raise ValueError(f"unknown approval decider: {decider!r}")
+        sanitized_decider_reason = (
+            sanitize_text(decider_reason) if decider_reason else None
+        )
         cleaned_action = _clean_action(action)
         sweep_events = await self._sweep_stale_runs()
         async with self._factory() as session:
@@ -1180,6 +1287,8 @@ class HuntService:
                 status="pending",
                 requested_at=now,
                 decided_at=None,
+                decider=decider,
+                decider_reason=sanitized_decider_reason,
                 decided_by=None,
                 decision_reason=None,
             )
@@ -1237,29 +1346,54 @@ class HuntService:
         ``Depends(require_scope("full"))`` — ``decided_by`` is the caller's
         token scope, never a user id (pwnproxy is local, single-operator).
 
+        Only the decider the request names may decide it: a person
+        (``decided_by="person"``) cannot decide a request handed to the
+        orchestrator, and the orchestrator cannot decide one waiting for a
+        person. The check is re-stated in the conditional ``UPDATE``'s WHERE
+        (``decider == expected``) so a hand-over landing between the read and
+        the write cannot slip through.
+
         Race-free like :meth:`pwnproxy.services.cartographer.discard_store.DiscardStore.decide`:
         a conditional ``UPDATE ... WHERE id = ? AND status = 'pending'`` and a
         rowcount check — two concurrent decisions leave exactly one and the
         loser gets :class:`HuntApprovalConflict`.
 
         Raises:
+            ValueError: ``decided_by`` (normalised) is not a decider that may
+                decide (e.g. ``self_cleanup``).
             HuntApprovalNotFound: Unknown id in this session (404).
-            HuntApprovalConflict: The approval is no longer ``pending`` (409).
+            HuntApprovalConflict: Not pending, or not this caller's to decide (409).
         """
+        if decided_by == APPROVAL_DECIDER_SELF_CLEANUP:
+            # Reserved for an automatic path that does not exist yet; it is
+            # refused before normalisation (which would read it as a person).
+            raise ValueError(f"not a deciding actor: {decided_by!r}")
+        actor = _normalize_decided_by(decided_by)
+        if actor not in ACTING_APPROVAL_DECIDERS:
+            raise ValueError(f"not a deciding actor: {decided_by!r}")
         sanitized_reason = sanitize_text(decision_reason) if decision_reason else None
         sweep_events = await self._sweep_stale_runs()
         async with self._factory() as session:
             row = await session.get(HuntApprovalORM, approval_id)
             if row is None:
                 raise HuntApprovalNotFound(APPROVAL_NOT_FOUND_DETAIL)
+            # The stored value may be legacy (an old ``decided_by``); the
+            # normalised form is what the compare-and-set below keys on.
+            decider = _normalize_decider(row.decider)
+            if decider is None or actor != decider:
+                raise HuntApprovalConflict(_decider_conflict_detail(decider, actor))
             run_id = row.run_id
             result = await session.execute(
                 update(HuntApprovalORM)
-                .where(HuntApprovalORM.id == approval_id, HuntApprovalORM.status == "pending")
+                .where(
+                    HuntApprovalORM.id == approval_id,
+                    HuntApprovalORM.status == "pending",
+                    HuntApprovalORM.decider == decider,
+                )
                 .values(
                     status=decision,
                     decided_at=utc_now_iso(),
-                    decided_by=decided_by,
+                    decided_by=actor,
                     decision_reason=sanitized_reason,
                 )
             )
@@ -1282,6 +1416,61 @@ class HuntService:
         # The bulk UPDATE above does not refresh the ORM instance already
         # loaded in ``row``: re-read it fresh, like
         # ``DiscardStore.decide``/``DiscardStore._change`` do after a commit.
+        async with self._factory() as session:
+            fresh = await session.get(HuntApprovalORM, approval_id)
+            assert fresh is not None  # the row we just updated cannot vanish
+            approval = _approval_item(fresh)
+        event = _event_item(event_row)
+        return HuntChange(item=approval, events=(event, *sweep_events))
+
+    async def hand_over_approval(self, approval_id: int, *, reason: str | None) -> HuntChange:
+        """Hand a request the orchestrator was deciding back to a person.
+
+        Race-free like :meth:`decide_approval`: a conditional ``UPDATE`` of a
+        ``pending`` row whose ``decider`` is ``orchestrator``, with the
+        sanitised reason, and a rowcount check. The run status is untouched —
+        only who decides changes. A system event ``approval_handed_over``
+        records it (D5: same transaction as the write).
+
+        Raises:
+            HuntApprovalNotFound: Unknown id in this session (404).
+            HuntApprovalConflict: Not pending, or not the orchestrator's to
+                hand over (already a person's) (409).
+        """
+        sanitized_reason = sanitize_text(reason) if reason else None
+        sweep_events = await self._sweep_stale_runs()
+        async with self._factory() as session:
+            row = await session.get(HuntApprovalORM, approval_id)
+            if row is None:
+                raise HuntApprovalNotFound(APPROVAL_NOT_FOUND_DETAIL)
+            run_id = row.run_id
+            result = await session.execute(
+                update(HuntApprovalORM)
+                .where(
+                    HuntApprovalORM.id == approval_id,
+                    HuntApprovalORM.status == "pending",
+                    HuntApprovalORM.decider == APPROVAL_DECIDER_ORCHESTRATOR,
+                )
+                .values(
+                    decider=APPROVAL_DECIDER_PERSON,
+                    decider_reason=sanitized_reason,
+                )
+            )
+            if _rowcount(result) == 0:
+                await session.rollback()
+                raise HuntApprovalConflict(APPROVAL_HANDOVER_NOT_ALLOWED_DETAIL)
+            event_row = await self._insert_system_event(
+                session,
+                run_id=run_id,
+                event_type="approval_handed_over",
+                payload={
+                    "approval_id": approval_id,
+                    "decider": APPROVAL_DECIDER_PERSON,
+                    "decider_reason": sanitized_reason,
+                },
+            )
+            await session.commit()
+        # The bulk UPDATE does not refresh the ORM instance loaded in ``row``.
         async with self._factory() as session:
             fresh = await session.get(HuntApprovalORM, approval_id)
             assert fresh is not None  # the row we just updated cannot vanish
