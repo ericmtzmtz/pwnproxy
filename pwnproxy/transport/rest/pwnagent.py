@@ -72,6 +72,7 @@ from pwnproxy.services.pwnagent.checkers import (
 from pwnproxy.services.pwnagent.config import load_pwnagent_config
 from pwnproxy.services.pwnagent.contracts import InvalidTaskTransition
 from pwnproxy.services.pwnagent.coverage import collect_coverage
+from pwnproxy.services.pwnagent.events_bus import publish_hunt_events
 from pwnproxy.services.pwnagent.metrics import collect_role_metrics
 from pwnproxy.services.pwnagent.proposals import ProposalRefused
 from pwnproxy.services.pwnagent.service import (
@@ -97,7 +98,6 @@ from pwnproxy.services.session.target_policy import (
     build_target_blocked_message,
 )
 from pwnproxy.shared.bus.topics import (
-    HUNT_EVENT,
     PWN_AGENT_BOARD,
     PWN_AGENT_MESSAGE,
     PWN_AGENT_PRESENCE,
@@ -296,17 +296,15 @@ def _publish_hunt_events(
 ) -> None:
     """Publish every mirrored ``hunt_events`` row on ``hunt.event`` (D5/D14).
 
-    Copied from ``hunt.py``'s helper of the same name (same contract:
-    best effort, logged, the committed answer stands).
+    Delegates to
+    :func:`~pwnproxy.services.pwnagent.events_bus.publish_hunt_events` (the
+    one services-side publisher the worker's turn also uses, so the payload
+    shape and the best-effort contract are defined once).
     """
     bus = getattr(request.app.state, "hook_bus", None)
     if bus is None:
         return
-    for event in events:
-        try:
-            bus.publish(HUNT_EVENT, {"session_id": session_id, **event})
-        except Exception:
-            logger.warning("hunt.event could not be published", exc_info=True)
+    publish_hunt_events(bus, session_id=session_id, events=events)
 
 
 # ── Shared dependencies (mirrors hunt.py) ────────────────────────────────────

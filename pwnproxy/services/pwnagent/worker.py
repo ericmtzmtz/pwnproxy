@@ -41,6 +41,7 @@ from pwnproxy.services.pwnagent.brake import (
     post_cost_brake_notice,
 )
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
+from pwnproxy.services.pwnagent.events_bus import publish_hunt_events
 from pwnproxy.services.pwnagent.loop import LoopLimits
 from pwnproxy.services.pwnagent.metering import MeteredLLM, TurnCostCapReached
 from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps
@@ -127,6 +128,10 @@ class PwnAgentWorker:
             .evidence_rows` is the production value. ``None`` falls back to
             ``list_findings`` (the cutoff then cannot date a finding inside a
             task's window).
+        hook_bus: The session's ``HookBus``, for the ``hunt.event`` rows a
+            turn's write mirrors (D14; e.g. the ``awaiting_approval`` event of
+            an approval a specialist asked for). ``None`` (the default)
+            publishes nothing.
     """
 
     def __init__(
@@ -149,6 +154,7 @@ class PwnAgentWorker:
         lessons: Any = None,
         list_findings: Callable[[int], Awaitable[tuple[list[dict[str, Any]], int]]] | None = None,
         list_finding_evidence: Callable[[int], Awaitable[list[dict[str, Any]]]] | None = None,
+        hook_bus: Any = None,
     ) -> None:
         self._service = service
         self._hunt = hunt
@@ -161,6 +167,7 @@ class PwnAgentWorker:
         self._config = config
         self._task_store = task_store
         self._session_manager = session_manager
+        self._hook_bus = hook_bus
         self._registry = registry
         self._turn_lock: TurnLock = turn_lock if turn_lock is not None else build_turn_lock(config)
         self._turn_lock_ttl_s = turn_lock_ttl_s
@@ -242,6 +249,27 @@ class PwnAgentWorker:
 
     def _session_changed(self, session_name: str | None) -> bool:
         return self._session_manager.active_name != session_name
+
+    def _publish_hunt_event_for(
+        self, session_name: str | None
+    ) -> Callable[[tuple[dict[str, Any], ...]], None]:
+        """The turn's publisher of mirrored ``hunt_events`` rows (D14).
+
+        Binds :func:`~pwnproxy.services.pwnagent.events_bus.publish_hunt_events`
+        to this worker's bus and the session the turn belongs to (the same
+        ``hook_bus`` + ``session_name`` the wiring gives ``on_change``), so a
+        turn's writes announce themselves on ``hunt.event`` exactly like a
+        REST route's. A worker without a bus (tests, builds without one)
+        publishes nothing.
+        """
+        hook_bus = self._hook_bus
+        if hook_bus is None:
+            return lambda events: None
+
+        def _publish(events: tuple[dict[str, Any], ...]) -> None:
+            publish_hunt_events(hook_bus, session_id=session_name or "", events=events)
+
+        return _publish
 
     async def _cartographer_map(self, host: str | None) -> dict[str, Any] | None:
         """Compact-source Cartographer map envelope for *host*, or ``None``.
@@ -547,6 +575,7 @@ class PwnAgentWorker:
             list_identities=_list_identities,
             get_cartographer=self._get_cartographer,
             pinned_model_fallback=self._config.pinned_model_fallback,
+            publish_hunt_event=self._publish_hunt_event_for(session_name),
         )
         limits = LoopLimits(
             max_steps=self._config.max_steps,
