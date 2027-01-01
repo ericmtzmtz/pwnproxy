@@ -41,8 +41,9 @@ import {
 import { createModelActions, type ProviderListState } from "./modelActions";
 
 /**
- * The four model fields (Provider, Model, Effort, Thinking) as one 2×2 grid
- * that fits the side panel and folds to one column when narrow.
+ * The four model fields: Provider and Model each take the full width of the
+ * side panel so a long provider or model id reads whole, and Effort and
+ * Thinking share a row under them (one column when narrow).
  *
  * Everything offered comes from the server responses handed to it
  * (`providers`, `defaults`, the model list); no list of our own. Which
@@ -470,8 +471,9 @@ export function LlmFields({
       ) : null}
 
       <div class="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2">
-        {/* Provider + Model share one row; the model list spans both columns. */}
-        <div ref={rootRef} class="relative grid min-w-0 grid-cols-1 gap-x-3 gap-y-2 sm:col-span-2 sm:grid-cols-2">
+        {/* Provider and Model each take a full row, one under the other, and
+            the open model list is positioned inside this block. */}
+        <div ref={rootRef} class="col-span-full relative min-w-0">
         {/* --- Provider --- */}
         <div class="min-w-0">
           <label class={FIELD_LABEL_CLS} for={providerIdAttr}>
@@ -530,7 +532,7 @@ export function LlmFields({
         </div>
 
         {/* --- Model --- */}
-        <div ref={modelBoxRef} class="relative min-w-0">
+        <div ref={modelBoxRef} class="relative mt-2 min-w-0">
           <label class={FIELD_LABEL_CLS} for={modelId}>
             Model
           </label>
@@ -564,6 +566,7 @@ export function LlmFields({
                 spellcheck={false}
                 disabled={modelDisabled}
                 value={inputValue}
+                title={draft.model ?? undefined}
                 placeholder={placeholder}
                 ref={inputRef}
                 onFocus={() => {
@@ -694,9 +697,9 @@ export function LlmFields({
             id={listboxId}
             role="listbox"
             aria-label="Models"
-            // The open list is positioned against the Provider + Model block;
-            // it sits right under the Model field and is wide enough for the
-            // long ids, never overflowing the side panel.
+            // The open list is positioned against the Provider + Model block:
+            // right under the Model field, and as wide as that block so the
+            // long ids fit without overflowing the side panel.
             class="llm-model-list absolute right-0 left-0 z-30 max-h-72 overflow-y-auto rounded-md border border-neutral-700 bg-neutral-900 py-1 shadow-xl"
           >
                   {!comboHasRows(matches, useEntry) ? (
@@ -756,7 +759,8 @@ export function LlmFields({
                 </ul>
               ) : null}
         </div>
-        {/* sub-grid closed; Effort and Thinking stay in the outer grid */}
+        {/* Provider + Model block closed; Effort and Thinking follow it in the
+            outer grid, two columns when there is room. */}
 
         {/* --- Effort --- */}
         <div class="min-w-0">
