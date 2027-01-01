@@ -65,6 +65,7 @@ from pwnproxy.services.hunt.service import (
     HuntRunNotFound,
     HuntRunTerminal,
     HuntService,
+    can_decide_approval,
 )
 from pwnproxy.services.pwnagent.events_bus import publish_hunt_events
 from pwnproxy.shared.api_token import SCOPE_AGENT
@@ -334,6 +335,30 @@ def _finding_cvss_is_set_for(mgr: Any) -> Callable[[str], Awaitable[bool | None]
 def _scope_of(request: Request) -> str | None:
     """Token scope published by the auth middleware (``None`` fails closed)."""
     return getattr(request.state, "scope", None)
+
+
+def _is_person(request: Request) -> bool:
+    """Whether the caller is a person (a ``full`` token), not an agent's.
+
+    The agent scope is the MCP's token; every other authenticated caller
+    counts as a person. Fail closed: no scope at all (auth middleware not
+    run) is not a person.
+    """
+    scope = _scope_of(request)
+    return scope is not None and scope != SCOPE_AGENT
+
+
+def _publish_approvals(item: Any, *, is_person: bool) -> Any:
+    """Stamp ``can_decide`` on an approval item, or on an ``{approvals}`` envelope."""
+    if not isinstance(item, dict):
+        return item
+    if isinstance(item.get("approvals"), list):
+        for row in item["approvals"]:
+            if isinstance(row, dict):
+                row["can_decide"] = can_decide_approval(row, is_person=is_person)
+        return item
+    item["can_decide"] = can_decide_approval(item, is_person=is_person)
+    return item
 
 
 def _invalid_body_error(payload: Any) -> dict[str, Any]:
@@ -744,7 +769,7 @@ async def create_approval(
     except (HuntRunTerminal, HuntApprovalConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     _publish_hunt_events(request, session_id=context.session_name, events=change.events)
-    return change.item
+    return _publish_approvals(change.item, is_person=_is_person(request))
 
 
 @router.get("/runs/{run_id}/approvals")
@@ -756,7 +781,7 @@ async def list_approvals(request: Request, run_id: str):
     except HuntRunNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     _publish_hunt_events(request, session_id=context.session_name, events=change.events)
-    return change.item
+    return _publish_approvals(change.item, is_person=_is_person(request))
 
 
 @router.post("/approvals/{approval_id}/decision")
@@ -788,7 +813,7 @@ async def decide_approval(
     except HuntApprovalConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     _publish_hunt_events(request, session_id=context.session_name, events=change.events)
-    return change.item
+    return _publish_approvals(change.item, is_person=_is_person(request))
 
 
 # ── Budget (D6: declared, not measured or enforced) ─────────────────────────

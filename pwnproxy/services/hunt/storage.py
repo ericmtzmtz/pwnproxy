@@ -185,9 +185,16 @@ class HuntApprovalORM(HuntBase):
     status: Mapped[str] = mapped_column(String(20), default="pending")
     requested_at: Mapped[str] = mapped_column(String(40), default="")
     decided_at: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
-    #: Token scope of whoever decided (``"full"``); pwnproxy is local,
-    #: single-operator, so this is not a user id.
-    decided_by: Mapped[str | None] = mapped_column(String(10), nullable=True, default=None)
+    #: Who is expected to decide: ``"person"``, ``"orchestrator"`` or
+    #: ``"self_cleanup"``. A request always starts as a person's to decide.
+    decider: Mapped[str] = mapped_column(String(20), nullable=False, default="person")
+    #: Why the request was handed over (sanitized free text); ``None`` unless
+    #: a hand-over set it.
+    decider_reason: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    #: Who actually decided: ``"person"`` or ``"orchestrator"`` (the published
+    #: form of the caller's token scope). pwnproxy is local, single-operator,
+    #: so this is not a user id.
+    decided_by: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
     decision_reason: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
     __table_args__ = (
