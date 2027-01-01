@@ -484,6 +484,13 @@ class EffectivePermission:
     ``ask_person`` policy: the question always goes to a person, even in an
     autonomous run. ``decision`` stays ``"ask"`` so the loop needs no change
     today (every ask already pauses for a person); task 2.12 reads the field.
+
+    ``method`` and ``url`` are the request AS RESOLVED by the same
+    :class:`_CallView` the verdict was folded from (never a second read of
+    the stored flow): ``method`` is the view's method, ``None`` when it is
+    ambiguous or unknown; ``url`` is the first target's URL, ``None`` when the
+    call named no target. A local tool has both ``None``. They are what the
+    approver needs to answer the pause without reading the flow again.
     """
 
     decision: Literal["allow", "ask", "deny"]
@@ -493,6 +500,8 @@ class EffectivePermission:
     policy_id: int | None = None
     hook_name: str | None = None
     requires_person: bool = False
+    method: str | None = None
+    url: str | None = None
 
     @property
     def hardened(self) -> bool:
@@ -622,6 +631,11 @@ class _CallView:
     #: True when the request is ambiguous (override header/parameter or a
     #: GET/HEAD with a body): the method counts as unknown (design D8).
     ambiguous: bool = False
+
+    @property
+    def url(self) -> str | None:
+        """The first target's URL, or ``None`` when the call names none."""
+        return self.targets[0].url or None if self.targets else None
 
 
 def _read_call_view(definition: ToolDefinition, validated: Any) -> _CallView:
@@ -912,6 +926,7 @@ async def calculate_effective_permission(
     method = view.method
     ambiguous = view.ambiguous
     hosts = view.hosts
+    resolved_url = view.url
 
     # 1) Role mode (a missing row is ``deny`` -- the catalog is opt-in).
     try:
@@ -1029,6 +1044,8 @@ async def calculate_effective_permission(
         policy_id=policy_id,
         hook_name=hook_name,
         requires_person=requires_person,
+        method=method,
+        url=resolved_url,
     )
 
 
