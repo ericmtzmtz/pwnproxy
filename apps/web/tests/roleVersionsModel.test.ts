@@ -4,6 +4,7 @@ import { LlmRequestError } from "../src/api/ai/errorDetail.ts";
 import {
   DIFF_SCROLL_LINES,
   IDENTICAL_TEXT,
+  ONLY_LINE_BREAK_TEXT,
   RESTORE_NOTES,
   Ticket,
   VERSION_PAGE_SIZE,
@@ -12,6 +13,7 @@ import {
   authorText,
   canRestore,
   canWriteRestore,
+  diffBlock,
   diffIsHuge,
   diffLines,
   fieldHasLineDiff,
@@ -194,6 +196,171 @@ test("diffLines: inside a hunk a `+++` line is an addition, not a header", () =>
     // The `@@ -1 +1 @@` short form is normalized with its count on both sides.
     { kind: "meta", text: "@@ -1,1 +1,1 @@" },
     { kind: "add", text: "++plus" },
+  ]);
+});
+
+// ── The final line break is not a change ──────────────────────────────────────
+
+test("diffLines: adding lines after a prompt with no trailing newline does NOT paint the old last line as changed", () => {
+  // Exactly what `difflib` answers for a prompt that ended without a newline
+  // and grew lines after it (checked against `pwnproxy/services/agents/versions.py`).
+  const text = [
+    "--- v1",
+    "+++ current",
+    "@@ -1,2 +1,4 @@",
+    " Rule 1: a",
+    "-Rule 2: b",
+    "+Rule 2: b",
+    "+Rule 3: c",
+    "+Rule 4: d",
+  ].join("\n");
+  assert.deepEqual(diffLines(text), [
+    { kind: "meta", text: "--- v1" },
+    { kind: "meta", text: "+++ current" },
+    { kind: "meta", text: "@@ -1,2 +1,4 @@" },
+    { kind: "context", text: "Rule 1: a" },
+    // The old last line and its newline-terminated twin are one unchanged line.
+    { kind: "context", text: "Rule 2: b" },
+    { kind: "add", text: "Rule 3: c" },
+    { kind: "add", text: "Rule 4: d" },
+  ]);
+  assert.equal(diffBlock(text).lineBreakOnly, false);
+});
+
+test("diffLines: a line that differs only by a trailing space is NOT collapsed (real change)", () => {
+  const text = [
+    "--- v1",
+    "+++ current",
+    "@@ -1,2 +1,4 @@",
+    " Rule 1: a",
+    "-Rule 2: b",
+    "+Rule 2: b ",
+    "+Rule 3: c",
+  ].join("\n");
+  assert.deepEqual(diffLines(text), [
+    { kind: "meta", text: "--- v1" },
+    { kind: "meta", text: "+++ current" },
+    { kind: "meta", text: "@@ -1,2 +1,4 @@" },
+    { kind: "context", text: "Rule 1: a" },
+    { kind: "del", text: "Rule 2: b" },
+    { kind: "add", text: "Rule 2: b " },
+    { kind: "add", text: "Rule 3: c" },
+  ]);
+});
+
+test("diffLines: a trailing space on the ADDED side is not the same line either", () => {
+  const text = "--- v1\n+++ current\n@@ -1,1 +1,1 @@\n-Rule 2: b\n+Rule 2: b ";
+  assert.deepEqual(diffLines(text), [
+    { kind: "meta", text: "--- v1" },
+    { kind: "meta", text: "+++ current" },
+    { kind: "meta", text: "@@ -1,1 +1,1 @@" },
+    { kind: "del", text: "Rule 2: b" },
+    { kind: "add", text: "Rule 2: b " },
+  ]);
+});
+
+test("diffLines: a diff whose ONLY change is the final line break says so, not an empty diff", () => {
+  const text = "--- v1\n+++ current\n@@ -1,2 +1,2 @@\n Rule 1: a\n-Rule 2: b\n+Rule 2: b";
+  assert.equal(ONLY_LINE_BREAK_TEXT, "Only the final line break changed.");
+  assert.equal(diffBlock(text).lineBreakOnly, true);
+  assert.deepEqual(diffLines(text), [{ kind: "context", text: "Only the final line break changed." }]);
+});
+
+test("diffBlock: a real change next to the line-break pair is NOT a line-break-only diff", () => {
+  const text = "--- v1\n+++ current\n@@ -1,2 +1,2 @@\n Rule 1: a\n-old\n+new";
+  assert.equal(diffBlock(text).lineBreakOnly, false);
+  assert.equal(diffBlock("--- v1\n+++ current\n@@ -1,2 +1,2 @@\n Rule 1: a\n Rule 2: b\n").lineBreakOnly, false);
+  assert.equal(diffBlock(null).lineBreakOnly, false);
+});
+
+test("restoreDiffLines: the inverse direction collapses the same pair (first `-` and first `+` identical)", () => {
+  // Forward: context, `-X`, `+X`, `+Y`. Restoring paints what goes away first:
+  // the forward `+` lines become `-` (`X`, `Y`), then the forward `-` line
+  // becomes `+` (`X`). The FIRST `-` and the FIRST `+` are the same line: it is
+  // painted once as context, then the rest of the `-` (`Y`).
+  const forward = [
+    "--- v1",
+    "+++ current",
+    "@@ -1,2 +1,3 @@",
+    " Rule 1: a",
+    "-Rule 2: b",
+    "+Rule 2: b",
+    "+Rule 3: c",
+  ].join("\n");
+  assert.deepEqual(restoreDiffLines(forward, "v1", "current"), [
+    { kind: "meta", text: "--- current" },
+    { kind: "meta", text: "+++ v1" },
+    { kind: "meta", text: "@@ -1,3 +1,2 @@" },
+    { kind: "context", text: "Rule 1: a" },
+    { kind: "context", text: "Rule 2: b" },
+    { kind: "del", text: "Rule 3: c" },
+  ]);
+});
+
+test("diffLines: a version that REMOVED lines after the last one collapses `-X -Y +X` to context X then `-Y`", () => {
+  // A forward diff that removed lines from the end of a prompt with no trailing
+  // newline: `-X` (`X` was the old last line), `-Y`, then `+X` (now terminated).
+  // The first `-` and the first `+` are the same line; only `Y` was removed.
+  const text = [
+    "--- v1",
+    "+++ current",
+    "@@ -1,4 +1,2 @@",
+    " Rule 1: a",
+    "-Rule 2: b",
+    "-Rule 3: c",
+    "+Rule 2: b",
+  ].join("\n");
+  assert.deepEqual(diffLines(text), [
+    { kind: "meta", text: "--- v1" },
+    { kind: "meta", text: "+++ current" },
+    { kind: "meta", text: "@@ -1,4 +1,2 @@" },
+    { kind: "context", text: "Rule 1: a" },
+    { kind: "context", text: "Rule 2: b" },
+    { kind: "del", text: "Rule 3: c" },
+  ]);
+  assert.equal(diffBlock(text).lineBreakOnly, false);
+});
+
+test("restoreDiffLines: removing lines in the restore direction (`-X +X +Y` forward) collapses too", () => {
+  // Forward `-X` then `+X` then `+Y` is the restore reading of an append: a
+  // restore that removes the appended lines. The last `-` is `Y`, not `X`; the
+  // first `-` and the first `+` are the same line.
+  const text = "--- v1\n+++ current\n@@ -1,2 +1,3 @@\n Rule 1: a\n-Rule 2: b\n+Rule 2: b\n+Rule 3: c";
+  assert.deepEqual(restoreDiffLines(text, "v1", "current"), [
+    { kind: "meta", text: "--- current" },
+    { kind: "meta", text: "+++ v1" },
+    { kind: "meta", text: "@@ -1,3 +1,2 @@" },
+    { kind: "context", text: "Rule 1: a" },
+    { kind: "context", text: "Rule 2: b" },
+    { kind: "del", text: "Rule 3: c" },
+  ]);
+});
+
+test("restoreDiffLines: a line that differs only by a space is NOT collapsed in the restore direction", () => {
+  const forward = [
+    "--- v1",
+    "+++ current",
+    "@@ -1,2 +1,3 @@",
+    " Rule 1: a",
+    "-Rule 2: b",
+    "+Rule 2: b ",
+    "+Rule 3: c",
+  ].join("\n");
+  assert.deepEqual(restoreDiffLines(forward, "v1", "current"), [
+    { kind: "meta", text: "--- current" },
+    { kind: "meta", text: "+++ v1" },
+    { kind: "meta", text: "@@ -1,3 +1,2 @@" },
+    { kind: "context", text: "Rule 1: a" },
+    { kind: "del", text: "Rule 2: b " },
+    { kind: "del", text: "Rule 3: c" },
+    { kind: "add", text: "Rule 2: b" },
+  ]);
+});
+
+test("restoreDiffLines: a diff whose ONLY change is the final line break says so in the restore direction too", () => {
+  const forward = "--- v1\n+++ current\n@@ -1,2 +1,2 @@\n Rule 1: a\n-Rule 2: b\n+Rule 2: b";
+  assert.deepEqual(restoreDiffLines(forward, "v1", "current"), [
+    { kind: "context", text: "Only the final line break changed." },
   ]);
 });
 

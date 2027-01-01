@@ -110,6 +110,74 @@ export interface DiffBlock {
    * header is painted for it.
    */
   implicitHunk: boolean;
+  /**
+   * True when every change in the diff is the missing (or extra) final line
+   * break: `difflib` pairs the last line of a prompt, which has no trailing
+   * newline, with the same line that now has one, as `-line` then `+line`. The
+   * lines are identical (they differ only in the break itself), so nothing
+   * visible changed.
+   */
+  lineBreakOnly: boolean;
+}
+
+/**
+ * Whether a changed block is the line-break signature: one `-X` and one `+X`
+ * with the same text character by character, nothing else in the block. That
+ * is the pair `difflib` makes when the last line gains or loses its newline —
+ * `-X` then `+X` forward, `-X` then `+X` in the restore reading too (the
+ * restore inverts both lines of the same pair). Spaces are compared like any
+ * other character, so a line that really changed one is never taken for
+ * identical.
+ */
+function isLineBreakSignature(dels: string[], adds: string[]): boolean {
+  const lastDel = dels[dels.length - 1];
+  const firstAdd = adds[0];
+  if (lastDel === undefined || firstAdd === undefined) return false;
+  return lastDel === firstAdd && dels.length + adds.length === 2;
+}
+
+/**
+ * One hunk's lines grouped by changed block: the run of `-`/`+` lines between
+ * two context lines (or the hunk's own ends), in the order they were written.
+ */
+function changedBlocks(lines: DiffLine[]): Array<{ dels: string[]; adds: string[] }> {
+  const blocks: Array<{ dels: string[]; adds: string[] }> = [];
+  let dels: string[] = [];
+  let adds: string[] = [];
+  const close = (): void => {
+    if (dels.length === 0 && adds.length === 0) return;
+    blocks.push({ dels, adds });
+    dels = [];
+    adds = [];
+  };
+  for (const line of lines) {
+    if (line.kind === "context" || line.kind === "meta") {
+      close();
+    } else if (line.kind === "del") {
+      dels.push(line.text);
+    } else {
+      adds.push(line.text);
+    }
+  }
+  close();
+  return blocks;
+}
+
+/**
+ * Whether the diff has changes and every one of them is the line-break
+ * signature (`-X` + `+X`, the same text). The restore reading of that same
+ * block is the same signature (both lines inverted), so one check for the
+ * forward lines covers both directions.
+ */
+function diffIsLineBreakOnly(block: DiffBlock): boolean {
+  let sawChange = false;
+  for (const hunk of block.hunks) {
+    for (const { dels, adds } of changedBlocks(hunk.lines)) {
+      sawChange = true;
+      if (!isLineBreakSignature(dels, adds)) return false;
+    }
+  }
+  return sawChange;
 }
 
 const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
@@ -127,6 +195,7 @@ export function diffBlock(unifiedDiff: string | null | undefined): DiffBlock {
     newHeader: null,
     hunks: [],
     implicitHunk: false,
+    lineBreakOnly: false,
   };
   if (!unifiedDiff) return empty;
   const lines = unifiedDiff.replace(/\r\n/g, "\n").split("\n");
@@ -137,6 +206,7 @@ export function diffBlock(unifiedDiff: string | null | undefined): DiffBlock {
     newHeader: null,
     hunks: [],
     implicitHunk: false,
+    lineBreakOnly: false,
   };
   // Only the two file headers (`---` then `+++`) are recognized, and only as
   // the first two lines (before the first `@@`). From the first hunk on, the
@@ -184,23 +254,99 @@ export function diffBlock(unifiedDiff: string | null | undefined): DiffBlock {
     }
     hunk.lines.push(line);
   }
+  // A diff whose changes are all the line-break signature (`-X` + `+X`, the
+  // same text) has nothing visible to show: the break is the only change, and
+  // both directions say so instead of painting an empty diff.
+  block.lineBreakOnly = diffIsLineBreakOnly(block);
   return block;
 }
 
 /**
- * Line-kind reading of a `unified_diff` string. Nothing is interpreted as
- * HTML here or anywhere: every line is painted as JSX text, so markup inside
- * a prompt or a skill stays literal text.
+ * The lines a diff paints (`-` before `+` inside every block, as a unified diff
+ * writes them). A block adding lines after the last one, when the prompt had no
+ * trailing newline, makes `difflib` report the old last line as deleted and the
+ * same line, now newline-terminated, as added — the two would read as a changed
+ * line that was not changed; the same happens in reverse when a version removed
+ * lines after the last one. `linesWithoutLineBreakSignature` collapses both
+ * shapes; spaces count, so a line that really changed one keeps both paints. A
+ * diff whose only change is that final line break paints `ONLY_LINE_BREAK_TEXT`
+ * instead of an empty diff.
  */
 export function diffLines(unifiedDiff: string | null | undefined): DiffLine[] {
   const block = diffBlock(unifiedDiff);
+  if (block.lineBreakOnly) return [{ kind: "context", text: ONLY_LINE_BREAK_TEXT }];
   const out: DiffLine[] = [];
   if (block.oldHeader !== null) out.push({ kind: "meta", text: block.oldHeader });
   if (block.newHeader !== null) out.push({ kind: "meta", text: block.newHeader });
   for (const hunk of block.hunks) {
     if (!block.implicitHunk) out.push({ kind: "meta", text: hunkHeader(hunk) });
-    out.push(...hunk.lines);
+    for (const line of linesWithoutLineBreakSignature(hunk.lines)) out.push(line);
   }
+  return out;
+}
+
+/**
+ * A hunk's lines with the line-break signature of a block collapsed. A block is
+ * the run of `-`/`+` lines between two context lines. Two shapes occur for the
+ * final line break, and both paint the unchanged line once as context:
+ *
+ * (a) the FIRST `-` and the FIRST `+` have the same text (`-X -Y +X …`, the
+ *     restore reading of a forward `-X +X +Y`, and the forward reading when a
+ *     version removed lines after the last one): context X first, then the rest
+ *     of the `-` lines, then the rest of the `+` lines;
+ * (b) otherwise the LAST `-` and the FIRST `+` are the same line (`-X +X …`,
+ *     the forward reading when lines were appended after the last one): the
+ *     `-` lines before it, then the line once as context, then the rest of the
+ *     `+` lines.
+ *
+ * Every comparison is character by character (spaces count), and every other
+ * line is kept exactly as it came.
+ */
+function linesWithoutLineBreakSignature(lines: DiffLine[]): DiffLine[] {
+  const out: DiffLine[] = [];
+  let dels: DiffLine[] = [];
+  let adds: DiffLine[] = [];
+  const flush = (): void => {
+    const firstDel = dels[0];
+    const lastDel = dels[dels.length - 1];
+    const firstAdd = adds[0];
+    if (
+      firstDel !== undefined &&
+      firstAdd !== undefined &&
+      dels.length + adds.length >= 2 &&
+      firstDel.text === firstAdd.text
+    ) {
+      out.push({ kind: "context", text: firstDel.text });
+      for (let i = 1; i < dels.length; i += 1) out.push(dels[i]);
+      for (let i = 1; i < adds.length; i += 1) out.push(adds[i]);
+    } else if (
+      lastDel !== undefined &&
+      firstAdd !== undefined &&
+      dels.length + adds.length >= 2 &&
+      lastDel.text === firstAdd.text
+    ) {
+      for (let i = 0; i < dels.length - 1; i += 1) out.push(dels[i]);
+      out.push({ kind: "context", text: lastDel.text });
+      for (let i = 1; i < adds.length; i += 1) out.push(adds[i]);
+    } else {
+      for (const line of dels) out.push(line);
+      for (const line of adds) out.push(line);
+    }
+    dels = [];
+    adds = [];
+  };
+  for (const line of lines) {
+    if (line.kind === "del") {
+      dels.push(line);
+    } else if (line.kind === "add") {
+      adds.push(line);
+    } else {
+      // A context or meta line closes the block it sits in.
+      flush();
+      out.push(line);
+    }
+  }
+  flush();
   return out;
 }
 
@@ -228,6 +374,7 @@ export function restoreDiffLines(
   toLabel: string,
 ): DiffLine[] {
   const block = diffBlock(unifiedDiff);
+  if (block.lineBreakOnly) return [{ kind: "context", text: ONLY_LINE_BREAK_TEXT }];
   const out: DiffLine[] = [];
   if (block.oldHeader !== null) {
     // `--- v3\t(timestamp)` → `--- current\t(timestamp)`: only the label moves.
@@ -280,7 +427,12 @@ export function restoreDiffLines(
     }
     flush();
   }
-  return out;
+  // The final line break is not a change in either direction. The forward pair
+  // `-X` then `+X` reads here as the forward `+` lines first (`-`), then the
+  // forward `-` line last (`+`): `-X -Y +X` for a forward `-X +X +Y`. The first
+  // `-` and the first `+` are the same line, so the block paints it once, as
+  // context, then the rest of the `-` and the rest of the `+` lines.
+  return linesWithoutLineBreakSignature(out);
 }
 
 /** «Default» for an all-null `llm`; otherwise `provider/model` plus the parts set. */
@@ -594,6 +746,12 @@ export function diffIsHuge(unifiedDiff: string | null | undefined): boolean {
 
 /** The «identical» body text. */
 export const IDENTICAL_TEXT = "No differences";
+
+/**
+ * Shown in place of a diff whose only change is the final line break (the
+ * server's `difflib` pairs the last line with its newline-terminated twin).
+ */
+export const ONLY_LINE_BREAK_TEXT = "Only the final line break changed.";
 
 // ── Unsaved changes of the panel ─────────────────────────────────────────────
 
