@@ -2,18 +2,24 @@
 
 Policies are data rows in the global ``agents.db`` (``agent_policies``, next
 to the role catalog -- see :mod:`pwnproxy.services.pwnagent.permissions`):
-``{role?, tool?, host_glob?, method?, effect, reason, enabled}`` with
-``effect`` in ``ask`` / ``deny``. They only ever HARDEN a call: a policy can
-never allow what the role denies.
+``{role?, tool?, host_glob?, method?, except_methods?, effect, reason,
+enabled}`` with ``effect`` in ``ask`` / ``ask_person`` / ``deny``. They only
+ever HARDEN a call: a policy can never allow what the role denies.
 
 Five routes; reads accept any token, writes need ``full`` (the same token
 split as the role catalog). Error order, same as the siblings: body ``422``
 (a malformed body beats the scope error) -> scope ``403`` -> ``404`` unknown
-policy id. A body with **no filter at all** (no role, tool, host_glob or
-method) is ``422``, and so is ``effect: allow``. ``tool`` must be a real tool
-of the registry and ``role`` a role of the catalog (``422`` naming the value)
--- a policy that names something that never matches would make the author
-believe the target is protected.
+policy id. A body with **no filter at all** (no role, tool, host_glob, method
+or except_methods) is ``422``, and so is ``effect: allow``. ``tool`` must be a
+real tool of the registry and ``role`` a role of the catalog (``422`` naming
+the value) -- a policy that names something that never matches would make the
+author believe the target is protected.
+
+``except_methods`` (design D8) is a NON-EMPTY list of HTTP method tokens,
+exclusive with ``method``; it covers every call whose method is not in the
+list or cannot be determined. ``ask_person`` always asks a person, even in an
+autonomous run (the loop receives ``decision="ask"`` with
+``requires_person=True``).
 
 The storage shares the role catalog's engine (``app.state.agents_storage``):
 policies live in the SAME ``agents.db`` file, never in a second one.
@@ -67,6 +73,9 @@ class PolicyRequest(BaseModel):
     tool: str | None = Field(default=None, max_length=120)
     host_glob: str | None = Field(default=None, max_length=253)
     method: str | None = Field(default=None, max_length=16)
+    #: Design D8: every method EXCEPT these (non-empty, exclusive with
+    #: ``method``). Each item is validated like ``method``.
+    except_methods: list[str] | None = Field(default=None)
     effect: str = Field(default="deny")
     reason: str = Field(default="", max_length=500)
     enabled: bool = True
@@ -79,6 +88,7 @@ class PolicyRequest(BaseModel):
                 tool=self.tool,
                 host_glob=self.host_glob,
                 method=self.method,
+                except_methods=self.except_methods,
                 effect=self.effect,
                 reason=self.reason,
                 enabled=self.enabled,
@@ -96,6 +106,7 @@ def _policy_input(body: PolicyRequest) -> PolicyInput:
             tool=body.tool,
             host_glob=body.host_glob,
             method=body.method,
+            except_methods=body.except_methods,
             effect=body.effect,
             reason=body.reason,
             enabled=body.enabled,

@@ -546,9 +546,23 @@ class AgentsStorage:
                     if column.name in existing or column.primary_key:
                         continue
                     ddl = _column_ddl(column)
-                    await conn.execute(
-                        text(f"ALTER TABLE {table.name} ADD COLUMN {column.name} {ddl}")
-                    )
+                    try:
+                        await conn.execute(
+                            text(f"ALTER TABLE {table.name} ADD COLUMN {column.name} {ddl}")
+                        )
+                    except Exception as exc:  # noqa: BLE001 - only the duplicate-column race is tolerated
+                        # Two stores can migrate the same file at once (the role
+                        # catalog and the policy store both open agents.db): the
+                        # other one just added this column and the error message
+                        # says so. Every other failure is real and re-raised.
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
+                        logger.info(
+                            "Migrated %s table: %s column already added by another store",
+                            table.name,
+                            column.name,
+                        )
+                        continue
                     added += 1
                     logger.info("Migrated %s table: added %s column", table.name, column.name)
         return added
