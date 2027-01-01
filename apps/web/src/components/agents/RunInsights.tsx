@@ -409,7 +409,11 @@ function RoleRow({
         {costText(row.cost)}
         {unknownNote !== null && unknownTitle !== null && (
           <>
-            <span class="block text-[10.5px] text-muted-600" aria-hidden="true">
+            <span
+              class="block text-[10.5px] text-muted-600"
+              aria-hidden="true"
+              title={unknownTitle}
+            >
               {unknownNote}
             </span>
             <span class="sr-only">{unknownTitle}</span>
