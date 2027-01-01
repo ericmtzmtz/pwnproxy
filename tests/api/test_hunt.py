@@ -324,6 +324,8 @@ class TestRuns:
                 "pause_reason": None,
                 "pause_since": None,
                 "end_reason": None,
+                "run_mode": None,
+                "run_limits": None,
             },
             {"runs": [created], "total": 1},
             created,

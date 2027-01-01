@@ -81,6 +81,12 @@ class HuntRunORM(HuntBase):
     #: that sets a terminal ``status``. ``None`` until then, and for receiver
     #: rows that ended before this column existed. Additive on old tables.
     end_reason: Mapped[str | None] = mapped_column(String(40), nullable=True, default=None)
+    #: Mode and limits the run keeps as its own copy, taken when it was
+    #: launched (``pwnproxy.services.pwnagent.run_settings``). ``run_limits``
+    #: is the JSON object of the five limits; both ``NULL`` for a run created
+    #: before these columns existed. Additive on old tables.
+    run_mode: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
+    run_limits: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
 
     __table_args__ = (
         # One active pwnagent run at a time, enforced by the database itself
