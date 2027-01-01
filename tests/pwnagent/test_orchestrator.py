@@ -1213,19 +1213,24 @@ class TestInvalidItemsAndLogging:
             await env.close()
 
     @pytest.mark.asyncio
-    async def test_unknown_extra_field_rejected(self, tmp_path):
+    async def test_unknown_extra_field_is_ignored_not_rejected(self, tmp_path):
+        # D5 amendment (31-dic-2026): an unknown field is dropped and noted; the
+        # action is not aborted -- it still applies with its own fields.
         env = await _make_env(tmp_path)
         try:
             run_id = await env.make_run()
-            llm, reply = _llm_for([{"action": "note", "text": "hi", "bogus": 1}])
-            result = await _turn(env, llm, run_id)
-            assert result == _expected_result(
-                reply,
-                rejected=(RejectedAction(0, "note", "invalid action: bogus unknown field"),),
-                failed=True,
-                error="all actions rejected",
+            llm, reply = _llm_for(
+                [{"action": "note", "text": "hi", "bogus": 1, "expected_tag": "decorative"}]
             )
-            assert await _db_messages(env, run_id) == []
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "note", str(messages[0]["id"])),)
+            )
+            assert (len(messages), messages[0]["body"]) == (1, "hi")
+            assert await _rejection_details(env, run_id) == [
+                "orchestrator_ignored_field: note: bogus, expected_tag unknown field(s) ignored"
+            ]
         finally:
             await env.close()
 
@@ -1244,6 +1249,62 @@ class TestInvalidItemsAndLogging:
             )
             assert await _rejection_details(env, run_id) == [
                 "orchestrator_rejected: note: invalid action: text is required"
+            ]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_missing_required_field_is_still_rejected(self, tmp_path):
+        # Negative case for the D5 amendment (31-dic-2026): only unknown fields
+        # became tolerant. A missing required field is rejected as before.
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [{"action": "create_task", "acceptance": _ACC, "role": "api-audit"}]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "create_task", "invalid action: title is required"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_tasks(env, run_id) == []
+            assert await _rejection_details(env, run_id) == [
+                "orchestrator_rejected: create_task: invalid action: title is required"
+            ]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_unknown_field_does_not_mask_a_missing_required_field(self, tmp_path):
+        # A tolerated extra field must not hide a real validation error: the
+        # action is still rejected, for the missing required field.
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "api-audit",
+                        "expected_tag": "decorative",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "create_task", "invalid action: title is required"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_tasks(env, run_id) == []
+            assert await _rejection_details(env, run_id) == [
+                "orchestrator_ignored_field: create_task: expected_tag unknown field(s) ignored",
+                "orchestrator_rejected: create_task: invalid action: title is required",
             ]
         finally:
             await env.close()
@@ -1486,22 +1547,22 @@ class TestPriorityRange:
 
 class TestUnknownFieldNameTruncation:
     @pytest.mark.asyncio
-    async def test_long_unknown_field_name_is_cut_to_60_chars_in_the_reason(self, tmp_path):
+    async def test_long_unknown_field_name_is_cut_to_60_chars_in_the_note(self, tmp_path):
+        # D5 amendment (31-dic-2026): the name is no longer a rejection reason
+        # but a non-fatal note; it is still model-written text, so the 60-char
+        # bound stays on it.
         env = await _make_env(tmp_path)
         try:
             run_id = await env.make_run()
             llm, reply = _llm_for([{"action": "note", "text": "hi", "x" * 200: 1}])
             result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
             assert result == _expected_result(
-                reply,
-                rejected=(
-                    RejectedAction(0, "note", "invalid action: " + "x" * 60 + " unknown field"),
-                ),
-                failed=True,
-                error="all actions rejected",
+                reply, applied=(AppliedAction(0, "note", str(messages[0]["id"])),)
             )
+            assert (len(messages), messages[0]["body"]) == (1, "hi")
             assert await _rejection_details(env, run_id) == [
-                "orchestrator_rejected: note: invalid action: " + "x" * 60 + " unknown field"
+                "orchestrator_ignored_field: note: " + "x" * 60 + " unknown field(s) ignored"
             ]
         finally:
             await env.close()
