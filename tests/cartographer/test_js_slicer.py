@@ -558,6 +558,11 @@ class TestDenseBundlePerformance:
         so a one-off stall or a busy machine cannot fail the test. Linear
         slicing measures ~3x; without the span bound every anchor re-scans the
         whole bundle and the ratio grows quadratically (~9x for 1:3).
+
+        Up to 7 alternating pairs are sampled, stopping early as soon as
+        ``min(large) <= 5 * min(small)`` after at least 2 pairs: the minimum
+        of only 2 samples is noisy (a CI run measured 5.15x on linear code),
+        while a quadratic regression (~9x) still fails every pair.
         """
         separator = ";const pad = 1;var x = "  # keeps anchors < merge_gap apart
 
@@ -570,13 +575,17 @@ class TestDenseBundlePerformance:
         small_times: list[float] = []
         large_times: list[float] = []
         large_results = []
-        for _ in range(2):
+        for pair in range(7):
             started = time.perf_counter()
             slice_js_bundle(small_source, "dense.js")
             small_times.append(time.perf_counter() - started)
             started = time.perf_counter()
             large_results.append(slice_js_bundle(large_source, "dense.js"))
             large_times.append(time.perf_counter() - started)
+            # Keep the 5x bound; stop early once at least 2 alternating pairs
+            # agree. The minimum of 7 pairs still fails a quadratic (~9x).
+            if pair >= 1 and min(large_times) <= 5 * min(small_times):
+                break
 
         assert min(large_times) <= 5 * min(small_times)
         result = large_results[-1]
