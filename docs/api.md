@@ -2164,7 +2164,6 @@ never the token gate.
 | `PATCH /board/{task_id}` | `{status?, priority?}` (at least one) | `200 task` |
 | `POST /turns` | `{run_id, reason?}` | `202 {turn}` |
 | `GET /turns?run_id=` | — | `200 {data: [turn]}` |
-| `POST /runs/{run_id}/stop` | — | `200 {cancelled_queued, flagged_running}` |
 | `POST /participants` | `{name}` | `201 {id, name, cap}` |
 | `GET /tools` | — | `200 {default_mode, modes, effects, groups, tools}` |
 | `GET /coverage?run_id=` | — | `200 {run_id, available, reason, hosts, gaps, gaps_total}` |
@@ -2234,9 +2233,9 @@ Details that are part of the contract:
   exists for the run, that same turn is returned (`202 {turn}`) instead of creating a second
   one. `409` only when the run is terminal or **braked** (cost/turns run brake engaged or due):
   a brake is answered in chat, not bypassed with "sigue".
-- **`POST /runs/{run_id}/stop`** cancels the queued turn and flags the running one for
-  cooperative cancellation; the run itself stays open (closing it is hunt's close route). The
-  answer says whether each primitive actually found a turn: `{cancelled_queued, flagged_running}`.
+- **Stopping a run's pending work is `POST /runs/{run_id}/pause`** (see *Pause and resume*
+  below): it flags the running turn for cooperative cancellation and leaves the run open
+  (closing it is hunt's close route). There is no separate stop route.
 - **`POST /participants`** (`name` 1..120 chars): the first participant of a session is
   `owner`, the rest `tester`; a duplicate name is `409`. The answer is exactly `{id, name, cap}`.
 
@@ -2261,7 +2260,9 @@ the calls after it get `error: not executed; run paused`. Repeating pause answer
 item. A person pause emits no event.
 
 **Resume** is idempotent when the run is already active (the same item; the scope gate is not
-checked). Resume during `pausing` cancels the pause (the turn keeps running). Otherwise the run
+checked). Resume during `pausing` cancels the pause: if the worker had not cut the turn yet it
+keeps running, and if the cut had already begun that turn ends `cancelled` ("run paused") and a
+new turn continues the same tasks from their checkpoint — no work is lost. Otherwise the run
 goes back to `awaiting_approval` if a pending approval remains, else `running`, and a turn
 continues the tasks kept `in_progress` from their checkpoint (a turn with pending approvals
 does not continue until an approval is decided). A paused run allows kicking another one.

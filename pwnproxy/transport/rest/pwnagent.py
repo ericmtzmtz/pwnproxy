@@ -1,4 +1,4 @@
-"""REST surface of pwnagent (D13): kick, state, chat, board, turns, stop.
+"""REST surface of pwnagent (D13): kick, state, chat, board, turns.
 
 Routes under ``/api/v1/pwnagent`` over the active session's ``hunt.db`` --
 the SAME engine hunt itself uses, so
@@ -625,19 +625,20 @@ def _unusable_models_notice(unusable: list[dict[str, str]]) -> str:
     return "\n".join(lines)
 
 
-def _scope_gate_refusal(context: _PwnAgentContext) -> str | None:
+def _scope_gate_refusal(context: _PwnAgentContext, *, job: str | None) -> str | None:
     """The scope-gate sentence, or ``None`` when the scope allows work (D15).
 
     The target policy's own verdict (scope on with at least one include rule),
     reworded by :func:`build_target_blocked_message`. A missing or
-    non-``ScopeConfig`` scope fails closed (off). Shared by ``kick`` and by
-    ``resume`` (a resume puts a paused run back to work: same gate).
+    non-``ScopeConfig`` scope fails closed (off). Shared by ``kick`` (``job``
+    names it: "Pwnagent not started: ...") and by ``resume`` (``job=None``:
+    the run had already started, so the generic server-state sentence).
     """
     scope = getattr(context.manager, "scope", None) if context.manager is not None else None
     gate = scope.target_gate_code() if isinstance(scope, ScopeConfig) else TARGET_SCOPE_OFF
     if gate is None:
         return None
-    return build_target_blocked_message(gate, job="Pwnagent")
+    return build_target_blocked_message(gate, job=job)
 
 
 def _kick_scope_gate(
@@ -645,7 +646,7 @@ def _kick_scope_gate(
 ) -> None:
     """Kick-only global scope gate (D15): ``409`` unless the scope is on
     with at least one include rule."""
-    refusal = _scope_gate_refusal(context)
+    refusal = _scope_gate_refusal(context, job="Pwnagent")
     if refusal is not None:
         raise HTTPException(status_code=409, detail=refusal)
 
@@ -1325,39 +1326,6 @@ async def list_turns(
     return {"data": change.item["turns"]}
 
 
-@router.post("/runs/{run_id}/stop")
-async def stop_run(
-    request: Request,
-    run_id: str,
-    _participant: dict[str, Any] | None = Depends(_participant_for_write),
-    _full: None = Depends(require_scope("full")),
-):
-    """Stop a run's pending work (D4): cancel its queued turn and flag
-    its running one for cooperative cancellation. The run itself stays
-    open (closing it is hunt's ``POST /runs/{id}/close``).
-
-    Answers ``{cancelled_queued, flagged_running}`` booleans: whether
-    each primitive actually found a turn to act on.
-    """
-    context = _resolve_pwnagent_context(request)
-    try:
-        run_change = await context.hunt.get_run(run_id)
-    except HuntRunNotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    cancelled = await context.service.cancel_queued_turn(run_id)
-    flagged = await context.service.request_turn_cancel(run_id)
-    events = (
-        *run_change.events,
-        *(cancelled.events if cancelled is not None else ()),
-        *(flagged.events if flagged is not None else ()),
-    )
-    _publish_hunt_events(request, session_id=context.session_name, events=events)
-    return {
-        "cancelled_queued": cancelled is not None,
-        "flagged_running": flagged is not None,
-    }
-
-
 # ── Pause / resume (pwnagent-autonomy, contract section 4) ───────────────────
 
 
@@ -1425,10 +1393,13 @@ async def resume_run(
 
     Token ``full``. No body. Answers ``200 {run}`` with the run's
     ``autonomy`` object. Already active: idempotent (the same item, nothing
-    enqueued). Resume during ``pausing`` cancels the pause. Otherwise the run
-    goes back to ``awaiting_approval`` if a pending approval remains, else
-    ``running``, and a turn continues the tasks kept ``in_progress`` from
-    their checkpoint.
+    enqueued). Resume during ``pausing`` cancels the pause: when the worker
+    had not cut the turn yet the turn keeps running, and when the cut had
+    already begun that turn ends ``cancelled`` ("run paused") and a new turn
+    continues the same tasks from their checkpoint -- no work is lost.
+    Otherwise the run goes back to ``awaiting_approval`` if a pending approval
+    remains, else ``running``, and a turn continues the tasks kept
+    ``in_progress`` from their checkpoint.
 
     Errors: ``404`` unknown run; ``409`` ``{code, text}`` --
     ``run_closed``, ``external_run``, ``other_run_active`` (with
@@ -1444,7 +1415,7 @@ async def resume_run(
         outcome = await _resume_run(
             context.engine,
             run_id,
-            scope_gate=lambda: _scope_gate_refusal(context),
+            scope_gate=lambda: _scope_gate_refusal(context, job=None),
             service=context.service,
         )
     except HuntRunNotFound as exc:

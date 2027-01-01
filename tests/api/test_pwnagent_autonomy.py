@@ -574,7 +574,15 @@ class TestResumeScopeGate:
         _pause(client, run_id)
         pwnagent_app.sm.scope = ScopeConfig({"enabled": False, "in_scope": ["*"]})
         response = _resume(client, run_id)
-        assert (response.status_code, response.json()["detail"]["code"]) == (409, "scope_disabled")
+        assert (response.status_code, response.json()) == (
+            409,
+            {
+                "detail": {
+                    "code": "scope_disabled",
+                    "text": "The scope is off. Turn the scope on and add at least one target.",
+                }
+            },
+        )
         # The refused resume changes nothing: the run stays paused and its
         # queued turn was not cancelled by the pause (claim_turn skips it).
         state = client.get(f"{BASE}/state", params={"run_id": run_id}).json()["run"]
@@ -587,7 +595,15 @@ class TestResumeScopeGate:
         _pause(client, run_id)
         pwnagent_app.sm.scope = ScopeConfig({"enabled": True, "in_scope": []})
         response = _resume(client, run_id)
-        assert (response.status_code, response.json()["detail"]["code"]) == (409, "scope_disabled")
+        assert (response.status_code, response.json()) == (
+            409,
+            {
+                "detail": {
+                    "code": "scope_disabled",
+                    "text": "The scope has no include rules. Add at least one target.",
+                }
+            },
+        )
 
     def test_scope_gate_does_not_run_when_already_active(self, pwnagent_app):
         """Idempotent 200 for an active run, even with the scope off."""
