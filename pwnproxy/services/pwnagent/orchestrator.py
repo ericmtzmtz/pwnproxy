@@ -173,8 +173,10 @@ YOLO_ASK_HUMAN_REJECTED = "no person is available in yolo mode"
 #: Author label of the server's own answer in the chat history.
 YOLO_ANSWER_AUTHOR = "orchestrator-mode"
 
-#: Closed field vocabulary per action (D5 table). An action carrying a
-#: field outside its set is schema-invalid, not partially applied.
+#: Closed field vocabulary per action (D5 table): it records which fields each
+#: action reads. Amendment of 31-dic-2026: a field outside its action's set is
+#: no longer schema-invalid -- it is ignored and noted (never applied), so an
+#: otherwise-valid action still runs instead of aborting whole.
 _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
     "create_task": frozenset(
         {
@@ -1687,13 +1689,31 @@ async def _record_rejection(ctx: _TurnContext, index: int, action: str, reason: 
     )
 
 
-def _check_unknown_fields(item: dict[str, Any], action: str) -> None:
+async def _record_ignored_fields(ctx: _TurnContext, action: str, keys: Sequence[str]) -> None:
+    """Note unknown fields on an otherwise-valid action, without a rejection.
+
+    D5 amendment (31-dic-2026): unknown fields are dropped, not rejected, so the
+    action still runs. Mirrored into ``hunt_events`` over the same channel
+    ``_record_rejection`` uses, but ``ctx.rejected`` is never touched -- that
+    list means "this action was not applied".
+    """
+    shown = ", ".join(str(key)[:60] for key in sorted(keys)[:5])
+    more = f" (+{len(keys) - 5} more)" if len(keys) > 5 else ""
+    await ctx.deps.pwnagent.log_rejected_action(
+        ctx.run_id,
+        detail=f"orchestrator_ignored_field: {action}: {shown}{more} unknown field(s) ignored",
+    )
+
+
+def _check_unknown_fields(item: dict[str, Any], action: str) -> tuple[str, ...]:
+    """Sorted unknown field names present in ``item`` (D5 amendment, 31-dic-2026).
+
+    The vocabulary stays closed -- it says which fields one action reads -- but
+    a key outside it no longer aborts the action: it is returned here so the
+    caller can note it, and the action validates and runs with its own fields.
+    """
     allowed = _ALLOWED_FIELDS[action]
-    for key in item:
-        if key not in allowed:
-            # The key is model-written text: bound it in the rejection
-            # reason (and therefore in the hunt event that mirrors it).
-            raise _RejectAction(f"invalid action: {str(key)[:60]} unknown field")
+    return tuple(sorted(str(key) for key in item if key not in allowed))
 
 
 def _required_string(item: dict[str, Any], name: str) -> str:
@@ -2657,7 +2677,11 @@ async def _finish_run(ctx: _TurnContext, index: int, item: dict[str, Any]) -> No
 
 
 async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
-    """Validate (closed schema first) and execute one action."""
+    """Validate (closed schema first) and execute one action.
+
+    Unknown fields are noted, not rejected (D5 amendment, 31-dic-2026): the
+    action keeps its own validation and runs if the rest of it is valid.
+    """
     if not isinstance(item, dict):
         raise _RejectAction("invalid action: item must be an object")
     if "action" not in item or item["action"] is None:
@@ -2669,7 +2693,9 @@ async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
         raise _RejectAction(
             "invalid action: action must be one of " + ", ".join(sorted(ACTION_NAMES))
         )
-    _check_unknown_fields(item, name)
+    unknown_fields = _check_unknown_fields(item, name)
+    if unknown_fields:
+        await _record_ignored_fields(ctx, name, unknown_fields)
     if name == "create_task":
         await _create_task(ctx, index, item)
     elif name == "dispatch_task":
