@@ -41,6 +41,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import Boolean, Integer, Text, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -348,9 +349,11 @@ _COLUMN_DEFAULTS: tuple[tuple[str, str], ...] = (
     ("webhook_url", "TEXT NOT NULL DEFAULT ''"),
 )
 
-#: The all-off row, and the columns it fills.
+#: The all-off row, inserted only when absent (``INSERT OR IGNORE`` on the
+#: ``id = 1`` primary key, so two openers never collide and a stored row is
+#: never overwritten).
 _INSERT_DEFAULTS = (
-    "INSERT INTO notification_settings "
+    "INSERT OR IGNORE INTO notification_settings "
     "(id, enabled, include_details, events_json, "
     "telegram_enabled, telegram_bot_token, telegram_chat_id, "
     "discord_enabled, discord_webhook_url, "
@@ -358,6 +361,10 @@ _INSERT_DEFAULTS = (
     "webhook_enabled, webhook_url) "
     "VALUES (1, 0, 0, '{}', 0, '', '', 0, '', 0, '', 0, '')"
 )
+
+#: SQLite's message for an ``ALTER TABLE ADD COLUMN`` that a concurrent opener
+#: already applied. Anything else stays a real error.
+_DUPLICATE_COLUMN_ERROR = "duplicate column name"
 
 
 def notifications_db_path(config_dir: Any | None = None) -> Path:
@@ -471,7 +478,9 @@ class NotificationSettingsStore:
         """Create ``notification_settings`` (idempotent) and the row if absent.
 
         An older ``notifications.db`` gets any missing column added (additive
-        pass, never a drop) and keeps its stored values.
+        pass, never a drop) and keeps its stored values. Two openers racing on
+        the same file are harmless: the default row uses ``INSERT OR IGNORE``
+        and a column added by the other opener is skipped.
         """
         async with self._engine.begin() as conn:
             await conn.run_sync(
@@ -483,12 +492,18 @@ class NotificationSettingsStore:
             existing = {row[0] for row in result.fetchall()}
             for name, ddl in _COLUMN_DEFAULTS:
                 if name not in existing:
-                    await conn.execute(
-                        text(f"ALTER TABLE notification_settings ADD COLUMN {name} {ddl}")
-                    )
-            seen = await conn.execute(text("SELECT id FROM notification_settings WHERE id = 1"))
-            if seen.fetchone() is None:
-                await conn.execute(text(_INSERT_DEFAULTS))
+                    try:
+                        await conn.execute(
+                            text(f"ALTER TABLE notification_settings ADD COLUMN {name} {ddl}")
+                        )
+                    except OperationalError as exc:
+                        # A concurrent opener got the column in first; only that
+                        # exact refusal is harmless, anything else is a real error.
+                        if _DUPLICATE_COLUMN_ERROR not in str(exc).lower():
+                            raise
+            # ``INSERT OR IGNORE`` on the id primary key: two openers racing
+            # past this point never collide, and a stored row is never touched.
+            await conn.execute(text(_INSERT_DEFAULTS))
 
     async def load(self) -> NotificationSettings:
         """Load the stored settings, or the all-off defaults when there is no row."""

@@ -11,11 +11,15 @@ error message, the test is red.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+from typing import Any
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from pwnproxy.services.pwnagent import notification_settings as ns
@@ -153,6 +157,243 @@ class TestStorage:
                 ]
             assert "telegram_bot_token" in cols
             assert "webhook_url" in cols
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_two_concurrent_openers_do_not_collide(self, config_dir):
+        """Two stores opening one file at once both finish and one row remains.
+
+        Two separate engines on one ``notifications.db``. The table already
+        exists (one earlier opener created it), so both stores go straight to
+        the "is the row already there?" question. A gate makes the second store
+        answer that question while the first one is still holding an empty
+        answer, so both pass the "no row" point before either inserts -- the
+        window the old ``SELECT`` then ``INSERT`` pair lost.
+        """
+        db = config_dir / "notifications.db"
+        engines = [
+            create_async_engine(f"sqlite+aiosqlite:///{db.as_posix()}"),
+            create_async_engine(f"sqlite+aiosqlite:///{db.as_posix()}"),
+        ]
+        async with engines[0].begin() as conn:
+            await conn.run_sync(
+                lambda sync_conn: ns.SettingsBase.metadata.create_all(
+                    sync_conn, checkfirst=True
+                )
+            )
+        stores = [NotificationSettingsStore(engine) for engine in engines]
+        first_asked = asyncio.Event()
+        second_asked = asyncio.Event()
+
+        class _Gate:
+            def __init__(self, mine: asyncio.Event, other: asyncio.Event) -> None:
+                self._mine = mine
+                self._other = other
+
+            async def wait(self) -> None:
+                self._mine.set()
+                await asyncio.wait_for(self._other.wait(), timeout=5)
+
+        class _GatedConnection:
+            def __init__(self, inner: Any, gate: _Gate) -> None:
+                self._inner = inner
+                self._gate = gate
+
+            async def run_sync(self, fn: Any) -> Any:
+                return await self._inner.run_sync(fn)
+
+            async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+                sql = str(statement).strip()
+                if sql == "SELECT id FROM notification_settings WHERE id = 1":
+                    row = await self._inner.execute(statement, *args, **kwargs)
+                    await self._gate.wait()
+                    return row
+                return await self._inner.execute(statement, *args, **kwargs)
+
+        class _GatedTransaction:
+            def __init__(self, transaction: Any, gate: _Gate) -> None:
+                self._transaction = transaction
+                self._gate = gate
+
+            async def __aenter__(self) -> Any:
+                return _GatedConnection(await self._transaction.__aenter__(), self._gate)
+
+            async def __aexit__(self, *exc: Any) -> Any:
+                return await self._transaction.__aexit__(*exc)
+
+        try:
+            for index, (store, engine) in enumerate(zip(stores, engines, strict=True)):
+                gate = _Gate(
+                    first_asked if index == 0 else second_asked,
+                    second_asked if index == 0 else first_asked,
+                )
+                store._engine = type(  # noqa: SLF001 - per-store test seam
+                    "_GatedEngine",
+                    (),
+                    {
+                        "begin": staticmethod(
+                            lambda e=engine, g=gate: _GatedTransaction(e.begin(), g)
+                        )
+                    },
+                )()
+            await asyncio.gather(*(store.create_table() for store in stores))
+            async with engines[0].connect() as conn:
+                rows = (
+                    await conn.execute(text("SELECT id FROM notification_settings"))
+                ).all()
+            assert rows == [(1,)]
+        finally:
+            for engine in engines:
+                await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_stored_row_survives_create_table(self, config_dir):
+        """Re-running ``create_table`` never overwrites what the user saved."""
+        engine = ns.default_notifications_engine(config_dir)
+        store = NotificationSettingsStore(engine)
+        try:
+            await store.create_table()
+            saved = await store.save(
+                apply_patch(
+                    empty_settings(),
+                    {
+                        "enabled": True,
+                        "include_details": True,
+                        "channels": {
+                            "telegram": {"enabled": True, "bot_token": BOT_TOKEN, "chat_id": "9"},
+                            "discord": {"enabled": True, "webhook_url": DISCORD_URL},
+                            "slack": {"enabled": True, "webhook_url": SLACK_URL},
+                            "webhook": {"enabled": True, "url": WEBHOOK_URL},
+                        },
+                    },
+                )
+            )
+            await store.create_table()
+            assert await store.load() == saved
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_column_added_by_a_concurrent_opener_is_ignored(self, config_dir):
+        """A losing ``ADD COLUMN`` race is harmless; other errors still raise.
+
+        The other opener adds ``telegram_bot_token`` between our pragma read and
+        our ``ALTER``, so our ``ALTER`` fails with SQLite's "duplicate column
+        name". That exact refusal is swallowed and the stored row survives. A
+        different ``OperationalError`` still propagates.
+        """
+        db = config_dir / "notifications.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db.as_posix()}")
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "CREATE TABLE notification_settings "
+                        "(id INTEGER PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT 0)"
+                    )
+                )
+                await conn.execute(
+                    text("INSERT INTO notification_settings (id, enabled) VALUES (1, 1)")
+                )
+            race_column = "telegram_bot_token"
+            race_ddl = dict(ns._COLUMN_DEFAULTS)[race_column]  # noqa: SLF001
+            raced = False
+
+            class _RacingConnection:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                async def run_sync(self, fn: Any) -> Any:
+                    return await self._inner.run_sync(fn)
+
+                async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+                    nonlocal raced
+                    sql = str(statement)
+                    prefix = "ALTER TABLE notification_settings ADD COLUMN "
+                    if sql.startswith(f"{prefix}{race_column} ") and not raced:
+                        raced = True
+                        # The concurrent opener got this column in a moment ago.
+                        await self._inner.execute(
+                            text(f"{prefix}{race_column} {race_ddl}")
+                        )
+                    return await self._inner.execute(statement, *args, **kwargs)
+
+            class _RacingTransaction:
+                def __init__(self, transaction: Any) -> None:
+                    self._transaction = transaction
+
+                async def __aenter__(self) -> Any:
+                    return _RacingConnection(await self._transaction.__aenter__())
+
+                async def __aexit__(self, *exc: Any) -> Any:
+                    return await self._transaction.__aexit__(*exc)
+
+            real_begin = engine.begin
+            store = NotificationSettingsStore(engine)
+            store._engine = type(  # noqa: SLF001 - test seam
+                "_Engine",
+                (),
+                {"begin": staticmethod(lambda: _RacingTransaction(real_begin()))},
+            )()
+            try:
+                await store.create_table()
+            except OperationalError as exc:  # pragma: no cover - the reported bug
+                pytest.fail(f"duplicate ADD COLUMN was not ignored: {exc}")
+            assert raced is True
+            loaded = await store.load()
+            assert loaded.enabled is True
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_real_operational_error_from_the_additive_pass_still_raises(self, config_dir):
+        """Only the duplicate-column refusal is tolerated; anything else raises."""
+        db = config_dir / "notifications.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db.as_posix()}")
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "CREATE TABLE notification_settings "
+                        "(id INTEGER PRIMARY KEY, enabled BOOLEAN NOT NULL DEFAULT 0)"
+                    )
+                )
+
+            class _BrokenConnection:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+
+                async def run_sync(self, fn: Any) -> Any:
+                    return await self._inner.run_sync(fn)
+
+                async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+                    sql = str(statement)
+                    if sql.startswith("ALTER TABLE notification_settings ADD COLUMN"):
+                        raise OperationalError(
+                            "stmt", {}, RuntimeError("database or disk is full")
+                        )
+                    return await self._inner.execute(statement, *args, **kwargs)
+
+            class _BrokenTransaction:
+                def __init__(self, transaction: Any) -> None:
+                    self._transaction = transaction
+
+                async def __aenter__(self) -> Any:
+                    return _BrokenConnection(await self._transaction.__aenter__())
+
+                async def __aexit__(self, *exc: Any) -> Any:
+                    return await self._transaction.__aexit__(*exc)
+
+            real_begin = engine.begin
+            store = NotificationSettingsStore(engine)
+            store._engine = type(  # noqa: SLF001 - test seam
+                "_Engine",
+                (),
+                {"begin": staticmethod(lambda: _BrokenTransaction(real_begin()))},
+            )()
+            with pytest.raises(OperationalError, match="database or disk is full"):
+                await store.create_table()
         finally:
             await engine.dispose()
 
