@@ -266,6 +266,8 @@ class TestExceptMethodsMatching:
             policy_id=1,
             hook_name=None,
             requires_person=False,
+            method="POST",
+            url="https://shop.example.test/api/cart",
         )
 
     async def test_except_methods_get_does_not_cover_a_stored_get_flow(self) -> None:
@@ -278,7 +280,14 @@ class TestExceptMethodsMatching:
             policies=[_policy(except_methods=("GET",), effect="ask")],
             flow_reader=_reader({1: _FLOW_GET}),
         )
-        assert result == EffectivePermission(decision="allow", source="role", source_id=None, reason=None)
+        assert result == EffectivePermission(
+            decision="allow",
+            source="role",
+            source_id=None,
+            reason=None,
+            method="GET",
+            url="https://shop.example.test/api/orders",
+        )
 
     async def test_explicit_method_argument_wins_over_the_flow(self) -> None:
         """A GET flow replayed with an explicit ``method='POST'`` is a POST."""
@@ -574,7 +583,14 @@ class TestUnknownMethodHardens:
                 )
             ],
         )
-        assert result == EffectivePermission(decision="allow", source="role", source_id=None, reason=None)
+        assert result == EffectivePermission(
+            decision="allow",
+            source="role",
+            source_id=None,
+            reason=None,
+            method=None,  # an override header makes the method unknown
+            url="http://shop.example.test/a",
+        )
 
     async def test_deny_except_methods_matches_an_unknown_method(self) -> None:
         # ``except_methods`` ["GET"] covers every non-GET; an unknown method is
@@ -630,7 +646,14 @@ class TestFlowReaderIsPerRegistry:
             get_role_mode=_RoleModes(),
             policies=[_policy(id=1, tool="replay_flow", except_methods=("GET",), effect="ask")],
         )
-        assert result == EffectivePermission(decision="allow", source="role", source_id=None, reason=None)
+        assert result == EffectivePermission(
+            decision="allow",
+            source="role",
+            source_id=None,
+            reason=None,
+            method="GET",
+            url="https://shop.example.test/api/orders",
+        )
 
     async def test_the_definition_carries_the_reader_and_it_is_not_published(self) -> None:
         registry = build_tool_registry(_Api({"7": dict(_FLOW_GET)}), wait_s=0)

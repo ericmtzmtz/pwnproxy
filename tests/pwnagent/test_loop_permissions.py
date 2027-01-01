@@ -35,6 +35,7 @@ from pwnproxy.services.pwnagent.loop import (
     LoopLimits,
     LoopOutcome,
     LoopResult,
+    PendingApproval,
     ResumeInput,
     SpecialistLoop,
 )
@@ -198,7 +199,7 @@ def _test_llm_settings():
     )
 
 
-def _loop(env: _Env, fake: FakeLLMClient, *, get_policies=None):
+def _loop(env: _Env, fake: FakeLLMClient, *, get_policies=None, registry=None):
     # The REAL production recorder from turn.py: the same callback the worker
     # wires, so these tests cover the hunt_events contract end to end.
     deps = OrchestratorDeps(
@@ -222,7 +223,7 @@ def _loop(env: _Env, fake: FakeLLMClient, *, get_policies=None):
             {"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}
         ),
         llm=fake,
-        registry=_registry(env.recorder),
+        registry=registry if registry is not None else _registry(env.recorder),
         limits=LoopLimits(),
         get_policies=get_policies if get_policies is not None else (
             lambda: env.policies.list_policies(enabled_only=True)
@@ -310,6 +311,12 @@ async def test_policy_ask_pauses_for_approval_without_executing(make_env):
     assert result == LoopResult(
         outcome=LoopOutcome.NEEDS_APPROVAL,
         pending_call=_call("c1", "repeater_send", {"url": "https://example.com/a"}),
+        pending_approval=PendingApproval(
+            requires_person=False,
+            reason="confirm each send",
+            method=None,
+            url="https://example.com/a",
+        ),
         steps=1,
         cost_unknown_calls=1,
         model="fake-1",
@@ -488,3 +495,158 @@ async def test_role_only_decision_is_not_recorded_as_hardened(make_env):
     ]
     assert hardened == []
     assert env.hardened == []
+
+
+# ── What the approver needs (pending_approval) ────────────────────────────────
+
+
+def _replay_registry(recorder, flow: dict) -> dict[str, ToolDefinition]:
+    """`_registry` plus a ``replay_flow`` whose stored flow is *flow*."""
+    from pwnproxy.services.pwnagent.tools import ReplayFlowArgs, replay_flow_targets
+
+    registry = _registry(recorder)
+    registry["replay_flow"] = ToolDefinition(
+        name="replay_flow",
+        description="Replay a stored flow.",
+        tool_class="request",
+        args_model=ReplayFlowArgs,
+        handler=_handler(recorder, "replay_flow"),
+        targets=replay_flow_targets,
+        server_judged="replays a stored flow: without url the destination is server-owned",
+        flow_reader=lambda flow_id: flow if int(flow_id) == 7 else None,
+    )
+    return registry
+
+
+@pytest.mark.asyncio
+async def test_ask_person_policy_pauses_with_requires_person_and_reason(make_env):
+    env = await make_env(subdir="ask-person")
+    await env.policies.create_policy(
+        validate_policy(tool="repeater_send", effect="ask_person", reason="a person confirms this send")
+    )
+    fake = FakeLLMClient([_resp(calls=[_call("c1", "repeater_send", {"url": "https://example.com/a"})])])
+    result = await _loop(env, fake).run(env.task_id)
+    assert result == LoopResult(
+        outcome=LoopOutcome.NEEDS_APPROVAL,
+        pending_call=_call("c1", "repeater_send", {"url": "https://example.com/a"}),
+        pending_approval=PendingApproval(
+            requires_person=True,
+            reason="a person confirms this send",
+            method=None,
+            url="https://example.com/a",
+        ),
+        steps=1,
+        cost_unknown_calls=1,
+        model="fake-1",
+    )
+    assert _executed(env) == []
+
+
+@pytest.mark.asyncio
+async def test_normal_ask_replay_flow_reports_the_stored_flows_method_and_url(make_env):
+    """A replay_flow without method/url args: the approver sees the flow's own."""
+    env = await make_env(subdir="ask-replay", modes={"replay_flow": "ask"})
+    flow = {
+        "method": "POST",
+        "url": "https://shop.example.test/api/cart",
+        "request_headers": {"Host": "shop.example.test", "Content-Type": "application/json"},
+        "request_body": '{"qty": 1}',
+    }
+    fake = FakeLLMClient([_resp(calls=[_call("c1", "replay_flow", {"flow_id": 7})])])
+    result = await _loop(
+        env, fake, registry=_replay_registry(env.recorder, flow)
+    ).run(env.task_id)
+    assert result == LoopResult(
+        outcome=LoopOutcome.NEEDS_APPROVAL,
+        pending_call=_call("c1", "replay_flow", {"flow_id": 7}),
+        pending_approval=PendingApproval(
+            requires_person=False,
+            reason=None,
+            method="POST",
+            url="https://shop.example.test/api/cart",
+        ),
+        steps=1,
+        cost_unknown_calls=1,
+        model="fake-1",
+    )
+    assert _executed(env) == []
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_round_trip_keeps_pending_approval(make_env):
+    env = await make_env(subdir="approval-round-trip")
+    await env.policies.create_policy(
+        validate_policy(tool="repeater_send", effect="ask_person", reason="a person confirms this send")
+    )
+    fake = FakeLLMClient([_resp(calls=[_call("c1", "repeater_send", {"url": "https://example.com/a"})])])
+    first = await _loop(env, fake).run(env.task_id)
+    assert first.pending_approval == PendingApproval(
+        requires_person=True,
+        reason="a person confirms this send",
+        method=None,
+        url="https://example.com/a",
+    )
+    # The checkpoint the loop wrote holds the same values, and an approval wait
+    # reloaded from it (no resume) returns the same pending_approval.
+    saved = await env.stored_state()
+    assert saved["pending"]["pending_approval"] == {
+        "requires_person": True,
+        "reason": "a person confirms this send",
+        "method": None,
+        "url": "https://example.com/a",
+    }
+    again = await _loop(env, FakeLLMClient([])).run(env.task_id)
+    assert again.pending_approval == first.pending_approval
+
+
+@pytest.mark.asyncio
+async def test_an_old_approval_checkpoint_decodes_to_requires_person(make_env):
+    """A checkpoint saved before ``pending_approval`` existed: a person decides."""
+    env = await make_env(subdir="old-checkpoint", modes={"repeater_send": "ask"})
+    fake = FakeLLMClient([_resp(calls=[_call("c1", "repeater_send", {"url": "https://example.com/a"})])])
+    first = await _loop(env, fake).run(env.task_id)
+    assert first.outcome is LoopOutcome.NEEDS_APPROVAL
+
+    saved = await env.stored_state()
+    saved["pending"].pop("pending_approval")
+    await env.service.patch_task(env.task_id, agent_state=saved)
+
+    again = await _loop(env, FakeLLMClient([])).run(env.task_id)
+    assert again.pending_approval == PendingApproval(
+        requires_person=True, reason=None, method=None, url=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_resume_not_by_person_of_a_now_ask_person_call_never_executes(make_env):
+    env = await make_env(subdir="resume-by-person-false", modes={"repeater_send": "ask"})
+    fake1 = FakeLLMClient([_resp(calls=[_call("c1", "repeater_send", {"url": "https://example.com/a"})])])
+    first = await _loop(env, fake1).run(env.task_id)
+    assert first.outcome is LoopOutcome.NEEDS_APPROVAL
+    # While it waits, the verdict turns into one that needs a person.
+    await env.policies.create_policy(
+        validate_policy(tool="repeater_send", effect="ask_person", reason="a person confirms this send")
+    )
+    fake2 = FakeLLMClient([_resp(calls=[_finish()])])
+    second = await _loop(env, fake2).run(
+        env.task_id, resume=ResumeInput(kind="approved", by_person=False)
+    )
+    assert _executed(env) == []
+    messages = _tool_messages(fake2.calls[0].messages)
+    assert messages["c1"].content == "error: this request needs a person's approval; not executed"
+    assert second.outcome is LoopOutcome.DONE
+
+
+@pytest.mark.asyncio
+async def test_resume_by_person_executes_a_now_ask_person_call(make_env):
+    env = await make_env(subdir="resume-by-person-true", modes={"repeater_send": "ask"})
+    fake1 = FakeLLMClient([_resp(calls=[_call("c1", "repeater_send", {"url": "https://example.com/a"})])])
+    first = await _loop(env, fake1).run(env.task_id)
+    assert first.outcome is LoopOutcome.NEEDS_APPROVAL
+    await env.policies.create_policy(
+        validate_policy(tool="repeater_send", effect="ask_person", reason="a person confirms this send")
+    )
+    fake2 = FakeLLMClient([_resp(calls=[_finish()])])
+    second = await _loop(env, fake2).run(env.task_id, resume=ResumeInput(kind="approved"))
+    assert _executed(env) == ["repeater_send"]
+    assert second.outcome is LoopOutcome.DONE

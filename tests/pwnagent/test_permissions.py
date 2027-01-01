@@ -290,7 +290,14 @@ class TestEffectivePermission:
             tool="trigger_scan",
             get_role_mode=_RoleModes({("api-audit", "trigger_scan"): "allow"}),
         )
-        assert result == EffectivePermission(decision="allow", source="role", source_id=None, reason=None)
+        assert result == EffectivePermission(
+            decision="allow",
+            source="role",
+            source_id=None,
+            reason=None,
+            method="GET",
+            url="https://example.com/a",
+        )
         assert result.hardened is False
 
     async def test_missing_role_row_is_deny(self) -> None:

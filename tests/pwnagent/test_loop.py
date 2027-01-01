@@ -31,6 +31,7 @@ from pwnproxy.services.pwnagent.loop import (
     LoopOutcome,
     LoopProgress,
     LoopResult,
+    PendingApproval,
     ResumeInput,
     SpecialistLoop,
 )
@@ -987,6 +988,7 @@ async def test_ask_mode_pauses_without_executing_and_saves_pending(make_env):
     assert result == LoopResult(
         outcome=LoopOutcome.NEEDS_APPROVAL,
         pending_call=_call("c_search", "search_flows", {"host": "example.com"}),
+        pending_approval=PendingApproval(requires_person=False),
         steps=1,
         cost_usd=0.0625,
         model="fake-1",
@@ -1010,6 +1012,7 @@ async def test_pending_without_resume_returns_the_wait_without_calling_the_model
     assert result == LoopResult(
         outcome=LoopOutcome.NEEDS_APPROVAL,
         pending_call=_call("c_search", "search_flows", {"host": "example.com"}),
+        pending_approval=PendingApproval(requires_person=False),
         steps=1,
         model="fake-1",
     )
@@ -1142,6 +1145,7 @@ async def test_a_second_ask_in_the_remaining_calls_pauses_again(make_env):
     assert second == LoopResult(
         outcome=LoopOutcome.NEEDS_APPROVAL,
         pending_call=_call("c2", "get_flow", {"flow_id": 1}),
+        pending_approval=PendingApproval(requires_person=False),
         steps=1,
         cost_unknown_calls=0,
         model="fake-1",
