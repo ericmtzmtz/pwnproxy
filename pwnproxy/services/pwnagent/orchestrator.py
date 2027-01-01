@@ -49,6 +49,7 @@ from pwnproxy.services.pwnagent.contracts import (
 )
 from pwnproxy.services.pwnagent.evidence_handover import MAX_EVIDENCE_TASKS
 from pwnproxy.services.pwnagent.memory import DIGEST_LIMIT, DIGEST_TEXT_CHARS
+from pwnproxy.services.pwnagent.run_limits import MODE_YOLO
 from pwnproxy.services.pwnagent.service import (
     PwnAgentLineReopenConflict,
     PwnAgentRunTerminal,
@@ -88,6 +89,7 @@ __all__ = [
     "host_rejection_reason",
     "host_scope_refusal",
     "record_lesson_uses",
+    "resolve_orchestrator_request",
     "run_orchestrator_turn",
 ]
 
@@ -150,6 +152,20 @@ def _orchestrator_model_catalog():
 #: Per-turn action caps (D5): more is rejected, never silently dropped.
 _MAX_ACTIONS_PER_TURN = 8
 _MAX_CREATE_TASK_PER_TURN = 3
+
+#: Message the server posts as the answer when the orchestrator itself asks
+#: a question in a ``yolo`` run (task 2.12a): nobody is there to answer, so the
+#: orchestrator decides with what it has. One literal, so the chat history
+#: always reads the same.
+YOLO_NO_PERSON_BODY = "No person is available in YOLO mode. Decide with what you have."
+#: System message posted when the YOLO follow-up could not decide (an invalid
+#: reply or a model error): the turn is not failed and what was applied stays.
+YOLO_NO_DECISION_BODY = "The orchestrator did not decide; the run continues without an answer."
+#: Literal rejection reason for a second ``ask_human`` in a YOLO follow-up:
+#: the follow-up exists to decide, never to ask again.
+YOLO_ASK_HUMAN_REJECTED = "no person is available in yolo mode"
+#: Author label of the server's own answer in the chat history.
+YOLO_ANSWER_AUTHOR = "orchestrator-mode"
 
 #: Closed field vocabulary per action (D5 table). An action carrying a
 #: field outside its set is schema-invalid, not partially applied.
@@ -1496,6 +1512,14 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     return _render(), kept
 
 
+#: One-line addition to the system prompt of a ``yolo`` run (task 2.12a): no
+#: person will answer, so the orchestrator must decide itself and rarely asks.
+_YOLO_GUIDANCE = (
+    "- This run is YOLO: no person will answer. Decide yourself with what you "
+    'have, so ask `ask_human` rarely -- only when nothing in the digest lets you choose.'
+)
+
+
 def build_messages(
     inputs: DigestInputs,
     *,
@@ -1503,6 +1527,7 @@ def build_messages(
     orchestrator: AgentRecord | None,
     skills: Sequence[AgentSkillRecord],
     catalog: Sequence[AgentRecord],
+    yolo: bool = False,
 ) -> list[LLMMessage]:
     """Build the two messages of one orchestrator call (pure).
 
@@ -1544,7 +1569,10 @@ def build_messages(
     if catalog_lines:
         sections.append("## Specialist roles you can assign\n" + "\n".join(catalog_lines))
     sections.append(_ACTIONS_GUIDANCE)
-    sections.append(_RULES_GUIDANCE)
+    rules = _RULES_GUIDANCE
+    if yolo:
+        rules = f"{rules}\n{_YOLO_GUIDANCE}"
+    sections.append(rules)
     return [
         LLMMessage(role="system", content="\n\n".join(sections)),
         LLMMessage(role="user", content=digest),
@@ -1603,6 +1631,22 @@ class _TurnContext:
     applied: list[AppliedAction] = field(default_factory=list)
     rejected: list[RejectedAction] = field(default_factory=list)
     dispatched: list[str] = field(default_factory=list)
+    #: Whether the run is YOLO (``run_mode == "yolo"``): the server answers
+    #: the orchestrator's own questions instead of a person, and the turn
+    #: makes one follow-up call for it to decide (task 2.12a). ``None`` (a
+    #: run without a mode) behaves exactly as before.
+    run_mode: str | None = None
+    #: ``(question_id, body)`` of the questions this turn asked in YOLO: an
+    #: answer is owed for each one, and the turn follows up when at least
+    #: one exists.
+    yolo_questions: list[tuple[int, str]] = field(default_factory=list)
+    #: True while executing the YOLO follow-up reply: a second ``ask_human``
+    #: is rejected and never causes another call (task 2.12a).
+    in_yolo_followup: bool = False
+
+    @property
+    def yolo(self) -> bool:
+        return self.run_mode == MODE_YOLO
 
 
 def _action_name(item: Any) -> str:
@@ -2233,6 +2277,10 @@ async def _dispatch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) ->
 
 
 async def _ask_human(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    # YOLO (task 2.12a): the follow-up exists to decide, never to ask again.
+    # Rejected before anything is posted; it causes no further model call.
+    if ctx.in_yolo_followup:
+        raise _RejectAction(YOLO_ASK_HUMAN_REJECTED)
     question = _required_string(item, "question")
     _check_text_size("body", question)
     task_id = _optional_string(item, "task_id")
@@ -2250,7 +2298,9 @@ async def _ask_human(ctx: _TurnContext, index: int, item: dict[str, Any]) -> Non
         if (isinstance(pending, dict) and pending.get("kind")) or str(task.get("status")) == TaskStatus.AWAITING_HUMAN.value:
             raise _RejectAction("task is already waiting on a person")
         # Legality is checked BEFORE the question is posted, so an illegal
-        # transition never leaves an orphan question behind (D5).
+        # transition never leaves an orphan question behind (D5). In YOLO the
+        # task is never moved to awaiting_human (nobody waits), but the check
+        # still runs: an illegal status is rejected the same way as today.
         _transition_or_reject(task.get("status"), TaskStatus.AWAITING_HUMAN)
     try:
         change = await ctx.deps.pwnagent.post_message(
@@ -2265,7 +2315,26 @@ async def _ask_human(ctx: _TurnContext, index: int, item: dict[str, Any]) -> Non
         raise _RejectAction(f"field too large: {exc.field}") from None
     except (PwnAgentRunTerminal, HuntRunTerminal):
         raise _RunClosed() from None
-    if task is not None:
+    question_id = int(change.item["id"])
+    if ctx.yolo:
+        # YOLO: the server answers that nobody is available; the question and
+        # that answer stay in the chat history (the decision follows in the
+        # follow-up). The task is NOT moved to awaiting_human: nobody waits.
+        try:
+            await ctx.deps.pwnagent.post_message(
+                ctx.run_id,
+                author_kind="system",
+                author=YOLO_ANSWER_AUTHOR,
+                kind="text",
+                body=YOLO_NO_PERSON_BODY,
+                task_id=str(task["id"]) if task is not None else None,
+            )
+        except FieldTooLarge as exc:
+            raise _RejectAction(f"field too large: {exc.field}") from None
+        except (PwnAgentRunTerminal, HuntRunTerminal):
+            raise _RunClosed() from None
+        ctx.yolo_questions.append((question_id, question))
+    elif task is not None:
         full_id = str(task["id"])
         try:
             await ctx.deps.pwnagent.patch_task(full_id, status="awaiting_human")
@@ -2277,7 +2346,7 @@ async def _ask_human(ctx: _TurnContext, index: int, item: dict[str, Any]) -> Non
             raise _RunClosed() from None
         task["status"] = "awaiting_human"
     ctx.applied.append(
-        AppliedAction(index=index, action="ask_human", ref=str(change.item["id"]))
+        AppliedAction(index=index, action="ask_human", ref=str(question_id))
     )
 
 
@@ -2483,6 +2552,209 @@ async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
         await _suggest_stop(ctx, index, item)
 
 
+async def resolve_orchestrator_request(
+    deps: OrchestratorDeps,
+    run_id: str,
+) -> tuple[Callable[[list[LLMMessage]], LLMRequest] | None, str | None]:
+    """Resolve the ``orchestrator`` role into a request builder (D1/D2).
+
+    The same resolution every orchestrator call uses (design D1/D2 and
+    contract section 3): the role's own ``llm`` (or legacy pin) wins, then the
+    PwnAgent defaults, then ``[ai]``. An unusable pin does NOT silently fall
+    back unless ``deps.pinned_model_fallback`` is on.
+
+    Returns:
+        ``(builder, None)`` when a request can be sent -- *builder* turns a
+        message list into the ``LLMRequest`` of this turn -- or ``(None,
+        reason)`` with the literal ``"model not usable: <reason>"`` error that
+        fails the turn.
+    """
+    orchestrator = await deps.agents.get_agent(_ORCHESTRATOR_KEY)
+    defaults_llm = await deps.agents.get_agent_llm_defaults()
+    resolved = resolve_role_llm(
+        orchestrator.llm if orchestrator is not None else None,
+        orchestrator.model if orchestrator is not None else None,
+        defaults_llm=defaults_llm,
+        catalog=_orchestrator_model_catalog(),
+    )
+    if not resolved.usable and not deps.pinned_model_fallback:
+        return None, f"model not usable: {resolved.reason or 'unknown'}"
+    # D2 with `pinned_model_fallback = true`: an unroutable pin follows the
+    # `[ai]` chain (each provider on its own model) instead of blocking, and
+    # the role's effort/thinking are cleared too so the wire body matches the
+    # fallback attempts `UnifiedLLMClient` builds.
+    provider = resolved.provider if resolved.usable else None
+    model = resolved.model if resolved.usable else None
+    effort = resolved.effort if resolved.usable else None
+    thinking = resolved.thinking if resolved.usable else None
+    # A usable request carries the route's effort/thinking decision (the
+    # provider must not fall back to its configured reasoning_effort); the
+    # fallback chain branch leaves the request unresolved.
+    effort_resolved = resolved.usable
+
+    def builder(prompt_messages: list[LLMMessage]) -> LLMRequest:
+        return LLMRequest(
+            messages=prompt_messages,
+            provider=provider,
+            model=model,
+            effort=effort,  # type: ignore[arg-type]
+            thinking=thinking,  # type: ignore[arg-type]
+            effort_resolved=effort_resolved,
+            pinned_fallback=deps.pinned_model_fallback,
+            json_mode=True,
+            max_tokens=8192,
+            timeout_s=120,
+            run_id=run_id,
+        )
+
+    return builder, None
+
+
+def _yolo_followup_message(questions: Sequence[tuple[int, str]]) -> str:
+    """The user message of the YOLO follow-up (task 2.12a).
+
+    Lists the questions asked (their ids in the chat history plus their body),
+    says no person is available, and asks for the actions that carry out the
+    orchestrator's decision, with a ``note`` stating that decision.
+    """
+    lines = [
+        "In YOLO mode no person is available to answer these questions you asked:",
+        *[f"- question {question_id}: {body}" for question_id, body in questions],
+        "Decide with what you have and reply with the actions that carry out your "
+        'decision, including a "note" action stating the decision.',
+    ]
+    return "\n".join(lines)
+
+
+async def _run_actions(
+    ctx: _TurnContext,
+    actions: Sequence[Any],
+    *,
+    first_index: int,
+    create_count: int,
+) -> tuple[bool, int]:
+    """Validate and execute one reply's actions (D5), shared by both replies.
+
+    *first_index* is the index the reply's first action takes in the
+    ``AppliedAction``/``RejectedAction`` records: it is 0 for the first reply
+    and continues after the first reply's actions for the YOLO follow-up, so
+    the per-turn cap of 8 counts across the whole turn. *create_count* carries
+    the ``create_task`` count over from the previous reply (cap of 3 across the
+    turn). Returns ``(run_closed, new_create_count)``: ``run_closed`` is True
+    when the run went terminal mid-reply.
+    """
+    run_closed = False
+    for offset, item in enumerate(actions):
+        index = first_index + offset
+        action = _action_name(item)
+        if run_closed:
+            await _record_rejection(ctx, index, action, "run closed")
+            continue
+        if index >= _MAX_ACTIONS_PER_TURN:
+            await _record_rejection(ctx, index, action, "turn action limit exceeded")
+            continue
+        if isinstance(item, dict) and item.get("action") == "create_task":
+            create_count += 1
+            if create_count > _MAX_CREATE_TASK_PER_TURN:
+                await _record_rejection(ctx, index, action, "create_task limit exceeded")
+                continue
+        applied_before = len(ctx.applied)
+        try:
+            await _execute_action(ctx, index, item)
+        except _RejectAction as rejected:
+            await _record_rejection(ctx, index, action, rejected.reason)
+        except FieldTooLarge as exc:
+            await _record_rejection(ctx, index, action, f"field too large: {exc.field}")
+        except (_RunClosed, PwnAgentRunTerminal, HuntRunTerminal):
+            run_closed = True
+            if len(ctx.applied) == applied_before:
+                await _record_rejection(ctx, index, action, "run closed")
+            # else: the action already applied (create_task whose dispatch
+            # half hit the closing run) -- the rest still reads run closed.
+    return run_closed, create_count
+
+
+async def _post_yolo_no_decision(ctx: _TurnContext) -> bool:
+    """Post the "no decision" system message; True when the run had closed."""
+    try:
+        await ctx.deps.pwnagent.post_message(
+            ctx.run_id,
+            author_kind="system",
+            author=YOLO_ANSWER_AUTHOR,
+            kind="text",
+            body=YOLO_NO_DECISION_BODY,
+        )
+    except FieldTooLarge:
+        pass
+    except (PwnAgentRunTerminal, HuntRunTerminal):
+        return True
+    return False
+
+
+async def _yolo_followup(
+    ctx: _TurnContext,
+    llm: AgentLLM,
+    request: Callable[[list[LLMMessage]], LLMRequest],
+    *,
+    messages: Sequence[LLMMessage],
+    first_reply: LLMResponse,
+    responses: list[LLMResponse],
+    first_actions: int,
+    create_count: int,
+) -> tuple[bool, int]:
+    """One follow-up call after the first reply asked in YOLO (task 2.12a).
+
+    The messages are the turn's own, the assistant's first reply and a user
+    message listing the questions asked and asking for the actions that carry
+    out the decision. Its actions run through the SAME validated loop with
+    the per-turn caps shared and the indexes continuing after the first reply.
+
+    The chat history always ends with a decision or says there was none: when
+    no action slot is left (the first reply already used all 8) no call is
+    made and the "no decision" system message is posted; also when the
+    follow-up applied no action at all (everything rejected or an empty list),
+    an invalid reply or an ``LLMError`` -- unless the run closed. The turn is
+    not failed and what was already applied stays. ``TurnCostCapReached`` and
+    any other exception propagate. Returns ``(run_closed, new_create_count)``.
+    """
+    if first_actions >= _MAX_ACTIONS_PER_TURN:
+        # No per-turn action slot left: a paid call could only be rejected.
+        return await _post_yolo_no_decision(ctx), create_count
+    followup_messages: list[LLMMessage] = [
+        *messages,
+        LLMMessage(role="assistant", content=first_reply.text),
+        LLMMessage(role="user", content=_yolo_followup_message(ctx.yolo_questions)),
+    ]
+    try:
+        reply = await llm.generate(
+            request(followup_messages),
+            workflow="pwnagent",
+            operation="orchestrator_yolo_followup",
+            agent=_ORCHESTRATOR_KEY,
+        )
+    except LLMError:
+        return await _post_yolo_no_decision(ctx), create_count
+    responses.append(reply)
+    followup_actions = _parse_actions(reply.text)
+    if followup_actions is None:
+        return await _post_yolo_no_decision(ctx), create_count
+    ctx.in_yolo_followup = True
+    applied_before = len(ctx.applied)
+    try:
+        run_closed, new_create_count = await _run_actions(
+            ctx,
+            followup_actions,
+            first_index=first_actions,
+            create_count=create_count,
+        )
+    finally:
+        ctx.in_yolo_followup = False
+    if not run_closed and len(ctx.applied) == applied_before:
+        # Nothing of the follow-up applied: say so in the history.
+        return await _post_yolo_no_decision(ctx), new_create_count
+    return run_closed, new_create_count
+
+
 async def run_orchestrator_turn(
     deps: OrchestratorDeps,
     llm: AgentLLM,
@@ -2519,6 +2791,17 @@ async def run_orchestrator_turn(
     error; a turn in which actions existed but none applied fails with
     ``"all actions rejected"``.
 
+    YOLO (task 2.12a): in a run with ``run_mode == "yolo"`` nobody waits. An
+    ``ask_human`` posts the question and a system answer saying no person is
+    available; the task is NOT moved to awaiting_human. After the first
+    reply's actions ran and at least one question was asked, ONE follow-up
+    call (``operation="orchestrator_yolo_followup"``) asks for the actions of
+    the decision, sharing the per-turn caps and continuing the indexes. A
+    second ``ask_human`` there is rejected with ``"no person is available in
+    yolo mode"`` and causes no further call; a bad reply or ``LLMError`` there
+    posts "the orchestrator did not decide" and does not fail the turn. Skipped
+    when the run closed. Runs with no mode behave exactly as before.
+
     Args:
         deps: Services and session scope of this turn.
         llm: The LLM client (``UnifiedLLMClient`` in production).
@@ -2541,56 +2824,34 @@ async def run_orchestrator_turn(
     catalog = await deps.agents.list_agents(enabled_only=True)
     orchestrator = await deps.agents.get_agent(_ORCHESTRATOR_KEY)
     skills = await deps.agents.list_skills(_ORCHESTRATOR_KEY, enabled_only=True)
+    # The run's own mode (task 2.12a): ``yolo`` makes the server answer the
+    # orchestrator's own questions and follow up for its decision. A run with
+    # no mode (``None``) behaves exactly as before the change.
+    run_change = await deps.hunt.get_run(run_id)
+    run_mode = run_change.item.get("run_mode")
     digest, kept_lessons = build_digest_with_kept(inputs)
     if kept_lessons:
         await record_lesson_uses(deps, run_id=run_id, lesson_ids=kept_lessons)
-    messages = build_messages(inputs, digest=digest, orchestrator=orchestrator, skills=skills, catalog=catalog)
-    # D1/D2 + contract §3: the same resolution the specialist loop uses. The
-    # orchestrator role's own `llm` (or legacy pin) wins, then the PwnAgent
-    # defaults, then `[ai]`; an unusable pin does NOT silently fall back.
-    defaults_llm = await deps.agents.get_agent_llm_defaults()
-    resolved = resolve_role_llm(
-        orchestrator.llm if orchestrator is not None else None,
-        orchestrator.model if orchestrator is not None else None,
-        defaults_llm=defaults_llm,
-        catalog=_orchestrator_model_catalog(),
+    messages = build_messages(
+        inputs,
+        digest=digest,
+        orchestrator=orchestrator,
+        skills=skills,
+        catalog=catalog,
+        yolo=run_mode == MODE_YOLO,
     )
-    if not resolved.usable and not deps.pinned_model_fallback:
+    # D1/D2 + contract §3: the same resolution the specialist loop uses.
+    builder, unusable_reason = await resolve_orchestrator_request(deps, run_id)
+    if builder is None:
         return OrchestratorTurnResult(
             applied=(),
             rejected=(),
             dispatched_task_ids=(),
             responses=(),
             failed=True,
-            error=f"model not usable: {resolved.reason or 'unknown'}",
+            error=unusable_reason,
         )
-    # D2 with `pinned_model_fallback = true`: an unroutable pin follows the
-    # `[ai]` chain (each provider on its own model) instead of blocking, and
-    # the role's effort/thinking are cleared too so the wire body matches the
-    # fallback attempts `UnifiedLLMClient` builds.
-    provider = resolved.provider if resolved.usable else None
-    model = resolved.model if resolved.usable else None
-    effort = resolved.effort if resolved.usable else None
-    thinking = resolved.thinking if resolved.usable else None
-    # A usable request carries the route's effort/thinking decision (the
-    # provider must not fall back to its configured reasoning_effort); the
-    # fallback chain branch leaves the request unresolved.
-    effort_resolved = resolved.usable
-
-    def _request(prompt_messages: list[LLMMessage]) -> LLMRequest:
-        return LLMRequest(
-            messages=prompt_messages,
-            provider=provider,
-            model=model,
-            effort=effort,  # type: ignore[arg-type]
-            thinking=thinking,  # type: ignore[arg-type]
-            effort_resolved=effort_resolved,
-            pinned_fallback=deps.pinned_model_fallback,
-            json_mode=True,
-            max_tokens=8192,
-            timeout_s=120,
-            run_id=run_id,
-        )
+    _request = builder
 
     responses: list[LLMResponse] = []
     try:
@@ -2649,35 +2910,24 @@ async def run_orchestrator_turn(
         role_by_key={agent.key: agent for agent in catalog},
         tasks=[dict(task) for task in inputs.tasks],
         candidates=[dict(candidate) for candidate in inputs.candidates],
+        run_mode=run_mode,
     )
-    create_count = 0
-    run_closed = False
-    for index, item in enumerate(actions):
-        action = _action_name(item)
-        if run_closed:
-            await _record_rejection(ctx, index, action, "run closed")
-            continue
-        if index >= _MAX_ACTIONS_PER_TURN:
-            await _record_rejection(ctx, index, action, "turn action limit exceeded")
-            continue
-        if isinstance(item, dict) and item.get("action") == "create_task":
-            create_count += 1
-            if create_count > _MAX_CREATE_TASK_PER_TURN:
-                await _record_rejection(ctx, index, action, "create_task limit exceeded")
-                continue
-        applied_before = len(ctx.applied)
-        try:
-            await _execute_action(ctx, index, item)
-        except _RejectAction as rejected:
-            await _record_rejection(ctx, index, action, rejected.reason)
-        except FieldTooLarge as exc:
-            await _record_rejection(ctx, index, action, f"field too large: {exc.field}")
-        except (_RunClosed, PwnAgentRunTerminal, HuntRunTerminal):
-            run_closed = True
-            if len(ctx.applied) == applied_before:
-                await _record_rejection(ctx, index, action, "run closed")
-            # else: the action already applied (create_task whose dispatch
-            # half hit the closing run) -- the rest still reads run closed.
+    run_closed, create_count = await _run_actions(ctx, actions, first_index=0, create_count=0)
+    # YOLO (task 2.12a): when the first reply asked a question, nobody answers
+    # it -- make ONE follow-up call in the same turn for the orchestrator to
+    # decide with what it has, sharing the per-turn caps and continuing the
+    # indexes. Skipped if the run closed, or when the follow-up is not needed.
+    if ctx.yolo and ctx.yolo_questions and not run_closed:
+        run_closed, create_count = await _yolo_followup(
+            ctx,
+            llm,
+            _request,
+            messages=messages,
+            first_reply=responses[-1],
+            responses=responses,
+            first_actions=len(actions),
+            create_count=create_count,
+        )
 
     if run_closed:
         failed, error = True, "run closed"
