@@ -20,6 +20,13 @@ import { BTN, BTN_PRIMARY, DIALOG_CLS } from "./agentsUi";
 
 const TITLE_ID = "agents-run-limits-title";
 
+/**
+ * The dialog frame: the shared dialog look with NO height cap and NO scroll of
+ * its own. The form column inside carries the cap (`max-h-[78vh]`) and the
+ * body inside that scrolls, so the footer never scrolls away.
+ */
+const DIALOG_FRAME_CLS = DIALOG_CLS.replace(" max-h-[85vh]", "").replace(" overflow-y-auto", "");
+
 /** Element ids of the limit fields inside this dialog. */
 const FIELDS_ID_PREFIX = "agents-run-limits";
 
@@ -231,66 +238,78 @@ export function RunLimitsDialog({
   }
 
   return (
-    <dialog ref={dialogRef} aria-labelledby={TITLE_ID} class={DIALOG_CLS}>
-      <h2 id={TITLE_ID} class="text-sm font-semibold text-neutral-50">
-        Change limits
-      </h2>
-      <p class="mt-1 text-xs text-neutral-400">
-        Only the limits you change are sent. A limit this run does not set stays empty.
-      </p>
-      {failed && (
-        <div
-          role="status"
-          data-limits-unavailable="true"
-          class="mt-3 flex flex-wrap items-center gap-2 rounded-md border border-warning-700 bg-warning-900/20 px-3 py-2 text-xs text-neutral-100"
-        >
-          <span class="min-w-0 flex-1 break-words">
-            Could not load the limits. Nothing was changed.
-          </span>
-          <button type="button" class={BTN} onClick={retryLimits}>
-            Retry
-          </button>
-        </div>
-      )}
-      {loading && (
-        <p class="mt-3 text-xs text-neutral-400" data-limits-loading="true">
-          Loading limits…
-        </p>
-      )}
+    // The dialog itself does not scroll (`max-h-*` + `overflow-y-auto` live on
+    // the form column inside, like the run state dialog): the fields scroll
+    // in the body, and the general error plus the action row stay below,
+    // always reachable even when the fields are taller than the viewport.
+    <dialog ref={dialogRef} aria-labelledby={TITLE_ID} class={DIALOG_FRAME_CLS}>
       <form
         onSubmit={(event) => {
           event.preventDefault();
           void save(false);
         }}
-        class="mt-3 space-y-3"
+        class="flex min-h-0 max-h-[78vh] flex-col gap-3"
       >
-        {ready && (
-          <>
-            <RunModeFields
-              data={limits.data}
-              draft={draft}
-              errors={fieldErrors}
-              onChange={(next) => {
-                setDraft(next);
-                setFieldErrors({});
-              }}
-              disabled={busy}
-              idPrefix={FIELDS_ID_PREFIX}
-              limitsOpen
-              onLimitsOpenChange={() => {}}
-              fieldsOnly
-              usedText={usedText}
-            />
-            <p class="text-xs text-neutral-400" data-mode-immutable="true">
-              The mode cannot be changed after the run starts.
+        {/* `p-1 -m-1`: the scroll box grows 4 px on every side (the frame's
+            overflow clips it back), so the fields' shadows and their focus
+            edges are never cut at the box border; the negative margin keeps
+            the fields aligned with the header and the footer. */}
+        <div class="-m-1 flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-1">
+          <div>
+            <h2 id={TITLE_ID} class="text-sm font-semibold text-neutral-50">
+              Change limits
+            </h2>
+            <p class="mt-1 text-xs text-neutral-400">
+              Only the limits you change are sent. A limit this run does not set stays empty.
             </p>
-          </>
-        )}
+          </div>
+          {failed && (
+            <div
+              role="status"
+              data-limits-unavailable="true"
+              class="flex flex-wrap items-center gap-2 rounded-md border border-warning-700 bg-warning-900/20 px-3 py-2 text-xs text-neutral-100"
+            >
+              <span class="min-w-0 flex-1 break-words">
+                Could not load the limits. Nothing was changed.
+              </span>
+              <button type="button" class={BTN} onClick={retryLimits}>
+                Retry
+              </button>
+            </div>
+          )}
+          {loading && (
+            <p class="text-xs text-neutral-400" data-limits-loading="true">
+              Loading limits…
+            </p>
+          )}
+          {ready && (
+            <>
+              <RunModeFields
+                data={limits.data}
+                draft={draft}
+                errors={fieldErrors}
+                onChange={(next) => {
+                  setDraft(next);
+                  setFieldErrors({});
+                }}
+                disabled={busy}
+                idPrefix={FIELDS_ID_PREFIX}
+                limitsOpen
+                onLimitsOpenChange={() => {}}
+                fieldsOnly
+                usedText={usedText}
+              />
+              <p class="text-xs text-neutral-400" data-mode-immutable="true">
+                The mode cannot be changed after the run starts.
+              </p>
+            </>
+          )}
+        </div>
         {error !== null && (
           <div
             role="alert"
             data-limits-error="true"
-            class="flex flex-wrap items-center gap-2 break-words rounded-md border border-danger-800 bg-danger-900/20 px-3 py-2 text-xs text-danger-300"
+            class="flex flex-none flex-wrap items-center gap-2 break-words rounded-md border border-danger-800 bg-danger-900/20 px-3 py-2 text-xs text-danger-300"
           >
             <span class="min-w-0 flex-1 break-words">{error.text}</span>
             {error.otherRunId !== null && (
@@ -309,7 +328,7 @@ export function RunLimitsDialog({
             )}
           </div>
         )}
-        <div class="flex justify-end gap-2 pt-1">
+        <div class="flex flex-none flex-wrap items-center justify-end gap-2">
           <button type="button" class={BTN} onClick={onClose}>
             Cancel
           </button>

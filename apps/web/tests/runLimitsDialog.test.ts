@@ -402,7 +402,7 @@ test("the fields start from the run's own limits, not the saved defaults", async
   // `idle_turns: null` starts empty.
   assert.equal(field(root, "idle_turns").value, "");
   // No mode radios: the mode is fixed at kick.
-  assert.equal(root.querySelector('input[type="radio"]'), null);
+  assert.equal(root.querySelector('input[type="radio"]') === null, true, "no mode radios");
   const text = (root.textContent ?? "").replace(/\s+/g, " ");
   assert.ok(text.includes("The mode cannot be changed after the run starts."));
 });
@@ -414,6 +414,133 @@ test("each field shows what has been used so far", async () => {
   assert.equal(el(root, '[data-used-for="cost_usd"]').textContent?.trim(), "Used so far: $1.25");
   assert.equal(el(root, '[data-used-for="llm_calls"]').textContent?.trim(), "Used so far: 42");
   assert.equal(el(root, '[data-used-for="duration_s"]').textContent?.trim(), "Used so far: 31m 00s");
+});
+
+test("the range and «Used so far» share the one hint line, and aria-describedby names it", async () => {
+  stubLimits();
+  const root = mount(props());
+  await ready(root);
+  // One hint paragraph per field: the range, then the used sentence inside it.
+  // (`idle_turns` has usage 1 in the fixture, so every field has both.)
+  const cost = field(root, "cost_usd");
+  const hint = el(root, "#agents-run-limits-cost_usd-hint");
+  assert.equal(hint.querySelector('[data-used-for="cost_usd"]') !== null, true, "used inside the hint");
+  const hintText = (hint.textContent ?? "").replace(/\s+/g, " ").trim();
+  assert.equal(
+    hintText.startsWith("0.5–500 usd · Used so far: $1.25"),
+    true,
+    "range and used on one line, separated by a middle dot",
+  );
+  // The field is described by the hint (which carries range AND used); no
+  // error yet, so the error id does not travel.
+  assert.equal(cost.getAttribute("aria-describedby"), "agents-run-limits-cost_usd-hint");
+  // The not-enforced note stays in the hint, in its own warning span.
+  const rphHint = el(root, "#agents-run-limits-requests_per_host-hint");
+  const warn = rphHint.querySelector("span.text-warning-200");
+  assert.equal(warn?.textContent, "Saved, not enforced yet.");
+  assert.equal(
+    (rphHint.textContent ?? "").replace(/\s+/g, " ").trim(),
+    "1–100000 requests · Used so far: 7 Saved, not enforced yet.",
+  );
+});
+
+test("a run with no usage at all reads «Used so far: Not measured» on every field", async () => {
+  stubLimits();
+  const run = runWith();
+  (run.autonomy as { usage: unknown }).usage = null;
+  const root = mount(props({ run }));
+  await ready(root);
+  // Missing usage is never 0 nor blank: every field says it was not measured
+  // (the dialog keeps the sentence; the line reads range · not measured).
+  const used = Array.from(root.querySelectorAll("[data-used-for]")).map((e) =>
+    e.textContent?.trim(),
+  );
+  assert.equal(used.length, 5, "all five fields carry the used sentence");
+  assert.equal(used.every((t) => t === "Used so far: Not measured"), true);
+  assert.equal(
+    (el(root, "#agents-run-limits-cost_usd-hint").textContent ?? "").replace(/\s+/g, " ").trim(),
+    "0.5–500 usd · Used so far: Not measured",
+  );
+  assert.equal(
+    field(root, "cost_usd").getAttribute("aria-describedby"),
+    "agents-run-limits-cost_usd-hint",
+  );
+});
+
+test("an error line is appended after the hint and aria-describedby names hint then error", async () => {
+  stubLimits();
+  stubPatch({ detail: { field: "limits.cost_usd", message: "cost_usd must be greater than 1.25." } }, 422);
+  const root = mount(props());
+  await ready(root);
+  await typeInto(root, "cost_usd", "1");
+  fire(button(root, "Save limits"), "click");
+  await waitFor("the server's message on the refused field", () =>
+    (root.textContent ?? "").includes("cost_usd must be greater than 1.25."),
+  );
+  const cost = field(root, "cost_usd");
+  assert.equal(
+    cost.getAttribute("aria-describedby"),
+    "agents-run-limits-cost_usd-hint agents-run-limits-cost_usd-error",
+  );
+  const error = el(root, "#agents-run-limits-cost_usd-error");
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.equal(error.textContent?.trim(), "cost_usd must be greater than 1.25.");
+  // Still exactly one hint paragraph with range + used: the error is its own.
+  assert.equal((el(root, "#agents-run-limits-cost_usd-hint").textContent ?? "").replace(/\s+/g, " ").trim(),
+    "0.5–500 usd · Used so far: $1.25",
+  );
+});
+
+test("the scrolling body is the only scroll: error and buttons are not descendants of it", async () => {
+  stubLimits();
+  stubPatch({ detail: { code: "scope_off", text: "The scope is off." } }, 409);
+  const root = mount(props({ run: runWith({}, "paused") }));
+  await ready(root);
+  await typeInto(root, "llm_calls", "200");
+  fire(button(root, "Save and continue"), "click");
+  await waitFor("the server's 409 text", () => (root.textContent ?? "").includes("The scope is off."));
+  const dialog = el(root, "dialog");
+  // The dialog frame itself carries neither the height cap nor a scrollbar.
+  assert.equal(dialog.className.includes("max-h-"), false, "the frame is not capped");
+  assert.equal(dialog.className.includes("overflow-y-auto"), false, "the frame does not scroll");
+  const form = el(root, "form");
+  assert.equal(form.className.includes("max-h-"), true, "the form column caps the height");
+  assert.equal(form.className.includes("overflow-y-auto"), false, "the form column does not scroll");
+  // The first child of the form is the scrolling body (it carries
+  // `overflow-y-auto` and the fields; the header text is inside it).
+  const body = Array.from(el(root, "form").children).find((c) =>
+    (c.className ?? "").toString().includes("overflow-y-auto"),
+  ) as unknown as HTMLElement;
+  assert.ok(body, "a scrolling body inside the form");
+  assert.equal(body.className.includes("overflow-y-auto"), true, "only the body scrolls");
+  assert.equal(body.className.includes("min-h-0"), true, "the body may shrink inside the column");
+  // The scroll box is padded a little inside the frame: the fields' shadow
+  // and focus edges have room, so the box border never cuts them.
+  const classes = body.className.split(/\s+/);
+  assert.equal(classes.includes("p-1"), true, "the scrolling body pads its fields");
+  assert.equal(classes.includes("-m-1"), true, "the padding grows outward, keeping the field alignment");
+  // The general error and the three buttons sit below the scrollable body,
+  // siblings of it inside the form.
+  const error = el(root, "[data-limits-error]");
+  const cancel = button(root, "Cancel");
+  const save = button(root, "Save limits");
+  const cont = button(root, "Save and continue");
+  assert.equal(error.parentElement === form, true, "the error is a direct child of the form");
+  assert.equal(body.contains(error), false, "the error is NOT inside the scrolling body");
+  assert.equal(body.contains(cancel) || body.contains(save) || body.contains(cont), false, "no button inside the scrolling body");
+  assert.equal(cancel.closest("form") === form && save.closest("form") === form && cont.closest("form") === form, true, "all buttons stay in the form (Enter submits)");
+  for (const row of [error, cancel.parentElement]) {
+    assert.equal(row?.className.includes("flex-none"), true, "the footer rows never shrink away");
+  }
+  // The error text and the action row are the last two children of the form,
+  // after the scrolling body.
+  const kids = Array.from(form.children);
+  assert.equal(kids.length, 3, "body, error box, actions");
+  assert.equal(kids[0] === body && kids[1] === error && kids[2] === cancel.parentElement, true);
+  // Exactly one submit, and it is Save limits.
+  const submits = Array.from(root.querySelectorAll('button[type="submit"]'));
+  assert.equal(submits.length, 1, "one submit only");
+  assert.equal((submits[0]!.textContent ?? "").trim(), "Save limits");
 });
 
 test("both buttons are disabled while nothing changed", async () => {
@@ -501,7 +628,7 @@ test("an invalid field blocks the save and focuses the first refused field", asy
   await waitFor("the focus to land on the refused field", () => focusLog().length === 1);
   assert.equal(patchCalls().length, 0, "nothing was sent");
   assert.deepEqual(focusLog()[0], { id: "agents-run-limits-llm_calls", disabled: false });
-  assert.equal(win.document.activeElement, field(root, "llm_calls"));
+  assert.equal(win.document.activeElement === field(root, "llm_calls"), true, "focus is on llm_calls");
 });
 
 test("a 422 puts the server's sentence on its field and focuses it, keeping what was typed", async () => {
@@ -522,7 +649,7 @@ test("a 422 puts the server's sentence on its field and focuses it, keeping what
   assert.equal(field(root, "cost_usd").value, "1", "nothing typed is lost");
   assert.equal(field(root, "cost_usd").getAttribute("aria-invalid"), "true");
   assert.deepEqual(focusLog()[0], { id: "agents-run-limits-cost_usd", disabled: false });
-  assert.equal(win.document.activeElement, field(root, "cost_usd"));
+  assert.equal(win.document.activeElement === field(root, "cost_usd"), true, "focus is on cost_usd");
   assert.deepEqual(patchCall().body, { limits: { cost_usd: 1 }, resume: false });
 });
 
@@ -565,14 +692,22 @@ test("a failed GET /limits shows its notice and Retry reads again", async () => 
   stubLimits({ detail: "boom" }, 500);
   const root = mount(props());
   await ready(root);
-  assert.ok(root.querySelector("[data-limits-unavailable]"));
-  assert.equal(root.querySelector('input[id="agents-run-limits-cost_usd"]'), null, "no fields yet");
+  assert.equal(root.querySelector("[data-limits-unavailable]") !== null, true, "the unavailable notice");
+  assert.equal(
+    root.querySelector('input[id="agents-run-limits-cost_usd"]') === null,
+    true,
+    "no fields yet",
+  );
   stubLimits();
   const answersBefore = transport.delivered;
   fire(button(root, "Retry"), "click");
   await waitFor("the retry's answer to be delivered", () => transport.delivered > answersBefore);
   await ready(root);
-  assert.equal(root.querySelector("[data-limits-unavailable]"), null);
+  assert.equal(
+    root.querySelector("[data-limits-unavailable]") === null,
+    true,
+    "the unavailable notice is gone",
+  );
   assert.equal(field(root, "cost_usd").value, "2");
 });
 
@@ -827,4 +962,54 @@ test("a late failure of an earlier open paints nothing on the re-opened dialog",
   assert.equal(text.includes("cost_usd must exceed the 1.25 used."), false, "no error painted on the new open");
   assert.equal(field(root, "cost_usd").value, "2", "the new open kept its own draft");
   assert.equal(field(root, "cost_usd").getAttribute("aria-invalid"), null);
+});
+
+test("the focus of a closed dialog goes to the first enabled foot button, booleans only", async () => {
+  const { dialogCloseFocusTarget } = await import(
+    pathToFileURL(ROOT + "/src/components/agents/runChangeModel.ts").href
+  );
+ /** Whether `target` is the first enabled button of `bar` (labeled `label`). */
+  const isFirstEnabledOf = (
+    target: HTMLButtonElement | null,
+    bar: HTMLElement,
+    label: string,
+  ): boolean => target !== null && target.closest("[data-foot-actions]") === bar &&
+    target.textContent === label && !target.hasAttribute("disabled");
+  // The foot bar of a view: one disabled button, then the two that can take focus.
+  const bar = win.document.createElement("div") as unknown as HTMLElement;
+  bar.setAttribute("data-foot-actions", "true");
+  for (const [label, disabled] of [
+    ["Pause", true],
+    ["Run a turn", false],
+    ["End run", false],
+  ] as Array<[string, boolean]>) {
+    const b = win.document.createElement("button") as unknown as HTMLButtonElement;
+    b.textContent = label;
+    if (disabled) b.setAttribute("disabled", "");
+    bar.appendChild(b as never);
+  }
+  win.document.body.appendChild(bar as never);
+  const buttons = Array.from(bar.querySelectorAll("button")) as unknown as HTMLButtonElement[];
+  const body = win.document.body;
+  try {
+    // Nothing focused (no opener left: the run went `pausing`): the first
+    // enabled button of THIS bar takes focus.
+    assert.equal(isFirstEnabledOf(dialogCloseFocusTarget(null, bar), bar, "Run a turn"), true, "no focus: the first enabled foot button");
+    // Focus fell to the body: same fallback.
+    assert.equal(isFirstEnabledOf(dialogCloseFocusTarget(body, bar), bar, "Run a turn"), true, "focus on body: the first enabled foot button");
+    // Focus already on a control: it is never moved.
+    assert.equal(dialogCloseFocusTarget(buttons[2]!, bar) === null, true, "a focused control keeps focus");
+    // A bar with no enabled button: nothing to focus, never `body`.
+    const dead = win.document.createElement("div") as unknown as HTMLElement;
+    const off = win.document.createElement("button") as unknown as HTMLButtonElement;
+    off.setAttribute("disabled", "");
+    dead.appendChild(off as never);
+    win.document.body.appendChild(dead as never);
+    assert.equal(dialogCloseFocusTarget(null, dead) === null, true, "no enabled button: nothing to focus");
+    // No bar at all (a view that has none): nothing to focus.
+    assert.equal(dialogCloseFocusTarget(null, null) === null, true, "no bar: nothing to focus");
+    dead.remove();
+  } finally {
+    bar.remove();
+  }
 });

@@ -73,6 +73,10 @@ function LimitField({
   const errorId = `${id}-error`;
   const hintId = `${id}-hint`;
   const used = usedText?.[entry.key];
+  const hasUsed = used !== undefined && used !== "";
+  // The range, the «Used so far» sentence and the error all describe the field
+  // (`data-used-for` marks the sentence inside the hint paragraph).
+  const describedBy = errorText !== null ? `${hintId} ${errorId}` : hintId;
   const value = draft.values[entry.key] ?? "";
   // Only `cost_usd` and the hours-edited duration take decimals on a keyboard.
   const decimal = acceptsDecimals(entry) || entry.key === "duration_s";
@@ -89,24 +93,33 @@ function LimitField({
         value={value}
         disabled={disabled}
         aria-invalid={errorText !== null ? "true" : undefined}
-        aria-describedby={errorText !== null ? `${hintId} ${errorId}` : hintId}
+        aria-describedby={describedBy}
         onInput={(event) => {
           const next = event.currentTarget.value;
           onChange({ ...draft, values: { ...draft.values, [entry.key]: next } });
         }}
         class={`${INPUT_CLS} mt-1`}
       />
+      {/* The range and «Used so far» share one line (wrapping when it does
+          not fit); the not-enforced note follows in warning tokens and may
+          wrap to the next line on its own. */}
       <p id={hintId} class="mt-1 text-[11px] text-muted-500">
         {fieldRange(entry)}
+        {hasUsed && (
+          <>
+            {" · "}
+            <span data-used-for={entry.key} class="text-neutral-300">
+              {used}
+            </span>
+          </>
+        )}
         {NOT_ENFORCED_KEYS.has(entry.key) && (
-          <span class="ml-1 text-warning-200">Saved, not enforced yet.</span>
+          <>
+            {" "}
+            <span class="text-warning-200">Saved, not enforced yet.</span>
+          </>
         )}
       </p>
-      {used !== undefined && used !== "" && (
-        <p data-used-for={entry.key} class="mt-0.5 text-[11px] text-neutral-300">
-          {used}
-        </p>
-      )}
       {errorText !== null && (
         <p id={errorId} role="alert" class="mt-1 break-words text-xs text-danger-300">
           {errorText}

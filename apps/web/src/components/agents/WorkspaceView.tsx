@@ -28,7 +28,7 @@ import { OrchestratorLine } from "./OrchestratorStrip";
 import { ParticipantsTurns, TaskDetail } from "./RightPanel";
 import { RunInsights } from "./RunInsights";
 import { RunLimitsDialog } from "./RunLimitsDialog";
-import { changeLimitsVisibility } from "./runChangeModel";
+import { changeLimitsVisibility, dialogCloseFocusTarget } from "./runChangeModel";
 import { StatusRegions } from "./StatusRegions";
 import { RunControls } from "./RunControls";
 import { runControlError, runControlView } from "./runControl";
@@ -355,9 +355,6 @@ export function WorkspaceView({
   // it is open: a run that reaches a limit goes `pausing` while the person
   // types, and unmounting then would throw the draft away.
   const limitsView = changeLimitsVisibility(autonomy, limitsOpen);
-  // The button that opened the dialog, to give focus back to it when the
-  // dialog closes and the button is still there.
-  const changeLimitsRef = useRef<HTMLButtonElement | null>(null);
 
   // Pending approvals THIS page waits for: the one shared rule
   // `approvalWaitsForYou` (decidable, or a person's decision this token
@@ -565,6 +562,20 @@ export function WorkspaceView({
     bottomBarObserver.current = observer;
   }, []);
   const noticeBottomPx = bottomBarHeight + 8;
+  // Focus after the «Change limits» dialog closes: only when focus was left on
+  // nothing or on the body (the opener is gone, it went `pausing`, and
+  // `useModalDialog` could not give it back). Focus anywhere else is never
+  // moved. Runs once per close, never on mount (the dialog starts closed).
+  // `bottomBarRef` is the foot bar of THIS view (findings strip + actions):
+  // the fallback focus when the button that opened the dialog is gone.
+  const wasLimitsOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = wasLimitsOpenRef.current;
+    wasLimitsOpenRef.current = limitsOpen;
+    if (!wasOpen || limitsOpen) return;
+    const target = dialogCloseFocusTarget(document.activeElement, bottomBarRef.current);
+    if (target !== null) target.focus();
+  }, [limitsOpen]);
   // The approval notice's own element: the board and the graph measure its
   // REAL box to know where a column's content must keep a padding so the last
   // card can be scrolled above it (never a fixed number, never shrinking the
@@ -1596,7 +1607,11 @@ export function WorkspaceView({
           {/* One row at the foot: findings + tasks done + actions. The notice
               measures this bar's height so it floats above it, never over the
               results or the buttons. */}
-          <div ref={attachBottomBar} data-foot-actions="true" class="flex flex-none flex-col">
+          <div
+            ref={attachBottomBar}
+            data-foot-actions="true"
+            class="flex flex-none flex-col"
+          >
             <FindingsStrip
               candidates={candidates}
               loading={candidatesLoading}
@@ -1632,7 +1647,6 @@ export function WorkspaceView({
               />
               {limitsView.showButton && (
                 <button
-                  ref={changeLimitsRef}
                   type="button"
                   class={BTN}
                   data-change-limits="true"
@@ -1741,22 +1755,7 @@ export function WorkspaceView({
       {limitsView.mountDialog && ws.state !== null && (
         <RunLimitsDialog
           open={limitsOpen}
-          onClose={() => {
-            setLimitsOpen(false);
-            // The button that opened it takes focus back while it is still on
-            // screen; a run that went `pausing` hid it, and the closest
-            // remaining control of the foot bar (Run a turn / End run, which
-            // live in the same row) does instead so focus never falls to
-            // `body`.
-            const button = changeLimitsRef.current;
-            if (limitsOpen && button !== null) {
-              if (button.isConnected) button.focus();
-              else {
-                const bar = button.closest("[data-foot-actions]");
-                (bar ?? document).querySelector<HTMLElement>("button:not([disabled])")?.focus();
-              }
-            }
-          }}
+          onClose={() => setLimitsOpen(false)}
           run={ws.state.run}
           isCurrentRun={() => aliveRef.current}
           onSaved={onLimitsSaved}

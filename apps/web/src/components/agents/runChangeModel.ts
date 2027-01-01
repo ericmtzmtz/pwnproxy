@@ -174,6 +174,25 @@ export interface ChangeLimitsVisibility {
 }
 
 /**
+ * The control that takes focus back when the «Change limits» dialog closes
+ * and the button that opened it is gone, or `null` when there is nothing to
+ * focus. `active` is what the document has focused at that moment:
+ *
+ * - a control outside the bar (or inside it) already holds focus: it is left
+ *   alone (`null`);
+ * - nothing is focused, or focus fell to the body (a dialog that closed and
+ *   left focus behind): the first enabled `<button>` of `bar`.
+ */
+export function dialogCloseFocusTarget(
+  active: Element | null,
+  bar: Element | null,
+): HTMLButtonElement | null {
+  if (bar === null) return null;
+  if (active !== null && active !== bar.ownerDocument.body) return null;
+  return bar.querySelector<HTMLButtonElement>("button:not([disabled])");
+}
+
+/**
  * The one rule for the button and the dialog of «Change limits»: the button
  * follows the server's `autonomy`, the dialog stays mounted while `open`.
  */
