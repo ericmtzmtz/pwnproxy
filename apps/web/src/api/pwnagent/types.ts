@@ -181,6 +181,16 @@ export interface PwnAgentTask {
   waiting?: PwnAgentTaskWaiting | null;
   /** The reason given when the task was discarded; null otherwise. */
   discard_reason?: string | null;
+  /**
+   * Relaunch of a `blocked` task (`docs/api.md` "Relaunch a blocked task",
+   * `pwnagent/services/pwnagent/redispatch.py`): the server's one decision,
+   * the same one the route uses. `can_redispatch === true` is the ONLY thing
+   * that offers «Try again»; `redispatch_blocked_reason` is the server's
+   * sentence for a `blocked` task that cannot be relaunched (`null` when it
+   * can). Absent on older servers: no button and no note, never a guess.
+   */
+  can_redispatch?: boolean;
+  redispatch_blocked_reason?: string | null;
 }
 
 export interface PwnAgentTaskProposalEvidence {
@@ -258,6 +268,18 @@ export interface PwnAgentBoardResponse {
 /** Answer of `GET /pwnagent/board/{task_id}`: the same task, complete. */
 export interface PwnAgentTaskResponse {
   data: PwnAgentTask;
+}
+
+/**
+ * Answer of `POST /pwnagent/board/{task_id}/redispatch` (`docs/api.md`
+ * "Relaunch a blocked task"): `200 {task}`, the same task now `proposed` with
+ * its saved progress kept. Refusals: `404` plain-text `detail`; `409`
+ * `{detail: {code, text}}` with `not_blocked` (also the loser of two
+ * simultaneous calls) or `run_closed`, or a plain-text `detail` when there is
+ * no active session.
+ */
+export interface PwnAgentRedispatchResponse {
+  task: PwnAgentTask;
 }
 
 export interface PwnAgentTurnsResponse {

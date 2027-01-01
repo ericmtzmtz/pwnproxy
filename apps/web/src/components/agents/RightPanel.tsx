@@ -2,11 +2,16 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { PwnAgentParticipant } from "@/api/pwnagent/types";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
-import { BTN, BTN_DANGER, CHIP_CLS } from "./agentsUi";
+import { BTN, BTN_DANGER, BTN_PRIMARY, CHIP_CLS } from "./agentsUi";
 import { taskStatePaint } from "./asks";
 import { type ParticipantNameMap, proposedByLabel, taskStateOf } from "./boardModel";
 import { DiscardTaskDialog } from "./DiscardTaskDialog";
 import { isFinishedTask } from "./graphLayout";
+import {
+  REDISPATCH_PENDING_LABEL,
+  moveOptionsForTask,
+  redispatchView,
+} from "./redispatchState";
 import { TaskReview, WaitingForYou } from "./TaskReview";
 import { visibleSummary } from "./summaryPreview";
 import {
@@ -166,6 +171,15 @@ export interface TaskDetailProps {
    * `in_progress` task reads «Paused», never «Working».
    */
   paused?: boolean;
+  /**
+   * Relaunch a `blocked` task (`POST /board/{id}/redispatch`, `docs/api.md`
+   * "Relaunch a blocked task"): the task goes back to `proposed` keeping its
+   * saved progress. Offered only when the server says `can_redispatch` is
+   * true; the page owns the request, the board write and the notice.
+   */
+  onRedispatch?: (task: import("@/api/pwnagent/types").PwnAgentTask) => Promise<void>;
+  /** True while the relaunch request of THIS task is on the wire. */
+  redispatching?: boolean;
 }
 
 /** Detail of the selected task, shown in the right panel instead of the chat. */
@@ -185,6 +199,8 @@ export function TaskDetail({
   participants,
   onOpenTask,
   paused = false,
+  onRedispatch,
+  redispatching = false,
 }: TaskDetailProps) {
   // Participant names by id, built from the workspace's own list (no request):
   // an author that is a participant id reads as that person's name, never the id.
@@ -235,6 +251,18 @@ export function TaskDetail({
   const stateInfo = taskStateOf(task.status, paused);
   const state = stateInfo.label;
   const paint = taskStatePaint(stateInfo.id);
+  // Relaunch of a blocked task: the server's `can_redispatch`/
+  // `redispatch_blocked_reason` decide, never this page. A blocked task with
+  // `can_redispatch === false` shows the server's reason and no button; any
+  // other task shows neither.
+  const relaunch = redispatchView(task, paused);
+  const relaunchHandler = onRedispatch;
+  const canRelaunch =
+    relaunch.show && canEditBoard && relaunchHandler !== undefined && !isFinishedTask(task);
+  // The select never offers a second route to `proposed` for a blocked task
+  // the server says can be relaunched: the plain PATCH does not queue the
+  // turn that runs it again, `POST /redispatch` does.
+  const moveOptionsShown = moveOptionsForTask(task, moveOptions);
   const truncated = task.summary_truncated === true;
   // A cut preview ends in «…» (never printed as if it were the whole result):
   // same rule as the finished card and the terminal reason.
@@ -409,6 +437,36 @@ export function TaskDetail({
         {!isFinishedTask(task) && (
           <section aria-label="Move task">
             <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">State</h3>
+            {(canRelaunch || relaunch.reason !== null) && (
+              <div class="mb-1.5" data-relaunch="true">
+                {canRelaunch && relaunchHandler !== undefined && (
+                  <div class="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      class={BTN_PRIMARY}
+                      data-relaunch-trigger="true"
+                      aria-disabled={redispatching}
+                      onClick={() => {
+                        // A second click while the request is on the wire is
+                        // dropped here too, not only by the attribute.
+                        if (redispatching) return;
+                        void relaunchHandler(task);
+                      }}
+                    >
+                      {redispatching ? REDISPATCH_PENDING_LABEL : "Try again"}
+                    </button>
+                    <span class="text-[11px] text-muted-500" data-relaunch-note="true">
+                      {relaunch.note}
+                    </span>
+                  </div>
+                )}
+                {!canRelaunch && relaunch.reason !== null && (
+                  <p class="break-words text-[11px] text-neutral-300" data-relaunch-reason="true">
+                    {relaunch.reason}
+                  </p>
+                )}
+              </div>
+            )}
             {canEditBoard ? (
               <label class="mt-1.5 flex items-center gap-2 text-neutral-300">
                 Move to
@@ -422,7 +480,7 @@ export function TaskDetail({
                   }
                   class="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 outline-none focus:border-primary-500"
                 >
-                  {moveOptions.map((option) => (
+                  {moveOptionsShown.map((option) => (
                     <option key={option.status} value={option.status}>
                       {option.label}
                     </option>

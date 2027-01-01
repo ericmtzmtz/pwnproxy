@@ -6,6 +6,7 @@ import type {
   PwnAgentCreateParticipantResponse,
   PwnAgentKickResponse,
   PwnAgentPostChatResponse,
+  PwnAgentRedispatchResponse,
   PwnAgentRunResponse,
   PwnAgentState,
   PwnAgentTask,
@@ -103,17 +104,20 @@ async function sendRunControl(
     `${API_BASE}/pwnagent/runs/${encodeURIComponent(runId)}/${action}`,
     { method: "POST" },
   );
-  if (!res.ok) {
-    const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
-    const parts = errorParts(err?.detail);
-    throw new PwnAgentRunControlError({
-      status: res.status,
-      code: parts.code,
-      text: parts.text ?? `Request failed (${res.status})`,
-      runId: parts.runId,
-    });
-  }
+  if (!res.ok) throw await runControlError(res);
   return res.json() as Promise<PwnAgentRunResponse>;
+}
+
+/** One failed pause/resume/redispatch answer as `PwnAgentRunControlError`. */
+async function runControlError(res: Response): Promise<PwnAgentRunControlError> {
+  const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
+  const parts = errorParts(err?.detail);
+  return new PwnAgentRunControlError({
+    status: res.status,
+    code: parts.code,
+    text: parts.text ?? `Request failed (${res.status})`,
+    runId: parts.runId,
+  });
 }
 
 function withParams(
@@ -237,6 +241,25 @@ export async function patchPwnAgentTask(
     headers: writeHeaders(participantId),
     body: JSON.stringify(body),
   });
+}
+
+/**
+ * Relaunch a `blocked` task (`POST /pwnagent/board/{task_id}/redispatch`, no
+ * body): `200 {task}`, the same task now `proposed` with `agent_state` kept.
+ * Throws `PwnAgentRunControlError` on `404`/`403`/`409`: the `409 {code, text}`
+ * carries `not_blocked` (the task is not blocked, also the loser of two
+ * simultaneous calls) or `run_closed` (the run ended); a plain-text `detail`
+ * (no active session, unknown task) keeps `code: null` and `text` so the
+ * caller shows it as it comes.
+ */
+export async function redispatchPwnAgentTask(taskId: string): Promise<PwnAgentTask> {
+  const res = await apiFetch(
+    `${API_BASE}/pwnagent/board/${encodeURIComponent(taskId)}/redispatch`,
+    { method: "POST" },
+  );
+  if (!res.ok) throw await runControlError(res);
+  const answer = (await res.json()) as PwnAgentRedispatchResponse;
+  return answer.task;
 }
 
 export async function enqueuePwnAgentTurn(
