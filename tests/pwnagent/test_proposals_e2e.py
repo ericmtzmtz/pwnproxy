@@ -363,6 +363,9 @@ async def test_dispatch_of_a_lead_with_out_of_scope_host_is_refused(tmp_path):
         lead = (await env.lead_ids())[0]
 
         llm.script("orchestrator", _orchestrator([{"action": "dispatch_task", "task_id": lead}]))
+        # Rule of 1-ene-2027: nothing applied and a rejection (scope) earns the
+        # one correction call; here nothing to correct, the reply is empty.
+        llm.script("orchestrator", _orchestrator([]))
         llm.script(TARGET_ROLE, _resp(_finish()))
         turn2 = await _run_turn(env, llm, registry, trigger="task_result", trigger_ref=origin["id"])
         # The scope gate refuses the dispatch (an orchestrator action rejection
