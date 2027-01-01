@@ -409,20 +409,6 @@ export function roleLabel(role: string | null | undefined): string {
   return labelOr(ROLE_LABELS, role, "Unknown role");
 }
 
-/**
- * How a `created_by` style value reads: a known role key becomes its role
- * label (“orchestrator” -> "Orchestrator"), a snake/kebab token is
- * humanised, and a plain name (`Eric`) stays exactly as typed.
- */
-export function createdByLabel(value: string | null | undefined): string {
-  const raw = (value ?? "").trim();
-  if (!raw) return "Unknown";
-  const key = raw.toLowerCase();
-  if (Object.prototype.hasOwnProperty.call(ROLE_LABELS, key)) return roleLabel(key);
-  if (/[_-]/.test(raw)) return humanizeToken(raw);
-  return raw;
-}
-
 const TRIGGER_LABELS: LabelMap = {
   kickoff: "Kickoff",
   human_message: "Human message",

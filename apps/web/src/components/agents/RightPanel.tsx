@@ -4,7 +4,7 @@ import type { PwnAgentParticipant } from "@/api/pwnagent/types";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import { BTN, BTN_DANGER, CHIP_CLS } from "./agentsUi";
 import { taskStatePaint } from "./asks";
-import { proposedByLabel, taskStateOf } from "./boardModel";
+import { type ParticipantNameMap, proposedByLabel, taskStateOf } from "./boardModel";
 import { DiscardTaskDialog } from "./DiscardTaskDialog";
 import { isFinishedTask } from "./graphLayout";
 import { TaskReview, WaitingForYou } from "./TaskReview";
@@ -153,6 +153,12 @@ export interface TaskDetailProps {
   onRetryDetail?: () => void;
   /** Catalog names by role key (for the «Proposed by» role and the specialist). */
   roleNames?: import("./boardModel").RoleNameMap;
+  /**
+   * Participant names by id, from the workspace's own list (no extra
+   * request): a task proposed by a participant shows that person's name,
+   * never the id.
+   */
+  participants?: PwnAgentParticipant[];
   /** Open another task in the panel (the review task of a reviewed task). */
   onOpenTask?: (taskId: string) => void;
   /**
@@ -176,9 +182,17 @@ export function TaskDetail({
   detailLoad = "idle",
   onRetryDetail,
   roleNames,
+  participants,
   onOpenTask,
   paused = false,
 }: TaskDetailProps) {
+  // Participant names by id, built from the workspace's own list (no request):
+  // an author that is a participant id reads as that person's name, never the id.
+  const participantNames: Record<string, string> = {};
+  for (const participant of participants ?? []) {
+    participantNames[participant.id] = participant.name;
+  }
+  const participantNameMap: ParticipantNameMap = participantNames;
   // The discard dialog is its own component, mounted with `key={task.id}`:
   // another task is another instance, so its draft and any late answer die
   // with the old one.
@@ -262,7 +276,7 @@ export function TaskDetail({
     ["Host", task.host || "No host"],
     ["Priority", String(task.priority)],
     ["Created", formatDateTimeShort(task.created_at)],
-    ["Proposed by", proposedByLabel(task.created_by, roleNames)],
+    ["Proposed by", proposedByLabel(task.created_by, roleNames, participantNameMap)],
     [
       "Budget",
       task.budget === null ? "No budget" : `${task.budget} requests`,

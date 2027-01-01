@@ -126,30 +126,71 @@ export function specialistName(role: string | null | undefined, names?: RoleName
 }
 
 /**
+ * Participant name by participant id (`list_participants` / `PwnAgentState`
+ * `participants`): an id the workspace knows reads as that person's name.
+ */
+export type ParticipantNameMap = Readonly<Record<string, string>>;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Fixed `agent:<tag>` author strings that are NOT a specialist role: they are
+ * written by the server's own machinery, so they read in words and never as a
+ * specialist name.
+ * - `agent:proposal` (`proposals.py` `PROPOSAL_CREATED_BY`): the proposal pass.
+ * - `agent:verification` (`verification.py`): the automatic review pass.
+ */
+const AGENT_TAG_LABELS: Record<string, string> = {
+  proposal: "Agent proposal",
+  verification: "Automatic review",
+};
+
+/**
  * How one task's `created_by` reads («Proposed by»), from the author strings
- * the server publishes (`pwnagent/service.py` `_participant_item` and
- * `orchestrator.py`): a participant's identity is an opaque uuid (a person),
- * the loop itself is the fixed tag `agent:orchestrator`, and a task a
- * specialist proposed carries `agent:<role key>`.
+ * the server publishes (`pwnagent/service.py` `_participant_item`,
+ * `orchestrator.py`, `proposals.py`, `verification.py`):
  *
  * - `agent:orchestrator` (any case, trimmed) -> "Orchestrator";
+ * - `agent:proposal` -> "Agent proposal" (not a specialist);
+ * - `agent:verification` -> "Automatic review" (not a specialist);
  * - `agent:<role>` -> the specialist's name (`specialistName`);
- * - a person's id or name -> exactly as given (the id is not ours to pretty
- *   up; a name typed by a person stays as typed);
+ * - a participant id that the workspace's participant list knows -> that
+ *   person's name (never the id itself);
+ * - any other uuid (a participant id the workspace does not know) ->
+ *   "A person";
+ * - the literal "human" (the server's default author when no participant
+ *   header was sent, `pwnagent.py` `DEFAULT_AUTHOR`) -> "A person";
+ * - another free-form name typed by a person -> as typed;
  * - an unknown `kind:value` tag -> shown as is, never guessed;
  * - empty -> "Unknown".
  */
 export function proposedByLabel(
   value: string | null | undefined,
   names?: RoleNameMap,
+  participants?: ParticipantNameMap,
 ): string {
   const raw = (value ?? "").trim();
   if (!raw) return "Unknown";
-  if (!raw.toLowerCase().startsWith("agent:")) return raw;
-  const role = raw.slice("agent:".length).trim();
-  if (!role) return raw;
-  if (role.toLowerCase() === "orchestrator") return "Orchestrator";
-  return specialistName(role, names);
+  if (raw.toLowerCase().startsWith("agent:")) {
+    const role = raw.slice("agent:".length).trim();
+    if (!role) return raw;
+    const lower = role.toLowerCase();
+    if (lower === "orchestrator") return "Orchestrator";
+    const tag = AGENT_TAG_LABELS[lower];
+    if (tag !== undefined) return tag;
+    return specialistName(role, names);
+  }
+  if (UUID_RE.test(raw)) {
+    const known = (participants?.[raw] ?? "").trim();
+    if (known) return known;
+    for (const [id, name] of Object.entries(participants ?? {})) {
+      const trimmed = name.trim();
+      if (id.trim().toLowerCase() === raw.toLowerCase() && trimmed) return trimmed;
+    }
+    return "A person";
+  }
+  if (raw.toLowerCase() === "human") return "A person";
+  return raw;
 }
 
 /**

@@ -1446,6 +1446,7 @@ export function WorkspaceView({
                       onPatchStatus={(task, status) => void onPatchTaskStatus(task, status)}
                       onDiscard={onDiscardTask}
                       roleNames={roleNames}
+                      participants={ws.state?.participants ?? []}
                       onOpenTask={openTask}
                       moveOptions={TASK_MOVE_OPTIONS}
                       layout={layout}

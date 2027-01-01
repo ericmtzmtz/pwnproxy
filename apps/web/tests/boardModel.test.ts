@@ -149,16 +149,30 @@ test("specialist label keeps acronyms as typed and turns separators into spaces"
 
 test("proposedByLabel reads the server's created_by: orchestrator tag, agent role, person, unknown", () => {
   const names = { "api-audit": "API audit", "web-vulns": "Web vulns" };
+  const participantId = "7c0a1c55-1111-4222-8333-444455556666";
+  const participants = { [participantId]: "Eric" };
   // The fixed tag the orchestrator loop writes (`orchestrator.py:2110`).
   assert.equal(proposedByLabel("agent:orchestrator", names), "Orchestrator");
   assert.equal(proposedByLabel("agent:orchestrator"), "Orchestrator");
   assert.equal(proposedByLabel(" AGENT:Orchestrator ", names), "Orchestrator");
+  // The server's own machine tags: in words, never as a specialist.
+  assert.equal(proposedByLabel("agent:proposal", names), "Agent proposal");
+  assert.equal(proposedByLabel("agent:verification", names), "Automatic review");
+  assert.equal(proposedByLabel(" AGENT:Proposal ", names, participants), "Agent proposal");
   // `agent:<role>` -> the specialist's display name, catalog name when known.
   assert.equal(proposedByLabel("agent:api-audit", names), "API audit");
   assert.equal(proposedByLabel("agent:api-audit"), "Api audit");
-  // A person: the participant id or the literal "human" stays as given.
-  assert.equal(proposedByLabel("7c0a1c55-1111-4222-8333-444455556666"), "7c0a1c55-1111-4222-8333-444455556666");
-  assert.equal(proposedByLabel("human"), "human");
+  // A participant id the workspace knows -> that person's name, never the id.
+  assert.equal(proposedByLabel(participantId, names, participants), "Eric");
+  // A participant id the workspace does not know -> "A person", never the uuid.
+  assert.equal(proposedByLabel("7c0a1c55-1111-4222-8333-444455556666", names, {}), "A person");
+  assert.equal(proposedByLabel("7c0a1c55-1111-4222-8333-444455556666", names), "A person");
+  assert.equal(proposedByLabel("7C0A1C55-1111-4222-8333-444455556666", names), "A person");
+  assert.equal(proposedByLabel("7c0a1c55-1111-4222-8333-444455556666", names, { "7C0A1C55-1111-4222-8333-444455556666": "Eric" }), "Eric");
+  // The server's default author when no participant header was sent.
+  assert.equal(proposedByLabel("human"), "A person");
+  // A free-form name typed by a person stays as typed.
+  assert.equal(proposedByLabel("Eric"), "Eric");
   // An unknown kind:value tag is shown as is, never guessed.
   assert.equal(proposedByLabel("bot:scanner", names), "bot:scanner");
   assert.equal(proposedByLabel("agent:", names), "agent:");

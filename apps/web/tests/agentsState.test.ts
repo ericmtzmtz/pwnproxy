@@ -23,7 +23,6 @@ import {
   candidateStatusLabel,
   chatAuthorLabel,
   chatScrollAction,
-  createdByLabel,
   decideCursorStep,
   effectiveRunStatus,
   newRunBlockNotice,
@@ -586,16 +585,6 @@ test("chatAuthorLabel names agent and system roles in words and leaves people un
   assert.equal(chatAuthorLabel("", "human"), "Human");
   assert.equal(chatAuthorLabel("", "agent"), "Unknown author");
   assert.equal(chatAuthorLabel(null, null), "Unknown author");
-});
-
-test("createdByLabel words role keys and keeps people as typed", () => {
-  assert.equal(createdByLabel("orchestrator"), "Orchestrator");
-  assert.equal(createdByLabel("chain_builder"), "Chain builder");
-  assert.equal(createdByLabel("api-audit"), "Api audit");
-  assert.equal(createdByLabel("Eric"), "Eric");
-  assert.equal(createdByLabel("mary ann"), "mary ann");
-  assert.equal(createdByLabel(""), "Unknown");
-  assert.equal(createdByLabel(null), "Unknown");
 });
 
 test("effectiveRunStatus: a terminal status wins from either source", () => {
