@@ -3,6 +3,7 @@ import math
 import os
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -14,6 +15,31 @@ KNOWN_PROVIDERS = ("ollama", "openai", "anthropic")
 
 #: Valid reasoning-effort levels (OpenCode style), accepted lowercased or not.
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+#: Valid values of ``[ai.openai] model_ids`` (``design.md`` D1): whether the
+#: OpenAI-compatible service's model ids keep their vendor prefix
+#: (``deepseek-ai/...``, OpenRouter) or are bare (``deepseek-chat``).
+MODEL_ID_FORMATS = ("prefixed", "bare")
+
+
+def default_model_ids(base_url: str | None) -> str:
+    """Default ``model_ids`` for ``[ai.openai]``: ``prefixed`` on OpenRouter, else ``bare``.
+
+    Detected by **host** (``openrouter.ai`` or a subdomain of it), not by a
+    substring of the whole URL: ``https://notopenrouter.ai.evil.test`` is not
+    OpenRouter. ``base_url=None`` means the OpenAI default endpoint
+    (api.openai.com), whose ids are bare.
+    """
+    if not base_url:
+        return "bare"
+    raw = base_url.strip()
+    try:
+        host = (urlsplit(raw if "://" in raw else f"http://{raw}").hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        return "prefixed"
+    return "bare"
 
 
 def parse_reasoning_effort(raw: str) -> str:
@@ -80,6 +106,11 @@ class ProviderSettings(BaseModel):
     api_key: str | None = None
     base_url: str | None = None
     reasoning_effort: str | None = None
+    #: ``[ai.openai] model_ids``: ``prefixed`` or ``bare`` (which model-id
+    #: shape the OpenAI-compatible service expects). ``None`` resolves to
+    #: :func:`default_model_ids` (``prefixed`` on OpenRouter, else ``bare``);
+    #: only the openai provider reads it.
+    model_ids: str | None = None
     #: USD charged per million input tokens for the configured model, used
     #: to price a call only when the provider reports no cost of its own
     #: (OpenRouter ``usage.cost`` wins; Ollama is always free). ``None``
@@ -100,6 +131,20 @@ class ProviderSettings(BaseModel):
         self.model, self.reasoning_effort = resolve_model_and_effort(
             self.model, self.reasoning_effort
         )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_model_ids(self) -> "ProviderSettings":
+        """Reject anything but ``prefixed``/``bare`` (case-insensitive) for ``model_ids``."""
+        if self.model_ids is None:
+            return self
+        value = str(self.model_ids).strip().lower()
+        if value not in MODEL_ID_FORMATS:
+            raise LLMConfigError(
+                f"Invalid model_ids '{self.model_ids}'; expected one of: "
+                f"{', '.join(MODEL_ID_FORMATS)}"
+            )
+        self.model_ids = value
         return self
 
     @model_validator(mode="after")
@@ -191,6 +236,7 @@ def load_llm_config(config_dir: Path | None = None) -> LLMSettings:
             api_key=(env.get("PWNPROXY_AI_OPENAI_API_KEY") or env.get("OPENAI_API_KEY") or _section(data, "openai").get("api_key")),
             base_url=(_section(data, "openai").get("base_url")),
             reasoning_effort=_section(data, "openai").get("reasoning_effort"),
+            model_ids=_section(data, "openai").get("model_ids"),
             input_price_per_mtok=_section(data, "openai").get("input_price_per_mtok"),
             output_price_per_mtok=_section(data, "openai").get("output_price_per_mtok"),
             cached_input_price_per_mtok=_section(data, "openai").get("cached_input_price_per_mtok"),
@@ -206,6 +252,8 @@ def load_llm_config(config_dir: Path | None = None) -> LLMSettings:
         ),
     )
     settings.validate_providers()
+    if settings.openai.model_ids is None:
+        settings.openai.model_ids = default_model_ids(settings.openai.base_url)
     return settings
 
 

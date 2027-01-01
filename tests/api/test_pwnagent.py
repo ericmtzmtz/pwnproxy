@@ -802,3 +802,139 @@ class TestLifecycleEvents:
         assert messages[0]["author_kind"] == "human"
         assert messages[0]["kind"] == "text"
         assert "hello from eric" not in str(messages[0])
+
+
+# ── Task 1.7: model_policy and the unusable-model chat notice ───────────────
+
+
+@pytest.fixture
+def kick_agents(pwnagent_app, tmp_path, monkeypatch):
+    """A temporary ``agents.db`` behind ``app.state.agents_storage`` plus an
+    isolated config dir so ``load_llm_config()`` sees no provider keys."""
+    from pwnproxy.services.agents.storage import AgentsStorage
+
+    config_dir = tmp_path / "kick-config"
+    config_dir.mkdir()
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(config_dir))
+    for var in (
+        "PWNPROXY_AI_PROVIDER",
+        "PWNPROXY_AI_FALLBACK_CHAIN",
+        "PWNPROXY_AI_OPENAI_API_KEY",
+        "PWNPROXY_AI_ANTHROPIC_API_KEY",
+        "PWNPROXY_AI_OLLAMA_MODEL",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{(tmp_path / 'agents.db').as_posix()}"
+    )
+    storage = AgentsStorage(engine)
+    asyncio.run(storage.create_table())
+    app.state.agents_storage = storage
+    pwnagent_app.agents = storage
+    yield pwnagent_app
+    asyncio.run(engine.dispose())
+    if hasattr(app.state, "agents_storage"):
+        delattr(app.state, "agents_storage")
+
+
+class TestKickModelPolicy:
+    def test_kick_records_resolved_models_per_enabled_role(self, kick_agents):
+        storage = kick_agents.agents
+        asyncio.run(
+            storage.create_agent(
+                "api-audit",
+                name="API Audit",
+                llm={
+                    "provider": "openai",
+                    "model": "vendor/model-a",
+                    "effort": "low",
+                    "thinking": None,
+                },
+            )
+        )
+        asyncio.run(storage.create_agent("web-vulns", name="Web Vulns"))
+        asyncio.run(storage.create_agent("disabled-role", name="Off", enabled=False))
+        kicked = _kick(kick_agents.client)
+        policy = kicked["run"]["model_policy"]
+        assert set(policy["roles"]) == {"api-audit", "web-vulns"}
+        assert policy["roles"]["api-audit"] == {
+            "provider": "openai",
+            "model": "vendor/model-a",
+            "effort": "low",
+            "thinking": None,
+            "usable": False,
+            "reason": "No API key configured",
+        }
+        # A role with nothing pinned follows the [ai] config: the auto chain's
+        # head is ollama (not named in [ai], so not usable), same as list.
+        assert policy["roles"]["web-vulns"] == {
+            "provider": "ollama",
+            "model": "llama3.2",
+            "effort": None,
+            "thinking": None,
+            "usable": False,
+            "reason": "Not named in [ai]",
+        }
+        assert policy["agent_defaults"] == {
+            "provider": None,
+            "model": None,
+            "effort": None,
+            "thinking": None,
+        }
+
+    def test_unusable_role_model_posts_a_system_chat_notice(self, kick_agents):
+        storage = kick_agents.agents
+        asyncio.run(
+            storage.create_agent(
+                "api-audit",
+                name="API Audit",
+                llm={
+                    "provider": "anthropic",
+                    "model": "claude-x",
+                    "effort": None,
+                    "thinking": None,
+                },
+            )
+        )
+        kicked = _kick(kick_agents.client)
+        run_id = kicked["run"]["id"]
+        chat = kick_agents.client.get(f"{BASE}/chat", params={"run_id": run_id}).json()
+        system = [m for m in chat["data"] if m["author_kind"] == "system"]
+        assert len(system) == 1
+        body = system[0]["body"]
+        assert "api-audit" in body
+        assert "No API key configured" in body
+        assert kicked["run"]["status"] == "running"
+
+    def test_no_unusable_roles_means_no_system_notice(self, kick_agents):
+        storage = kick_agents.agents
+        asyncio.run(
+            storage.create_agent(
+                "api-audit",
+                name="API Audit",
+                llm={
+                    "provider": "openai",
+                    "model": "vendor/model-a",
+                    "effort": None,
+                    "thinking": None,
+                },
+            )
+        )
+        # Configure openai so the role is usable.
+        config = kick_agents.tmp_path / "kick-config" / "config.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(
+            "[ai]\nprovider = \"openai\"\n\n[ai.openai]\n"
+            "model = \"vendor/model-a\"\napi_key = \"sk-test-0123456789\"\n"
+            "base_url = \"https://openrouter.ai/api/v1\"\n",
+            encoding="utf-8",
+        )
+        kicked = _kick(kick_agents.client)
+        chat = kick_agents.client.get(
+            f"{BASE}/chat", params={"run_id": kicked["run"]["id"]}
+        ).json()
+        assert [m for m in chat["data"] if m["author_kind"] == "system"] == []
+        assert kicked["run"]["model_policy"]["roles"]["api-audit"]["usable"] is True

@@ -69,6 +69,11 @@ enrich_fp_threshold = 0.85
 #                              signal before the run brake engages (200).
 #   turn_timeout_s             wall-clock cap for one turn, seconds (900).
 #   max_parallel_tasks         specialist loops per turn, 1..3 (3).
+#   pinned_model_fallback      a model pinned by a role/defaults never falls
+#                              back to another provider unless this is true;
+#                              then a failing pinned provider continues down
+#                              the [ai] chain, each provider on its own
+#                              configured model (design D2, false).
 [pwnagent]
 max_steps = 20
 max_cost_per_task_usd = 0.15
@@ -77,6 +82,7 @@ max_cost_per_run_usd = 5.00
 max_turns_without_human = 200
 turn_timeout_s = 900.0
 max_parallel_tasks = 3
+pinned_model_fallback = false
 
 [pwnagent.max_steps_by_role]
 exploit-validator = 0
@@ -137,6 +143,10 @@ chain-builder = 20
 # Each provider lives in its own sub-section ([ai.ollama], [ai.openai],
 # [ai.anthropic]) with model / base_url / reasoning_effort keys.
 #
+# [ai.openai] model_ids: "prefixed" (vendor/model, OpenRouter-style) or "bare"
+# (model). Defaults to "prefixed" when base_url's host is openrouter.ai and
+# "bare" otherwise. It declares which id shape the compatible service expects.
+#
 # Where a call's cost comes from (LLMResponse.cost_usd, and the cost_usd
 # column of the ai_usage ledger), in this order — sources are never mixed
 # within one call:
@@ -167,7 +177,6 @@ chain-builder = 20
 # the same validation; 0 is a valid price. When left unset — here or in the
 # provider's catalogue — cached prompt tokens are charged at the full input
 # price, so a call is never priced lower than its prompt tokens cost.
-#
 # [ai.openai]
 # input_price_per_mtok = 0.15
 # output_price_per_mtok = 0.60

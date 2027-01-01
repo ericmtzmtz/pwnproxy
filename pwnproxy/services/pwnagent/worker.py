@@ -546,6 +546,7 @@ class PwnAgentWorker:
             ),
             list_identities=_list_identities,
             get_cartographer=self._get_cartographer,
+            pinned_model_fallback=self._config.pinned_model_fallback,
         )
         limits = LoopLimits(
             max_steps=self._config.max_steps,

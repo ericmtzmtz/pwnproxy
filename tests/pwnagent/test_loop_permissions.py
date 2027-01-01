@@ -176,6 +176,28 @@ def _registry(recorder) -> dict[str, ToolDefinition]:
     }
 
 
+def _test_llm_settings():
+    """``[ai]`` settings that route the fixture's ``fake/model-1`` pin through the
+    OpenAI-compatible service (D1 row 4: unknown prefix + own base_url + prefixed
+    ids -> openai with the full id). The ``FakeLLMClient`` never talks to the
+    network, so the base_url is a placeholder.
+    """
+    from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings
+
+    return LLMSettings(
+        provider=None,
+        fallback_chain=[],
+        openai=ProviderSettings(
+            model="fake-1",
+            api_key="sk-test-openai-0000000000",
+            base_url="https://fake.invalid/api/v1",
+            model_ids="prefixed",
+        ),
+        anthropic=ProviderSettings(model="claude-3-5-haiku-latest", api_key=None),
+        ollama=ProviderSettings(model="llama3.2"),
+    )
+
+
 def _loop(env: _Env, fake: FakeLLMClient, *, get_policies=None):
     # The REAL production recorder from turn.py: the same callback the worker
     # wires, so these tests cover the hunt_events contract end to end.
@@ -206,6 +228,7 @@ def _loop(env: _Env, fake: FakeLLMClient, *, get_policies=None):
             lambda: env.policies.list_policies(enabled_only=True)
         ),
         on_permission_hardened=on_hardened,
+        llm_settings=_test_llm_settings(),
     )
 
 

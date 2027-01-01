@@ -856,6 +856,29 @@ def _external_registry(env: _LoopEnv, *, max_mode="ask", content="external answe
     }
 
 
+def _test_llm_settings():
+    """``[ai]`` settings that route the fixture's ``fake/m`` pin through the
+    OpenAI-compatible service (D1 row 4: unknown prefix + own base_url +
+    prefixed ids -> openai with the full id). The ``FakeLLMClient`` never
+    talks to the network, so the base_url is a placeholder. Same helper the
+    lot already uses in ``test_step_budgets.py``/``test_loop.py``.
+    """
+    from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings
+
+    return LLMSettings(
+        provider=None,
+        fallback_chain=[],
+        openai=ProviderSettings(
+            model="fake-1",
+            api_key="sk-test-openai-0000000000",
+            base_url="https://fake.invalid/api/v1",
+            model_ids="prefixed",
+        ),
+        anthropic=ProviderSettings(model="claude-3-5-haiku-latest", api_key=None),
+        ollama=ProviderSettings(model="ollama-model"),
+    )
+
+
 def _loop(env, fake, registry, *, max_external=10, external_provider=None):
     from pwnproxy.services.pwnagent.loop import LoopLimits, SpecialistLoop
 
@@ -867,6 +890,7 @@ def _loop(env, fake, registry, *, max_external=10, external_provider=None):
         registry=registry,
         limits=LoopLimits(max_external_calls=max_external),
         external_provider=external_provider,
+        llm_settings=_test_llm_settings(),
     )
 
 
@@ -946,6 +970,7 @@ class TestExternalCeiling:
             llm=fake,
             registry=registry,
             limits=LoopLimits(max_external_calls=config.max_external_calls_per_task),
+            llm_settings=_test_llm_settings(),
         )
         result = await loop.run(env.task_id)
         assert result.outcome.name == "DONE"
@@ -1699,6 +1724,7 @@ class TestAcceptanceEndToEnd:
             registry={},
             limits=LoopLimits(),
             external_provider=provider,
+            llm_settings=_test_llm_settings(),
         )
         try:
             result = await loop.run(task_id)

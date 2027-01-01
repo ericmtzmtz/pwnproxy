@@ -540,6 +540,82 @@ def _prevalidated_optional_body(model: type[BaseModel]):
     return dependency
 
 
+def _kick_storage(request: Request):
+    """The global role catalog storage (same resolution as ``/api/v1/agents``)."""
+    from pwnproxy.services.agents.storage import AgentsStorage, default_agents_engine
+
+    storage = getattr(request.app.state, "agents_storage", None)
+    if storage is None:
+        storage = AgentsStorage(default_agents_engine())
+        request.app.state.agents_storage = storage
+    return storage
+
+
+async def _build_model_policy(request: Request) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """``model_policy`` for a new run (task 1.7) and the unusable roles.
+
+    Records the resolved provider/model/effort/thinking of every enabled role
+    (the same resolution the loop and the published ``model_route`` use) plus
+    the PwnAgent agent defaults in force at kick time. A role whose route is
+    not usable is returned in the second element: the caller warns in chat
+    but does not block the start. Offline: reads ``agents.db`` and the catalog
+    cache only.
+    """
+    from pwnproxy.ai.llm.config import load_llm_config
+    from pwnproxy.ai.llm.model_catalog import ModelCatalog, default_catalog
+    from pwnproxy.services.agents.model_routing import build_model_route, normalize_llm
+
+    storage = _kick_storage(request)
+    settings = load_llm_config()
+    override = getattr(request.app.state, "model_catalog", None)
+    catalog = override if isinstance(override, ModelCatalog) else default_catalog()
+    defaults_llm = await storage.get_agent_llm_defaults()
+    defaults = normalize_llm(defaults_llm)
+    roles: dict[str, dict[str, Any]] = {}
+    unusable: list[dict[str, str]] = []
+    for record in await storage.list_agents(enabled_only=True):
+        role_llm = normalize_llm(record.llm)
+        # Same precedence as ``_model_route_for`` in ``agents.py``: a role with
+        # an explicit llm provider/model pin ignores the legacy text; a role
+        # with neither falls back to translating the legacy ``model`` pin.
+        has_llm_model = bool(role_llm.provider or role_llm.model)
+        route = build_model_route(
+            llm=role_llm,
+            legacy_pin=record.model if record.model and not has_llm_model else None,
+            defaults=defaults,
+            settings=settings,
+            catalog=catalog,
+        )
+        roles[record.key] = {
+            "provider": route.provider,
+            "model": route.model,
+            "effort": route.effort,
+            "thinking": route.thinking,
+            "usable": route.usable,
+            "reason": route.reason,
+        }
+        if not route.usable and (route.provider or route.model):
+            unusable.append(
+                {
+                    "role": record.key,
+                    "reason": route.reason or "Model not usable",
+                }
+            )
+    policy: dict[str, Any] = {
+        "roles": roles,
+        "agent_defaults": normalize_llm(defaults_llm).as_dict(),
+    }
+    return policy, unusable
+
+
+def _unusable_models_notice(unusable: list[dict[str, str]]) -> str:
+    """The ``system`` chat message naming each unusable role and its reason."""
+    lines = ["Some roles cannot use their configured model and will block when dispatched:"]
+    for entry in unusable[:20]:
+        lines.append(f"- {entry['role']}: {entry['reason']}")
+    return "\n".join(lines)
+
+
 def _kick_scope_gate(
     context: _PwnAgentContext = Depends(_resolve_pwnagent_context),
 ) -> None:
@@ -622,12 +698,20 @@ async def kick(
     ``409`` when the scope gate is closed or a run is already active
     (``running``/``awaiting_approval``). ``goal``/``title``, when given,
     land as the first human chat message (see the module docstring).
+
+    Task 1.7: ``model_policy`` records the resolved provider/model/effort/
+    thinking of every enabled role at kick time. A role whose model is not
+    usable does not block the start; a ``system`` message names the role and
+    the reason (spec: "model_policy y aviso de modelos al arrancar").
     """
     context = _resolve_pwnagent_context(request)
     listing = await context.hunt.list_runs(limit=100)
     if any(run["status"] in _ACTIVE_STATUSES for run in listing.item["runs"]):
         raise HTTPException(status_code=409, detail=_ACTIVE_RUN_EXISTS_DETAIL)
-    run_change = await context.hunt.create_run(origin=HuntRunOrigin.PWNAGENT)
+    policy, unusable = await _build_model_policy(request)
+    run_change = await context.hunt.create_run(
+        origin=HuntRunOrigin.PWNAGENT, model_policy=policy
+    )
     run_id = str(run_change.item["id"])
     events: tuple[dict[str, Any], ...] = listing.events
     # DESIGN D8: ``run_started`` fires ONCE per pwnagent-origin run, right
@@ -637,6 +721,20 @@ async def kick(
         lifecycle.RUN_STARTED,
         {"run_id": run_id, "origin": run_change.item.get("origin"), "trigger": "kick"},
     )
+
+    if unusable:
+        try:
+            notice = await context.service.post_message(
+                run_id,
+                author_kind="system",
+                author="system",
+                kind="text",
+                body=_unusable_models_notice(unusable),
+            )
+        except FieldTooLarge:
+            notice = None
+        if notice is not None:
+            events = (*events, *notice.events)
 
     trigger_ref: str | None = None
     goal_text = "\n\n".join(part for part in (body.title if body else None, body.goal if body else None) if part)

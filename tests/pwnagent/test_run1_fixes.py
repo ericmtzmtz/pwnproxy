@@ -950,6 +950,8 @@ class TestF5RunGoal:
                 )
             ]
         )
+        from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings
+
         loop = SpecialistLoop(
             service=env.pwnagent,
             agents=env.agents,
@@ -957,6 +959,21 @@ class TestF5RunGoal:
             llm=fake,
             registry=registry,
             limits=LoopLimits(),
+            # Route the fixture's `fake/model-1` pin through the
+            # OpenAI-compatible service (D1 row 4); FakeLLMClient never talks
+            # to the network.
+            llm_settings=LLMSettings(
+                provider=None,
+                fallback_chain=[],
+                openai=ProviderSettings(
+                    model="fake-1",
+                    api_key="sk-test-openai-0000000000",
+                    base_url="https://fake.invalid/api/v1",
+                    model_ids="prefixed",
+                ),
+                anthropic=ProviderSettings(model="claude-3-5-haiku-latest", api_key=None),
+                ollama=ProviderSettings(model="llama3.2"),
+            ),
         )
 
         result = await loop.run(task_id)

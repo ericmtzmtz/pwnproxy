@@ -100,6 +100,28 @@ JS_PATH = "/app.js"
 SHADOW_PATH = "/api/shadow"
 
 
+def _test_llm_settings():
+    """``[ai]`` settings that route the fixture's ``fake/model-1`` pin through the
+    OpenAI-compatible service (D1 row 4: unknown prefix + own base_url + prefixed
+    ids -> openai with the full id). The ``FakeLLMClient`` never talks to the
+    network, so the base_url is a placeholder.
+    """
+    from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings
+
+    return LLMSettings(
+        provider=None,
+        fallback_chain=[],
+        openai=ProviderSettings(
+            model="fake-1",
+            api_key="sk-test-openai-0000000000",
+            base_url="https://fake.invalid/api/v1",
+            model_ids="prefixed",
+        ),
+        anthropic=ProviderSettings(model="claude-3-5-haiku-latest", api_key=None),
+        ollama=ProviderSettings(model="llama3.2"),
+    )
+
+
 # ── counting loopback labs ───────────────────────────────────────────────────
 
 
@@ -321,6 +343,7 @@ class SpecialistEnv:
             limits=LoopLimits(max_request_calls=10, max_steps=10),
             get_dns_domain=lambda: "oob.pwnproxy.local",
             on_scope_refused=on_scope_refused,
+            llm_settings=_test_llm_settings(),
         )
 
     async def run(self, task_id: str, script: list[LLMResponse]) -> tuple[LoopResult, FakeLLMClient]:

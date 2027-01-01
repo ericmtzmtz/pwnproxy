@@ -344,8 +344,30 @@ class TestToolsCount:
                     "name": "Demo",
                     "enabled": True,
                     "model": None,
+                    "llm": {
+                        "provider": None,
+                        "model": None,
+                        "effort": None,
+                        "thinking": None,
+                    },
+                    "legacy_pin": None,
                     "version": 1,
                     "tools_count": 2,
+                    "model_route": {
+                        "provider": "ollama",
+                        "model": "llama3.2",
+                        "effort": None,
+                        "thinking": None,
+                        "sources": {
+                            "model": "ai_config",
+                            "effort": "none",
+                            "thinking": "none",
+                        },
+                        "usable": False,
+                        "reason": "Not named in [ai]",
+                        "listed": None,
+                        "ignored": [],
+                    },
                 }
             ]
         }

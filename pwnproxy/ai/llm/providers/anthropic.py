@@ -9,6 +9,7 @@ they produced. The stored blocks are only replayed when the identity
 (provider, ``base_url``, requested model) matches the current call.
 """
 import copy
+import logging
 from typing import ClassVar
 
 import httpx
@@ -16,6 +17,9 @@ import httpx
 from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse, LLMToolCall
 from pwnproxy.ai.llm.providers.base import Provider, provider_state_matches
+from pwnproxy.ai.llm.providers.reasoning import anthropic_capabilities
+
+logger = logging.getLogger(__name__)
 
 
 def _thinking_entries(state: dict | None) -> list[tuple[object, dict]]:
@@ -157,11 +161,63 @@ class AnthropicProvider(Provider):
     def default_base_url(self) -> str:
         return "https://api.anthropic.com"
 
+    def _apply_effort(self, payload: dict, effort: str, *, thinking: str | None) -> None:
+        """Send ``output_config: {"effort": ...}`` for an EXPLICIT effort only.
+
+        Anthropic's own levels are low/medium/high/xhigh (plus ``max``, not a
+        project level). ``minimal`` is NOT a level there and is never
+        translated: an explicit value outside the list is left out with a
+        warning (point 3). ``none`` uses Anthropic's documented off switch
+        (``thinking: {"type": "disabled"}``), not an effort level.
+
+        ``thinking`` wins over a contradictory effort (point 4): ``off``
+        with any effort, or ``on`` with ``none``, sends no effort at all.
+        """
+        if thinking == "off" and effort != "none":
+            return
+        if thinking == "on" and effort == "none":
+            return
+        capabilities = anthropic_capabilities()
+        if effort not in capabilities.effort:
+            logger.warning(
+                "anthropic provider cannot express effort=%r (expected one of: %s); not sent",
+                effort,
+                ", ".join(capabilities.effort),
+            )
+            return
+        if effort == "none":
+            # ``none`` is Anthropic's documented off switch, not an effort level.
+            payload["thinking"] = {"type": "disabled"}
+            return
+        payload["output_config"] = {"effort": effort}
+
+    def _apply_thinking(self, payload: dict, thinking: str) -> None:
+        """Send the documented thinking switch: only ``off`` is safe here.
+
+        Through the capability table: this payload always carries
+        ``temperature: 0.2`` and Anthropic's thinking configuration only
+        accepts ``temperature: 1`` (with API version ``2023-06-01``, any other
+        value returns a 400), so ``on`` is not offered and not sent — a
+        warning names the gap. ``off`` sends ``thinking: {"type": "disabled"}``
+        (accepted by models that expose the ``disabled`` thinking type; the
+        others answer with their own 400 through the normal error path).
+        """
+        capabilities = anthropic_capabilities()
+        if thinking not in capabilities.thinking:
+            logger.warning(
+                "anthropic provider cannot express thinking=%r (expected one of: %s); not sent",
+                thinking,
+                ", ".join(capabilities.thinking) or "none",
+            )
+            return
+        payload["thinking"] = {"type": "disabled"}
+
     async def generate(self, request: LLMRequest, http: httpx.AsyncClient) -> LLMResponse:
         system_parts = [m.content for m in request.messages if m.role == "system"]
-        # Anthropic's thinking API is out of scope here: strip any ``#effort``
-        # suffix so the wire model is always the clean id.
-        request_model, _ = resolve_model_and_effort(request.model, None)
+        # ``request.model`` may carry a ``#effort`` suffix in code. The wire
+        # model is always the clean id; the suffix is dropped and, as in
+        # master, Anthropic has no effort knob for that legacy path.
+        request_model, _suffix_effort = resolve_model_and_effort(request.model, None)
         payload_model: str = request_model or self.model or self.default_model
         messages = _build_messages(
             request.messages, provider=self.name, base_url=self.base_url, model=payload_model
@@ -183,6 +239,10 @@ class AnthropicProvider(Provider):
                 {"name": t.name, "description": t.description, "input_schema": t.parameters}
                 for t in request.tools
             ]
+        if request.effort is not None:
+            self._apply_effort(payload, request.effort, thinking=request.thinking)
+        if request.thinking is not None:
+            self._apply_thinking(payload, request.thinking)
         data = await self._post(
             http,
             f"{self.base_url}/v1/messages",

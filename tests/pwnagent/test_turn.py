@@ -110,14 +110,19 @@ class FakeLoop:
         limits,
         on_progress=None,
         on_scope_refused=None,
+        on_role_snapshot_missing=None,
         get_dns_domain=None,
         get_policies=None,
         on_permission_hardened=None,
         get_cartographer_map=None,
         external_provider=None,
+        llm_settings=None,
+        model_catalog=None,
+        pinned_model_fallback=False,
     ):
         self._on_progress = on_progress
         self._on_scope_refused = on_scope_refused
+        self._on_role_snapshot_missing = on_role_snapshot_missing
         self._get_dns_domain = get_dns_domain
         self._get_policies = get_policies
         self._on_permission_hardened = on_permission_hardened
@@ -138,6 +143,9 @@ class FakeLoop:
             if self._on_progress is not None:
                 for progress in behavior.get("progress", ()):
                     await self._on_progress(progress)
+            if self._on_role_snapshot_missing is not None:
+                for missing in behavior.get("missing_snapshot", ()):
+                    await self._on_role_snapshot_missing(missing)
             if behavior.get("during") is not None:
                 await behavior["during"]()
             if behavior.get("sleep"):
@@ -706,6 +714,42 @@ class TestApplyResult:
 
         assert len(FakeLoop.external_providers) == 1
         assert FakeLoop.external_providers[0] is provider
+
+@pytest.mark.asyncio
+async def test_role_snapshot_missing_records_a_hunt_error_event(make_env, monkeypatch):
+    """Design D3 (task 1.6): a task that ran without its snapshot leaves a
+    hunt ``error`` event naming the role and the role_version it carried."""
+    from pwnproxy.services.pwnagent.loop import RoleSnapshotMissing
+
+    _install_fake_loop(monkeypatch)
+    _install_fake_orchestrator(monkeypatch)
+    env = await make_env()
+    task_id = await _task(env)
+    await _in_progress(env, task_id)
+
+    FakeLoop.behaviors[task_id] = {
+        "missing_snapshot": [
+            RoleSnapshotMissing(task_id=task_id, role=ROLE, role_version=None)
+        ],
+        "result": _done(),
+    }
+
+    await _run(env)
+
+    change = await env.hunt.list_events(run_id=env.run_id, limit=1000)
+    errors = [
+        e for e in change.item["events"] if e.get("event_type") == "error"
+    ]
+    assert [(e["role"], e["payload"]) for e in errors] == [
+        (
+            "checker",
+            {
+                "error": "role_snapshot_missing",
+                "role": ROLE,
+                "role_version": None,
+            },
+        )
+    ]
 
 
 class TestWaitingKind:

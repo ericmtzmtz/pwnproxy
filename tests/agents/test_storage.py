@@ -179,10 +179,21 @@ class TestBumpVersion:
         assert record.version == 2
 
         versions = await storage.list_versions("demo")
-        assert [v.version for v in versions] == [2]
-        assert versions[0].created_by == "eric"
+        # Creating the role recorded its version-1 photo (contract v2 §0), so
+        # the history is [1, 2] and the bump appends one row, never rewriting.
+        assert [v.version for v in versions] == [1, 2]
+        assert [v.created_by for v in versions] == ["create", "eric"]
 
-        snapshot = json.loads(versions[0].snapshot)
+        # v1 is the role as created (empty tools/skills); v2 is the bump
+        # snapshot with the tools and skill added later.
+        v1_snapshot = json.loads(versions[0].snapshot)
+        assert (v1_snapshot["version"], v1_snapshot["system_prompt"], v1_snapshot["tools"], v1_snapshot["skills"]) == (
+            1,
+            "v1 prompt",
+            {},
+            [],
+        )
+        snapshot = json.loads(versions[1].snapshot)
         assert snapshot["key"] == "demo"
         assert snapshot["version"] == 2
         assert snapshot["system_prompt"] == "v1 prompt"
@@ -202,7 +213,8 @@ class TestBumpVersion:
         await storage.bump_version("demo")
         await storage.bump_version("demo")
         versions = await storage.list_versions("demo")
-        assert [v.version for v in versions] == [2, 3]
+        # v1 is the photo create_agent wrote (contract v2 §0).
+        assert [v.version for v in versions] == [1, 2, 3]
         record = await storage.get_agent("demo")
         assert record is not None
         assert record.version == 3
@@ -218,3 +230,215 @@ class TestDefaultAgentsEngine:
         database = engine.url.database
         assert database is not None
         assert Path(database) == (tmp_path / "agents.db").absolute()
+
+OLD_SCHEMA_AGENTS_SQL = """
+CREATE TABLE agents (
+    key VARCHAR(60) NOT NULL,
+    name VARCHAR(120) NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    system_prompt TEXT NOT NULL DEFAULT '',
+    model VARCHAR(120),
+    enabled BOOLEAN NOT NULL DEFAULT 1,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at VARCHAR(40) NOT NULL DEFAULT '',
+    PRIMARY KEY (key)
+)
+"""
+
+OLD_SCHEMA_SKILLS_SQL = """
+CREATE TABLE agent_skills (
+    id INTEGER NOT NULL PRIMARY KEY,
+    agent_key VARCHAR(60) NOT NULL,
+    name VARCHAR(120) NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    enabled BOOLEAN NOT NULL DEFAULT 1,
+    position INTEGER NOT NULL DEFAULT 0
+)
+"""
+
+OLD_SCHEMA_TOOLS_SQL = """
+CREATE TABLE agent_tools (
+    agent_key VARCHAR(60) NOT NULL,
+    tool VARCHAR(120) NOT NULL,
+    mode VARCHAR(10) NOT NULL DEFAULT 'ask',
+    PRIMARY KEY (agent_key, tool)
+)
+"""
+
+OLD_SCHEMA_VERSIONS_SQL = """
+CREATE TABLE agent_versions (
+    agent_key VARCHAR(60) NOT NULL,
+    version INTEGER NOT NULL,
+    snapshot TEXT NOT NULL DEFAULT '',
+    created_at VARCHAR(40) NOT NULL DEFAULT '',
+    created_by VARCHAR(80),
+    PRIMARY KEY (agent_key, version)
+)
+"""
+
+
+class TestOldSchemaMigration:
+    """Task 1.5b: an old ``agents.db`` (no ``llm`` column, no ``agent_defaults``
+    table) upgrades without losing rows and without touching versions."""
+
+    @pytest.mark.asyncio
+    async def test_old_schema_agents_db_gains_llm_and_defaults_keeping_rows(
+        self, tmp_path
+    ):
+        from sqlalchemy import text
+
+        engine = _make_engine(tmp_path)
+        async with engine.begin() as conn:
+            await conn.execute(text(OLD_SCHEMA_AGENTS_SQL))
+            await conn.execute(text(OLD_SCHEMA_SKILLS_SQL))
+            await conn.execute(text(OLD_SCHEMA_TOOLS_SQL))
+            await conn.execute(text(OLD_SCHEMA_VERSIONS_SQL))
+            await conn.execute(
+                text(
+                    "INSERT INTO agents (key, name, description, system_prompt, model, enabled, version, updated_at) "
+                    "VALUES ('custom-role', 'Custom', 'mine', 'prompt v2', 'anthropic/claude-x#low', 1, 4, '2026-12-01T00:00:00+00:00')"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO agent_skills (agent_key, name, content, enabled, position) "
+                    "VALUES ('custom-role', 'skill one', 'do it', 1, 0)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO agent_tools (agent_key, tool, mode) "
+                    "VALUES ('custom-role', 'search_flows', 'allow')"
+                )
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO agent_versions (agent_key, version, snapshot, created_at) "
+                    "VALUES ('custom-role', 4, '{\"key\": \"custom-role\", \"version\": 4}', '2026-12-01T00:00:00+00:00')"
+                )
+            )
+
+        storage = AgentsStorage(engine)
+        await storage.create_table()
+
+        # The old row is intact: same fields, llm still NULL (``NULL`` reads as
+        # "all-null llm" = everything inherits).  Its version moved 4 -> 5
+        # because the version-4 photo the old database carried is a stub that
+        # differs from the role: the v2 reconcile rule (contract §0) saves the
+        # current content as a new version with created_by "reconcile" instead
+        # of leaving a drifted photo behind.
+        record = await storage.get_agent("custom-role")
+        assert record is not None
+        assert (
+            record.name,
+            record.description,
+            record.system_prompt,
+            record.model,
+            record.enabled,
+            record.version,
+            record.llm,
+        ) == (
+            "Custom",
+            "mine",
+            "prompt v2",
+            "anthropic/claude-x#low",
+            True,
+            5,
+            {"provider": None, "model": None, "effort": None, "thinking": None},
+        )
+        # Skills and tools are untouched; the old v4 photo is kept and a v5
+        # photo of the current content was appended by the reconcile.
+        skills = await storage.list_skills("custom-role")
+        assert [(s.name, s.content, s.enabled, s.position) for s in skills] == [
+            ("skill one", "do it", True, 0)
+        ]
+        assert await storage.list_tools("custom-role") == {"search_flows": "allow"}
+        versions = await storage.list_versions("custom-role")
+        assert [(v.version, v.created_by) for v in versions] == [
+            (4, None),
+            (5, "reconcile"),
+        ]
+        assert json.loads(versions[0].snapshot) == {"key": "custom-role", "version": 4}
+        reconciled = json.loads(versions[1].snapshot)
+        assert (
+            reconciled["version"],
+            reconciled["system_prompt"],
+            reconciled["tools"],
+            reconciled["skills"],
+        ) == (
+            5,
+            "prompt v2",
+            {"search_flows": "allow"},
+            [{"name": "skill one", "content": "do it", "enabled": True, "position": 0}],
+        )
+        assert await storage.get_version("custom-role", 4) is not None
+        # A second open of the same file is a no-op: the history stays [4, 5].
+        storage_again = AgentsStorage(engine)
+        await storage_again.create_table()
+        assert [v.version for v in await storage_again.list_versions("custom-role")] == [4, 5]
+
+        # The additive migration added the `llm` column and the new table.
+        async with engine.connect() as conn:
+            columns = {
+                row[1]
+                for row in (
+                    await conn.execute(text("SELECT * FROM pragma_table_info('agents')"))
+                ).fetchall()
+            }
+            tables = {
+                row[0]
+                for row in (
+                    await conn.execute(
+                        text("SELECT name FROM sqlite_master WHERE type='table'")
+                    )
+                ).fetchall()
+            }
+        assert "llm" in columns and "agent_defaults" in tables
+
+        # New writes on the migrated table work: save an llm, bump version to 6.
+        await storage.update_agent(
+            "custom-role",
+            llm={
+                "provider": "anthropic",
+                "model": "claude-x",
+                "effort": "low",
+                "thinking": None,
+            },
+        )
+        await storage.bump_version("custom-role")
+        refreshed = await storage.get_agent("custom-role")
+        assert refreshed is not None
+        assert (refreshed.version, refreshed.llm) == (
+            6,
+            {"provider": "anthropic", "model": "claude-x", "effort": "low", "thinking": None},
+        )
+        # Defaults table is usable on the migrated DB too.
+        assert await storage.get_agent_llm_defaults() == {
+            "provider": None,
+            "model": None,
+            "effort": None,
+            "thinking": None,
+        }
+        await storage.set_agent_llm_defaults(
+            {"provider": "ollama", "model": "llama3.2", "effort": None, "thinking": "on"}
+        )
+        assert await storage.get_agent_llm_defaults() == {
+            "provider": "ollama",
+            "model": "llama3.2",
+            "effort": None,
+            "thinking": "on",
+        }
+        await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_migration_is_idempotent_on_an_already_migrated_db(self, tmp_path):
+        engine = _make_engine(tmp_path)
+        storage = AgentsStorage(engine)
+        await storage.create_table()
+        await storage.create_agent("demo", name="Demo", llm={"provider": None, "model": None, "effort": None, "thinking": None})
+        # A second storage over the same file (a restart) must not fail or wipe.
+        storage2 = AgentsStorage(_make_engine(tmp_path))
+        await storage2.create_table()
+        record = await storage2.get_agent("demo")
+        assert record is not None and record.name == "Demo"
+        await engine.dispose()

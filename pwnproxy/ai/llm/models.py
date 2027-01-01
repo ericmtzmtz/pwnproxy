@@ -66,6 +66,37 @@ class LLMMessage(BaseModel):
 class LLMRequest(BaseModel):
     messages: list[LLMMessage]
     model: str | None = None
+    #: Pin the call to one provider, e.g. ``"anthropic"``. When set,
+    #: ``UnifiedLLMClient.generate`` calls ONLY that provider and never falls
+    #: through the chain: a failure there ends the call with that provider's
+    #: error (see ``design.md`` D2). ``None`` keeps the usual fallback chain.
+    provider: str | None = None
+    #: Ask the provider to think or not: ``"on"`` / ``"off"``; ``None`` sends
+    #: nothing and lets the provider's own default apply. Each provider maps
+    #: it to its own wire field (see ``pwnproxy/ai/llm/providers/*.py``).
+    #: Only an EXPLICIT ``thinking`` uses the new wire mapping; the legacy
+    #: ``#effort`` suffix / ``reasoning_effort`` settings keep their old
+    #: behavior byte-identical for existing consumers.
+    thinking: Literal["on", "off"] | None = None
+    #: Explicit reasoning effort for this call (``none``..``xhigh``). When set
+    #: it wins over the model ``#effort`` suffix and the provider settings,
+    #: AND is what turns on the per-service wire mapping (point A). ``None``
+    #: leaves the legacy suffix/settings path untouched.
+    effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None
+    #: The caller already resolved ``effort``/``thinking`` for this request
+    #: (the role/agent-default/``[ai]`` route with its capability filtering).
+    #: When ``True`` and ``effort`` is ``None``, the provider must NOT fall
+    #: back to its configured ``reasoning_effort`` or a ``#effort`` suffix:
+    #: an ignored value was dropped on purpose and must not be sent. ``False``
+    #: (default) keeps the legacy suffix/settings path byte-identical.
+    effort_resolved: bool = False
+    #: ``[pwnagent] pinned_model_fallback`` (design D2): when ``True`` and
+    #: ``provider`` is pinned, a failing pinned provider lets the call continue
+    #: down the chain -- each later provider uses ITS OWN configured model
+    #: (``model`` is cleared for those attempts) and the ledger records
+    #: ``fallback_from``. ``False`` (default) never falls back: the pinned
+    #: provider's failure ends the call.
+    pinned_fallback: bool = False
     temperature: float = 0.2
     max_tokens: int = 2048
     json_mode: bool = False

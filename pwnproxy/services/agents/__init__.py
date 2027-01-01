@@ -1,6 +1,6 @@
 """Native agent-role catalog: ``agents.db`` storage, seeding and model resolution."""
 
-from pwnproxy.services.agents.resolution import ResolvedAgentModel, resolve_agent_model
+from pwnproxy.services.agents.resolution import ResolvedRoleLLM, resolve_role_llm
 from pwnproxy.services.agents.seeds import (
     DEFAULT_AGENTS,
     LOCAL_TOOLS,
@@ -40,9 +40,9 @@ __all__ = [
     "AgentVersionORM",
     "AgentVersionRecord",
     "AgentsStorage",
-    "ResolvedAgentModel",
+    "ResolvedRoleLLM",
     "ToolMode",
     "default_agents_engine",
-    "resolve_agent_model",
+    "resolve_role_llm",
     "seed_default_agents",
 ]

@@ -179,6 +179,10 @@ class Provider(ABC):
         self.input_price_per_mtok = input_price_per_mtok
         self.output_price_per_mtok = output_price_per_mtok
         self.cached_input_price_per_mtok = cached_input_price_per_mtok
+        #: Model-id shape of an OpenAI-compatible service (``prefixed``/``bare``,
+        #: see ``design.md`` D1). ``build_providers`` sets it on the openai
+        #: provider only; the others leave it ``None``.
+        self.model_ids: str | None = None
 
     def _configured_cost(
         self,

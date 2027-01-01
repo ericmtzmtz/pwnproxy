@@ -501,6 +501,17 @@ NEW_SEEDS_BY_VERSION: dict[int, tuple[AgentSeed, ...]] = {
 
 
 async def _insert_seed(storage: AgentsStorage, seed: AgentSeed) -> None:
+    """Insert one native role with its grants, its skills and its version-1 photo.
+
+    One call: ``create_agent`` writes the role, its tool grants, its skills and
+    the ``agent_versions`` photo of version 1 in ONE transaction (contract v2
+    §0), so seeding never bumps a version per grant or per skill, and a new
+    role is born with ``history == [1]``.
+
+    A seed upgrade (a newer ``seed_version``) goes through this same path only
+    for a role the catalog does NOT hold yet: an existing role -- seeded before
+    or edited by a person -- is never touched (:func:`seed_new_agents`).
+    """
     await storage.create_agent(
         seed.key,
         name=seed.name,
@@ -509,13 +520,17 @@ async def _insert_seed(storage: AgentsStorage, seed: AgentSeed) -> None:
         model=None,
         enabled=True,
         version=1,
+        tools=dict(seed.tools),
+        skills=[
+            {
+                "name": skill_name,
+                "content": skill_content,
+                "enabled": True,
+                "position": position,
+            }
+            for position, (skill_name, skill_content) in enumerate(seed.skills)
+        ],
     )
-    for tool, mode in seed.tools.items():
-        await storage.set_tool(seed.key, tool, mode)
-    for position, (skill_name, skill_content) in enumerate(seed.skills):
-        await storage.add_skill(
-            seed.key, skill_name, skill_content, enabled=True, position=position
-        )
 
 
 async def seed_new_agents(storage: AgentsStorage) -> int:

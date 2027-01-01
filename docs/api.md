@@ -2480,25 +2480,82 @@ body beats the scope error) → scope `403` → `404` unknown role/skill → `40
 
 | Method and path | Body | Answer |
 |---|---|---|
-| `GET /api/v1/agents` | — | `200 {data: [{key, name, enabled, model, version, tools_count}]}` |
+| `POST /api/v1/agents` | `{key, name, description?, system_prompt?, model?, llm?, enabled?}` | `201` detail (`409` key exists) |
+| `GET /api/v1/agents` | — | `200 {data: [{key, name, enabled, model, llm, legacy_pin, model_route, version, tools_count}]}` |
 | `GET /api/v1/agents/{key}` | — | `200 {...agent, skills, tools}` |
-| `PUT /api/v1/agents/{key}` | `{name?, description?, system_prompt?, model?, enabled?}` | `200` refreshed detail, version bumped |
+| `PUT /api/v1/agents/{key}` | `{name?, description?, system_prompt?, model?, llm?, enabled?}` | `200` refreshed detail, version bumped |
 | `GET /api/v1/agents/{key}/versions` | — | `200 {data: [{version, created_at, created_by}]}` |
+| `GET /api/v1/agents/{key}/versions/diff?from=N&to=current` | — | `200` diff (see below) |
+| `POST /api/v1/agents/{key}/versions/{version}/restore` | `{expected_state}` | `200` detail + restore fields |
 | `POST /api/v1/agents/{key}/skills` | `{name, content, position?}` | `201` skill |
 | `PUT /api/v1/agents/{key}/skills/{skill_id}` | `{name?, content?, enabled?, position?}` | `200` skill |
 | `DELETE /api/v1/agents/{key}/skills/{skill_id}` | — | `204` |
 | `PUT /api/v1/agents/{key}/tools` | `[{tool, mode}]` | `200 {key, tools}` |
 
-- A role detail is `{key, name, description, system_prompt, model, enabled, version, updated_at,
-  skills, tools}`; a skill is `{id, agent_key, name, content, enabled, position}`; `tools` is a
-  `{tool: mode}` map of the grants actually stored (`allow`/`ask`/`deny`, no defaults filled in).
-- **`PUT /{key}` is the only route that bumps `version`** (after applying the edit, so the
-  snapshot in `GET /{key}/versions` records the new state); skill and tool edits do not bump.
-  Every field is optional and only the ones sent change. `model` absent leaves the pin alone;
-  `model: ""` (or `null`) clears it back to the `[ai]` default (`null` stored); any other value
-  must be `provider/model[#effort]` with no whitespace (`422` otherwise). `system_prompt` is
-  capped at 32 KB of UTF-8. Unknown body fields are `422`. An unknown key is `404`
-  (`No agent with key '<key>'`).
+- A role detail is `{key, name, description, system_prompt, model, llm, legacy_pin, model_route,
+  enabled, version, updated_at, skills, tools}`; a skill is `{id, agent_key, name, content,
+  enabled, position}`; `tools` is a `{tool: mode}` map of the grants actually stored
+  (`allow`/`ask`/`deny`, no defaults filled in).
+- `llm` is what is **stored on the role** (fills the role form):
+  `{"provider": null, "model": null, "effort": "low", "thinking": null}`. `model_route` is what
+  will **really be used** (the card and warnings): `{provider, model, effort, thinking,
+  sources: {model, effort, thinking}, usable, reason, listed, ignored}`; `sources` names the winner
+  (`role`, `agent_default`, `ai_config` or `none`); `usable: false` carries a display-ready
+  `reason`; `listed` is `true`/`false` per the last cached model list (`null` with no list);
+  `ignored` lists values that are **not sent**
+  (`[{"field": "effort", "value": "high", "reason": "Not supported by this model"}]`), and the
+  route does not claim them: an ignored `effort`/`thinking` is published as `null` with source
+  `"none"`. A value is ignored when the final model's capability says `no`, when it is outside the
+  `values` list of a `yes` capability (`"Not supported by this model"`), or when its support is
+  `unknown` and it is outside the provider/service capability table — the values the request
+  builder can really express; with no model list cached that table (`reasoning.py`) is used
+  (`"Not supported by this provider"`). This applies to **any** source, role-chosen included: a
+  role `thinking: "off"` on a service with no thinking switch is reported as ignored and not sent.
+  A value also contradicts (and is dropped as) `"Ignored because thinking is off"` when it pairs
+  badly with the other reasoning field (`effort != none` with `thinking: "off"`, or `none` with
+  `"on"`). `effort`/`thinking` inherit field by field (`role` → `agent_default` → `[ai]`); the
+  `[ai]` level contributes only `[ai.openai].reasoning_effort` of the final provider (the
+  OpenAI-compatible provider is the only one that sends that setting; Anthropic and Ollama ignore
+  it). A role's own value always wins over an inherited contradicting one; when two inherited
+  levels contradict, the agent default wins.
+- A legacy pin (`model` text) is translated on read: `anthropic/claude-x#low` becomes
+  `provider: "anthropic"`, `model: "claude-x"`, `effort: "low"`, `thinking: null`; a non-native
+  prefix (`deepseek/...`) translates to `openai` per the D1 table. A pin that translates carries
+  `legacy_pin: null` (the text is not shown as a warning). Only an **untranslatable** pin keeps the
+  four `llm` fields `null`, carries the original text in `legacy_pin`, and yields
+  `model_route.usable: false` with its reason (never silently falls back). An unknown `#effort`
+  suffix (`openai/m#max`, anything outside `none..xhigh`) makes the pin untranslatable too, with
+  `"Unknown effort 'max'; expected one of: none, minimal, low, medium, high, xhigh"`. `model` stays
+  in the responses and is still accepted on write for the old UI/import script; the new form uses
+  `llm`. A write carrying `llm` replaces a legacy pin in the same transaction (even the four
+  `null`s or an effort alone); a write without `llm` keeps the pin — except that a `model` write
+  whose value **differs** from the stored pin (or clears it) also clears the stored `llm` in the
+  same transaction (equal values, `null == null` included, leave `llm` alone). `GET /agents` and
+  `GET /agents/{key}` build `llm`, `legacy_pin` and `model_route` with the same function, so the
+  two reads always agree.
+- `POST` (create) validates `llm` exactly like `PUT`; both replace `llm` whole (all four fields
+  required, missing one is a `422` list). Omitting `llm` on `PUT` leaves the model untouched; on
+  `POST` it means the four fields in `null`. Clearing back to default is the four in `null`.
+  Validation `422`s carry `{"detail": {"reason", "field", "message"}}` (or a list for a malformed
+  body): `incomplete_model` (only one of `provider`/`model`), `unsupported_value` (a role-chosen
+  `effort`/`thinking` the model declares unsupported, checked offline against the model catalog;
+  `unknown` never blocks), `conflicting_reasoning` (`thinking: "off"` with an `effort` other than
+  `none`, or `"on"` with `"none"`), `conflicting_fields` (`llm` and legacy `model` in the same
+  body). An unconfigured provider or an unlisted model is still saved — `model_route` warns. These
+  `422`s beat the scope `403` for **any** token (`agent` included), not only `full`.
+- **`PUT /{key}` always bumps `version`** (after applying the edit, so the snapshot in
+  `GET /{key}/versions` records the new state). **Creating a role records its version-1
+  snapshot**; a skill or tool edit creates **one** version **only when it changes something**,
+  in the same transaction as the change (a no-op save writes nothing; a tool with no row reads
+  as `deny`, so `deny` over an absent row is not a change; one `PUT /{key}/tools` with several
+  entries is one version). Opening the database reconciles: a missing photo of the current
+  version is saved with that number; a photo that differs from the role becomes a new version
+  with `created_by: "reconcile"` (a second open does nothing).
+  Every field of `PUT /{key}` is optional and only the ones sent change. `model` absent leaves the pin alone
+  (unless the same body carries `llm`, which replaces it); `model: ""` (or `null`) clears it back
+  to the `[ai]` default (`null` stored); any other value must be `provider/model[#effort]` with no
+  whitespace (`422` otherwise). `system_prompt` is capped at 32 KB of UTF-8. Unknown body fields
+  are `422`. An unknown key is `404` (`No agent with key '<key>'`).
 - Skills: at most **10 per role** (`409` past the cap) and at most **16 KB** of UTF-8 content
   each (`422`). An unknown skill id is `404` (`Skill not found`).
 - **`PUT /{key}/tools`** writes one grant per entry (`422` with `Unknown tool: '<name>'` when a
@@ -3038,6 +3095,268 @@ control is now enforced by code.
   as a session. An API that identifies the user through another header (for
   example `X-API-Key`) reports `session_sent: false`, so its finding cannot pass
   this control as `confirmed` and is stored as tentative instead.
+### Role versions: compare and restore
+
+Two routes over a role's snapshot history (`GET /{key}/versions` lists it). Contract:
+`openspec/changes/pwnagent-framework-gaps/contracts/role-versions-api.md` (v2).
+
+`GET /api/v1/agents/{key}/versions/diff?from=3&to=current` (any token)
+
+- `from` is a version number; `to` a number or `current` (the default = the role as stored now).
+  `404` when the role or either version does not exist; `422` when a value is not a positive
+  integer or `current` (or `from` is missing).
+
+```json
+{
+  "key": "api-audit",
+  "from": 3,
+  "to": "current",
+  "current_version": 7,
+  "identical": false,
+  "state": "9f2c...",
+  "restorable": true,
+  "fields": [
+    {"field": "system_prompt", "restorable": true, "from": "...", "to": "...", "unified_diff": "--- v3\n+++ current\n..."},
+    {"field": "llm", "restorable": true, "from": {"provider": null, "model": null, "effort": null, "thinking": null},
+     "to": {"provider": "openai", "model": "m", "effort": "low", "thinking": null}}
+  ],
+  "skills": [
+    {"name": "x", "change": "added", "restorable": true, "from": null,
+     "to": {"content": "...", "enabled": true, "position": 0}, "unified_diff": "..."}
+  ],
+  "tools": [
+    {"tool": "replay_flow", "from": "deny", "to": "ask", "available": true, "restorable": true}
+  ]
+}
+```
+
+- `identical` is true when nothing differs (`fields`, `skills` and `tools` empty). Only what
+  changes appears; `fields` may carry `name`, `description`, `system_prompt`, `model`, `llm` and
+  `enabled`; `unified_diff` only comes for `system_prompt` and skills; `change` is `added`,
+  `removed` or `changed`, seen from `from` to `to`.
+- `state` is an opaque text that identifies the **current** content of the role (fields, skills,
+  permissions and `enabled`), whatever `to` is. Send it back verbatim when restoring.
+- `restorable` on each entry: whether restoring `from` would change it. It is `false` on
+  `enabled` and on tools with `available: false` (the tool is no longer in the registry). The
+  root `restorable` is whether restoring `from` would change anything on the **current** role,
+  computed against the stored role even when `to` is another version.
+- A tool with no row reads as `deny`: not having a row and having `deny` is not a change. A
+  version saved before `llm` existed reads with the four fields `null` and its text `model`.
+
+`POST /api/v1/agents/{key}/versions/{version}/restore` (token `full`) body `{"expected_state": "9f2c..."}`
+
+- `expected_state` is mandatory (the `state` the caller received when comparing). If anything of
+  the role changed since — skills and tool grants included — the answer is `409`
+  `{"detail": {"reason": "role_changed", "message": "..."}}` and nothing is written.
+- `404` unknown role or version, `403` with an `agent` token, `422` when the restored content no
+  longer passes the same validation as `PUT` (nothing is written then either).
+- If the current content differs from its last recorded snapshot it is first saved as its own
+  version, in the same transaction (`saved_current_as` is that number; `null` when it was
+  already in the history). If restoring would change nothing the answer is `409`
+  `{"detail": {"reason": "nothing_to_restore", "message": "..."}}` and no version is created.
+- The content written is the chosen version's name, description, prompt, `model`, `llm`, skills
+  and tool grants; the history is never rewritten, a new version is appended. **`enabled` is not
+  restored**: restoring never turns an off role on. A grant for a tool the registry no longer
+  knows is not restored and is reported in `skipped_tools`; tools the registry knows and the
+  chosen version did not grant go back to `deny`.
+
+`200` answer: the usual role detail plus `restored_from`, `saved_current_as`, `tools_changed`
+(`[{"tool", "from", "to"}]`) and `skipped_tools` (`["old_tool"]`).
+
+### Roles as files: `pwnproxy agents export|import`
+
+The catalog can be exported to and imported from plain files; the database stays the source of
+truth. One folder per role:
+
+```
+<dir>/<role-key>/role.md     # TOML front matter between +++ lines, then the prompt (exact bytes)
+<dir>/<role-key>/tools.toml  # [tools] tool = "allow" | "ask" | "deny"
+<dir>/<role-key>/skills/*.md # TOML front matter (name, enabled, position), then the skill content
+```
+
+- `pwnproxy agents export <dir> [--force]`: writes every role of the catalog. Refuses a non-empty
+  folder that is not a previous export without `--force`; never deletes a foreign file; never
+  writes API keys or `config.toml`.
+- `pwnproxy agents import <dir> [--yes]`: validates every role with the same rules as the API
+  (`422`-tier errors name the file), shows what would change and asks before writing (`--yes`
+  skips the question; with no interactive terminal and no `--yes` it writes nothing and exits
+  non-zero). All roles are written in one transaction. A role whose content equals its folder is
+  left alone (no version bump), a new one is created, a changed one takes the folder's content
+  and bumps one version, and a role in the database with no folder is untouched and reported.
+  The preview calls out widened permissions (`deny`→`ask`/`allow`, `ask`→`allow`) and a role
+  turning on.
+
+## AI providers and model catalog
+
+Two read routes under `/api/v1/ai` back the role model picker (any token; both
+are reads, rejected with `401` without a token). They never return or log an
+API key, the full base URL or a provider error body: `service` is only the
+host (plus port when not the scheme default) of the configured `base_url`.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:17171/api/v1/ai/providers
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:17171/api/v1/ai/providers/openai/models?refresh=false"
+```
+
+### `GET /api/v1/ai/providers`
+
+Reads `config.toml` only (no network). The three providers always come back, in
+this fixed order: `openai` (the OpenAI-compatible service of
+`[ai.openai] base_url` — Wafer, OpenRouter, DeepSeek…), `anthropic` and
+`ollama`.
+
+```json
+{
+  "providers": [
+    { "id": "openai", "label": "OpenAI-compatible", "service": "openrouter.ai", "configured": true, "reason": null },
+    { "id": "anthropic", "label": "Anthropic", "service": "api.anthropic.com", "configured": false, "reason": "No API key configured" },
+    { "id": "ollama", "label": "Ollama", "service": "127.0.0.1:11434", "configured": false, "reason": "Not named in [ai]" }
+  ]
+}
+```
+
+- `openai` / `anthropic` count as configured when an API key is set
+  (`[ai.<name>].api_key`, or the `PWNPROXY_AI_*_API_KEY`/`OPENAI_API_KEY`/
+  `ANTHROPIC_API_KEY` environment variables `load_llm_config` already reads).
+- `ollama` counts as configured **only when `[ai]` names it**: in `provider`, in
+  `fallback_chain`, or through its own `[ai.ollama]` section. Its default
+  `base_url` alone does not make it configured.
+- A provider with `configured: false` comes with its `reason`.
+
+### `GET /api/v1/ai/providers/{provider}/models`
+
+The provider's own model list, sorted by `id`, complete (not paginated), cached
+for **10 minutes** in the server. `refresh=true` bypasses the cache with a
+minimum of 10 s between real fetches: after a success the last list is returned
+unchanged (`stale: false`, `error: null`); after a failed first read the same
+error comes back for 10 s. Concurrent requests share one fetch (per provider
+AND configuration; storing a list drops the other configurations of that
+provider).
+
+```json
+{
+  "provider": "openai",
+  "models": [
+    {
+      "id": "vendor/model-a",
+      "name": "Model A",
+      "effort":   { "support": "yes",     "values": ["none", "minimal", "low", "medium", "high", "xhigh"] },
+      "thinking": { "support": "yes",     "values": ["off", "on"] }
+    }
+  ],
+  "fetched_at": "2026-12-31T10:00:00+00:00",
+  "stale": false,
+  "error": null,
+  "manual_capabilities": {
+    "effort":   { "support": "unknown", "values": ["none", "minimal", "low", "medium", "high", "xhigh"] },
+    "thinking": { "support": "unknown", "values": ["off", "on"] }
+  }
+}
+```
+
+- `support`: `yes` (the provider declares the model admits it), `no` (not
+  admitted; `values` is empty and the selector disables it) or `unknown` (the
+  provider does not publish it; the Web shows `values` with a "not verified for
+  this model" note). Per-model capability comes from what each service
+  publishes: OpenRouter `supported_parameters` (which must contain `reasoning` —
+  `include_reasoning` alone proves nothing) and its per-model `reasoning` object
+  (`supported_efforts`, `mandatory`); Anthropic `/v1/models` `capabilities`
+  (`effort`, `thinking.types`); Wafer `wafer.capabilities.reasoning` and
+  `wafer.capabilities.reasoning_effort.efforts`; anything else is `unknown` —
+  never guessed from the model name.
+- `values` is what the provider code can really send to that provider/service
+  (the same table the request builder reads). It never translates a level the
+  API does not accept verbatim: a generic OpenAI-compatible host has no
+  thinking (`[]`), Anthropic only offers `off` for thinking (its payload
+  carries `temperature: 0.2` and thinking accepts only `temperature: 1`), and
+  Ollama has no effort level.
+- `manual_capabilities` comes in **every** answer: what a model id typed by hand
+  may use (treated as `unknown`). Its `values` depend on the provider/service:
+  OpenRouter/OpenAI `none..xhigh`, DeepSeek `none, low, high`, Wafer
+  `none, low, medium, high, xhigh`, Anthropic `none, low, medium, high, xhigh`,
+  Ollama none; thinking `off, on` for OpenRouter/DeepSeek/Wafer/Ollama, `off`
+  for Anthropic, empty for a generic OpenAI-compatible host.
+- The probe endpoints are `{base_url}/models` (OpenAI-compatible, Bearer),
+  `/v1/models` paginated (Anthropic, `x-api-key` + `anthropic-version`, the
+  cursor sent as a query param) and `/api/tags` (Ollama). Redirects are never
+  followed; the body is read in chunks and abandoned past 4 MiB; one 10 s
+  deadline covers all pages.
+- A provider failure is still **`200`**: `error.reason` is one of
+  `not_configured`, `unauthorized` (401/403), `unreachable` (no answer,
+  timeout, 429, 5xx), `unsupported` (404/405/501: the service publishes no
+  list) or `invalid_response` (3xx, unreadable body, malformed JSON); with the
+  last known list (`stale: true`) or `models: []` and `fetched_at: null`. A
+  later Anthropic page failing is a full failure, never a partial list. An
+  empty list (`models: []`) is valid, not an error. `404` is only for a
+  `{provider}` that is not one of the three.
+
+### Role defaults: `GET / PUT /api/v1/ai/agent-defaults`
+
+Defaults that every role with its model/effort/thinking in "Default" inherits, stored in
+`agents.db` (never in `config.toml` — the UI never writes the file holding API keys).
+
+`GET` (any token):
+
+```json
+{
+  "llm": { "provider": null, "model": null, "effort": null, "thinking": null },
+  "effective": { "provider": "openai", "model": "vendor/model-a", "effort": "low", "thinking": null },
+  "sources": { "model": "ai_config", "effort": "ai_config", "thinking": "none" },
+  "usable": true, "reason": null
+}
+```
+
+- `llm` is what was saved from the UI (`null` = use `[ai]` from `config.toml`).
+- `effective` is what a role with everything on "Default" would inherit; a `null` there means
+  "decide by the provider" (the UI shows "Default (provider default)"). It is computed with the
+  same resolver and the same model catalog as the role `model_route`, so it equals the
+  `model_route` of a role whose `llm` is all `null` (capability filtering included: an
+  `effort`/`thinking` the provider cannot express is `null` and `sources` says `"none"`).
+- `usable: false` carries the display-ready `reason` (e.g. `"No API key configured"`).
+
+`PUT` (token `full`): the body is the `llm` object itself, with all four fields. Responds like the
+`GET`. Same `422`s as the role write (minus `conflicting_fields`), validated before the scope
+check so the contract error beats `403`.
+
+### `[ai.openai] model_ids`
+
+`model_ids = "prefixed" | "bare"` declares which shape the OpenAI-compatible
+service expects for model ids: `prefixed` (`vendor/model`, OpenRouter-style) or
+`bare` (`model`). When missing it defaults to `prefixed` if the host of
+`[ai.openai] base_url` is `openrouter.ai` or a subdomain of it (host match,
+never a substring of the whole URL), and `bare` otherwise. An invalid value is
+a config error at load time (`LLMConfigError`).
+
+### `effort` and `thinking` per provider
+
+`LLMRequest` accepts `provider` (pin the call to one provider, no fallback),
+`thinking` (`on`/`off`), `effort` (`none..xhigh`) and `effort_resolved` (bool, default `False`).
+A role-driven call sets `effort_resolved=True` once the route resolved its effort/thinking: with
+`effort` `null` the provider must NOT fall back to its configured `reasoning_effort` / `#effort`
+suffix (an ignored value was dropped on purpose). The `pinned_model_fallback` chain branch and
+every fallback attempt of `UnifiedLLMClient` reset it to `False` and clear `effort`/`thinking`;
+an unpinned request keeps its `model` across the chain (only a pinned request clears `model` on
+a fallback attempt). A pinned call never
+falls back silently; `[pwnagent] pinned_model_fallback = true` (design D2) lets
+a failing pinned provider continue down the `[ai]` chain, each later provider on
+its **own** configured model, with the ledger recording `fallback_from`. Only an
+explicit `effort`/`thinking` on the request uses the per-service mapping below; without
+them the legacy `#effort` suffix / `reasoning_effort` setting behaves exactly as
+before (OpenAI-compatible sends it, Anthropic and Ollama ignore it). `thinking`
+wins over a contradictory `effort`: `off` with `effort != none`, or `on` with
+`effort: none`, sends no effort. A value the provider cannot express is not sent
+and a warning is logged (never translated, without prompt content). The service
+behind `[ai.openai] base_url` is matched by host (exact or subdomain):
+
+| Service (host) | `effort` | `thinking` |
+|---|---|---|
+| OpenRouter (`openrouter.ai`) | `reasoning: {"effort": X}`; `none` → `{"enabled": false}` | `reasoning: {"enabled": true|false}` (merged with effort) |
+| DeepSeek (`deepseek.com`) | `reasoning_effort: low|high` (native only); `none` → `thinking: {"type": "disabled"}` | `thinking: {"type": "enabled"|"disabled"}` |
+| Wafer (`wafer.ai`) | `reasoning_effort: X` (none..xhigh, `none` off) | `thinking: {"type": "enabled"|"disabled"}` |
+| OpenAI / generic compatible | `reasoning_effort: X` | not sent (no documented switch; warns) |
+| Anthropic | `output_config: {"effort": low|medium|high|xhigh}`; `none` → `thinking: {"type": "disabled"}` | `off` only → `thinking: {"type": "disabled"}`; `on` not sent (temp 0.2; warns) |
+| Ollama | `none` → `think: false`; other levels not sent (warns) | `think: true|false` |
 
 ## Health
 

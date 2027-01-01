@@ -10,6 +10,7 @@ from pwnproxy.shared.ports import DEFAULT_WEB_PORT
 from pwnproxy.transport.rest import (
     agent_policies,
     agents,
+    ai_providers,
     auth,
     cartographer,
     cartographer_capture,
@@ -138,6 +139,7 @@ app.add_exception_handler(
     _notification_validation_error,
 )
 app.include_router(agents)
+app.include_router(ai_providers.router)
 app.include_router(proxy)
 app.include_router(oob)
 app.include_router(health)

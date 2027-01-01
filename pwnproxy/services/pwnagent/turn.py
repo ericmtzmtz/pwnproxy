@@ -36,6 +36,7 @@ from pwnproxy.services.pwnagent.loop import (
     LoopOutcome,
     LoopProgress,
     LoopResult,
+    RoleSnapshotMissing,
     ScopeRefusal,
     SpecialistLoop,
 )
@@ -244,6 +245,39 @@ def _make_on_progress(
             logger.warning("on_progress failed for task %s", progress.task_id, exc_info=True)
 
     return _on_progress
+
+
+def _make_on_role_snapshot_missing(deps: OrchestratorDeps, run_id: str):
+    """One callback: a hunt ``error`` event per task that ran without a snapshot.
+
+    Design D3 (task 1.6): a legacy task or one whose snapshot row is gone uses
+    the live role instead of the version it was born with. That gap is logged
+    in ``hunt_events`` (``event_type="error"``, payload carries the role and
+    the role_version the task carried). A failure to record is logged: it
+    never stops the task.
+    """
+
+    async def _on_role_snapshot_missing(missing: RoleSnapshotMissing) -> None:
+        try:
+            await deps.hunt.add_client_event(
+                run_id,
+                role=role_to_hunt_role(missing.role),
+                event_type="error",
+                payload={
+                    "error": "role_snapshot_missing",
+                    "role": missing.role,
+                    "role_version": missing.role_version,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "on_role_snapshot_missing failed for task %s (role=%s)",
+                missing.task_id,
+                missing.role,
+                exc_info=True,
+            )
+
+    return _on_role_snapshot_missing
 
 
 def _make_on_scope_refused(deps: OrchestratorDeps, run_id: str):
@@ -645,6 +679,8 @@ async def run_turn(
                 on_scope_refused=_make_on_scope_refused(deps, run_id),
                 get_policies=deps.get_policies,
                 on_permission_hardened=_make_on_permission_hardened(deps, run_id, to_run.role),
+                on_role_snapshot_missing=_make_on_role_snapshot_missing(deps, run_id),
+                pinned_model_fallback=deps.pinned_model_fallback,
                 **loop_kwargs,
             )
             try:
