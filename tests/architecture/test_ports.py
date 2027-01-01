@@ -106,15 +106,17 @@ WHITELIST: dict[str, str] = {
         "docstring con un ejemplo de patrón de scope ('http://host:8080/*') "
         "sobre un host ajeno, no el puerto de pwnproxy"
     ),
-    "pwnproxy/services/pwnagent/tool_contract.py:251": (
+    "pwnproxy/services/pwnagent/tool_contract.py:258": (
         "max_length=8000 — límite de caracteres del resumen de finish_task, "
         "no un puerto (lote B0, commit de contrato 37366b2; línea movida por el "
-        "campo needs de AskHumanArgs, lote 2b)"
+        "campo needs de AskHumanArgs, lote 2b, y por el flow_reader de "
+        "ToolDefinition, pwnagent-autonomy 2.8)"
     ),
-    "pwnproxy/services/pwnagent/tool_contract.py:284": (
+    "pwnproxy/services/pwnagent/tool_contract.py:291": (
         "max_length=8000 — límite de caracteres de reasons de finish_review "
         "(lote 2 de pwnagent-framework-gaps), no un puerto; línea movida por el "
-        "campo needs de AskHumanArgs, lote 2b"
+        "campo needs de AskHumanArgs, lote 2b, y por el flow_reader de "
+        "ToolDefinition, pwnagent-autonomy 2.8"
     ),
 }
 

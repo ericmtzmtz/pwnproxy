@@ -125,7 +125,7 @@ class TestValidatePolicy:
 
     @pytest.mark.parametrize("effect", ["allow", "ALLOW", "", "maybe"])
     def test_effect_allow_or_unknown_is_rejected(self, effect: str) -> None:
-        with pytest.raises(PolicyValidationError, match="effect must be 'ask' or 'deny'"):
+        with pytest.raises(PolicyValidationError, match="effect must be 'ask', 'ask_person' or 'deny'"):
             validate_policy(tool="repeater_send", effect=effect)
 
     @pytest.mark.parametrize("method", ["P0ST", "P OST", "G3T", "x" * 17])
@@ -186,6 +186,7 @@ class TestPoliciesStorage:
             "tool": "repeater_send",
             "host_glob": None,
             "method": None,
+            "except_methods": None,
             "effect": "deny",
             "reason": "r1",
             "enabled": True,

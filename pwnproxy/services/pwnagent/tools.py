@@ -2056,6 +2056,7 @@ def build_tool_registry(
         *,
         targets: Callable[[BaseModel], tuple[RequestTarget, ...]] | None = None,
         server_judged: str | None = None,
+        flow_reader: Any = None,
     ) -> ToolDefinition:
         return ToolDefinition(
             name=name,
@@ -2065,7 +2066,19 @@ def build_tool_registry(
             handler=handler,
             targets=targets,
             server_judged=server_judged,
+            flow_reader=flow_reader,
         )
+
+    # Design D8: the policy fold reads the stored template flow of a
+    # ``replay_flow`` call through the SAME route ``get_flow`` uses
+    # (``GET /api/v1/flows/{id}``) before judging its method/URL. It is set on
+    # the definition (not a module global), so a registry built with a
+    # names-only API never replaces the real one.
+    async def _read_flow_for_policy(flow_id: Any) -> Any:
+        reply = await _call("GET", f"/api/v1/flows/{flow_id}")
+        if _is_error(reply.status):
+            return None
+        return reply.data if isinstance(reply.data, dict) else None
 
     definitions: list[ToolDefinition] = [
         _local(
@@ -2199,6 +2212,7 @@ def build_tool_registry(
                 "Replays a stored flow: without a url override the destination of the "
                 "saved flow is known only to the server"
             ),
+            flow_reader=_read_flow_for_policy,
         ),
         _request(
             "repeater_send",
@@ -2228,6 +2242,7 @@ def build_tool_registry(
         ),
     ]
     registry = {definition.name: definition for definition in definitions}
+
     if external is not None and scope_provider is not None:
         # D12/D13: external tools are merged last; a collision with a closed
         # tool name is impossible by construction (the ``mcp.`` prefix and
