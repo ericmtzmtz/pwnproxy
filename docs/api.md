@@ -2307,11 +2307,49 @@ these `label`/`description` pairs, and a `group` with no tools is never publishe
 - Group and tool order are the presentation order (the contract's table): `traffic`, `map`,
   `scans`, `send`, `findings`, `memory`, `context`, `control`.
 
+### Roles readiness (`GET /api/v1/pwnagent/readiness`)
+
+Any token may read it (**no session gate**, no active session needed: it reflects the global
+role catalog, `agents.db`), and no token is `401`. It only informs: nothing is changed or
+blocked by reading it.
+
+It answers whether the two roles a run expects are in place, in the fixed order
+`orchestrator`, `reviewer`:
+
+```json
+{
+  "roles": [
+    { "key": "orchestrator", "status": "missing", "text": "Runs use generic instructions and the default model" },
+    { "key": "reviewer", "status": "ok", "text": null }
+  ]
+}
+```
+
+- `status` is `ok`, `missing` (no catalog row) or `disabled` (row with `enabled = false`).
+- `text` is `null` when `ok`, otherwise the consequence the code applies:
+  - `orchestrator`: a missing row reads `missing` ("Runs use generic instructions and the
+    default model"). The orchestrator turn reads the role with no `enabled` check, so a
+    disabled row reads `disabled` with "The orchestrator is disabled but runs still use it"
+    (its prompt, skills and model are used as they are).
+  - `reviewer`: needs the row **and** `enabled`. Without it, reviews are born `blocked`
+    (`REVIEWER_MISSING_SUMMARY`) and only resume once the role is enabled.
+
 The grant count on **`GET /api/v1/agents`** changed with this contract: `tools_count` counts
 **only configurable tools the role has in `ask` or `allow`**. A stored `deny` row means "no tool"
 and is not counted, and neither is a grant for a name the catalog does not publish as
 configurable. Everything else in that response is unchanged, and `PUT /{key}/tools` still
 stores `deny` rows the same way (sending `deny` is equivalent to not having the tool).
+
+### Saved progress (`agent_state`, autonomy D2)
+
+The task checkpoint (`hunt_tasks.agent_state`, the same field the loop checkpoints after every
+step) holds **only the conversation**: the system message is saved as the placeholder marker
+`<<<PWNPROXY-PROGRESS-PREFIX>>>`. The role prompt, its skills and the scope block are **not**
+stored; on resume they are rebuilt from the task's fixed `role_version` snapshot plus the live
+scope (or the live role, with an `on_role_snapshot_missing` event, when the snapshot row is gone).
+Tool permissions are always read live. A checkpoint saved in the old format (prompt + skills +
+scope block) is still read: the old prompt is replaced, never duplicated nor sent next to the new
+one. The 64 KB cap on one checkpoint still applies.
 
 ### Schedules and external messages
 
