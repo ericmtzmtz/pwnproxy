@@ -92,6 +92,62 @@ async def _brake_run(env: _Env, run_id: str) -> None:
     )
 
 
+class _SavedDefaultsStorage:
+    """Minimal ``AgentsStorage`` double: the saved run-limits payload."""
+
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    async def get_run_limits(self) -> dict:
+        return self._payload
+
+
+class TestKickScheduledRunSettings:
+    async def test_scheduled_kick_keeps_the_saved_defaults(self, tmp_path):
+        """A scheduled kick resolves the saved mode/limits like POST /kick."""
+        env = await _make_env(tmp_path)
+        storage = _SavedDefaultsStorage(
+            {"mode": "yolo", "limits": {"llm_calls": 250, "cost_usd": 12.5}}
+        )
+        result = await kick_scheduled_run(
+            env.hunt, engine=env.engine, scope=OPEN_SCOPE, agents_storage=storage
+        )
+        assert result.acted is True
+        runs = (await env.hunt.list_runs(limit=20)).item["runs"]
+        assert [(r["run_mode"], r["run_limits"]) for r in runs] == [
+            (
+                "yolo",
+                {
+                    "cost_usd": 12.5,
+                    "duration_s": 14400,
+                    "llm_calls": 250,
+                    "requests_per_host": 1000,
+                    "idle_turns": 5,
+                },
+            )
+        ]
+        await env.dispose()
+
+    async def test_scheduled_kick_without_storage_keeps_the_factory_values(self, tmp_path):
+        env = await _make_env(tmp_path)
+        result = await kick_scheduled_run(env.hunt, engine=env.engine, scope=OPEN_SCOPE)
+        assert result.acted is True
+        runs = (await env.hunt.list_runs(limit=20)).item["runs"]
+        assert [(r["run_mode"], r["run_limits"]) for r in runs] == [
+            (
+                "ask_me",
+                {
+                    "cost_usd": 5,
+                    "duration_s": 14400,
+                    "llm_calls": 1000,
+                    "requests_per_host": 1000,
+                    "idle_turns": 5,
+                },
+            )
+        ]
+        await env.dispose()
+
+
 class TestEnqueueScheduledTurn:
     async def test_no_active_run_records_reason(self, tmp_path):
         env = await _make_env(tmp_path)

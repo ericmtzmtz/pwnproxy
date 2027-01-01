@@ -120,7 +120,14 @@ def config_root(tmp_path, monkeypatch):
 
 @pytest.fixture
 def limits_app(config_root, api_client):
-    """The real API app over a temporary config dir, with no session mounted."""
+    """The real API app over a temporary config dir, with no session mounted.
+
+    Clears a leftover ``app.state.agents_storage`` before yielding so this
+    test never reads a previous test's temporary ``agents.db``.
+    """
+    for attribute in ("agents_storage", "session_manager"):
+        if hasattr(app.state, attribute):
+            delattr(app.state, attribute)
     with api_client(app) as client:
         yield SimpleNamespace(client=client, config_root=config_root)
     for attribute in ("agents_storage", "session_manager"):

@@ -269,6 +269,7 @@ async def install_pwnagent_worker_wiring(
                 hunt,
                 engine=engine,
                 scope=session_manager.get_scope(),
+                agents_storage=getattr(app.state, "agents_storage", None),
                 on_change=on_change,
                 hook_bus=hook_bus,
                 session_name=session_name,

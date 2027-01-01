@@ -203,6 +203,18 @@ def _clean_action(action: Mapping[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], sanitize_value(cleaned))
 
 
+def _decoded_run_limits(raw: str | None) -> dict[str, Any] | None:
+    """The run's own limit copy as a JSON object, or ``None``.
+
+    ``None`` when the column is ``NULL`` (a run created before the column
+    existed), blank, or holds something that is not a JSON object.
+    """
+    if not raw:
+        return None
+    decoded = _loads(raw, None)
+    return decoded if isinstance(decoded, dict) else None
+
+
 def _run_item(row: HuntRunORM, last_event_id: int | None) -> dict[str, Any]:
     """Published shape of one run (D7 "run" shared form).
 
@@ -228,6 +240,8 @@ def _run_item(row: HuntRunORM, last_event_id: int | None) -> dict[str, Any]:
         "pause_reason": row.pause_reason,
         "pause_since": row.pause_since,
         "end_reason": row.end_reason,
+        "run_mode": row.run_mode,
+        "run_limits": _decoded_run_limits(row.run_limits),
     }
 
 
@@ -505,6 +519,8 @@ class HuntService:
         model_policy: dict[str, Any] | None = None,
         host_request_budget: int | None = None,
         origin: HuntRunOrigin = HuntRunOrigin.EXTERNAL,
+        run_mode: str | None = None,
+        run_limits: dict[str, Any] | None = None,
     ) -> HuntChange:
         """Open a new run, ``status: running`` (D7 ``POST /runs``).
 
@@ -512,6 +528,11 @@ class HuntService:
         :attr:`HuntRunOrigin.PWNAGENT`; direct callers get the ``EXTERNAL``
         default. Does not trigger the lazy sweep: a run that does not exist
         yet cannot be stale.
+
+        ``run_mode`` and ``run_limits`` are the run's own copy of the mode and
+        the five limits, taken when it is launched (resolved by the caller
+        with :func:`~pwnproxy.services.pwnagent.run_settings.resolve_run_settings`);
+        both optional and stored as given (``None`` = not kept).
         """
         policy = model_policy if model_policy is not None else {}
         sanitized_policy = sanitize_value(policy)
@@ -524,6 +545,8 @@ class HuntService:
             model_policy=_dumps(sanitized_policy),
             host_request_budget=host_request_budget,
             summary=None,
+            run_mode=run_mode,
+            run_limits=None if run_limits is None else _dumps(run_limits),
         )
         async with self._factory() as session:
             if origin is HuntRunOrigin.PWNAGENT:
