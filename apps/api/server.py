@@ -326,6 +326,16 @@ async def install_pwnagent_worker_wiring(
             return None
         session_name = session_manager.active_name or name or ""
         hunt = HuntService(engine)
+        # pwnagent-autonomy D1: the tool registry records the TaskStore tasks a
+        # run launched so a pause can cancel exactly those (and a job that a
+        # tool launches just after the pause is cancelled at once). The session
+        # switch rebinds the recorder to the new session's engine and store.
+        from pwnproxy.services.pwnagent.autonomy import (
+            install_background_job_recorder,
+            recorder_for,
+        )
+
+        install_background_job_recorder(recorder_for(engine, task_store))
         # F8: the orchestrator digest reads the session's stored findings.
         from pwnproxy.shared.findings.storage import FindingStorage
 

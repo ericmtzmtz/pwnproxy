@@ -1862,6 +1862,10 @@ def build_tool_registry(
         launched = reply.data if isinstance(reply.data, dict) else {}
         scan_id = str(launched.get("scan_id") or launched.get("task_id") or "")
         task_id = launched.get("task_id") or scan_id
+        if task_id:
+            from pwnproxy.services.pwnagent.autonomy import record_launched_task
+
+            await record_launched_task(ctx.run_id, str(task_id))
         kind, last = await _poll_status(
             lambda: _call("GET", f"/api/v1/scan/{scan_id}"),
             sleep=sleep,
@@ -1974,6 +1978,10 @@ def build_tool_registry(
             return _error(reply)
         launched = reply.data if isinstance(reply.data, dict) else {}
         task_id = str(launched.get("task_id") or "")
+        if task_id:
+            from pwnproxy.services.pwnagent.autonomy import record_launched_task
+
+            await record_launched_task(ctx.run_id, task_id)
         kind, last = await _poll_status(
             lambda: _call("GET", f"/api/v1/tasks/{task_id}"),
             sleep=sleep,
@@ -2004,6 +2012,10 @@ def build_tool_registry(
             return _error(reply)
         data = reply.data if isinstance(reply.data, dict) else {}
         task_id = data.get("task_id")
+        if task_id:
+            from pwnproxy.services.pwnagent.autonomy import record_launched_task
+
+            await record_launched_task(ctx.run_id, str(task_id))
         status = str(data.get("status") or "").lower()
         if task_id and status not in _TERMINAL_TASK_STATES:
             kind, last = await _poll_status(

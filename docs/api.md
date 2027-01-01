@@ -2227,6 +2227,69 @@ Details that are part of the contract:
 - **`POST /participants`** (`name` 1..120 chars): the first participant of a session is
   `owner`, the rest `tester`; a duplicate name is `409`. The answer is exactly `{id, name, cap}`.
 
+### Pause and resume (`pwnagent-autonomy`, part A)
+
+Two routes pause and resume a PwnAgent run. Both need the `full` token (`403` otherwise), have
+no body, and answer `200 {run}` where the run carries its `autonomy` object. Contract:
+`openspec/changes/pwnagent-autonomy/contracts/autonomy-api.md` sections 1, 4 and 9.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `POST /api/v1/pwnagent/runs/{run_id}/pause` | — | `200 {run}` (`status: paused`, `autonomy`) |
+| `POST /api/v1/pwnagent/runs/{run_id}/resume` | — | `200 {run}` (`status: running`/`awaiting_approval`, `autonomy`) |
+
+**Pause** sets the run to `paused` (`pause_by`/`pause_reason`/`pause_since` on the run), flags
+its running turn for cancellation (the worker cuts the in-flight model call and keeps the
+run's tasks `in_progress` for the resume), and cancels the run's background `TaskStore` tasks
+(scans, Cartographer, plugin actions). A queued turn is **not** cancelled: `claim_turn` skips a
+paused run and the resume coalesces into it. An already-sent target request gets up to 10 s to
+record its response (its result enters the checkpoint, so a resume never sends it again);
+the calls after it get `error: not executed; run paused`. Repeating pause answers the same
+item. A person pause emits no event.
+
+**Resume** is idempotent when the run is already active (the same item; the scope gate is not
+checked). Resume during `pausing` cancels the pause (the turn keeps running). Otherwise the run
+goes back to `awaiting_approval` if a pending approval remains, else `running`, and a turn
+continues the tasks kept `in_progress` from their checkpoint (a turn with pending approvals
+does not continue until an approval is decided). A paused run allows kicking another one.
+
+**Errors** (`409` `{detail: {code, text}}`):
+
+| Code | When |
+|---|---|
+| `run_closed` | The run is terminal (either route) |
+| `external_run` | Not opened by PwnAgent (either route) |
+| `other_run_active` | Resume: another PwnAgent run is active (`detail.run_id` names it) |
+| `scope_disabled` | Resume: the session scope is off or has no include rule (the same gate `kick` applies) |
+
+Order of checks, both routes: `404` unknown run → `external_run` → `run_closed` →
+`scope_disabled` (resume only, and only when the run is paused). An external run is not a
+PwnAgent run, so its `external_run` wins even when it is terminal.
+
+**The `autonomy` object** (on the run in `GET /state` and in both pause/resume answers;
+`null` for an external run):
+
+```json
+{
+  "state": "paused",              // running | waiting | pausing | paused | closed
+  "state_label": "Paused: Paused by a person",
+  "can_pause": false,
+  "can_resume": true,
+  "resume_blocked_reason": null,  // set when another run is active
+  "pause": {"by": "person", "reason": "requested", "text": "Paused by a person", "since": "<ISO>"},
+  "end_reason": null,
+  "mode": null, "next_attempt": null, "limits": null, "usage": null
+}
+```
+
+`pausing` (accepted, cut not finished yet) vs `paused` (nothing in flight) is derived from
+whether a turn of the run is still `running`.
+
+**Events** (`hunt.event` channel; see [Live events](#live-events-pwnagent-channels-and-the-huntsession-room)):
+a person pause/resume emits nothing. A pause or resume requested by anything other than a
+person (a limit or the supervisor, part B) emits `run_paused` / `run_resumed` with the run's
+id, status and pause codes.
+
 ### Light board and task detail (contract v1)
 
 Contract agreed with the UI session (task 2c.1 / 2c.2). The board list answers every task with

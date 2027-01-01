@@ -667,6 +667,11 @@ async def run_turn(
             loop_kwargs: dict[str, Any] = {}
             if deps.get_cartographer_map is not None:
                 loop_kwargs["get_cartographer_map"] = deps.get_cartographer_map
+            from pwnproxy.services.pwnagent.autonomy import is_run_paused
+
+            async def _pause_requested(_run_id: str = run_id) -> bool:
+                return await is_run_paused(service.engine, _run_id)
+
             loop = SpecialistLoop(
                 service=service,
                 agents=deps.agents,
@@ -681,6 +686,7 @@ async def run_turn(
                 on_permission_hardened=_make_on_permission_hardened(deps, run_id, to_run.role),
                 on_role_snapshot_missing=_make_on_role_snapshot_missing(deps, run_id),
                 pinned_model_fallback=deps.pinned_model_fallback,
+                pause_requested=_pause_requested,
                 **loop_kwargs,
             )
             try:

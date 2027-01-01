@@ -28,6 +28,7 @@ class HuntStatus(str, enum.Enum):
 
     RUNNING = "running"
     AWAITING_APPROVAL = "awaiting_approval"
+    PAUSED = "paused"
     COMPLETED = "completed"
     FAILED = "failed"
     STOPPED_ON_PROOF = "stopped_on_proof"
@@ -46,11 +47,15 @@ class HuntRunOrigin(str, enum.Enum):
 
 
 #: Legal transitions: current state -> set of allowed next states (D3 table).
-#: ``running`` and ``awaiting_approval`` are the only non-terminal states;
-#: only ``running`` can reach ``abandoned`` (D3.1: "Solo running se abandona").
+#: ``running``, ``awaiting_approval`` and ``paused`` are the non-terminal
+#: states; only ``running`` can reach ``abandoned`` (D3.1: "Solo running se
+#: abandona"). ``paused`` is entered and left only by the
+#: ``pwnagent-autonomy`` capability (``pwnagent-autonomy`` change, D1): it
+#: never comes back on its own and closes like any other open run.
 _LEGAL_TRANSITIONS: dict[HuntStatus, set[HuntStatus]] = {
     HuntStatus.RUNNING: {
         HuntStatus.AWAITING_APPROVAL,
+        HuntStatus.PAUSED,
         HuntStatus.COMPLETED,
         HuntStatus.FAILED,
         HuntStatus.STOPPED_ON_PROOF,
@@ -58,6 +63,14 @@ _LEGAL_TRANSITIONS: dict[HuntStatus, set[HuntStatus]] = {
     },
     HuntStatus.AWAITING_APPROVAL: {
         HuntStatus.RUNNING,
+        HuntStatus.PAUSED,
+        HuntStatus.COMPLETED,
+        HuntStatus.FAILED,
+        HuntStatus.STOPPED_ON_PROOF,
+    },
+    HuntStatus.PAUSED: {
+        HuntStatus.RUNNING,
+        HuntStatus.AWAITING_APPROVAL,
         HuntStatus.COMPLETED,
         HuntStatus.FAILED,
         HuntStatus.STOPPED_ON_PROOF,
@@ -140,6 +153,11 @@ SERVER_EVENT_TYPES: frozenset[str] = frozenset(
         "chain_updated",
         "run_closed",
         "run_abandoned",
+        # pwnagent-autonomy (contract section 9): a pause/resume that is not
+        # requested by a person (a limit or the supervisor) announces itself
+        # to the notification channels. Person-requested pauses emit nothing.
+        "run_paused",
+        "run_resumed",
     }
 )
 

@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import copy
 import enum
 import hashlib
@@ -79,6 +80,7 @@ from pwnproxy.ai.llm.models import (
 )
 from pwnproxy.services.hunt.sanitize import sanitize_text, sanitize_value
 from pwnproxy.services.pwnagent import lifecycle, progress
+from pwnproxy.services.pwnagent.autonomy import PAUSE_REQUEST_GRACE_S
 from pwnproxy.services.pwnagent.content_guard import scan_content_flags, strip_hidden_chars
 from pwnproxy.services.pwnagent.evidence_handover import evidence_block
 from pwnproxy.services.pwnagent.first_prompt_context import compact_map_block
@@ -166,6 +168,9 @@ _TRUNCATION_MARKER = "\n…[truncated]"
 #: identifies it without reading the scope text itself.
 _SCOPE_BEGIN = "<<<PWNPROXY-SCOPE-BEGIN>>>"
 _SCOPE_END = "<<<PWNPROXY-SCOPE-END>>>"
+#: pwnagent-autonomy D1: the tool message an unexecuted call of a paused
+#: response gets, so the saved history never carries an unanswered call.
+PAUSE_NOT_EXECUTED_MESSAGE = "error: not executed; run paused"
 #: Answer given to a call that was interrupted while running after being
 #: approved: it may have reached the target, so it is never re-executed and
 #: the model is told to check the current state first.
@@ -433,7 +438,7 @@ class _WorkItem:
 class _ProcessOutcome:
     """How processing one step's calls ended."""
 
-    kind: Literal["completed", "done", "blocked", "pause_approval", "pause_human"]
+    kind: Literal["completed", "done", "blocked", "pause_approval", "pause_human", "paused"]
     executed: tuple[str, ...] = ()
     finish_args: FinishTaskArgs | None = None
     review_args: FinishReviewArgs | None = None
@@ -485,6 +490,22 @@ def _truncate_tool_text(text: str) -> str:
     marker_bytes = _TRUNCATION_MARKER.encode("utf-8")
     cut = encoded[: TOOL_OUTPUT_MAX_BYTES - len(marker_bytes)].decode("utf-8", errors="ignore")
     return cut + _TRUNCATION_MARKER
+
+
+async def _wait_grace(task: asyncio.Future[Any], timeout: float) -> bool:
+    """Wait up to *timeout* for an already-cancelled turn's ``task``.
+
+    The turn's cancellation was delivered and absorbed once
+    (``uncancel()``), so a plain ``await asyncio.wait({task}, timeout=...)``
+    works: it never cancels the tasks it waits for, and a SECOND cancel that
+    arrives during the grace cancels the waiting task and propagates
+    (``CancelledError``) -- the handler must then be cancelled by the caller.
+    Answers whether *task* completed within the grace.
+    """
+    if task.done():
+        return True
+    done, _pending = await asyncio.wait({task}, timeout=timeout)
+    return task in done
 
 
 def _wrap_tool_output(tool_name: str, content: str) -> str:
@@ -828,8 +849,19 @@ class SpecialistLoop:
         model_catalog: Any = None,
         on_role_snapshot_missing: Callable[[RoleSnapshotMissing], Awaitable[None]] | None = None,
         pinned_model_fallback: bool = False,
+        pause_requested: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self._service = service
+        # pwnagent-autonomy D1: consulted before each model call and each tool
+        # call, and while a tool request is in flight (10 s grace to record
+        # its result). ``None`` keeps the loop pause-blind (tests, callers
+        # without autonomy).
+        self._pause_requested = pause_requested
+        # pwnagent-autonomy D1: once a pause cancellation was absorbed (the
+        # grace ran), this is latched so the loop stops at its next boundary
+        # even if the run is resumed meanwhile (the worker's observer already
+        # ended with that cut, so nobody else would stop the loop).
+        self._pause_latched = False
         self._agents = agents
         self._get_scope = get_scope
         self._llm = llm
@@ -1719,10 +1751,28 @@ class SpecialistLoop:
         handler = definition.handler
         assert handler is not None  # checked by the caller before executing
         context = ToolContext(run_id=run_id, task_id=task_id, role=role)
+        handler_task = asyncio.ensure_future(handler(context, validated))
+        # The handler runs on its own task so a cancellation of the turn does
+        # not cancel it outright: when the run was paused, an already-sent
+        # request gets the grace to finish and record its response, and the
+        # result still enters the history (so a resume never sends it again).
+        # A plain stop (session change, timeout, manual cancel) is NOT a
+        # pause: the handler is cancelled at once, never given a grace.
         try:
-            result = await handler(context, validated)
+            result = await asyncio.shield(handler_task)
         except asyncio.CancelledError:
-            raise
+            completed = await self._settle_paused_handler(handler_task)
+            if not completed:
+                raise
+            # The handler finished within the grace (or was already done): its
+            # result is kept so it enters the history. A failure is shaped the
+            # same way as in the ``except Exception`` branch below.
+            exc = handler_task.exception()
+            if exc is not None:
+                logger.exception("pwnagent tool %s failed for task %s", definition.name, task_id)
+                failure = f"error: tool {definition.name} failed: {type(exc).__name__}: {exc}"
+                return _wrap_tool_output(definition.name, failure), False, failure
+            result = handler_task.result()
         except Exception as exc:
             logger.exception("pwnagent tool %s failed for task %s", definition.name, task_id)
             # The exception text can carry target content (a validation
@@ -1732,6 +1782,59 @@ class SpecialistLoop:
             return _wrap_tool_output(definition.name, failure), False, failure
         content = result.content if result.ok else f"error: {result.content}"
         return _wrap_tool_output(definition.name, content), bool(result.ok), content
+
+    async def _settle_paused_handler(self, handler_task: asyncio.Task[Any]) -> bool:
+        """A cancelled turn's handler: pause grace or immediate cancel.
+
+        Only a paused run gives the handler the grace (``PAUSE_REQUEST_GRACE_S``)
+        to finish and record its response; a stop cancels it at once. Answers
+        ``True`` when the handler completed (within the grace, or it was
+        already done) so the caller keeps its result; ``False`` after
+        cancelling and awaiting the handler (grace expired, a second cancel
+        during it, or a non-pause stop). The cancellation is absorbed ONCE
+        here; a pause that was absorbed is latched in the loop so the loop
+        stops at its next boundary even if the run is resumed meanwhile.
+        """
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            # ONE cancellation is absorbed here (the turn's exit for the
+            # pause); a single uncancel() makes ``asyncio.wait`` wait normally.
+            current.uncancel()
+        paused = await self._is_paused()
+        if paused:
+            self._pause_latched = True
+        if handler_task.done():
+            return paused
+        try:
+            if not paused:
+                return False
+            return await _wait_grace(handler_task, self._grace_s())
+        finally:
+            if not handler_task.done():
+                handler_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await handler_task
+
+    def _grace_s(self) -> float:
+        """The pause grace for an in-flight request (module constant by
+        default; tests shorten it by monkeypatching the constant)."""
+        return PAUSE_REQUEST_GRACE_S
+
+    async def _is_paused(self) -> bool:
+        """Whether the run was paused (``pause_requested`` callback; default
+        never paused when the loop was built without one). Once a pause
+        cancellation was absorbed (the grace ran) the answer stays True for
+        the rest of this loop: the loop stops at its next boundary."""
+        if getattr(self, "_pause_latched", False):
+            return True
+        checker = getattr(self, "_pause_requested", None)
+        if checker is None:
+            return False
+        try:
+            return bool(await checker())
+        except Exception:  # pragma: no cover - a broken checker never pauses
+            logger.debug("pause checker failed", exc_info=True)
+            return False
 
     def _append_tool_message(self, state: _LoopState, call: LLMToolCall, content: str) -> None:
         state.history.append(
@@ -1965,6 +2068,19 @@ class SpecialistLoop:
             if definition.handler is None:
                 self._append_tool_message(state, call, f"error: tool {name} is not executable")
                 continue
+            if definition.tool_class == "request" and await self._is_paused():
+                # pwnagent-autonomy D1: from the moment the pause is accepted
+                # no new request starts. The remaining calls of the response
+                # get their answer first (a history with unanswered tool calls
+                # is invalid for providers), the checkpoint is saved by the
+                # caller and the stop happens at the next boundary.
+                self._append_tool_message(state, call, PAUSE_NOT_EXECUTED_MESSAGE)
+                self._answer_not_executed(state, works, index + 1, PAUSE_NOT_EXECUTED_MESSAGE)
+                return _ProcessOutcome(
+                    kind="paused",
+                    executed=tuple(executed),
+                    tool_outputs=tuple(tool_outputs),
+                )
             if definition.tool_class == "request":
                 # Counted before executing: a failed request still reached
                 # the target side of the handler.
@@ -1981,9 +2097,39 @@ class SpecialistLoop:
             await self._emit_post_tool(
                 task_id=task_id, run_id=run_id, role=role, tool=name, ok=ok
             )
+            if await self._is_paused():
+                # The pause landed while this call ran (or the call was the
+                # one the grace let finish): its result is already in the
+                # history. Answer the calls still pending in this response so
+                # the history stays valid, then let the caller save the
+                # checkpoint and stop at the next boundary.
+                self._answer_not_executed(state, works, index + 1, PAUSE_NOT_EXECUTED_MESSAGE)
+                return _ProcessOutcome(
+                    kind="paused",
+                    executed=tuple(executed),
+                    tool_outputs=tuple(tool_outputs),
+                )
         return _ProcessOutcome(
             kind="completed", executed=tuple(executed), tool_outputs=tuple(tool_outputs)
         )
+
+    def _answer_not_executed(
+        self, state: _LoopState, works: list[_WorkItem], start: int, message: str
+    ) -> None:
+        """Give every call from *start* on its "not executed" tool answer."""
+        for later in works[start:]:
+            self._append_tool_message(state, later.call, message)
+
+    async def _pause_boundary(self, state: _LoopState, task_id: str, ctx: _RunContext) -> None:
+        """Save the checkpoint and stop: the pause was accepted.
+
+        Called at a step boundary (after the step's checkpoint): the saved
+        history is complete (every tool call has its answer) and the next
+        model call does not start. The ``CancelledError`` is what the worker
+        turns into the pause cut (``_cut_turn`` keeps the tasks for resume).
+        """
+        await self._try_save(state, task_id, ctx)
+        raise asyncio.CancelledError()
 
     def _build_pending(
         self,
@@ -2087,9 +2233,16 @@ class SpecialistLoop:
         Returns a result when the run ends here (done/blocked/paused again),
         or ``None`` when the interrupted step completed and the main loop
         should continue with the next model call.
+
+        A paused run does not spend the pending: the approval stays intact
+        (``started`` false, the call unexecuted, nothing saved) and the loop
+        reports the same wait again, so a later resume executes the approved
+        call exactly once.
         """
         pending = state.pending
         assert pending is not None
+        if await self._is_paused():
+            return self._pause_result(state, ctx, pending)
         call = pending.call
         step_number = pending.step
         executed: list[str] = list(pending.executed_tools)
@@ -2329,6 +2482,16 @@ class SpecialistLoop:
                                 tool=call.name,
                                 ok=ok,
                             )
+                            if await self._is_paused():
+                                # The grace let this request finish: its
+                                # result is in the history; answer the rest of
+                                # the step and stop after saving.
+                                for item in pending.remaining:
+                                    self._append_tool_message(
+                                        state, item.call, PAUSE_NOT_EXECUTED_MESSAGE
+                                    )
+                                state.pending = None
+                                await self._pause_boundary(state, task_id, ctx)
 
         return await self._complete_pending_step(
             state=state,
@@ -2393,6 +2556,9 @@ class SpecialistLoop:
                 outcome=outcome,
                 step_number=pending.step,
             )
+        if outcome.kind == "paused":
+            state.pending = None
+            await self._pause_boundary(state, task_id, ctx)
         if outcome.kind in ("pause_approval", "pause_human"):
             assert outcome.pause_index is not None
             state.pending = self._build_pending(
@@ -2618,6 +2784,11 @@ class SpecialistLoop:
 
         max_steps = self._limits.max_steps
         while max_steps == 0 or state.steps < max_steps:
+            if await self._is_paused():
+                # pwnagent-autonomy D1: the next boundary before a new model
+                # call. Nothing was executed since the last checkpoint, so it
+                # is saved as it stands.
+                await self._pause_boundary(state, task_id, ctx)
             if state.known_cost_usd is not None and state.known_cost_usd >= self._limits.max_cost_usd:
                 return self._make_result(
                     state, ctx, LoopOutcome.BLOCKED, reason="task cost cap"
@@ -2667,6 +2838,11 @@ class SpecialistLoop:
                 tools=specs,
                 run_id=run_id,
             )
+            if await self._is_paused():
+                # pwnagent-autonomy D1: from the moment the pause is accepted
+                # no new model call starts. The checkpoint is saved first and
+                # the CancelledError cuts the turn (the worker's pause cut).
+                await self._pause_boundary(state, task_id, ctx)
             try:
                 response = await self._llm.generate(
                     request, workflow="pwnagent", operation="specialist_step", agent=role
@@ -2895,6 +3071,11 @@ class SpecialistLoop:
                     outcome=outcome,
                     step_number=step_number,
                 )
+            if outcome.kind == "paused":
+                # The pause was accepted while the response's calls ran: the
+                # history is complete (results + "not executed" answers) and
+                # this checkpoint is what a resume continues from.
+                await self._pause_boundary(state, task_id, ctx)
             blocked_save = await self._try_save(state, task_id, ctx)
             if blocked_save is not None:
                 return blocked_save

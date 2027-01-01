@@ -30,10 +30,14 @@ from pwnproxy.services.hunt.contracts import (
 )
 
 # D3 table, copied from design.md (not imported): current -> legal next states.
+# `paused` added by pwnagent-autonomy (spec: hunt-session-tracking "Máquina de
+# estados propia"): entered/left only by the pwnagent-autonomy capability,
+# never terminal, never abandoned by inactivity, closable like any open run.
 _EXPECTED_RUN_TRANSITIONS: dict[HuntStatus, frozenset[HuntStatus]] = {
     HuntStatus.RUNNING: frozenset(
         {
             HuntStatus.AWAITING_APPROVAL,
+            HuntStatus.PAUSED,
             HuntStatus.COMPLETED,
             HuntStatus.FAILED,
             HuntStatus.STOPPED_ON_PROOF,
@@ -43,6 +47,16 @@ _EXPECTED_RUN_TRANSITIONS: dict[HuntStatus, frozenset[HuntStatus]] = {
     HuntStatus.AWAITING_APPROVAL: frozenset(
         {
             HuntStatus.RUNNING,
+            HuntStatus.PAUSED,
+            HuntStatus.COMPLETED,
+            HuntStatus.FAILED,
+            HuntStatus.STOPPED_ON_PROOF,
+        }
+    ),
+    HuntStatus.PAUSED: frozenset(
+        {
+            HuntStatus.RUNNING,
+            HuntStatus.AWAITING_APPROVAL,
             HuntStatus.COMPLETED,
             HuntStatus.FAILED,
             HuntStatus.STOPPED_ON_PROOF,
@@ -186,6 +200,8 @@ class TestVocabularies:
                 "chain_updated",
                 "run_closed",
                 "run_abandoned",
+                "run_paused",
+                "run_resumed",
             }
         ) == SERVER_EVENT_TYPES
 

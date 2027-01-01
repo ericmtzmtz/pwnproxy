@@ -135,6 +135,18 @@ class HuntApprovalConflict(Exception):
     """A pending approval already exists, or this one is no longer pending (409)."""
 
 
+class HuntActiveRunConflict(Exception):
+    """Another pwnagent run is already active in this session (409).
+
+    Carries the id of the run that is active, so the caller can name it
+    (contract ``autonomy-api.md`` section 4: ``detail.run_id``).
+    """
+
+    def __init__(self, run_id: str | None) -> None:
+        super().__init__("Another pwnagent run is already active")
+        self.run_id = run_id
+
+
 class CandidateConfirmationBlocked(Exception):
     """A ``testing -> confirmed`` transition failed the D18 evidence/triage
     gates or the D20 finding gate (409): no recorded evidence flow, an
@@ -205,6 +217,9 @@ def _run_item(row: HuntRunORM, last_event_id: int | None) -> dict[str, Any]:
         "host_request_budget": row.host_request_budget,
         "summary": row.summary,
         "last_event_id": last_event_id,
+        "pause_by": row.pause_by,
+        "pause_reason": row.pause_reason,
+        "pause_since": row.pause_since,
     }
 
 
@@ -499,10 +514,177 @@ class HuntService:
             summary=None,
         )
         async with self._factory() as session:
+            if origin is HuntRunOrigin.PWNAGENT:
+                other = await self._active_pwnagent_run_id(session, exclude=None)
+                if other is not None:
+                    raise HuntActiveRunConflict(other)
             session.add(row)
+            try:
+                await session.flush()
+            except IntegrityError:
+                await session.rollback()
+                async with self._factory() as fresh:
+                    other = await self._active_pwnagent_run_id(fresh, exclude=None)
+                raise HuntActiveRunConflict(other) from None
             await session.commit()
         # A brand-new run has zero events: no query needed for last_event_id.
         return HuntChange(item=_run_item(row, None))
+
+    async def _active_pwnagent_run_id(
+        self, session: AsyncSession, *, exclude: str | None
+    ) -> str | None:
+        """Id of another active pwnagent run in this session, or ``None``.
+
+        "Active" is ``running``/``awaiting_approval`` -- ``paused`` does NOT
+        count (pwnagent-autonomy D1: a paused run allows launching another).
+        Read inside the caller's transaction; the partial unique index
+        ``uq_hunt_runs_one_active_pwnagent`` is the race-free backstop.
+        """
+        query = select(HuntRunORM.id).where(
+            HuntRunORM.origin == HuntRunOrigin.PWNAGENT.value,
+            HuntRunORM.status.in_(
+                (HuntStatus.RUNNING.value, HuntStatus.AWAITING_APPROVAL.value)
+            ),
+        )
+        if exclude is not None:
+            query = query.where(HuntRunORM.id != exclude)
+        return await session.scalar(query.limit(1))
+
+    async def pause_run(
+        self,
+        run_id: str,
+        *,
+        pause_by: str,
+        pause_reason: str,
+    ) -> HuntChange:
+        """Move a pwnagent run to ``paused`` and record who/why (autonomy D1).
+
+        Idempotent: an already ``paused`` run answers its item unchanged
+        (contract section 4: repeating pause answers the same). A terminal
+        run raises :class:`HuntRunTerminal` (409). Does not trigger the lazy
+        sweep: a paused run never expires and has nothing to sweep.
+
+        Raises:
+            HuntRunNotFound: Unknown run id (404).
+            HuntRunTerminal: The run is already terminal (409).
+        """
+        async with self._factory() as session:
+            run = await self._get_run_row(session, run_id)
+            current = HuntStatus(run.status)
+            if current is HuntStatus.PAUSED:
+                last_event_id = await self._last_event_id(session, run_id)
+                return HuntChange(item=_run_item(run, last_event_id))
+            try:
+                new_status = transition(current, HuntStatus.PAUSED)
+            except InvalidHuntTransition:
+                raise HuntRunTerminal(RUN_TERMINAL_DETAIL) from None
+            run.status = new_status.value
+            run.pause_by = pause_by
+            run.pause_reason = pause_reason
+            run.pause_since = utc_now_iso()
+            event_row: HuntEventORM | None = None
+            if pause_by != "person":
+                # Contract section 9: a pause requested by a person does not
+                # announce itself; a pause caused by anything else (a limit or
+                # the supervisor, part B) emits ``run_paused``.
+                event_row = await self._insert_system_event(
+                    session,
+                    run_id=run_id,
+                    event_type="run_paused",
+                    payload={
+                        "run_id": run_id,
+                        "status": new_status.value,
+                        "pause_by": pause_by,
+                        "pause_reason": pause_reason,
+                    },
+                )
+            try:
+                await session.flush()
+            except IntegrityError:
+                # The partial unique index only constrains active runs and
+                # ``paused`` leaves the active set, so this cannot happen;
+                # kept as a defensive guard, not a user-visible outcome.
+                await session.rollback()
+                raise
+            await session.commit()
+            last_event_id = event_row.id if event_row is not None else await self._last_event_id(session, run_id)
+        events: tuple[dict[str, Any], ...] = (
+            (_event_item(event_row),) if event_row is not None else ()
+        )
+        return HuntChange(item=_run_item(run, last_event_id), events=events)
+
+    async def resume_run(self, run_id: str) -> HuntChange:
+        """Return a ``paused`` run to ``awaiting_approval`` or ``running``.
+
+        Resumes to ``awaiting_approval`` when a pending approval remains,
+        else ``running`` (spec: "continuar una corrida pausada que aún la
+        tiene pendiente"). Idempotent when the run is already active. Another
+        active pwnagent run in the session raises :class:`HuntActiveRunConflict`
+        (409, same transaction as the write).
+
+        Raises:
+            HuntRunNotFound: Unknown run id (404).
+            HuntRunTerminal: The run is terminal (409).
+            HuntActiveRunConflict: Another active pwnagent run exists (409).
+        """
+        async with self._factory() as session:
+            run = await self._get_run_row(session, run_id)
+            current = HuntStatus(run.status)
+            if current in (HuntStatus.RUNNING, HuntStatus.AWAITING_APPROVAL):
+                last_event_id = await self._last_event_id(session, run_id)
+                return HuntChange(item=_run_item(run, last_event_id))
+            try:
+                pending_approval = await session.scalar(
+                    select(HuntApprovalORM.id).where(
+                        HuntApprovalORM.run_id == run_id,
+                        HuntApprovalORM.status == "pending",
+                    )
+                )
+                target = (
+                    HuntStatus.AWAITING_APPROVAL
+                    if pending_approval is not None
+                    else HuntStatus.RUNNING
+                )
+                new_status = transition(current, target)
+            except InvalidHuntTransition:
+                raise HuntRunTerminal(RUN_TERMINAL_DETAIL) from None
+            if run.origin == HuntRunOrigin.PWNAGENT.value:
+                other = await self._active_pwnagent_run_id(session, exclude=run_id)
+                if other is not None:
+                    raise HuntActiveRunConflict(other)
+            leaving_pause_by = run.pause_by
+            run.status = new_status.value
+            run.pause_by = None
+            run.pause_reason = None
+            run.pause_since = None
+            event_row: HuntEventORM | None = None
+            if current is HuntStatus.PAUSED and leaving_pause_by != "person":
+                # Contract section 9: resuming a pause that a person requested
+                # emits nothing; resuming one caused by a limit/supervisor
+                # emits ``run_resumed``.
+                event_row = await self._insert_system_event(
+                    session,
+                    run_id=run_id,
+                    event_type="run_resumed",
+                    payload={
+                        "run_id": run_id,
+                        "status": new_status.value,
+                        "pause_by": leaving_pause_by,
+                    },
+                )
+            try:
+                await session.flush()
+            except IntegrityError:
+                await session.rollback()
+                async with self._factory() as fresh:
+                    other = await self._active_pwnagent_run_id(fresh, exclude=run_id)
+                raise HuntActiveRunConflict(other) from None
+            await session.commit()
+            last_event_id = event_row.id if event_row is not None else await self._last_event_id(session, run_id)
+        events: tuple[dict[str, Any], ...] = (
+            (_event_item(event_row),) if event_row is not None else ()
+        )
+        return HuntChange(item=_run_item(run, last_event_id), events=events)
 
     async def get_run(self, run_id: str) -> HuntChange:
         """One run by id (D7 ``GET /runs/{run_id}``); 404 if unknown."""
@@ -959,7 +1141,15 @@ class HuntService:
             except IntegrityError:
                 await session.rollback()
                 raise HuntApprovalConflict(APPROVAL_ALREADY_PENDING_DETAIL) from None
-            run.status = transition(HuntStatus(run.status), HuntStatus.AWAITING_APPROVAL).value
+            if HuntStatus(run.status) is not HuntStatus.PAUSED:
+                # A paused run stays paused: an approval created while paused
+                # does not take it out of the pause (pwnagent-autonomy,
+                # hunt-session-tracking spec: "A awaiting_approval SHALL
+                # entrarse al crear una petición de aprobación"; paused is
+                # left only by resume).
+                run.status = transition(
+                    HuntStatus(run.status), HuntStatus.AWAITING_APPROVAL
+                ).value
             event_row = await self._insert_system_event(
                 session,
                 run_id=run_id,
@@ -1029,7 +1219,11 @@ class HuntService:
                 await session.rollback()
                 raise HuntApprovalConflict(APPROVAL_NOT_PENDING_DETAIL)
             run = await self._get_run_row(session, run_id)
-            run.status = transition(HuntStatus(run.status), HuntStatus.RUNNING).value
+            if HuntStatus(run.status) is not HuntStatus.PAUSED:
+                # Deciding an approval returns the run to running, unless the
+                # run is paused (hunt-session-tracking spec: "decidirla SHALL
+                # volver a running, salvo que la corrida esté pausada").
+                run.status = transition(HuntStatus(run.status), HuntStatus.RUNNING).value
             event_row = await self._insert_system_event(
                 session,
                 run_id=run_id,

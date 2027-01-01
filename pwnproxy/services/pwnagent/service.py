@@ -913,10 +913,18 @@ class PwnAgentService:
         """
         while True:
             async with self._factory() as session:
+                # A paused run executes nothing (pwnagent-autonomy D1): its
+                # queued turns stay queued untouched until resume claims them
+                # -- skipped here, never cancelled (cancelling would lose the
+                # work the pause promised to keep).
                 candidate = (
                     await session.execute(
                         select(HuntTurnORM.id, HuntTurnORM.run_id)
-                        .where(HuntTurnORM.state == TurnState.QUEUED.value)
+                        .join(HuntRunORM, HuntRunORM.id == HuntTurnORM.run_id)
+                        .where(
+                            HuntTurnORM.state == TurnState.QUEUED.value,
+                            HuntRunORM.status != "paused",
+                        )
                         .order_by(HuntTurnORM.id.asc())
                         .limit(1)
                     )
@@ -1145,6 +1153,48 @@ class PwnAgentService:
             role="orchestrator",
             event_type="progress",
             payload={"turn_id": row.id, "cancel_requested": True},
+        )
+        change = PwnAgentChange(item=_turn_item(row), events=events)
+        await self._notify("turn", change)
+        return change
+
+    async def clear_turn_cancel_request(self, run_id: str) -> PwnAgentChange | None:
+        """Undo a ``cancel_requested`` flag on *run_id*'s running turn.
+
+        Resume during ``pausing`` cancels the pause (contract section 4): the
+        worker's cancel observer must stop seeing the flag, else it would cut
+        a turn the resume decided to keep running. Returns ``None`` when no
+        turn is running or none was flagged. Idempotent.
+        """
+        async with self._factory() as session:
+            candidate_id = await session.scalar(
+                select(HuntTurnORM.id).where(
+                    HuntTurnORM.run_id == run_id,
+                    HuntTurnORM.state == TurnState.RUNNING.value,
+                    HuntTurnORM.cancel_requested.is_(True),
+                )
+            )
+            if candidate_id is None:
+                return None
+            result = await session.execute(
+                update(HuntTurnORM)
+                .where(
+                    HuntTurnORM.id == candidate_id,
+                    HuntTurnORM.state == TurnState.RUNNING.value,
+                )
+                .values(cancel_requested=False)
+            )
+            if _rowcount(result) == 0:
+                await session.rollback()
+                return None
+            await session.commit()
+            row = await session.get(HuntTurnORM, candidate_id)
+            assert row is not None  # just updated it above
+        events = await self._emit_hunt_event(
+            run_id,
+            role="orchestrator",
+            event_type="progress",
+            payload={"turn_id": row.id, "cancel_requested": False},
         )
         change = PwnAgentChange(item=_turn_item(row), events=events)
         await self._notify("turn", change)
@@ -2794,6 +2844,7 @@ class PwnAgentService:
                 row.run_id for row in in_progress_tasks
             }
             open_run_ids: set[str] = set()
+            paused_run_ids: set[str] = set()
             if candidate_run_ids:
                 status_rows = (
                     await session.execute(
@@ -2807,7 +2858,17 @@ class PwnAgentService:
                     for run_id, status in status_rows
                     if status not in TERMINAL_STATES
                 }
-            released_tasks = [row for row in in_progress_tasks if row.run_id in open_run_ids]
+                paused_run_ids = {
+                    run_id for run_id, status in status_rows if status == "paused"
+                }
+            # A paused run keeps its in_progress tasks: they are the checkpoint
+            # the resume continues from (pwnagent-autonomy D1). Only a run that
+            # was actively working when the process died releases to proposed.
+            released_tasks = [
+                row
+                for row in in_progress_tasks
+                if row.run_id in open_run_ids and row.run_id not in paused_run_ids
+            ]
             for task_row in released_tasks:
                 task_row.status = TaskStatus.PROPOSED.value
                 task_row.updated_at = now
