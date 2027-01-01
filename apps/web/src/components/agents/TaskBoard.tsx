@@ -19,6 +19,7 @@ import {
   type BoardColumn,
   type RoleNameMap,
 } from "./boardModel";
+import { isSummaryPreview, visibleSummary } from "./summaryPreview";
 import { useNow } from "./useNow";
 
 export type BoardGroupMode = "area" | "agent";
@@ -201,8 +202,13 @@ function FinishedCard({
         </span>
       </p>
       <p class="text-[11px] text-neutral-400">{state.label}</p>
-      {task.summary && (
-        <p class="mt-1 line-clamp-2 break-words text-[11px] text-neutral-300">{task.summary}</p>
+      {visibleSummary(task) !== null && (
+        <p
+          class="mt-1 line-clamp-2 break-words text-[11px] text-neutral-300"
+          data-summary-preview={isSummaryPreview(task) ? "true" : undefined}
+        >
+          {visibleSummary(task)}
+        </p>
       )}
     </button>
   );

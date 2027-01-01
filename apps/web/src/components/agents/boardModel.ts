@@ -10,6 +10,7 @@
  */
 import type { HuntApprovalItem } from "../../api/hunt/types.ts";
 import type { PwnAgentTask, PwnAgentTurn } from "../../api/pwnagent/types.ts";
+import { visibleSummary } from "./summaryPreview.ts";
 
 export type BoardAreaId =
   | "scope"
@@ -631,8 +632,11 @@ export function terminalReason(
   const summary = (runSummary ?? "").trim().replace(/\s+/g, " ");
   if (summary) return summary;
   const blocked = tasks.find((task) => taskStateOf(task.status).id === "blocked");
-  if (blocked?.summary) {
-    const why = blocked.summary.trim();
+  // The board row may be a cut preview (`summary_truncated`): `visibleSummary`
+  // adds the ellipsis so a cut text never reads as the whole reason.
+  const blockedText = blocked === undefined ? null : visibleSummary(blocked);
+  if (blockedText !== null) {
+    const why = blockedText.trim();
     if (why) return `Task blocked: ${why}`;
   }
   return "No reason recorded";

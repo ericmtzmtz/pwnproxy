@@ -4,6 +4,7 @@ import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import { BTN, CHIP_CLS } from "./agentsUi";
 import { taskStatePaint } from "./asks";
 import { taskStateOf } from "./boardModel";
+import { visibleSummary } from "./summaryPreview";
 import {
   createdByLabel,
   participantCapLabel,
@@ -115,6 +116,16 @@ export function ParticipantsTurns({
   );
 }
 
+/**
+ * State of the one whole-task read the panel makes when the task it shows
+ * was a preview (`summary_truncated: true`, contract v1).
+ * - `idle`: the task is complete (or the whole read landed); no request.
+ * - `loading`: the detail request is on the wire; the preview text stays.
+ * - `failed`: the request failed; the preview stays, marked incomplete, Retry.
+ * - `gone`: `404`; the task no longer exists in the active session.
+ */
+export type TaskDetailLoad = "idle" | "loading" | "failed" | "gone";
+
 export interface TaskDetailProps {
   task: import("@/api/pwnagent/types").PwnAgentTask;
   canEditBoard: boolean;
@@ -127,6 +138,10 @@ export interface TaskDetailProps {
   layout: "board" | "graph";
   /** Switch layout keeping the selection, bringing the task's node into view. */
   onShowIn: (layout: "board" | "graph") => void;
+  /** State of the whole-task read for a preview summary (`idle` when complete). */
+  detailLoad?: TaskDetailLoad;
+  /** Ask for the whole task again after a failed read. */
+  onRetryDetail?: () => void;
 }
 
 /** Detail of the selected task, shown in the right panel instead of the chat. */
@@ -139,11 +154,47 @@ export function TaskDetail({
   moveOptions,
   layout,
   onShowIn,
+  detailLoad = "idle",
+  onRetryDetail,
 }: TaskDetailProps) {
   // Known statuses in words; an unknown one shows the server's own text as is.
   const stateInfo = taskStateOf(task.status);
   const state = stateInfo.label;
   const paint = taskStatePaint(stateInfo.id);
+  const truncated = task.summary_truncated === true;
+  // A cut preview ends in «…» (never printed as if it were the whole result):
+  // same rule as the finished card and the terminal reason.
+  const summaryText = visibleSummary(task);
+  // What the Result box prints: the whole text as is; a preview as it came
+  // (it ends in «…» so it never reads as complete) and, when the whole read
+  // failed or found no task, marked incomplete with Retry (never passed off
+  // as the whole result).
+  const resultUpdate =
+    detailLoad === "failed"
+      ? {
+          kind: "failed" as const,
+          text: "The result could not be loaded in full. This is the preview.",
+        }
+      : detailLoad === "gone"
+        ? { kind: "gone" as const, text: "This task no longer exists." }
+        : null;
+  // The discrete line beside «Result»: only a cut summary has one.
+  const resultStatus: "loading" | "incomplete" | "preview" | null =
+    !truncated || summaryText === ""
+      ? null
+      : detailLoad === "loading"
+        ? "loading"
+        : resultUpdate !== null
+          ? "incomplete"
+          : "preview";
+  const resultLabel =
+    resultStatus === "loading"
+      ? "Loading the full result…"
+      : resultStatus === "incomplete"
+        ? "Incomplete"
+        : resultStatus === "preview"
+          ? "Preview"
+          : null;
   const facts: Array<[string, string]> = [
     ["State", state],
     ["Specialist", specialist],
@@ -228,11 +279,39 @@ export function TaskDetail({
           </section>
         )}
         {task.summary && (
-          <section aria-label="Result">
-            <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Result</h3>
-            <p class="mt-1.5 whitespace-pre-wrap break-words rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-neutral-100">
-              {task.summary}
+          <section aria-label="Result" data-result-section="true">
+            <div class="flex items-baseline gap-2">
+              <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Result</h3>
+              {resultStatus !== null && (
+                <span
+                  class="text-[11px] text-muted-500"
+                  data-result-status={resultStatus}
+                  role="status"
+                >
+                  {resultLabel}
+                </span>
+              )}
+            </div>
+            <p
+              class="mt-1.5 whitespace-pre-wrap break-words rounded-md border border-neutral-800 bg-neutral-900 px-2.5 py-1.5 text-neutral-100"
+              data-result-text={truncated ? "preview" : "full"}
+            >
+              {summaryText}
             </p>
+            {resultUpdate !== null && (
+              <div
+                role="alert"
+                data-result-incomplete={resultUpdate.kind}
+                class="mt-1.5 flex flex-wrap items-center gap-2 rounded-md border border-danger-800 bg-danger-900/20 px-2.5 py-1.5 text-xs text-danger-300"
+              >
+                <span class="min-w-0 flex-1 break-words">{resultUpdate.text}</span>
+                {resultUpdate.kind === "failed" && onRetryDetail !== undefined && (
+                  <button type="button" class={BTN} onClick={onRetryDetail}>
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
           </section>
         )}
         {typeof task.report_id === "number" && task.report_id > 0 ? (
