@@ -1262,15 +1262,21 @@ class PwnAgentService:
     async def _with_redispatch_all(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Attach ``can_redispatch``/``redispatch_blocked_reason`` to every task.
 
-        ONE run-status query for the whole list (every task of a board list
-        belongs to one run), and one decision function for both values
-        (:func:`pwnproxy.services.pwnagent.redispatch.redispatch_decision`).
+        ONE run-status query for the whole list, and only when the list has at
+        least one ``blocked`` task: ``refusal_code`` checks the task first, so
+        the run's status is only read for ``blocked`` items (a board without
+        them does not touch ``hunt_runs`` at all -- a legacy session without
+        that table still lists its board). One decision function for both
+        values (:func:`pwnproxy.services.pwnagent.redispatch.redispatch_decision`).
         """
         from pwnproxy.services.pwnagent.redispatch import redispatch_decision
 
-        statuses = await self._run_statuses(
-            [str(item.get("run_id") or "") for item in items]
-        )
+        blocked_run_ids = [
+            str(item.get("run_id") or "")
+            for item in items
+            if str(item.get("status") or "") == "blocked"
+        ]
+        statuses = await self._run_statuses(blocked_run_ids)
         for item in items:
             run_status = statuses.get(str(item.get("run_id") or ""), "")
             can, reason = redispatch_decision(str(item.get("status") or ""), run_status)

@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from pwnproxy.services.agents.storage import AgentsStorage
@@ -312,3 +313,92 @@ class TestBoardCarriesRedispatchFields:
             refused.json()["detail"]["text"],
         ) == (False, "The run is closed", 409, after["redispatch_blocked_reason"])
         assert refused.json()["detail"]["code"] == "run_closed"
+
+
+def _is_run_status_query(statement: str) -> bool:
+    """The redispatch ``hunt_runs`` read: selects ``id`` and ``status`` only.
+
+    The board route itself resolves the run (a full-row read of ``hunt_runs``)
+    before it lists tasks; that query is not the one under test.
+    """
+    return (
+        "SELECT hunt_runs.id, hunt_runs.status" in statement
+        and "FROM hunt_runs" in statement
+    )
+
+
+class TestRunStatusQueryBudget:
+    """``hunt_runs`` is only read for ``blocked`` tasks -- and once per list.
+
+    ``refusal_code`` checks the task first, so the run's status matters only
+    for a ``blocked`` task: a list without one must not read it at all (a
+    legacy session database without that table still lists its board).
+    """
+
+    def _run_status_queries_for_list(self, redispatch_app, run_id: str) -> list[str]:
+        statements: list[str] = []
+
+        def _record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(redispatch_app.engine.sync_engine, "before_cursor_execute", _record)
+        try:
+            response = redispatch_app.client.get(f"{BASE}/board", params={"run_id": run_id})
+        finally:
+            event.remove(
+                redispatch_app.engine.sync_engine, "before_cursor_execute", _record
+            )
+        assert response.status_code == 200, response.text
+        return [s for s in statements if _is_run_status_query(s)]
+
+    def test_list_without_a_blocked_task_never_queries_hunt_runs(self, redispatch_app):
+        client = redispatch_app.client
+        run_id = _kick(client)["run"]["id"]
+        _create_task(client, "proposed one", run_id)
+        _create_task(client, "proposed two", run_id)
+        _create_task(client, "proposed three", run_id)
+        queries = self._run_status_queries_for_list(redispatch_app, run_id)
+        listed = client.get(f"{BASE}/board", params={"run_id": run_id}).json()["data"]
+        assert queries == []
+        assert [
+            (row["can_redispatch"], row["redispatch_blocked_reason"]) for row in listed
+        ] == [(False, "Task is not blocked")] * 3
+
+    def test_list_with_blocked_tasks_queries_hunt_runs_once_for_the_whole_list(
+        self, redispatch_app
+    ):
+        client = redispatch_app.client
+        run_id = _kick(client)["run"]["id"]
+        first = _blocked_task(client, run_id, "blocked one")
+        second = _blocked_task(client, run_id, "blocked two")
+        _create_task(client, "proposed one", run_id)
+        queries = self._run_status_queries_for_list(redispatch_app, run_id)
+        listed = client.get(f"{BASE}/board", params={"run_id": run_id}).json()["data"]
+        by_id = {row["id"]: row for row in listed}
+        assert (len(queries), len(listed)) == (1, 3)
+        assert (
+            by_id[first]["can_redispatch"],
+            by_id[first]["redispatch_blocked_reason"],
+            by_id[second]["can_redispatch"],
+            by_id[second]["redispatch_blocked_reason"],
+        ) == (True, None, True, None)
+
+    def test_list_with_many_blocked_tasks_is_still_one_query(self, redispatch_app):
+        client = redispatch_app.client
+        run_id = _kick(client)["run"]["id"]
+        blocked = [_blocked_task(client, run_id, f"stuck {n}") for n in range(4)]
+        _create_task(client, "proposed one", run_id)
+        queries = self._run_status_queries_for_list(redispatch_app, run_id)
+        listed = client.get(f"{BASE}/board", params={"run_id": run_id}).json()["data"]
+        by_id = {row["id"]: row for row in listed}
+        assert (len(queries), len(listed)) == (1, 5)
+        assert len(by_id) == 5
+        assert [
+            (by_id[task_id]["can_redispatch"], by_id[task_id]["redispatch_blocked_reason"])
+            for task_id in blocked
+        ] == [(True, None)] * 4
+        proposed_id = next(task_id for task_id in by_id if task_id not in blocked)
+        assert (
+            by_id[proposed_id]["can_redispatch"],
+            by_id[proposed_id]["redispatch_blocked_reason"],
+        ) == (False, "Task is not blocked")
