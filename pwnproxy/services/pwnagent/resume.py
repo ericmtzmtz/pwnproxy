@@ -35,7 +35,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
-from pwnproxy.services.hunt.service import HuntService
+from pwnproxy.services.hunt.service import APPROVAL_DECIDER_ORCHESTRATOR, HuntService
 from pwnproxy.services.pwnagent.loop import ResumeInput
 from pwnproxy.services.pwnagent.service import PwnAgentService
 
@@ -83,6 +83,21 @@ def pending_started(task_item: dict[str, Any]) -> bool:
     if not isinstance(pending, dict):
         return False
     return bool(pending.get("started", False))
+
+
+def _approval_resume_input(row: dict[str, Any]) -> ResumeInput:
+    """The resume of a decided approval row, with its deciding actor.
+
+    ``by_person`` is False only when the row's ``decided_by`` is the
+    orchestrator: the loop then answers a call that now needs a person with an
+    error instead of executing it (design D8). Every other actor -- a person,
+    or a legacy row -- reads as a person's approval.
+    """
+    return ResumeInput(
+        kind="approved" if row["status"] == "approved" else "rejected",
+        text=row.get("decision_reason") or "",
+        by_person=row.get("decided_by") != APPROVAL_DECIDER_ORCHESTRATOR,
+    )
 
 
 async def latest_approval_question(
@@ -176,10 +191,7 @@ async def scan_tasks_to_run(
                             task_id,
                             task["role"],
                             task["host"],
-                            ResumeInput(
-                                kind="approved" if row["status"] == "approved" else "rejected",
-                                text=row.get("decision_reason") or "",
-                            ),
+                            _approval_resume_input(row),
                         )
                     )
                     continue
@@ -253,10 +265,7 @@ async def _approval_resume(service: PwnAgentService, approvals, task: dict[str, 
         return None
     if str(task.get("status")) != "in_progress" and not await _patch_to_in_progress(service, task):
         return None
-    resume = ResumeInput(
-        kind="approved" if row["status"] == "approved" else "rejected",
-        text=row.get("decision_reason") or "",
-    )
+    resume = _approval_resume_input(row)
     return TaskToRun(task_id, task["role"], task["host"], resume)
 
 

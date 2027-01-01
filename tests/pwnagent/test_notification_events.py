@@ -193,6 +193,63 @@ class TestQuestionEvent:
         assert rows[0].event_key == f"approval_pending:{run_id}:a-1"
 
     @pytest.mark.asyncio
+    async def test_an_orchestrator_approval_question_records_no_notice(
+        self, make_env, configured
+    ):
+        service, _hunt, engine, run_id = await make_env("approval-orchestrator")
+        await service.post_message(
+            run_id,
+            author_kind="agent",
+            author="api-audit",
+            kind="question",
+            body="Needs approval: repeater_send",
+            payload={
+                "approval_id": 7,
+                "task_id": "t-1",
+                "tool": "repeater_send",
+                "arguments": {},
+                "decider": "orchestrator",
+            },
+        )
+        assert await _rows(engine) == []
+
+    @pytest.mark.asyncio
+    async def test_a_person_approval_question_records_approval_pending(
+        self, make_env, configured
+    ):
+        service, _hunt, engine, run_id = await make_env("approval-person")
+        await service.post_message(
+            run_id,
+            author_kind="agent",
+            author="api-audit",
+            kind="question",
+            body="Needs approval: repeater_send",
+            payload={"approval_id": 7, "task_id": "t-1", "decider": "person"},
+        )
+        rows = await _rows(engine)
+        assert [(r.event_type, r.event_key, r.channel) for r in rows] == [
+            ("approval_pending", f"approval_pending:{run_id}:7", "webhook")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_an_approval_question_without_a_decider_key_records_as_before(
+        self, make_env, configured
+    ):
+        service, _hunt, engine, run_id = await make_env("approval-no-decider")
+        await service.post_message(
+            run_id,
+            author_kind="agent",
+            author="api-audit",
+            kind="question",
+            body="Needs approval: repeater_send",
+            payload={"approval_id": 7, "task_id": "t-1"},
+        )
+        rows = await _rows(engine)
+        assert [(r.event_type, r.event_key, r.channel) for r in rows] == [
+            ("approval_pending", f"approval_pending:{run_id}:7", "webhook")
+        ]
+
+    @pytest.mark.asyncio
     async def test_a_brake_question_records_brake_only_never_question(
         self, make_env, configured
     ):
@@ -210,6 +267,64 @@ class TestQuestionEvent:
         await brake.engage_brake(service, status, run_id)
         rows = await _rows(engine)
         assert [r.event_type for r in rows] == ["brake"]
+
+
+class TestApprovalHandedOverNotice:
+    @pytest.mark.asyncio
+    async def test_hand_over_records_exactly_one_notice_even_if_called_twice(
+        self, make_env, configured
+    ):
+        service, hunt, engine, run_id = await make_env("handover")
+        task = await service.create_task(
+            run_id, title="Check /admin", role="api-audit", created_by="agent:orchestrator"
+        )
+        approval = await hunt.create_approval(
+            run_id, action={"method": "repeater_send"}, decider="orchestrator"
+        )
+        approval_id = int(approval.item["id"])
+        await service.post_message(
+            run_id,
+            author_kind="agent",
+            author="api-audit",
+            kind="question",
+            body="Needs approval: repeater_send",
+            payload={
+                "approval_id": approval_id,
+                "task_id": task.item["id"],
+                "tool": "repeater_send",
+                "arguments": {},
+                "decider": "orchestrator",
+            },
+            task_id=task.item["id"],
+        )
+        assert await _rows(engine) == []
+        await hunt.hand_over_approval(approval_id, reason="policy")
+
+        added = await service.notify_approval_handed_over(approval_id)
+        again = await service.notify_approval_handed_over(approval_id)
+
+        assert (added, again) == (1, 0)
+        rows = await _rows(engine)
+        assert [(r.event_type, r.event_key, r.channel) for r in rows] == [
+            ("approval_pending", f"approval_pending:{run_id}:{approval_id}", "webhook")
+        ]
+        assert await _deliver(engine)
+
+    @pytest.mark.asyncio
+    async def test_hand_over_with_no_question_records_nothing_and_never_raises(
+        self, make_env, configured
+    ):
+        service, hunt, engine, run_id = await make_env("handover-orphan")
+        approval = await hunt.create_approval(
+            run_id, action={"method": "repeater_send"}, decider="orchestrator"
+        )
+        approval_id = int(approval.item["id"])
+        await hunt.hand_over_approval(approval_id, reason="policy")
+
+        added = await service.notify_approval_handed_over(approval_id)
+
+        assert added == 0
+        assert await _rows(engine) == []
 
 
 class TestTurnFailedEvent:

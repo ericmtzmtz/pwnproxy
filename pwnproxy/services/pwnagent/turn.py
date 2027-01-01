@@ -27,7 +27,12 @@ from typing import Any
 
 from pwnproxy.ai.llm.models import LLMResponse
 from pwnproxy.services.hunt.sanitize import sanitize_text, sanitize_value
-from pwnproxy.services.hunt.service import HuntApprovalConflict
+from pwnproxy.services.hunt.service import (
+    APPROVAL_DECIDER_ORCHESTRATOR,
+    APPROVAL_DECIDER_PERSON,
+    HuntApprovalConflict,
+)
+from pwnproxy.services.pwnagent.approval_decision import AskContext, decide_ask
 from pwnproxy.services.pwnagent.brake import brake_status
 from pwnproxy.services.pwnagent.config import PwnAgentConfig, resolve_max_steps
 from pwnproxy.services.pwnagent.contracts import role_to_hunt_role
@@ -36,19 +41,23 @@ from pwnproxy.services.pwnagent.loop import (
     LoopOutcome,
     LoopProgress,
     LoopResult,
+    PendingApproval,
     RoleSnapshotMissing,
     ScopeRefusal,
     SpecialistLoop,
 )
+from pwnproxy.services.pwnagent.metering import RunLimitReached, TurnCostCapReached
 from pwnproxy.services.pwnagent.orchestrator import (
     OrchestratorDeps,
     host_rejection_reason,
     host_scope_refusal,
+    resolve_orchestrator_request,
     run_orchestrator_turn,
 )
 from pwnproxy.services.pwnagent.proposals import WAITING_ACCOUNT, WAITING_APPROVAL, WAITING_QUESTION
 from pwnproxy.services.pwnagent.resume import APPROVAL_QUEUE_BUSY_SUMMARY, TaskToRun, scan_tasks_to_run
 from pwnproxy.services.pwnagent.review_dispatch import advance_reviews
+from pwnproxy.services.pwnagent.run_limits import MODE_ASK_ME, MODE_YOLO
 from pwnproxy.services.pwnagent.scan_accounting import ledger_for, scan_request_deltas
 from pwnproxy.services.pwnagent.service import PwnAgentService, PwnAgentTaskNotFound
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
@@ -316,8 +325,139 @@ def _make_on_scope_refused(deps: OrchestratorDeps, run_id: str):
     return _on_scope_refused
 
 
+def _publish_approval(deps: OrchestratorDeps, task_id: str, events: Any) -> None:
+    """Publish the hunt events of one approval change; never fails the turn.
+
+    D14: the approval's mirrored event rows reach ``hunt.event`` exactly once
+    as soon as they exist (create, decide, hand over). A missing publisher or
+    a bus failure publishes nothing and never fails the turn: the store write
+    is already committed.
+    """
+    if deps.publish_hunt_event is None:
+        return
+    try:
+        deps.publish_hunt_event(events)
+    except Exception:
+        logger.warning(
+            "could not publish the approval's hunt.event for task %s",
+            task_id,
+            exc_info=True,
+        )
+
+
+async def _decide_with_orchestrator(
+    deps: OrchestratorDeps,
+    llm: AgentLLM | None,
+    *,
+    run_id: str,
+    to_run: TaskToRun,
+    task_item: dict[str, Any],
+    pending_call_name: str,
+    pending_arguments: Mapping[str, Any],
+    pending: PendingApproval,
+    approval_id: int,
+    run_mode: str | None,
+    cost: _CostAccumulator | None,
+) -> None:
+    """Judge one orchestrator-decided approval; never approves on an error.
+
+    The approval was already created with ``decider="orchestrator"``, the
+    question posted and the task parked ``awaiting_human``. This resolves the
+    orchestrator's role into a request builder (the same resolution the
+    orchestrator turn uses), asks for a decision and applies it: ``approved``/
+    ``rejected`` decide the row, ``person`` hands it over to a person.
+    ``RunLimitReached``/``TurnCostCapReached`` from the model call propagate
+    untouched: the row stays pending with ``decider="orchestrator"`` and the
+    caller re-raises after applying the siblings' results.
+    """
+    service = deps.pwnagent
+    builder, unusable = await resolve_orchestrator_request(deps, run_id)
+    if builder is not None:
+        # Rule 4: a role that exists but is disabled is not usable either.
+        orchestrator = await deps.agents.get_agent("orchestrator")
+        if orchestrator is not None and not orchestrator.enabled:
+            builder, unusable = None, "the orchestrator role is disabled"
+    if builder is None or llm is None:
+        # The orchestrator's role is unusable (disabled, or its model cannot
+        # be used) or no model is wired: the request goes to a person in
+        # ``ask_me``/old runs and is rejected in ``yolo`` (nobody is watching
+        # there). Never approved.
+        reason = unusable or "the orchestrator is unavailable"
+        if run_mode == MODE_YOLO:
+            change = await deps.hunt.decide_approval(
+                approval_id,
+                decision="rejected",
+                decided_by=APPROVAL_DECIDER_ORCHESTRATOR,
+                decision_reason=reason,
+            )
+            _publish_approval(deps, to_run.task_id, change.events)
+            await service.post_message(
+                run_id,
+                author_kind="agent",
+                author="orchestrator",
+                kind="text",
+                body=(
+                    f"Rejected: {pending_call_name} on {to_run.host or 'unknown host'} "
+                    f"-- {reason}"
+                ),
+                task_id=to_run.task_id,
+            )
+            return
+        change = await deps.hunt.hand_over_approval(approval_id, reason=reason)
+        _publish_approval(deps, to_run.task_id, change.events)
+        await service.notify_approval_handed_over(approval_id)
+        return
+    ctx = AskContext(
+        mode=run_mode if run_mode in (MODE_ASK_ME, MODE_YOLO) else MODE_ASK_ME,
+        tool=pending_call_name,
+        host=to_run.host or "",
+        arguments=dict(pending_arguments),
+        task_question=str(task_item.get("question") or ""),
+        task_role=to_run.role,
+        policy_reason=pending.reason,
+        method=pending.method,
+        url=pending.url,
+    )
+    decision = await decide_ask(llm, ctx, build_request=builder)
+    if cost is not None:
+        for response in decision.responses:
+            cost.add_response(response)
+    if decision.outcome == "person":
+        change = await deps.hunt.hand_over_approval(approval_id, reason=decision.reason)
+        _publish_approval(deps, to_run.task_id, change.events)
+        await service.notify_approval_handed_over(approval_id)
+        return
+    status = "approved" if decision.outcome == "approved" else "rejected"
+    verb = "Approved" if status == "approved" else "Rejected"
+    change = await deps.hunt.decide_approval(
+        approval_id,
+        decision=status,
+        decided_by=APPROVAL_DECIDER_ORCHESTRATOR,
+        decision_reason=decision.reason,
+    )
+    _publish_approval(deps, to_run.task_id, change.events)
+    await service.post_message(
+        run_id,
+        author_kind="agent",
+        author="orchestrator",
+        kind="text",
+        body=(
+            f"{verb}: {pending_call_name} on {to_run.host or 'unknown host'} "
+            f"-- {decision.reason}"
+        ),
+        task_id=to_run.task_id,
+    )
+
+
 async def _apply_result(
-    deps: OrchestratorDeps, run_id: str, to_run: TaskToRun, result: LoopResult, task_item: dict[str, Any]
+    deps: OrchestratorDeps,
+    run_id: str,
+    to_run: TaskToRun,
+    result: LoopResult,
+    task_item: dict[str, Any],
+    *,
+    llm: AgentLLM | None = None,
+    cost: _CostAccumulator | None = None,
 ) -> bool:
     """Apply one still-current ``LoopResult``; True if it ended the task."""
     service = deps.pwnagent
@@ -432,6 +572,41 @@ async def _apply_result(
             logger.error("task %s paused for approval without a pending call", to_run.task_id)
             return False
         sanitized_arguments = sanitize_value(dict(pending_call.arguments))
+        # ``None`` is the safe side (an old loop/checkpoint): a person decides,
+        # never the orchestrator (see loop._UNKNOWN_PENDING_APPROVAL).
+        pending = result.pending_approval or PendingApproval(requires_person=True)
+        # The run's mode decides who is asked: an old run (``run_mode=None``)
+        # keeps the pre-orchestrator behaviour (a person decides), exactly as
+        # ``ask_me`` does. A run whose mode is unreadable is treated the same
+        # way, never as autonomous.
+        try:
+            run_item = (await deps.hunt.get_run(run_id)).item
+        except Exception:
+            logger.warning("could not read run %s mode; a person decides", run_id, exc_info=True)
+            run_item = {}
+        run_mode = run_item.get("run_mode")
+        # Design D8: the orchestrator decides only in a mode that lets it.
+        # YOLO: the orchestrator decides, and a verdict that needs a person is
+        # recorded as the orchestrator's and immediately rejected (nobody is
+        # watching there), never approved, so the board shows who refused it
+        # and why. ``ask_me``: the orchestrator decides unless the verdict
+        # needs a person, which goes to a person. Anything else -- a run with
+        # no mode, an unknown mode, a mode that could not be read -- goes to a
+        # person, never to the orchestrator.
+        yolo_requires_person = pending.requires_person and run_mode == MODE_YOLO
+        if run_mode == MODE_ASK_ME and pending.requires_person:
+            decider = APPROVAL_DECIDER_PERSON
+            decider_reason = pending.reason
+        elif run_mode == MODE_YOLO or (
+            run_mode == MODE_ASK_ME and not pending.requires_person
+        ):
+            decider = APPROVAL_DECIDER_ORCHESTRATOR
+            decider_reason = None
+        else:
+            decider = APPROVAL_DECIDER_PERSON
+            decider_reason = pending.reason or (
+                "this run has no mode that lets the orchestrator decide"
+            )
         action = {
             "method": pending_call.name,
             "host": to_run.host,
@@ -439,25 +614,16 @@ async def _apply_result(
             "reason": task_item.get("question") or "specialist requested a sensitive tool",
         }
         try:
-            approval = await deps.hunt.create_approval(run_id, action=action)
+            approval = await deps.hunt.create_approval(
+                run_id, action=action, decider=decider, decider_reason=decider_reason
+            )
         except HuntApprovalConflict:
             await service.patch_task(
                 to_run.task_id, status="blocked", summary=APPROVAL_QUEUE_BUSY_SUMMARY
             )
             return False
-        # D14: the approval's mirrored event row reaches ``hunt.event`` exactly
-        # once, as soon as it exists (the REST route announces it the same
-        # way). A missing publisher or a bus failure publishes nothing and
-        # never fails the turn: the approval is already committed.
-        if deps.publish_hunt_event is not None:
-            try:
-                deps.publish_hunt_event(approval.events)
-            except Exception:
-                logger.warning(
-                    "could not publish the approval's hunt.event for task %s",
-                    to_run.task_id,
-                    exc_info=True,
-                )
+        approval_id = approval.item["id"]
+        _publish_approval(deps, to_run.task_id, approval.events)
         await service.post_message(
             run_id,
             author_kind="agent",
@@ -465,15 +631,58 @@ async def _apply_result(
             kind="question",
             body=f"Needs approval: {pending_call.name} on {to_run.host or 'unknown host'}",
             payload={
-                "approval_id": approval.item["id"],
+                "approval_id": approval_id,
                 "task_id": to_run.task_id,
                 "tool": pending_call.name,
                 "arguments": sanitized_arguments,
+                "decider": decider,
             },
             task_id=to_run.task_id,
         )
         await service.patch_task(
             to_run.task_id, status="awaiting_human", waiting_kind=WAITING_APPROVAL
+        )
+        if decider != APPROVAL_DECIDER_ORCHESTRATOR:
+            # A person decides it; nothing else changes from before.
+            return False
+        if yolo_requires_person:
+            # Rule: a policy asked for a person but no person is available in
+            # YOLO. Reject without calling the model -- never approve.
+            reason = (
+                "This request needs a person's approval and no person is available in this mode"
+                + (f": {pending.reason}" if pending.reason else "")
+            )
+            change = await deps.hunt.decide_approval(
+                approval_id,
+                decision="rejected",
+                decided_by=APPROVAL_DECIDER_ORCHESTRATOR,
+                decision_reason=reason,
+            )
+            _publish_approval(deps, to_run.task_id, change.events)
+            await service.post_message(
+                run_id,
+                author_kind="agent",
+                author="orchestrator",
+                kind="text",
+                body=(
+                    f"Rejected: {pending_call.name} on {to_run.host or 'unknown host'} "
+                    f"-- {reason}"
+                ),
+                task_id=to_run.task_id,
+            )
+            return False
+        await _decide_with_orchestrator(
+            deps,
+            llm,
+            run_id=run_id,
+            to_run=to_run,
+            task_item=task_item,
+            pending_call_name=pending_call.name,
+            pending_arguments=dict(pending_call.arguments),
+            pending=pending,
+            approval_id=approval_id,
+            run_mode=run_mode,
+            cost=cost,
         )
         return False
     # NEEDS_HUMAN
@@ -742,6 +951,12 @@ async def run_turn(
         raise
 
     ended_task_ids: list[str] = []
+    # A brake exception raised while applying a result (e.g. the orchestrator's
+    # decision call hit the run limit) must leave run_turn: remember the first
+    # one, keep applying the remaining results so finished work of siblings is
+    # not lost, then re-raise it below. The approval stays pending with its
+    # orchestrator decider; the worker's recovery handles it.
+    deferred_brake: BaseException | None = None
     for entry in outcomes:
         if entry is None:
             continue
@@ -751,12 +966,22 @@ async def run_turn(
         if task_item["status"] != "in_progress":
             continue
         try:
-            ended = await _apply_result(deps, run_id, to_run, result, task_item)
+            ended = await _apply_result(
+                deps, run_id, to_run, result, task_item, llm=llm, cost=cost
+            )
+        except asyncio.CancelledError:
+            raise
+        except (RunLimitReached, TurnCostCapReached) as brake_error:
+            if deferred_brake is None:
+                deferred_brake = brake_error
+            continue
         except Exception:
             logger.error("could not apply loop result for task %s", to_run.task_id, exc_info=True)
             continue
         if ended:
             ended_task_ids.append(to_run.task_id)
+    if deferred_brake is not None:
+        raise deferred_brake
 
     return TurnRunResult(
         failed=False,

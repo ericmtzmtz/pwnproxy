@@ -15,13 +15,15 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from pwnproxy.ai.llm.models import LLMResponse
 from pwnproxy.ai.llm.testing import FakeLLMClient
 from pwnproxy.services.agents.storage import AgentsStorage
 from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntStorage
+from pwnproxy.services.pwnagent import notification_settings as ns
 from pwnproxy.services.pwnagent import turn
 from pwnproxy.services.pwnagent.events_bus import publish_hunt_events
 from pwnproxy.services.pwnagent.loop import (
@@ -29,8 +31,10 @@ from pwnproxy.services.pwnagent.loop import (
     LoopOutcome,
     LoopProgress,
     LoopResult,
+    PendingApproval,
     ResumeInput,
 )
+from pwnproxy.services.pwnagent.notifications import HuntNotificationORM, NotificationStorage
 from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps, OrchestratorTurnResult
 from pwnproxy.services.pwnagent.resume import APPROVAL_QUEUE_BUSY_SUMMARY
 from pwnproxy.services.pwnagent.resume import scan_tasks_to_run as real_scan
@@ -72,18 +76,21 @@ class _Env:
             await engine.dispose()
 
 
-async def _make_env(tmp_path, *, subdir: str = "env", bus: Any = None) -> _Env:
+async def _make_env(
+    tmp_path, *, subdir: str = "env", bus: Any = None, run_mode: str | None = None
+) -> _Env:
     base = tmp_path / subdir
     base.mkdir(parents=True, exist_ok=True)
     engine = create_async_engine(f"sqlite+aiosqlite:///{(base / 'hunt.db').as_posix()}")
     await HuntStorage(engine).create_table()
     await PwnAgentStorage(engine).create_table()
+    await NotificationStorage(engine).create_table()
     agents_engine = create_async_engine(f"sqlite+aiosqlite:///{(base / 'agents.db').as_posix()}")
     agents = AgentsStorage(agents_engine)
     await agents.create_table()
     hunt = HuntService(engine)
     service = PwnAgentService(engine)
-    run_id = (await hunt.create_run()).item["id"]
+    run_id = (await hunt.create_run(run_mode=run_mode)).item["id"]
     scope = ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []})
     publisher = (
         None
@@ -105,6 +112,34 @@ async def _make_env(tmp_path, *, subdir: str = "env", bus: Any = None) -> _Env:
         engines=(engine, agents_engine),
         bus=bus,
     )
+
+
+@pytest_asyncio.fixture
+async def configured_notifications(monkeypatch, tmp_path):
+    """Point the global notification settings at a temp ``notifications.db``.
+
+    A notice is only recorded when a channel is enabled (``sending_channels``),
+    so the outbox tests need a webhook configured. ``PWNPROXY_CONFIG_DIR`` is
+    redirected to a folder under ``tmp_path`` before the settings module reads
+    anything, so the real ``~/.pwnproxy`` is never touched.
+    """
+    config = tmp_path / "config"
+    config.mkdir()
+    monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(config))
+    ns._ENGINE = None  # noqa: SLF001 - test reset
+    ns._ENGINE_PATH = ""  # noqa: SLF001 - test reset
+    await ns.save_patch(
+        {
+            "enabled": True,
+            "events": {name: True for name in ns.EVENT_NAMES},
+            "channels": {
+                "webhook": {"enabled": True, "url": "https://alert.example.test/notify"},
+            },
+        }
+    )
+    yield config
+    ns._ENGINE = None  # noqa: SLF001 - test reset
+    ns._ENGINE_PATH = ""  # noqa: SLF001 - test reset
 
 
 @pytest_asyncio.fixture
@@ -275,6 +310,21 @@ async def _awaiting_approval(env: _Env, task_id: str) -> int:
     await _question(env, task_id, payload={"approval_id": approval.item["id"], "task_id": task_id})
     await env.service.patch_task(task_id, status="awaiting_human")
     return approval.item["id"]
+
+
+async def _notification_rows(env: _Env) -> list[Any]:
+    """Every outbox row of this env's shared ``hunt.db``, oldest first."""
+    factory = async_sessionmaker(env.engines[0], expire_on_commit=False)
+    async with factory() as session:
+        return list(
+            (
+                await session.execute(
+                    select(HuntNotificationORM).order_by(HuntNotificationORM.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
 
 
 def _done(summary: str = "all clean", **kwargs) -> LoopResult:
@@ -1243,3 +1293,407 @@ class TestWaitingKind:
         )
         after = (await env.service.get_task(task_id)).item
         assert (after["status"], after["waiting"]) == ("done", None)
+
+class TestOrchestratorDecidesApproval:
+    """A specialist's ``ask`` call is decided by the orchestrator (D8)."""
+
+    @pytest.mark.asyncio
+    async def test_approve_end_to_end(self, make_env, monkeypatch):
+        """Orchestrator approves: row approved, run running, one message, cost added."""
+        import json as _json
+
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env(run_mode="ask_me")
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(
+                    id="c9", name="repeater_send", arguments={"url": "https://example.com/x"}
+                ),
+                pending_approval=PendingApproval(
+                    requires_person=False, method="POST", url="https://example.com/x"
+                ),
+            )
+        }
+        reply = _json.dumps({"decision": "approve", "reason": "Proportionate to the task."})
+        telemetry = LLMResponse(text=reply, provider="fake", model="fake-1", cost_usd=0.25)
+        llm = FakeLLMClient([telemetry])
+        result = await turn.run_turn(
+            env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None,
+            limits=LoopLimits(), max_parallel_tasks=3,
+        )
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [(a["status"], a["decider"], a["decided_by"]) for a in approvals] == [
+            ("approved", "orchestrator", "orchestrator")
+        ]
+        assert approvals[0]["decision_reason"] == "Proportionate to the task."
+        run = (await env.hunt.get_run(env.run_id)).item
+        assert run["status"] == "running"
+        msgs = [m for m in await _messages(env) if m["kind"] == "text" and m["task_id"] == task_id]
+        assert [(m["author_kind"], m["author"], m["body"]) for m in msgs] == [
+            ("agent", "orchestrator", "Approved: repeater_send on example.com -- Proportionate to the task.")
+        ]
+        # The decision's own LLM call is counted in the turn's cost (rule 8).
+        assert (result.cost_usd, result.cost_unknown_calls, result.model) == (
+            0.25,
+            0,
+            "fake-1",
+        )
+        assert [c["operation"] for c in llm.call_kwargs] == ["approval_decision"]
+
+    @pytest.mark.asyncio
+    async def test_reject_end_to_end(self, make_env, monkeypatch):
+        import json as _json
+
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env(run_mode="ask_me")
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+                pending_approval=PendingApproval(requires_person=False),
+            )
+        }
+        llm = FakeLLMClient([_json.dumps({"decision": "reject", "reason": "Deletes data of others."})])
+        await turn.run_turn(
+            env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None,
+            limits=LoopLimits(), max_parallel_tasks=3,
+        )
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [(a["status"], a["decided_by"], a["decision_reason"]) for a in approvals] == [
+            ("rejected", "orchestrator", "Deletes data of others.")
+        ]
+        msgs = [m for m in await _messages(env) if m["kind"] == "text" and m["task_id"] == task_id]
+        assert [m["body"] for m in msgs] == [
+            "Rejected: repeater_send on example.com -- Deletes data of others."
+        ]
+
+    @pytest.mark.asyncio
+    async def test_person_hands_over_and_stays_pending(
+        self, make_env, monkeypatch, configured_notifications
+    ):
+        import json as _json
+
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env(run_mode="ask_me")
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+                pending_approval=PendingApproval(requires_person=False),
+            )
+        }
+        llm = FakeLLMClient([_json.dumps({"decision": "person", "reason": "Needs the owner's judgment."})])
+        await turn.run_turn(
+            env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None,
+            limits=LoopLimits(), max_parallel_tasks=3,
+        )
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [
+            (a["status"], a["decider"], a["decider_reason"], a["decided_by"]) for a in approvals
+        ] == [("pending", "person", "Needs the owner's judgment.", None)]
+        item = (await env.service.get_task(task_id)).item
+        assert (item["status"], item["waiting"]["kind"]) == ("awaiting_human", "approval")
+        # The hand-over is announced to a person: exactly one approval_pending
+        # notice for this approval, recorded by the turn itself (not a test
+        # calling notify_approval_handed_over directly).
+        approval_id = int(approvals[0]["id"])
+        rows = await _notification_rows(env)
+        assert [(r.event_type, r.event_key) for r in rows] == [
+            ("approval_pending", f"approval_pending:{env.run_id}:{approval_id}")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_disabled_orchestrator_hands_over_and_notifies(
+        self, make_env, monkeypatch, configured_notifications
+    ):
+        """The orchestrator role is unusable (disabled): in ``ask_me`` the
+        request goes to a person without calling any model, and the hand-over
+        records exactly one ``approval_pending`` notice.
+
+        This is the other ``hand_over_approval`` site in
+        ``_decide_with_orchestrator`` (the ``builder is None`` branch), reached
+        through ``run_turn`` itself.
+        """
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env(run_mode="ask_me")
+        # Rule 4: a role that exists but is disabled is not usable.
+        await env.deps.agents.create_agent(
+            "orchestrator",
+            name="Orchestrator",
+            description="decides approvals",
+            system_prompt="you decide",
+            enabled=False,
+        )
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+                pending_approval=PendingApproval(requires_person=False),
+            )
+        }
+        llm = FakeLLMClient([])
+        await turn.run_turn(
+            env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None,
+            limits=LoopLimits(), max_parallel_tasks=3,
+        )
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [
+            (a["status"], a["decider"], a["decider_reason"], a["decided_by"]) for a in approvals
+        ] == [
+            (
+                "pending",
+                "person",
+                "the orchestrator role is disabled",
+                None,
+            )
+        ]
+        assert llm.calls == []
+        approval_id = int(approvals[0]["id"])
+        rows = await _notification_rows(env)
+        assert [(r.event_type, r.event_key) for r in rows] == [
+            ("approval_pending", f"approval_pending:{env.run_id}:{approval_id}")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_yolo_invalid_reply_is_rejected_and_never_approved(self, make_env, monkeypatch):
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env(run_mode="yolo")
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+                pending_approval=PendingApproval(requires_person=False),
+            )
+        }
+        # Two invalid replies: the model is asked at most twice, then rejected.
+        llm = FakeLLMClient(["not json", '{"decision": "maybe", "reason": "x"}'])
+        await turn.run_turn(
+            env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None,
+            limits=LoopLimits(), max_parallel_tasks=3,
+        )
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [(a["status"], a["decided_by"]) for a in approvals] == [("rejected", "orchestrator")]
+        assert len(llm.calls) == 2
+
+
+class TestApprovalDeciderRules:
+    """Rules 1-3 for who decides an approval, and brake propagation (rule 9)."""
+
+    @pytest.mark.asyncio
+    async def test_ask_me_requires_person_goes_to_person_and_model_not_called(
+        self, make_env, monkeypatch
+    ):
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env(run_mode="ask_me")
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+                pending_approval=PendingApproval(
+                    requires_person=True, reason="policy asks a person first"
+                ),
+            )
+        }
+        llm = FakeLLMClient([])
+        await turn.run_turn(
+            env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None,
+            limits=LoopLimits(), max_parallel_tasks=3,
+        )
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [
+            (a["status"], a["decider"], a["decider_reason"]) for a in approvals
+        ] == [("pending", "person", "policy asks a person first")]
+        assert llm.calls == []
+        questions = [m for m in await _messages(env) if m["kind"] == "question"]
+        assert [m["payload"]["decider"] for m in questions] == ["person"]
+
+    @pytest.mark.asyncio
+    async def test_yolo_requires_person_is_rejected_without_calling_the_model(
+        self, make_env, monkeypatch
+    ):
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env(run_mode="yolo")
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+                pending_approval=PendingApproval(
+                    requires_person=True, reason="policy asks a person first"
+                ),
+            )
+        }
+        llm = FakeLLMClient([])
+        await turn.run_turn(
+            env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None,
+            limits=LoopLimits(), max_parallel_tasks=3,
+        )
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [
+            (a["status"], a["decider"], a["decided_by"], a["decision_reason"]) for a in approvals
+        ] == [
+            (
+                "rejected",
+                "orchestrator",
+                "orchestrator",
+                "This request needs a person's approval and no person is available in this "
+                "mode: policy asks a person first",
+            )
+        ]
+        assert llm.calls == []
+
+    @pytest.mark.asyncio
+    async def test_run_mode_none_keeps_todays_behaviour(self, make_env, monkeypatch):
+        """An old run (no run_mode) is decided by a person exactly as before.
+
+        ``requires_person=False`` is the case that distinguishes the two
+        behaviours: an ``ask_me`` run hands this one to the orchestrator, a run
+        with no mode must still hand it to a person.
+        """
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        assert (await env.hunt.get_run(env.run_id)).item["run_mode"] is None
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+                pending_approval=PendingApproval(requires_person=False),
+            )
+        }
+        llm = FakeLLMClient([])
+        await turn.run_turn(
+            env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None,
+            limits=LoopLimits(), max_parallel_tasks=3,
+        )
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [
+            (a["status"], a["decider"], a["decider_reason"], a["decided_by"]) for a in approvals
+        ] == [
+            (
+                "pending",
+                "person",
+                "this run has no mode that lets the orchestrator decide",
+                None,
+            )
+        ]
+        assert llm.calls == []
+
+    @pytest.mark.asyncio
+    async def test_unreadable_run_mode_goes_to_a_person_and_never_calls_the_model(
+        self, make_env, monkeypatch
+    ):
+        """A run whose mode cannot be read is never treated as autonomous."""
+        from pwnproxy.ai.llm.models import LLMToolCall
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env(run_mode="ask_me")
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+                pending_approval=PendingApproval(requires_person=False),
+            )
+        }
+
+        async def broken_get_run(_run_id: str):
+            raise RuntimeError("run row unreadable")
+
+        monkeypatch.setattr(env.deps.hunt, "get_run", broken_get_run)
+        llm = FakeLLMClient([])
+        await turn.run_turn(
+            env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None,
+            limits=LoopLimits(), max_parallel_tasks=3,
+        )
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [
+            (a["status"], a["decider"], a["decider_reason"], a["decided_by"]) for a in approvals
+        ] == [
+            (
+                "pending",
+                "person",
+                "this run has no mode that lets the orchestrator decide",
+                None,
+            )
+        ]
+        assert llm.calls == []
+
+    @pytest.mark.asyncio
+    async def test_run_limit_during_the_decision_applies_the_sibling_and_raises(
+        self, make_env, monkeypatch
+    ):
+        """``RunLimitReached`` from the decision must leave run_turn: the
+        sibling's DONE result is still applied, the approval stays pending
+        with decider=orchestrator, and the exception propagates."""
+        from pwnproxy.ai.llm.models import LLMToolCall
+        from pwnproxy.services.pwnagent.metering import RunLimitReached
+
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env(run_mode="yolo")
+        decider_task = await _task(env, role="api-audit")
+        sibling = await _task(env, role="web-vulns")
+        await _in_progress(env, decider_task)
+        await _in_progress(env, sibling)
+        FakeLoop.behaviors[decider_task] = {
+            "result": LoopResult(
+                outcome=LoopOutcome.NEEDS_APPROVAL,
+                pending_call=LLMToolCall(id="c9", name="repeater_send", arguments={}),
+                pending_approval=PendingApproval(requires_person=False),
+            )
+        }
+        FakeLoop.behaviors[sibling] = {"result": _done("sibling clean")}
+        llm = FakeLLMClient([RunLimitReached("llm_calls", "Model call limit reached")])
+        with pytest.raises(RunLimitReached):
+            await turn.run_turn(
+                env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None,
+                limits=LoopLimits(), max_parallel_tasks=3,
+            )
+        sibling_item = (await env.service.get_task(sibling)).item
+        assert (sibling_item["status"], sibling_item["summary"]) == ("done", "sibling clean")
+        approvals = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+        assert [(a["status"], a["decider"]) for a in approvals] == [
+            ("pending", "orchestrator")
+        ]
