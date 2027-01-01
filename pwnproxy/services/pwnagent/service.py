@@ -213,7 +213,7 @@ from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -2362,7 +2362,12 @@ class PwnAgentService:
 
         - ``payload["brake"]`` -> ``brake`` (a brake question emits ONLY brake,
           never also ``question``);
-        - ``payload["approval_id"]`` -> ``approval_pending``;
+        - ``payload["approval_id"]`` -> ``approval_pending``, EXCEPT when the
+          payload names ``decider == "orchestrator"``: that request is decided
+          inside the turn, so nobody is being asked yet and no notice goes out
+          now. A request handed to a person later records it then
+          (:meth:`notify_approval_handed_over`). A missing key or ``"person"``
+          keeps the notice as before;
         - anything else -> ``question``.
 
         Recorded in the caller's transaction (no network); a failure is logged
@@ -2381,6 +2386,8 @@ class PwnAgentService:
             if isinstance(payload, dict) and "brake" in payload:
                 await notify_brake(session, run_id=run_id, question_id=str(row.id))
             elif isinstance(payload, dict) and payload.get("approval_id") is not None:
+                if payload.get("decider") == "orchestrator":
+                    return
                 await notify_approval_pending(
                     session,
                     run_id=run_id,
@@ -2391,6 +2398,97 @@ class PwnAgentService:
                 await notify_question(session, run_id=run_id, message_id=str(row.id), title=title)
         except Exception:  # noqa: BLE001 - a notice never breaks the fact
             logger.warning("could not record the question notification", exc_info=True)
+
+    async def notify_approval_handed_over(self, approval_id: int) -> int:
+        """Record the ``approval_pending`` notice of a handed-over approval.
+
+        An approval the orchestrator was deciding is not announced when it is
+        created (its question carries ``decider="orchestrator"``). When the
+        orchestrator hands it to a person
+        (:meth:`pwnproxy.services.hunt.service.HuntService.hand_over_approval`)
+        the person is being asked for the first time, and the same outbound
+        notice is recorded here -- exactly like the one a person-decided
+        request records at post time, with the same ``event_key``
+        (``approval_pending:<run_id>:<approval_id>``), so calling this twice
+        (a repeated call, or a retry after a partial work) inserts nothing the
+        second time.
+
+        Args:
+            approval_id: The hunt approval that was handed over.
+
+        Returns:
+            How many outbox rows were inserted (``0`` when the approval has no
+            question message, the table is missing, or the notice already
+            exists).
+
+        Never raises for a missing question message or a notification failure:
+        the hand-over itself is already committed.
+        """
+        try:
+            async with self._factory() as session:
+                question = await self._approval_question_row(session, approval_id)
+                if question is None or question.run_id is None:
+                    return 0
+                from pwnproxy.services.pwnagent.notifications import notify_approval_pending
+
+                title = await self._task_title(session, question.task_id)
+                added = await notify_approval_pending(
+                    session,
+                    run_id=str(question.run_id),
+                    approval_id=str(approval_id),
+                    title=title,
+                )
+                await session.commit()
+                return added
+        except Exception:  # noqa: BLE001 - a notice never breaks the fact
+            logger.warning(
+                "could not record the approval_pending notice of approval %s",
+                approval_id,
+                exc_info=True,
+            )
+            return 0
+
+    async def _approval_question_row(
+        self, session: AsyncSession, approval_id: int
+    ) -> HuntMessageORM | None:
+        """The ``question`` message linking *approval_id*, or ``None``.
+
+        The approval link lives only in the question's payload
+        (``approval_id``), never in a column: read the session's questions
+        newest first and stop at the first payload carrying this id. The SQL
+        ``LIKE`` is a coarse pre-filter (the JSON is compact, so a numeric id
+        never has a digit glued to it); the payload object decides exactly, so
+        a message that merely mentions the id in its free text is not it. A
+        pure read: an approval with no question message answers ``None``.
+        """
+        prefilter = [
+            HuntMessageORM.kind == MessageKind.QUESTION.value,
+            or_(
+                HuntMessageORM.payload.like(f'%"approval_id":"{approval_id}"%'),
+                HuntMessageORM.payload.like(f'%"approval_id":{approval_id},%'),
+                HuntMessageORM.payload.like(f'%"approval_id":{approval_id}}}%'),
+            ),
+        ]
+        rows = (
+            (
+                await session.execute(
+                    select(HuntMessageORM)
+                    .where(*prefilter)
+                    .order_by(HuntMessageORM.id.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for row in rows:
+            payload = _loads(row.payload, None)
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("approval_id") is None:
+                continue
+            if str(payload["approval_id"]) == str(approval_id):
+                return row
+        return None
 
     async def _task_title(self, session: AsyncSession, task_id: str | None) -> str | None:
         """The task's title (for a notification's include_details), or ``None``."""

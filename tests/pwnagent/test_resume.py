@@ -14,8 +14,9 @@ import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from pwnproxy.services.hunt.service import HuntService
+from pwnproxy.services.hunt.service import APPROVAL_DECIDER_ORCHESTRATOR, HuntService
 from pwnproxy.services.hunt.storage import HuntStorage
+from pwnproxy.services.pwnagent.loop import ResumeInput
 from pwnproxy.services.pwnagent.resume import APPROVAL_QUEUE_BUSY_SUMMARY, scan_tasks_to_run
 from pwnproxy.services.pwnagent.service import PwnAgentService
 from pwnproxy.services.pwnagent.storage import PwnAgentStorage
@@ -98,10 +99,14 @@ async def _answer(env: _Env, question_id: int, *, body: str = "the staging creds
     )
 
 
-async def _awaiting_approval(env: _Env, task_id: str) -> int:
+async def _awaiting_approval(
+    env: _Env, task_id: str, *, decider: str = "person"
+) -> int:
     """Park *task_id* on an approval pause linked to a fresh pending approval."""
     await _in_progress(env, task_id, pending_kind="approval")
-    approval = await env.hunt.create_approval(env.run_id, action={"method": "repeater_send"})
+    approval = await env.hunt.create_approval(
+        env.run_id, action={"method": "repeater_send"}, decider=decider
+    )
     await _question(env, task_id, payload={"approval_id": approval.item["id"], "task_id": task_id})
     await env.service.patch_task(task_id, status="awaiting_human")
     return approval.item["id"]
@@ -286,3 +291,51 @@ class TestScanSkipsTheRest:
             blocked_other: "blocked",
             awaiting_human: "awaiting_human",
         }
+
+class TestApprovalDecidedByOrchestrator:
+    """``by_person`` records whether a person gave the approval (D8)."""
+
+    @pytest.mark.asyncio
+    async def test_awaiting_human_approved_by_orchestrator_has_by_person_false(
+        self, make_env
+    ):
+        env = await make_env()
+        task_id = await _task(env)
+        approval_id = await _awaiting_approval(
+            env, task_id, decider=APPROVAL_DECIDER_ORCHESTRATOR
+        )
+        await env.hunt.decide_approval(
+            approval_id,
+            decision="approved",
+            decided_by=APPROVAL_DECIDER_ORCHESTRATOR,
+            decision_reason="proportionate",
+        )
+
+        runs = await scan_tasks_to_run(env.service, env.hunt, run_id=env.run_id)
+
+        assert [(t.task_id, t.resume) for t in runs] == [
+            (
+                task_id,
+                ResumeInput(
+                    kind="approved", text="proportionate", by_person=False
+                ),
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_awaiting_human_approved_by_person_has_by_person_true(self, make_env):
+        env = await make_env()
+        task_id = await _task(env)
+        approval_id = await _awaiting_approval(env, task_id)
+        await env.hunt.decide_approval(
+            approval_id,
+            decision="approved",
+            decided_by="tester",
+            decision_reason="go ahead",
+        )
+
+        runs = await scan_tasks_to_run(env.service, env.hunt, run_id=env.run_id)
+
+        assert [(t.task_id, t.resume) for t in runs] == [
+            (task_id, ResumeInput(kind="approved", text="go ahead", by_person=True))
+        ]

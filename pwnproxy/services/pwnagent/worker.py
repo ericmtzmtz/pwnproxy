@@ -32,10 +32,16 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from pwnproxy.services.agents.storage import AgentsStorage
-from pwnproxy.services.hunt.service import HuntService
+from pwnproxy.services.hunt.service import (
+    APPROVAL_DECIDER_ORCHESTRATOR,
+    HuntApprovalConflict,
+    HuntApprovalNotFound,
+    HuntService,
+)
 from pwnproxy.services.pwnagent.autonomy import PauseRefused, pause_run
 from pwnproxy.services.pwnagent.brake import (
     brake_status,
@@ -72,6 +78,13 @@ TURN_LOCK_TTL_S = 5.0
 #: loses little working time, long enough that an idle turn is not writing
 #: to the database on every poll.
 CHECKPOINT_INTERVAL_S = 15.0
+
+#: ``decision_reason`` the recovery writes when it rejects an approval whose
+#: orchestrator decision never landed (the turn was cut or the process died).
+#: Fixed text, so a person reading the board knows the specialist may ask again.
+ORPHANED_APPROVAL_REASON = (
+    "The turn ended before the orchestrator decided; ask again if it is still needed"
+)
 
 
 def _db_digest(db_path: str | None) -> str:
@@ -384,6 +397,7 @@ class PwnAgentWorker:
         finally:
             await self._turn_lock.release(lock_key)
         if change is None:
+            await self._reject_orphaned_approvals()
             await self._enqueue_decided_approvals()
             await self._idle_sleep()
             return
@@ -475,6 +489,106 @@ class PwnAgentWorker:
             raise
         finally:
             await _stop_children()
+
+    async def _reject_orphaned_approvals(self) -> None:
+        """Reject orchestrator approvals this worker can no longer decide for.
+
+        An approval whose ``decider`` is the orchestrator is decided inside the
+        turn that asked for it. If that turn is cut (pause, a run limit, the
+        turn timeout, a session change) or the process dies before the decision
+        lands, the row stays ``pending`` with ``decider=orchestrator`` -- and a
+        person is not allowed to decide it either (the decider rule). Nothing
+        would ever move it again.
+
+        On every idle pass, every ACTIVE run (``running``/``awaiting_approval``,
+        never a paused or terminal one) with NO turn in state ``running`` and a
+        still-pending orchestrator approval gets it REJECTED here, with
+        :data:`ORPHANED_APPROVAL_REASON`. Rejecting is the safe direction: no
+        sensitive call runs, and the specialist is told so it may ask again.
+        The ``approval_decided`` sweep (:meth:`_enqueue_decided_approvals`) then
+        queues the follow-up turn and the specialist continues with the
+        rejection.
+
+        The turn check is re-read right before each decision, so an approval
+        whose turn is still running -- or that a live turn of another process
+        claims first -- is left alone. Iterates approvals, not tasks. A
+        conflict (someone decided meanwhile) is logged and skipped; one failing
+        run never stops the others.
+        """
+        try:
+            runs = (await self._hunt.list_runs(limit=100)).item["runs"]
+        except Exception:
+            logger.warning("could not list runs to recover orphaned approvals", exc_info=True)
+            return
+        for run in runs:
+            run_id = str(run["id"])
+            if run.get("status") not in ("running", "awaiting_approval"):
+                continue
+            try:
+                approvals = (await self._hunt.list_approvals(run_id)).item["approvals"]
+                if not any(
+                    row.get("status") == "pending"
+                    and row.get("decider") == APPROVAL_DECIDER_ORCHESTRATOR
+                    for row in approvals
+                ):
+                    continue
+                if await self._run_has_running_turn(run_id):
+                    continue
+                for row in approvals:
+                    if row.get("status") != "pending":
+                        continue
+                    if row.get("decider") != APPROVAL_DECIDER_ORCHESTRATOR:
+                        continue
+                    # Re-read right before rejecting: a turn that started since
+                    # the check above is the one that decides it.
+                    if await self._run_has_running_turn(run_id):
+                        break
+                    await self._reject_orphaned_approval(row)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "could not recover orphaned approvals of run %s", run_id, exc_info=True
+                )
+
+    async def _run_has_running_turn(self, run_id: str) -> bool:
+        """Whether *run_id* has a turn in state ``running`` right now."""
+        from pwnproxy.services.pwnagent.storage import HuntTurnORM
+
+        engine = self._engine()
+        if engine is None:
+            logger.warning("no hunt engine to check the running turn of run %s", run_id)
+            return True
+        async with engine.connect() as conn:
+            found = await conn.scalar(
+                select(HuntTurnORM.id)
+                .where(
+                    HuntTurnORM.run_id == run_id,
+                    HuntTurnORM.state == "running",
+                )
+                .limit(1)
+            )
+        return found is not None
+
+    async def _reject_orphaned_approval(self, approval: Mapping[str, Any]) -> None:
+        """Reject one orphaned approval and publish the events of that decision."""
+        approval_id = int(approval["id"])
+        session_name = self._session_manager.active_name
+        try:
+            change = await self._hunt.decide_approval(
+                approval_id,
+                decision="rejected",
+                decided_by=APPROVAL_DECIDER_ORCHESTRATOR,
+                decision_reason=ORPHANED_APPROVAL_REASON,
+            )
+        except (HuntApprovalConflict, HuntApprovalNotFound) as exc:
+            logger.info(
+                "orphaned approval %s was decided meanwhile; left alone (%s)",
+                approval_id,
+                exc,
+            )
+            return
+        self._publish_hunt_event_for(session_name)(change.events)
 
     async def _enqueue_decided_approvals(self) -> None:
         """Enqueue ``approval_decided`` for decided approvals with no turn yet.

@@ -1652,6 +1652,156 @@ class TestApprovalEventWiring:
         assert (item["status"], item["waiting"]["kind"]) == ("awaiting_human", "approval")
 
 
+# ── orphaned orchestrator approvals: the recovery rejects them ────────────────
+
+
+ORPHANED_APPROVAL_REASON = (
+    "The turn ended before the orchestrator decided; ask again if it is still needed"
+)
+
+
+async def _approval_setup(
+    env: _Env, *, decider: str = "orchestrator", status: str = "awaiting_human"
+) -> tuple[int, str]:
+    """A task paused on an approval request, its question, and the approval id."""
+    task_id = await _task(env)
+    await env.service.patch_task(
+        task_id,
+        agent_state={"pending": {"kind": "approval", "call": {"id": "c1", "name": "repeater_send", "arguments": {}}}},
+    )
+    approval = await env.hunt.create_approval(
+        env.run_id, action={"method": "repeater_send"}, decider=decider
+    )
+    await env.service.post_message(
+        env.run_id,
+        author_kind="agent",
+        author=ROLE,
+        kind="question",
+        body="Needs approval",
+        payload={"approval_id": approval.item["id"], "task_id": task_id, "decider": decider},
+        task_id=task_id,
+    )
+    await env.service.patch_task(task_id, status=status)
+    return int(approval.item["id"]), task_id
+
+
+async def _approval_row(env: _Env, approval_id: int) -> dict:
+    rows = (await env.hunt.list_approvals(env.run_id)).item["approvals"]
+    return next(row for row in rows if row["id"] == approval_id)
+
+
+class _RecordingBus:
+    def __init__(self) -> None:
+        self.published: list[tuple[str, dict]] = []
+
+    def publish(self, topic, payload) -> None:
+        self.published.append((topic, payload))
+
+
+class TestOrphanedApprovalRecovery:
+    @pytest.mark.asyncio
+    async def test_orphan_approval_is_rejected_and_a_followup_turn_is_queued(
+        self, make_env, monkeypatch, tmp_path
+    ):
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        await _NotifSetup(monkeypatch, tmp_path, subdir="config-recover").configure()
+        env = await make_env()
+        bus = _RecordingBus()
+        approval_id, task_id = await _approval_setup(env, decider="orchestrator")
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+        worker = _make_worker(env, hook_bus=bus)
+
+        await worker.start()
+        try:
+            await _wait_until(
+                lambda: _approval_decided_turn_done(env), timeout=15.0
+            )
+        finally:
+            await worker.stop()
+
+        row = await _approval_row(env, approval_id)
+        assert (row["status"], row["decided_by"], row["decision_reason"]) == (
+            "rejected",
+            "orchestrator",
+            ORPHANED_APPROVAL_REASON,
+        )
+        turns = await _turns(env)
+        follow_ups = [t for t in turns if t["trigger"] == "approval_decided"]
+        assert [(t["state"], t["trigger_ref"]) for t in follow_ups] == [
+            ("done", str(approval_id))
+        ]
+        assert (await env.service.get_task(task_id)).item["status"] == "done"
+        assert (await env.hunt.get_run(env.run_id)).item["status"] == "running"
+        decided = [e for e in bus.published if e[1].get("event_type") == "approval_decided"]
+        assert [(e[1]["session_id"], e[1]["payload"]) for e in decided] == [
+            (
+                "session-a",
+                {"approval_id": approval_id, "status": "rejected"},
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_running_turn_keeps_its_approval_untouched(self, make_env, monkeypatch):
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        approval_id, _task_id = await _approval_setup(env, decider="orchestrator")
+        # A turn in state ``running`` (the orchestrator is deciding inside it).
+        claimed = await _enqueue(env, "kickoff")
+        turn = await env.service.claim_turn()
+        assert turn is not None and turn.item["id"] == claimed
+        worker = _make_worker(env)
+
+        await worker._reject_orphaned_approvals()  # noqa: SLF001 - direct unit check
+
+        row = await _approval_row(env, approval_id)
+        assert (row["status"], row["decided_by"]) == ("pending", None)
+        assert [
+            (t["id"], t["state"], t["trigger"]) for t in await _turns(env)
+        ] == [(claimed, "running", "kickoff")]
+
+    @pytest.mark.asyncio
+    async def test_a_paused_run_keeps_its_approval_untouched(self, make_env, monkeypatch):
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        approval_id, _task_id = await _approval_setup(env, decider="orchestrator")
+        await env.hunt.pause_run(env.run_id, pause_by="person", pause_reason="requested")
+        worker = _make_worker(env)
+
+        await worker._reject_orphaned_approvals()  # noqa: SLF001 - direct unit check
+
+        row = await _approval_row(env, approval_id)
+        assert (row["status"], row["decided_by"]) == ("pending", None)
+        assert await _turns(env) == []
+        assert (await env.hunt.get_run(env.run_id)).item["status"] == "paused"
+
+    @pytest.mark.asyncio
+    async def test_a_persons_pending_approval_is_never_touched(self, make_env, monkeypatch):
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        approval_id, _task_id = await _approval_setup(env, decider="person")
+        worker = _make_worker(env)
+
+        await worker._reject_orphaned_approvals()  # noqa: SLF001 - direct unit check
+
+        row = await _approval_row(env, approval_id)
+        assert (row["status"], row["decider"], row["decided_by"]) == (
+            "pending",
+            "person",
+            None,
+        )
+        assert await _turns(env) == []
+
+
+async def _approval_decided_turn_done(env: _Env) -> bool:
+    return any(
+        t["trigger"] == "approval_decided" and t["state"] == "done" for t in await _turns(env)
+    )
+
+
 # ── section 4 part B: a run over its own limits pauses itself ────────────────
 
 
