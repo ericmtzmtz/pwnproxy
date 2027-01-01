@@ -13,10 +13,59 @@ export type PwnAgentTaskStatus =
   | "done"
   | "discarded";
 
+/**
+ * The server's autonomy object of a run (`pwnagent/services/pwnagent/autonomy.py`,
+ * `build_autonomy`; `docs/api.md` "Pause and resume"). `null` for an external
+ * run. The server decides every flag here: the page never derives a state, a
+ * limit or a percentage.
+ */
+export interface RunAutonomyPause {
+  by: string;
+  reason: string;
+  /** Sentence the server wrote for the pause (never HTML). */
+  text: string;
+  since: string | null;
+}
+
+/**
+ * Why a closed run ended (`docs/api.md` "Pause and resume"): the server's
+ * `{code, text}`. `code` is the server's vocabulary (`closed_by_person`,
+ * `inactive`, …) and is kept as text: the page neither translates it nor
+ * invents a reason, and an unknown code with a `text` is shown as it comes.
+ */
+export interface RunAutonomyEndReason {
+  code: string;
+  /** Sentence the server wrote for the end of the run (never HTML). */
+  text: string;
+}
+
+export interface RunAutonomy {
+  /** `running | waiting | pausing | paused | closed` (unknown values read as-is). */
+  state: string;
+  /** The server's own label, e.g. "Paused: Paused by a person". */
+  state_label: string;
+  can_pause: boolean;
+  can_resume: boolean;
+  /** Set when another run is active and holds the slot: `can_resume` is false then. */
+  resume_blocked_reason: string | null;
+  pause: RunAutonomyPause | null;
+  /**
+   * `{code, text}` once the run has ended and the server knows why; `null`
+   * while it is open, when it ended before this field existed and when an
+   * external agent closed its own run. Absent on older servers reads as null.
+   */
+  end_reason?: RunAutonomyEndReason | null;
+  mode: unknown;
+  next_attempt: unknown;
+  limits: unknown;
+  usage: unknown;
+}
+
 export interface PwnAgentRunItem {
   id: string;
   /** Absent on older servers: treat as unknown, never guess. */
   origin?: "pwnagent" | "external" | string | null;
+  /** Status in words; `paused` is one of its values on the pause/resume server. */
   status: string;
   started_at: string;
   ended_at: string | null;
@@ -24,6 +73,8 @@ export interface PwnAgentRunItem {
   host_request_budget: number | null;
   summary: string | null;
   last_event_id: number | null;
+  /** Autonomy object of the run; `null` for an external run; absent on older servers. */
+  autonomy?: RunAutonomy | null;
 }
 
 /** Card payload of a `kind: "card"` message (plus the brake marker). */
@@ -102,6 +153,72 @@ export interface PwnAgentTask {
    * treat a missing value as "no report", never invent an id.
    */
   report_id?: number | null;
+  /*
+   * Board contract v1 additions (openspec/changes/pwnagent-framework-gaps/
+   * contracts/board-api.md, sections 1 and 2). All optional: an older server
+   * does not publish them and "absent" reads exactly like `null` — no data,
+   * never a default. Text is the server's own (it may repeat the target) and
+   * is painted as plain text.
+   */
+  kind?: "work" | "review" | string | null;
+  /** 0 with no origin; a lead is its origin's + 1 (max 2). */
+  depth?: number | null;
+  /** Only when a specialist proposed the task; otherwise null. */
+  proposal?: PwnAgentTaskProposal | null;
+  /** Criteria as `{id, text}`; null when the task has none (people's tasks, old rows). */
+  acceptance?: PwnAgentAcceptanceCriterion[] | null;
+  /** Answers to `acceptance`, joined by `id`; null until the task closes. */
+  criteria_result?: PwnAgentCriteriaResult[] | null;
+  /** How the specialist closed it; null when open, a review, or not recorded. */
+  result?: string | null;
+  candidate_id?: string | null;
+  /** The review of a reviewed task; one review per task at most. */
+  review?: PwnAgentTaskReview | null;
+  /** Only on `kind: "review"` tasks (contract: `upheld`, `refuted`, `inconclusive`). */
+  verdict?: string | null;
+  verdict_reasons?: string | null;
+  /** Why the task waits for a person; null when it is not waiting. */
+  waiting?: PwnAgentTaskWaiting | null;
+  /** The reason given when the task was discarded; null otherwise. */
+  discard_reason?: string | null;
+}
+
+export interface PwnAgentTaskProposalEvidence {
+  type: string;
+  id: string;
+}
+
+export interface PwnAgentTaskProposal {
+  by_role: string | null;
+  reason: string | null;
+  evidence: PwnAgentTaskProposalEvidence[] | null;
+}
+
+export interface PwnAgentAcceptanceCriterion {
+  id: string;
+  text: string;
+}
+
+export interface PwnAgentCriteriaResult {
+  id: string;
+  /** `yes`, `no` or `unknown`; an unknown value is kept as text. */
+  met: string | null;
+  evidence: string | null;
+}
+
+export interface PwnAgentTaskReview {
+  task_id: string | null;
+  status: string | null;
+  verdict: string | null;
+  reasons: string | null;
+}
+
+export interface PwnAgentTaskWaiting {
+  /** `account`, `question` or `approval`; an unknown value is kept as text. */
+  kind: string | null;
+  text: string | null;
+  message_id: number | null;
+  since: string | null;
 }
 
 export interface PwnAgentParticipant {
@@ -153,8 +270,10 @@ export interface PwnAgentCreateParticipantResponse {
   cap: string;
 }
 
-/** Answer of `POST /pwnagent/runs/{run_id}/stop`: which primitive found a turn. */
-export interface PwnAgentStopResponse {
-  cancelled_queued: boolean;
-  flagged_running: boolean;
+/**
+ * Answer of `POST /pwnagent/runs/{run_id}/pause` and `/resume`: `200 {run}`,
+ * the run carrying its `autonomy` object.
+ */
+export interface PwnAgentRunResponse {
+  run: PwnAgentRunItem;
 }

@@ -9,8 +9,9 @@ import {
   createPwnAgentTask,
   enqueuePwnAgentTurn,
   patchPwnAgentTask,
+  pausePwnAgentRun,
   postPwnAgentChat,
-  stopPwnAgentRun,
+  resumePwnAgentRun,
 } from "@/api/pwnagent/calls";
 import type { PwnAgentTask, PwnAgentTaskStatus } from "@/api/pwnagent/types";
 import { formatDateTimeShort } from "@/utils/formatTimestamp";
@@ -24,7 +25,10 @@ import { EndRunDialog } from "./EndRunDialog";
 import { FindingsStrip } from "./FindingsStrip";
 import { OrchestratorLine } from "./OrchestratorStrip";
 import { ParticipantsTurns, TaskDetail } from "./RightPanel";
+import { RunInsights } from "./RunInsights";
 import { StatusRegions } from "./StatusRegions";
+import { RunControls } from "./RunControls";
+import { runControlError, runControlView } from "./runControl";
 import { runStateView, type RunStateView } from "./runState";
 import { useElementBox } from "./useObstacleEndPadding";
 import { TaskBoard, type BoardGroupMode } from "./TaskBoard";
@@ -46,7 +50,6 @@ import {
   chatComposerState,
   effectiveRunStatus,
   errorMessage,
-  formatStopResult,
   isTerminalRunStatus,
   normalizeRunOrigin,
   participantCapLabel,
@@ -63,6 +66,7 @@ import {
   specialistName,
   type RoleNameMap,
 } from "./boardModel";
+import { discardPatchBody } from "./taskReviewModel";
 import { useTaskDetail } from "./useTaskDetail";
 import { useWorkspaceRun, type RegisterWsHandler } from "./useWorkspaceRun";
 
@@ -134,6 +138,18 @@ export interface WorkspaceViewProps {
   /** Open the page's New run dialog (the chat's ending note offers it). */
   onNewRun: () => void;
   /**
+   * Go to another run of the session: the "Open that run" button a refused
+   * resume offers (in the error box, and next to the blocking resume note).
+   */
+  onOpenRun: (runId: string) => void;
+  /**
+   * The run the page's runs list knows to hold the active slot (its one
+   * `activeBlockingRun`), or null when none is known: with a blocked resume
+   * (the server's `resume_blocked_reason`) it adds «Open that run» beside the
+   * note. Never asked for here, and never a run on screen.
+   */
+  blockingRunId: string | null;
+  /**
    * The compact run state (word, tone, detail, metrics) for the page header:
    * the workspace owns tasks, turns and approvals, so it derives it here and
    * sends it up (null when there is no run state to show yet).
@@ -191,6 +207,8 @@ export function WorkspaceView({
   layout,
   onLayoutChange,
   onNewRun,
+  onOpenRun,
+  blockingRunId,
   onRunState,
   openTaskRequest = null,
   notice,
@@ -213,6 +231,12 @@ export function WorkspaceView({
   const effectiveStatus = effectiveRunStatus(run.status, ws.state?.run.status);
   const caps = workspaceCapabilities(run.origin, effectiveStatus);
   const terminal = caps.terminal;
+  // The server's autonomy object, from the most recent answer about this run:
+  // the state last read or the pause/resume answer applied to it (the page's
+  // run row carries no autonomy). `null` means no pause controls at all
+  // (older server, external run): nothing is derived from the tasks here.
+  const autonomy = ws.state?.run.autonomy ?? null;
+  const control = runControlView(autonomy);
 
   // Selection and layout: owned here so the board, the graph, the drawer and
   // the notice all share one selection and one open/close rule.
@@ -238,7 +262,28 @@ export function WorkspaceView({
   const [addingParticipant, setAddingParticipant] = useState(false);
 
   const [postingChat, setPostingChat] = useState(false);
-  const [stopping, setStopping] = useState(false);
+  // The run the server named when a resume was refused (`other_run_active`):
+  // the error box offers to open it, and ONLY for the sentence that raised
+  // it: a later error that replaced the box's text drops the button with it
+  // (the box is the page's `error` prop, painted by `StatusRegions`). Cleared
+  // by the next pause/continue and when the workspace unmounts.
+  const [blockedByRun, setBlockedByRun] = useState<{ runId: string; text: string } | null>(null);
+  // The workspace is alive: `AgentsPage` mounts this view with a key per run,
+  // so switching runs UNMOUNTS it. A pause/resume answer that lands after that
+  // must not notify, fail, open a run or refresh anything of the run on
+  // screen (the hooks' own late-answer checks compare values of one closure
+  // and cannot see the unmount).
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  // The run on screen, read AFTER an await (a closure's `runId` is the value
+  // it started with, so comparing two of them never detects a switch).
+  const runIdRef = useRef(runId);
+  runIdRef.current = runId;
 
   const [decidingId, setDecidingId] = useState<number | null>(null);
   // Sync guard: a second click on Approve/Reject (double click, or the same
@@ -408,9 +453,11 @@ export function WorkspaceView({
         waitingForPerson: askCount,
         originNote: workspaceNotice(run.origin),
         formatDate: formatDateTimeShort,
+        autonomy,
       }),
     [
       run,
+      autonomy,
       effectiveStatus,
       ws.tasks,
       ws.turns,
@@ -425,6 +472,16 @@ export function WorkspaceView({
   useEffect(() => {
     onRunState(runState);
   }, [runState, onRunState]);
+
+  // The "Open that run" hint is part of the error row a refused resume paints:
+  // it is shown only while the row carries THAT sentence (see `noticesStack`),
+  // and is dropped once the error is gone or another one replaced it (the
+  // page's `error` prop is the box's text: `clearStatus` and a new `fail` both
+  // change it).
+  useEffect(() => {
+    if (blockedByRun === null) return;
+    if (error !== blockedByRun.text) setBlockedByRun(null);
+  }, [error, blockedByRun]);
 
   /**
    * ONE selection/open rule used by every path: picking a task (board card,
@@ -784,20 +841,72 @@ export function WorkspaceView({
     }
   };
 
-  const onStop = async (): Promise<void> => {
-    if (stopping) return;
-    setStopping(true);
+  /**
+   * Pause / Continue of this run. The server decides both: its `autonomy`
+   * object is the only source of the buttons. The answer's `run` replaces the
+   * one on screen at once (never waiting for a read that may have started
+   * before the action), and the notice says the pause in the server's own
+   * words (`state_label` when it names one, else the pause's `text`).
+   *
+   * A pause is reversible and keeps every task, so it asks for no dialog. A
+   * failure shows the server's sentence in the workspace's error place; when
+   * a resume is refused because another run holds the active slot
+   * (`other_run_active`), that same place offers "Open that run".
+   *
+   * A late answer that lands after this workspace UNMOUNTED (the person
+   * switched runs: the page mounts a new view per run) is dropped: it never
+   * notifies, fails, refreshes or opens a run of the run on screen now.
+   * `onRunsChanged` still runs: the runs list of the session really changed.
+   * Both handlers catch their own failure (`fail`), so they never reject.
+   *
+   * Order: on a good answer the run is applied, notified and refreshed AT
+   * ONCE (a slow runs list never leaves the button on «Pausing…»); the list
+   * is told afterwards, without awaiting it and with its own rejection
+   * swallowed, so a failing list is never reported as a failure of the pause.
+   */
+  const onPause = async (targetRunId: string): Promise<void> => {
     clearStatus();
+    setBlockedByRun(null);
     try {
-      const result = await stopPwnAgentRun(runId);
-      notify(formatStopResult(result));
-      await ws.refresh();
-      await onRunsChanged();
+      const answer = await pausePwnAgentRun(targetRunId);
+      if (aliveRef.current && answer.run.id === runIdRef.current) {
+        ws.applyRun(answer.run);
+        const shown = runControlView(answer.run.autonomy);
+        notify(shown.label || shown.pauseText || "Run paused.");
+        void ws.refresh();
+      }
     } catch (err) {
-      fail(errorMessage(err, "Failed to stop the run."));
-    } finally {
-      setStopping(false);
+      if (!aliveRef.current) return;
+      const shown = runControlError(err);
+      if (shown.otherRunId !== null) setBlockedByRun({ runId: shown.otherRunId, text: shown.text });
+      fail(shown.text);
+      return;
     }
+    // The session's list of runs changed either way; it is told without
+    // being awaited, so a slow or failing list never holds the button or
+    // turns into a failure of the pause itself. Its own rejection is swallowed
+    // here (the page reports its list failure itself).
+    void Promise.resolve(onRunsChanged()).catch(() => {});
+  };
+
+  const onResume = async (targetRunId: string): Promise<void> => {
+    clearStatus();
+    setBlockedByRun(null);
+    try {
+      const answer = await resumePwnAgentRun(targetRunId);
+      if (aliveRef.current && answer.run.id === runIdRef.current) {
+        ws.applyRun(answer.run);
+        notify(runControlView(answer.run.autonomy).label || "Run resumed.");
+        void ws.refresh();
+      }
+    } catch (err) {
+      if (!aliveRef.current) return;
+      const shown = runControlError(err);
+      if (shown.otherRunId !== null) setBlockedByRun({ runId: shown.otherRunId, text: shown.text });
+      fail(shown.text);
+      return;
+    }
+    void Promise.resolve(onRunsChanged()).catch(() => {});
   };
 
   const onDecide = async (
@@ -945,6 +1054,30 @@ export function WorkspaceView({
     }
   };
 
+  /**
+   * Discard one task with an optional reason (contract section 3: `reason`
+   * 1..500 chars, only with `status: "discarded"`, optional for a person).
+   * A blank reason sends no `reason` key at all. Returns the server's detail
+   * (or the fallback) instead of a toast so the dialog shows it beside the
+   * kept draft; the board re-read still runs so the screen stays truthful.
+   */
+  const onDiscardTask = async (task: PwnAgentTask, reason: string): Promise<string | null> => {
+    clearStatus();
+    try {
+      const updated = await patchPwnAgentTask(
+        task.id,
+        discardPatchBody(reason),
+        participantId || undefined,
+      );
+      ws.applyTask(updated);
+      await ws.refresh();
+      return null;
+    } catch (err) {
+      await ws.refresh();
+      return errorMessage(err, "Failed to discard the task.");
+    }
+  };
+
   const handleClosed = async (closed: HuntRunItem): Promise<void> => {
     notify(`Run ended as ${runStatusLabel(closed.status)}.`);
     await ws.refresh();
@@ -971,6 +1104,23 @@ export function WorkspaceView({
       bottom={toastBottom}
       onWidth={setToastWidth}
       noticeMs={undefined}
+      errorAction={
+        blockedByRun !== null && error === blockedByRun.text ? (
+          <button
+            type="button"
+            data-open-run-notice="true"
+            class="flex-none rounded border border-danger-700 px-1.5 py-0.5 text-[11px] font-medium text-danger-300 hover:bg-danger-900/30 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+            onClick={() => {
+              const target = blockedByRun.runId;
+              setBlockedByRun(null);
+              clearStatus();
+              onOpenRun(target);
+            }}
+          >
+            Open that run
+          </button>
+        ) : undefined
+      }
     >
       {runsError !== null && (
         <div
@@ -1016,6 +1166,7 @@ export function WorkspaceView({
   const drawerPanel = (
     <BottomDrawer
       tasks={ws.tasks}
+      paused={control.paused}
       selectedTaskId={selectedTaskId}
       onSelectTask={(taskId) => {
         openTask(taskId);
@@ -1033,6 +1184,7 @@ export function WorkspaceView({
           onOpenWorkspace={() => setDrawerOpen(false)}
         />
       }
+      coverage={<RunInsights runId={runId} roleNames={roleNames} />}
     />
   );
 
@@ -1181,6 +1333,7 @@ export function WorkspaceView({
               {layout === "board" ? (
                 <TaskBoard
                   tasks={ws.tasks}
+                  paused={control.paused}
                   mode={mode}
                   selectedTaskId={selectedTaskId}
                   onSelectTask={openTask}
@@ -1235,7 +1388,10 @@ export function WorkspaceView({
                 </div>
               ) : (
                 <>
-                  <div class="flex flex-none items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-3 py-1.5">
+                  <div
+                    data-detail-header="true"
+                    class="flex flex-none items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-3 py-1.5"
+                  >
                     <h2 class="min-w-0 flex-1 truncate text-xs font-semibold text-neutral-50">
                       {selectedTask
                         ? "Task detail"
@@ -1291,10 +1447,15 @@ export function WorkspaceView({
                   {selectedTask && (
                     <TaskDetail
                       task={selectedTask}
+                      paused={control.paused}
                       canEditBoard={caps.canEditBoard}
                       areaLabel={areaOf(selectedTask.role).label}
                       specialist={specialistName(selectedTask.role, roleNames)}
                       onPatchStatus={(task, status) => void onPatchTaskStatus(task, status)}
+                      onDiscard={onDiscardTask}
+                      roleNames={roleNames}
+                      participants={ws.state?.participants ?? []}
+                      onOpenTask={openTask}
                       moveOptions={TASK_MOVE_OPTIONS}
                       layout={layout}
                       onShowIn={(next) => {
@@ -1351,11 +1512,18 @@ export function WorkspaceView({
                   Run a turn
                 </button>
               )}
-              {caps.canStop && (
-                <button type="button" class={BTN} disabled={stopping} onClick={() => void onStop()}>
-                  {stopping ? "Stopping…" : "Stop"}
-                </button>
-              )}
+              <RunControls
+                view={control}
+                runId={runId}
+                blockedRunId={
+                  control.resumeNote !== null && blockingRunId !== null && blockingRunId !== runId
+                    ? blockingRunId
+                    : null
+                }
+                onOpenRun={onOpenRun}
+                onPause={onPause}
+                onResume={onResume}
+              />
               {caps.canEndRun && (
                 <button type="button" class={BTN_DANGER} onClick={() => setEndOpen(true)}>
                   End run

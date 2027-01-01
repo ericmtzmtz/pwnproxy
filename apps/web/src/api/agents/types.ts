@@ -75,6 +75,64 @@ export interface AgentVersionsResponse {
   data: AgentVersionItem[];
 }
 
+/**
+ * `GET /agents/{key}/versions/diff?from=N&to=current` (contract
+ * `role-versions-api.md` v2 §1). `from` is the chosen version; `to` is
+ * `"current"` (the role as stored now) or another version number. `state`
+ * identifies the CURRENT role whatever `to` is and is sent back verbatim on
+ * restore. Root `restorable`: restoring `from` would change the role now.
+ */
+export interface AgentVersionFieldDiff {
+  field: string;
+  restorable: boolean;
+  from: unknown;
+  to: unknown;
+  /** Only on `system_prompt`: a `difflib` unified diff, plain text. */
+  unified_diff?: string;
+}
+
+export interface AgentVersionSkillDiff {
+  name: string;
+  change: "added" | "removed" | "changed";
+  restorable: boolean;
+  from: { content: string; enabled: boolean; position: number } | null;
+  to: { content: string; enabled: boolean; position: number } | null;
+  unified_diff?: string;
+}
+
+export interface AgentVersionToolDiff {
+  tool: string;
+  from: AgentToolMode;
+  to: AgentToolMode;
+  /** `false` when the tool is no longer in the server's registry. */
+  available: boolean;
+  restorable: boolean;
+}
+
+export interface AgentVersionDiff {
+  key: string;
+  from: number;
+  to: number | "current";
+  current_version: number;
+  identical: boolean;
+  state: string;
+  restorable: boolean;
+  fields: AgentVersionFieldDiff[];
+  skills: AgentVersionSkillDiff[];
+  tools: AgentVersionToolDiff[];
+}
+
+/**
+ * `POST /agents/{key}/versions/{version}/restore` answer: the usual role
+ * detail plus what the restore did (contract §2).
+ */
+export interface AgentRestoreResponse extends AgentDetail {
+  restored_from: number;
+  saved_current_as: number | null;
+  tools_changed: Array<{ tool: string; from: AgentToolMode; to: AgentToolMode }>;
+  skipped_tools: string[];
+}
+
 export interface AgentCreateRequest {
   /** Slug: lowercase letters, digits and hyphens, starting with a letter. */
   key: string;

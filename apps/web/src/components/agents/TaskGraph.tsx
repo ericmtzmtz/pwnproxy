@@ -35,6 +35,12 @@ export interface TaskGraphProps {
   onSelectTask: (taskId: string) => void;
   /** Bumped when the selection must be brought into view ("Show in graph"). */
   revealSelection?: number;
+  /**
+   * True when the server's autonomy says the run is paused (or pausing): its
+   * in_progress tasks are held for the resume and read «Paused», never
+   * «Working».
+   */
+  paused?: boolean;
   roleNames?: RoleNameMap;
   loading: boolean;
   /** The run on screen: a new run resets the opened nodes and the pinned highlight. */
@@ -99,6 +105,7 @@ const STATION_ICON: Record<string, { glyph: string; cls: string }> = {
   // Never the "✓": a station whose tasks were all discarded did not finish.
   discarded: { glyph: taskStatePaint("discarded").glyph, cls: taskStatePaint("discarded").stationCls },
   working: { glyph: taskStatePaint("working").glyph, cls: taskStatePaint("working").stationCls },
+  paused: { glyph: taskStatePaint("paused").glyph, cls: taskStatePaint("paused").stationCls },
   needs_you: { glyph: taskStatePaint("needs_you").glyph, cls: taskStatePaint("needs_you").stationCls },
   blocked: { glyph: taskStatePaint("blocked").glyph, cls: taskStatePaint("blocked").stationCls },
   proposed: { glyph: taskStatePaint("proposed").glyph, cls: taskStatePaint("proposed").stationCls },
@@ -168,6 +175,7 @@ export function TaskGraph({
   selectedTaskId,
   onSelectTask,
   revealSelection,
+  paused = false,
   roleNames,
   loading,
   runId,
@@ -207,8 +215,11 @@ export function TaskGraph({
   }, []);
   const canvasRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const model = useMemo(() => buildGraphModel(tasks, roleNames, openDone), [tasks, roleNames, openDone]);
-  const counts = useMemo(() => countTasks(tasks), [tasks]);
+  const model = useMemo(
+    () => buildGraphModel(tasks, roleNames, openDone, paused),
+    [tasks, roleNames, openDone, paused],
+  );
+  const counts = useMemo(() => countTasks(tasks, paused), [tasks, paused]);
 
   // A new run starts closed and without a pin.
   const lastRun = useRef<string | undefined>(runId);
@@ -232,10 +243,10 @@ export function TaskGraph({
   // The folded nodes of the run, whatever their state.
   const allFolded = useMemo(
     () =>
-      buildGraphModel(tasks, roleNames).stations.flatMap((s) =>
+      buildGraphModel(tasks, roleNames, new Set(), paused).stations.flatMap((s) =>
         s.agents.flatMap((a) => (a.foldedKey !== null ? [a.foldedKey] : [])),
       ),
-    [tasks, roleNames],
+    [tasks, roleNames, paused],
   );
 
   // A run with no active task opens its folded nodes ONCE (the person can
@@ -512,6 +523,7 @@ export function TaskGraph({
                 <GraphColumn
                   station={station}
                   columnIndex={columnIndex}
+                  paused={paused}
                   columnMin={columnMin[columnIndex] ?? GRAPH_WORK_FLOOR}
                   selectedKey={selectedTaskId}
                   pinnedKey={pinned}
@@ -626,6 +638,7 @@ export function TaskGraph({
             openDone={openDone}
             onSelectTask={selectTask}
             onToggleDone={toggleDone}
+            paused={paused}
           />
         ))}
       </div>
@@ -661,6 +674,7 @@ function GraphColumn({
   station,
   columnIndex,
   columnMin,
+  paused,
   selectedKey,
   pinnedKey,
   lit,
@@ -674,6 +688,7 @@ function GraphColumn({
   columnIndex: number;
   /** This column's share of the canvas width (see `columnMinWidths`). */
   columnMin: number;
+  paused: boolean;
   selectedKey: string | null;
   pinnedKey: string | null;
   lit: ReadonlySet<string> | null;
@@ -815,6 +830,7 @@ function GraphColumn({
                     columnIndex={columnIndex}
                     columnId={station.area.id}
                     tone={agent.tone}
+                    paused={paused}
                     selected={selectedKey === task.id}
                     lit={lit}
                     onHover={onHover}
@@ -890,6 +906,7 @@ function OpenDoneTasks({
           columnIndex={columnIndex}
           columnId={columnId}
           tone="done"
+          paused={false}
           selected={selectedKey === task.id}
           lit={lit}
           onHover={onHover}
@@ -906,6 +923,7 @@ function GraphTaskNode({
   columnIndex,
   columnId,
   tone,
+  paused,
   selected,
   lit,
   onHover,
@@ -916,12 +934,13 @@ function GraphTaskNode({
   columnIndex: number;
   columnId: string;
   tone: RailTone;
+  paused: boolean;
   selected: boolean;
   lit: ReadonlySet<string> | null;
   onHover: (key: string | null) => void;
   onSelectTask: (taskId: string) => void;
 }) {
-  const state = taskStateOf(task.status);
+  const state = taskStateOf(task.status, paused);
   const paint = taskStatePaint(state.id);
   const isBlocked = state.id === "blocked";
   const isNeedsYou = state.id === "needs_you";
@@ -1040,12 +1059,14 @@ function StackedArea({
   openDone,
   onSelectTask,
   onToggleDone,
+  paused,
 }: {
   station: GraphStation;
   selectedKey: string | null;
   openDone: ReadonlySet<string>;
   onSelectTask: (taskId: string) => void;
   onToggleDone: (key: string) => void;
+  paused: boolean;
 }) {
   return (
     <section data-graph-station={station.area.id} class="mb-3">
@@ -1068,7 +1089,13 @@ function StackedArea({
           </p>
           <ul class="mt-1 space-y-1">
             {agent.tasks.map((task) => (
-              <StackedTask key={task.id} task={task} selected={selectedKey === task.id} onSelectTask={onSelectTask} />
+              <StackedTask
+                key={task.id}
+                task={task}
+                paused={paused}
+                selected={selectedKey === task.id}
+                onSelectTask={onSelectTask}
+              />
             ))}
           </ul>
           {agent.foldedKey !== null && (
@@ -1093,6 +1120,7 @@ function StackedArea({
                     <StackedTask
                       key={task.id}
                       task={task}
+                      paused={false}
                       selected={selectedKey === task.id}
                       onSelectTask={onSelectTask}
                     />
@@ -1111,12 +1139,14 @@ function StackedTask({
   task,
   selected,
   onSelectTask,
+  paused,
 }: {
   task: PwnAgentTask;
   selected: boolean;
   onSelectTask: (taskId: string) => void;
+  paused: boolean;
 }) {
-  const state = taskStateOf(task.status);
+  const state = taskStateOf(task.status, paused);
   return (
     <li>
       <button

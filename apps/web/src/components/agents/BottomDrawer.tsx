@@ -20,26 +20,51 @@ export interface BottomDrawerProps {
   onSelectTask: (taskId: string) => void;
   /** Catalog display names by role key (`listAgents`), for specialist names. */
   roleNames?: RoleNameMap;
+  /**
+   * True when the server's autonomy says the run is paused (or pausing): its
+   * `in_progress` tasks read «Paused», never «Working».
+   */
+  paused?: boolean;
   /** Rendered by the caller (ActivityView takes session-wide props: not duplicated here). */
   activity: ComponentChildren;
+  /** Rendered by the caller (RunInsights takes the run id: not duplicated here). */
+  coverage: ComponentChildren;
   onClose: () => void;
 }
 
-type DrawerTab = "tasks" | "activity";
+/** The drawer's three tabs, in the order the arrow keys walk them. */
+const DRAWER_TABS = ["tasks", "activity", "coverage"] as const;
+type DrawerTab = (typeof DRAWER_TABS)[number];
+
+const DRAWER_TAB_LABEL: Readonly<Record<DrawerTab, string>> = {
+  tasks: "Tasks",
+  activity: "Activity",
+  coverage: "Coverage",
+};
 
 /**
- * Hidden bottom drawer: the complete task list (with a filter) and the
- * Activity timeline of the run (ActivityView, untouched).
+ * Hidden bottom drawer: the complete task list (with a filter), the
+ * Activity timeline of the run (ActivityView, untouched) and the run's
+ * Coverage (RunInsights, rendered by the caller so it takes the run id).
  *
  * It OVERLAYS the central zone (the board and the chat): the drawer is
  * `absolute` over the content area, so opening it never reflows or hides the
  * board behind it. Escape closes it and focus returns to the control that
  * opened it (the caller's trigger has `aria-controls` naming this panel).
  */
-export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, activity, onClose }: BottomDrawerProps) {
+export function BottomDrawer({
+  tasks,
+  selectedTaskId,
+  onSelectTask,
+  roleNames,
+  paused = false,
+  activity,
+  coverage,
+  onClose,
+}: BottomDrawerProps) {
   const [tab, setTab] = useState<DrawerTab>("tasks");
   const [filter, setFilter] = useState<TaskFilterId>("open");
-  const visible = useMemo(() => filterTasks(tasks, filter), [tasks, filter]);
+  const visible = useMemo(() => filterTasks(tasks, filter, paused), [tasks, filter, paused]);
   const all = tasks.length;
   const rootRef = useRef<HTMLElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
@@ -75,12 +100,12 @@ export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, a
     <section
       ref={rootRef}
       id="agents-bottom-drawer"
-      aria-label="Tasks and activity"
+      aria-label="Tasks, activity and coverage"
       class="absolute inset-x-0 bottom-0 z-30 flex h-[42vh] max-h-[26rem] min-h-[12rem] flex-col border-t border-neutral-800 bg-neutral-950 shadow-2xl"
     >
       <div class="flex flex-none items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-3 py-1.5">
         <div role="tablist" aria-label="Drawer view" class="flex overflow-hidden rounded-md border border-neutral-700">
-          {(["tasks", "activity"] as const).map((option) => {
+          {DRAWER_TABS.map((option, index) => {
             const active = tab === option;
             return (
               <button
@@ -95,13 +120,14 @@ export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, a
                 onKeyDown={(event) => {
                   if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
                   event.preventDefault();
-                  const other = option === "tasks" ? "activity" : "tasks";
+                  const step = event.key === "ArrowRight" ? 1 : -1;
+                  const other = DRAWER_TABS[(index + step + DRAWER_TABS.length) % DRAWER_TABS.length];
                   setTab(other);
                   document.getElementById(`agents-drawer-tab-${other}`)?.focus();
                 }}
                 class={active ? SEG_ON : SEG_OFF}
               >
-                {option === "tasks" ? "Tasks" : "Activity"}
+                {DRAWER_TAB_LABEL[option]}
               </button>
             );
           })}
@@ -122,7 +148,7 @@ export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, a
             <div role="group" aria-label="Filter tasks" class="flex flex-wrap gap-1.5">
               {TASK_FILTERS.map((option) => {
                 const active = filter === option.id;
-                const n = filterCount(tasks, option.id);
+                const n = filterCount(tasks, option.id, paused);
                 return (
                   <button
                     key={option.id}
@@ -145,7 +171,7 @@ export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, a
           ) : (
             <ul class="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
               {visible.map((task) => {
-                const state = taskStateOf(task.status);
+                const state = taskStateOf(task.status, paused);
                 const selected = selectedTaskId === task.id;
                 return (
                   <li key={task.id}>
@@ -190,7 +216,7 @@ export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, a
             </ul>
           )}
         </div>
-      ) : (
+      ) : tab === "activity" ? (
         <div
           id="agents-drawer-panel-activity"
           role="tabpanel"
@@ -198,6 +224,15 @@ export function BottomDrawer({ tasks, selectedTaskId, onSelectTask, roleNames, a
           class="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
           {activity}
+        </div>
+      ) : (
+        <div
+          id="agents-drawer-panel-coverage"
+          role="tabpanel"
+          aria-labelledby="agents-drawer-tab-coverage"
+          class="flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
+          {coverage}
         </div>
       )}
     </section>

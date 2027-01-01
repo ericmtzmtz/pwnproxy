@@ -14,12 +14,16 @@ import {
 } from "@/api/agents/calls";
 import { getAgentDefaults, listAiProviders } from "@/api/ai/calls";
 import { LlmRequestError } from "@/api/ai/errorDetail";
+import { whoAmI } from "@/api/auth/calls";
 import type {
   AgentDetail,
+  AgentRestoreResponse,
   AgentSkill,
   AgentSummary,
   AgentVersionItem,
 } from "@/api/agents/types";
+import { RoleVersions } from "./RoleVersions";
+import { restoreNotice } from "./roleVersionsModel";
 import type { AgentDefaultsResponse, AiProvider } from "@/api/ai/types";
 import { formatTimestamp } from "@/utils/formatTimestamp";
 import { LlmFields } from "./LlmFields";
@@ -165,13 +169,52 @@ export function RolesPage() {
   const [newSkillPosition, setNewSkillPosition] = useState("0");
   const [creatingSkill, setCreatingSkill] = useState(false);
   const [savingTools, setSavingTools] = useState(false);
+  /** Unsaved edits in the tool-permission draft (reported by ToolPermissions). */
+  const [toolsDirty, setToolsDirty] = useState(false);
+  /** Token scope read once: a `full` token may restore a version, `agent` only reads. */
+  const [scope, setScope] = useState<"full" | "agent" | null>(null);
+  /** While a version compare/restore call is in flight (blocks other saves). */
+  const [versionsBusy, setVersionsBusy] = useState(false);
+
+  useEffect(() => {
+    whoAmI()
+      .then((answer) => setScope(answer.scope))
+      .catch(() => setScope(null));
+  }, []);
+
+  /** The role form has edits the server does not hold yet. */
+  const roleFormDirty =
+    detail !== null &&
+    (name !== detail.name ||
+      description !== detail.description ||
+      systemPrompt !== detail.system_prompt ||
+      enabled !== detail.enabled ||
+      llmDraft.provider !== llmSaved.provider ||
+      llmDraft.model !== llmSaved.model ||
+      llmDraft.effort !== llmSaved.effort ||
+      llmDraft.thinking !== llmSaved.thinking);
+
+  /** A skill draft differs from the saved skill (a restore would drop it). */
+  const skillsDirty =
+    detail !== null &&
+    detail.skills.some((skill) => {
+      const draft = skillDrafts[skill.id];
+      if (!draft) return false;
+      return (
+        draft.name !== skill.name ||
+        draft.content !== skill.content ||
+        draft.enabled !== skill.enabled ||
+        draft.position !== skill.position
+      );
+    });
 
   const busy =
     savingRole ||
     creatingRole ||
     savingSkillId !== null ||
     creatingSkill ||
-    savingTools;
+    savingTools ||
+    versionsBusy;
 
   const closePanel = useCallback((): void => {
     if (busy) return;
@@ -440,6 +483,23 @@ export function RolesPage() {
     }
   };
 
+  /**
+   * A restore answered with the fresh role detail plus what it did. Reload the
+   * role, the list (the cards carry the version and the tool count), the
+   * skills, the tool permissions (they live in `detail.tools`) and the
+   * version history. An answer for a role that is no longer open is dropped.
+   */
+  const onRestored = async (answer: AgentRestoreResponse): Promise<void> => {
+    const landedKey = answer.key;
+    if (selectedKey !== landedKey) return;
+    applyDetail(answer);
+    await Promise.all([
+      reloadDetail(landedKey).catch(() => undefined),
+      refreshList().catch(() => undefined),
+    ]);
+    setNotice(restoreNotice(answer));
+  };
+
   const newRoleKeyInvalid =
     newRoleKeyTouched && newRoleKey.trim() !== "" && !ROLE_KEY_PATTERN.test(newRoleKey.trim());
 
@@ -667,11 +727,16 @@ export function RolesPage() {
                   {savingRole ? "Saving…" : "Save role"}
                 </button>
               </form>
-              {versions.length > 0 && (
-                <p class="border-t border-neutral-800 pt-2 text-xs text-neutral-400">
-                  Versions: {versions.map((v) => `v${v.version}`).join(", ")} (latest first)
-                </p>
-              )}
+              <RoleVersions
+                roleKey={detail.key}
+                currentVersion={detail.version}
+                versions={versions}
+                detail={detail}
+                unsaved={{ roleForm: Boolean(roleFormDirty), skills: skillsDirty, tools: toolsDirty }}
+                scope={scope}
+                onRestored={onRestored}
+                onBusyChange={setVersionsBusy}
+              />
               <section class="border-t border-neutral-800 pt-3" aria-label="Model in use">
                 <h3 class="text-sm font-medium text-neutral-50">In use</h3>
                 <p class="mt-1 text-xs text-neutral-300">
@@ -834,6 +899,7 @@ export function RolesPage() {
                 saved={detail.tools}
                 disabled={busy}
                 onSavingChange={setSavingTools}
+                onDirtyChange={setToolsDirty}
                 onSaved={(savedKey, tools) => {
                   // An answer that lands after another role was opened belongs
                   // to the role it was saved for: drop it instead of painting

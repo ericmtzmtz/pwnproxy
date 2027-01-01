@@ -5,12 +5,14 @@ import type {
   AgentCreateRequest,
   AgentDetail,
   AgentListResponse,
+  AgentRestoreResponse,
   AgentSkill,
   AgentSkillCreateRequest,
   AgentSkillUpdateRequest,
   AgentToolGrant,
   AgentToolsResponse,
   AgentUpdateRequest,
+  AgentVersionDiff,
   AgentVersionsResponse,
   PwnToolsCatalog,
 } from "./types";
@@ -51,6 +53,39 @@ export async function getAgent(key: string): Promise<AgentDetail> {
 
 export async function listAgentVersions(key: string): Promise<AgentVersionsResponse> {
   return getJson<AgentVersionsResponse>(`/agents/${encodeURIComponent(key)}/versions`);
+}
+
+/**
+ * Compare one version of a role against the role as stored now
+ * (`GET /agents/{key}/versions/diff?from=N&to=current`; contract
+ * `role-versions-api.md` v2 §1). Any token reads.
+ */
+export async function diffAgentVersion(
+  key: string,
+  fromVersion: number,
+  to: number | "current" = "current",
+): Promise<AgentVersionDiff> {
+  const query = new URLSearchParams({ from: String(fromVersion), to: String(to) });
+  return getJson<AgentVersionDiff>(
+    `/agents/${encodeURIComponent(key)}/versions/diff?${query.toString()}`,
+  );
+}
+
+/**
+ * Restore a role to a version (`POST /agents/{key}/versions/{version}/restore`,
+ * token `full`; contract §2). `expectedState` is the opaque `state` the last
+ * compare returned, sent verbatim: if the role moved on, the server answers
+ * `409 role_changed` and writes nothing.
+ */
+export async function restoreAgentVersion(
+  key: string,
+  version: number,
+  expectedState: string,
+): Promise<AgentRestoreResponse> {
+  return sendJson<AgentRestoreResponse>(
+    `/agents/${encodeURIComponent(key)}/versions/${version}/restore`,
+    jsonInit("POST", { expected_state: expectedState }),
+  );
 }
 
 export async function createAgent(body: AgentCreateRequest): Promise<AgentDetail> {

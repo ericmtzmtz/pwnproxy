@@ -107,8 +107,8 @@ export function foldedNodeKey(areaId: string, role: string): string {
 }
 
 /** True when a task is finished (done or discarded): it folds into a "done" node. */
-export function isFinishedTask(task: Pick<PwnAgentTask, "status">): boolean {
-  const state = taskStateOf(task.status).id;
+export function isFinishedTask(task: Pick<PwnAgentTask, "status">, paused = false): boolean {
+  const state = taskStateOf(task.status, paused).id;
   return state === "done" || state === "discarded";
 }
 
@@ -117,20 +117,22 @@ function roleOf(task: PwnAgentTask): string {
 }
 
 /** The line under a station name, e.g. "1 working · 1 needs you · 4 done · 1 discarded". */
-export function stationCountLabel(column: BoardColumn): string {
+export function stationCountLabel(column: BoardColumn, paused = false): string {
   const parts: string[] = [];
   const active = column.active;
-  const count = (id: string): number => active.filter((t) => taskStateOf(t.status).id === id).length;
+  const count = (id: string): number => active.filter((t) => taskStateOf(t.status, paused).id === id).length;
   const working = count("working");
+  const pausedCount = count("paused");
   const needsYou = count("needs_you");
   const blocked = count("blocked");
   const proposed = count("proposed");
-  const unknown = active.filter((t) => taskStateOf(t.status).id === "unknown");
+  const unknown = active.filter((t) => taskStateOf(t.status, paused).id === "unknown");
   if (working > 0) parts.push(`${working} working`);
+  if (pausedCount > 0) parts.push(`${pausedCount} paused`);
   if (needsYou > 0) parts.push(`${needsYou} needs you`);
   if (blocked > 0) parts.push(`${blocked} blocked`);
   if (proposed > 0) parts.push(`${proposed} proposed`);
-  if (unknown.length > 0) parts.push(`${unknown.length} ${taskStateOf(unknown[0]!.status).label}`);
+  if (unknown.length > 0) parts.push(`${unknown.length} ${taskStateOf(unknown[0]!.status, paused).label}`);
   if (column.done.length > 0) parts.push(`${column.done.length} done`);
   if (column.discarded.length > 0) parts.push(`${column.discarded.length} discarded`);
   return parts.join(" · ");
@@ -150,9 +152,10 @@ export function buildGraphModel(
   tasks: PwnAgentTask[],
   names?: RoleNameMap,
   openDone: ReadonlySet<string> = new Set(),
+  paused = false,
 ): GraphModel {
-  const board = groupBoard(tasks);
-  const grouped = groupAgents(tasks);
+  const board = groupBoard(tasks, paused);
+  const grouped = groupAgents(tasks, paused);
   const roleOrder = new Map<string, number>();
   grouped.agents.forEach((agent, index) => roleOrder.set(agent.role, index));
 
@@ -187,8 +190,9 @@ export function buildGraphModel(
       const finishedCount = foldedDone.length + foldedDiscarded.length;
       const opened = finishedCount > 0 && openDone.has(key);
       void opened;
-      const taskStates = active.map((task) => taskStateOf(task.status).id);
+      const taskStates = active.map((task) => taskStateOf(task.status, paused).id);
       const working = taskStates.includes("working");
+      const heldPaused = taskStates.includes("paused");
       const needsYou = taskStates.includes("needs_you");
       const blocked = taskStates.includes("blocked");
       const proposed = taskStates.includes("proposed");
@@ -196,24 +200,29 @@ export function buildGraphModel(
       // "Done": the folded node reads "1 discarded" and the specialist
       // "Discarded" (a station with only discarded tasks says so too).
       const discardedOnly = active.length === 0 && foldedDone.length === 0 && foldedDiscarded.length > 0;
+      // Same order as the Board's `STATE_ORDER`: holding for the resume
+      // (`paused`) never hides something the person can do: a task waiting for
+      // them (`needs_you`) still says so on a paused run, before «Paused».
       const stateLabel = working
         ? "Working"
         : needsYou
           ? "Needs you"
-          : blocked
-            ? "Blocked"
-            : proposed
-              ? "Proposed"
-              : active.length > 0
-                ? taskStateOf(active[0]!.status).label
-                : discardedOnly
-                  ? "Discarded"
-                  : finishedCount > 0
-                    ? "Done"
-                    : "No tasks";
+          : heldPaused
+            ? "Paused"
+            : blocked
+              ? "Blocked"
+              : proposed
+                ? "Proposed"
+                : active.length > 0
+                  ? taskStateOf(active[0]!.status, paused).label
+                  : discardedOnly
+                    ? "Discarded"
+                    : finishedCount > 0
+                      ? "Done"
+                      : "No tasks";
       const tone: RailTone = working
         ? "active"
-        : needsYou || blocked || proposed
+        : needsYou || heldPaused || blocked || proposed
           ? "idle"
           : finishedCount > 0 && active.length === 0
             ? "done"
@@ -245,13 +254,13 @@ export function buildGraphModel(
     });
     stations.push({
       area: column.area,
-      state: areaStationState(column),
-      needsYou: column.active.some((task) => taskStateOf(task.status).id === "needs_you"),
-      working: column.active.some((task) => taskStateOf(task.status).id === "working"),
+      state: areaStationState(column, paused),
+      needsYou: column.active.some((task) => taskStateOf(task.status, paused).id === "needs_you"),
+      working: column.active.some((task) => taskStateOf(task.status, paused).id === "working"),
       column,
       agents,
       hasWork: column.total > 0,
-      countLabel: stationCountLabel(column),
+      countLabel: stationCountLabel(column, paused),
     });
   }
 
@@ -346,6 +355,8 @@ export function stationStateLabel(state: AreaStationState): string {
       return "Working";
     case "needs_you":
       return "Needs you";
+    case "paused":
+      return "Paused";
     case "blocked":
       return "Blocked";
     case "proposed":

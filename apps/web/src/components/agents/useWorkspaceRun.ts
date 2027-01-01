@@ -7,6 +7,7 @@ import {
 } from "@/api/pwnagent/calls";
 import type {
   PwnAgentMessage,
+  PwnAgentRunItem,
   PwnAgentState,
   PwnAgentTask,
   PwnAgentTurn,
@@ -25,6 +26,7 @@ import {
 import { settleTaskOverPreview, settleWholeTask } from "./summaryPreview";
 import {
   APPROVALS_WANT,
+  CHEAP_WANT,
   FULL_WANT,
   LoadScheduler,
   NOTHING_WANT,
@@ -55,6 +57,14 @@ const RELAY_MS = 30_000;
  * for it.
  */
 const COALESCE_MS = 1000;
+/**
+ * How often a run the server reports as `pausing` (accepted, its turn not cut
+ * yet) re-reads its own state: the server announces no event for a person's
+ * pause (`docs/api.md` "Pause and resume"), so the page learns that the cut
+ * landed (`paused`) by asking. Only while `pausing`: every other state has
+ * its own relay and its live notices.
+ */
+export const PAUSING_POLL_MS = 3000;
 
 /** What an external run can read: approvals only (never a board, turns or state). */
 const APPROVALS_ONLY_WANT: LoadWant = {
@@ -98,6 +108,14 @@ export interface WorkspaceRunState {
   retry: () => Promise<void>;
   retryChat: () => Promise<void>;
   refresh: () => Promise<void>;
+  /**
+   * Settle a run answer a person's action produced (`pause`/`resume` answer
+   * `{run}`): its `autonomy` and status replace the state's run at once, so
+   * the buttons change on the action's own answer and never wait for a read
+   * that may have been asked before it. Only for the run on screen: an answer
+   * of another run is dropped.
+   */
+  applyRun: (run: PwnAgentRunItem) => void;
   applyMessage: (message: PwnAgentMessage) => void;
   applyTurn: (turn: PwnAgentTurn) => void;
   applyTask: (task: PwnAgentTask) => void;
@@ -149,7 +167,10 @@ function sessionMatches(msg: WsMessage, data: Record<string, unknown>, sessionNa
  * `pwnagent.turn` notice, or `applyTask`/`applyTurn`) is marked and WINS over
  * that answer; a row created live that the answer does not carry is kept, and
  * a row absent from the answer that was never seen live during the read is a
- * real deletion (see `runRules.ts`).
+ * real deletion (see `runRules.ts`). The same goes for the run itself: a
+ * person's action answered (`applyRun`, bumping the action counter) to a read
+ * that started before it keeps the `run` on screen — the rest of the read is
+ * applied — so the controls never step back to the state the action left.
  *
  * A failed source is remembered until a later read of THAT source succeeds:
  * a good cheap `state` read never clears the banner left by a failed board,
@@ -219,6 +240,15 @@ export function useWorkspaceRun(opts: UseWorkspaceRunOptions): WorkspaceRunState
    * board changes: `tasksRef.current = next` inside every `setTasks` call.
    */
   const tasksRef = useRef<PwnAgentTask[]>([]);
+  /**
+   * Counts a person's own actions that carried a `run` answer (`applyRun`): a
+   * state read records it when the read STARTS and, when the read lands after
+   * an action answered, the read's `run` is older than that answer. The read
+   * still applies everything else (participants, counts), never its `run`: it
+   * keeps the `run` on screen so the button never steps back to the state of a
+   * request that already ended.
+   */
+  const actionSeqRef = useRef(0);
 
   // Keep the scheduler's waiter count in sync with the queue so a run can
   // record how many waiters existed when it was handed out.
@@ -284,6 +314,10 @@ export function useWorkspaceRun(opts: UseWorkspaceRunOptions): WorkspaceRunState
       const snapshot = runIdRef.current;
       const sched = schedRef.current as LoadScheduler;
       const live = (): boolean => runIdRef.current === snapshot && sched.epoch === run.epoch;
+      // The person's actions already answered when this read STARTED: the
+      // answer's `run` is older than any of them, so its `run` is dropped on
+      // landing (see `applyRun`).
+      const actionAtStart = actionSeqRef.current;
 
       // A read of a source empties its live marks: anything merged from now on
       // is newer than this answer and will be recorded again.
@@ -350,7 +384,19 @@ export function useWorkspaceRun(opts: UseWorkspaceRunOptions): WorkspaceRunState
         if (want.state) {
           if (stateR.status === "fulfilled" && stateR.value !== null) {
             const stateRes = stateR.value;
-            setState((prev) => (prev !== null && sameJsonValue(prev, stateRes) ? prev : stateRes));
+            // A read that started before an answered action is older than the
+            // action's own `run` answer: keep the `run` on screen (the answer)
+            // and take the rest of the read (participants, counts...). A read
+            // that started after the answer is newer and replaces it whole.
+            const staleRun = actionSeqRef.current !== actionAtStart;
+            setState((prev) => {
+              if (prev === null) return stateRes;
+              if (staleRun) {
+                const next = { ...stateRes, run: prev.run };
+                return sameJsonValue(prev, next) ? prev : next;
+              }
+              return sameJsonValue(prev, stateRes) ? prev : stateRes;
+            });
             ok.state = true;
           } else if (stateR.status === "rejected") {
             failed.state = true;
@@ -538,6 +584,41 @@ export function useWorkspaceRun(opts: UseWorkspaceRunOptions): WorkspaceRunState
     return () => window.clearInterval(timer);
   }, [terminal, enqueue]);
 
+  // `pausing` -> `paused` without a server notice: a person's pause emits no
+  // event (`docs/api.md` "Pause and resume"), so while the server says the run
+  // is cutting its turn, the run's STATE is re-read every 3 s (a cheap read:
+  // `CHEAP_WANT`, state only) until the answer says anything else. No overlap:
+  // one read in flight at a time (the next tick is skipped while the previous
+  // enqueue has not settled) and only with the tab visible (a hidden tab
+  // skips the tick). Leaving `pausing`, switching runs or unmounting stops
+  // it: the interval is cleared and any answer in flight is dropped by the
+  // run/epoch check of the read itself.
+  //
+  // Every OTHER state has NO poll here: a running/waiting run keeps its 30 s
+  // relay and its live notices, and a paused/closed run is only re-read by a
+  // person's action or a notice.
+  const pausing = !terminal && !!(state?.run.autonomy?.state === "pausing");
+  useEffect(() => {
+    if (!pausing) return;
+    const snapshot = runId;
+    let inFlight = false;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled || inFlight) return;
+      if (runIdRef.current !== snapshot) return;
+      if (deadRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      inFlight = true;
+      void enqueue(CHEAP_WANT).finally(() => {
+        inFlight = false;
+      });
+    }, PAUSING_POLL_MS);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [pausing, runId, enqueue]);
+
   // Live notices ride the shared room `hunt:<session>`; filter by topic,
   // by this page's session and by the run on screen. The read each notice
   // asks for is `wantForNotice` (see `workspaceLoad.ts`): an approval asked
@@ -626,6 +707,28 @@ export function useWorkspaceRun(opts: UseWorkspaceRunOptions): WorkspaceRunState
     await enqueue(FULL_WANT);
   }, [enqueue]);
 
+  /**
+   * Apply the run a pause/resume answered: it replaces the `run` of the state
+   * this page holds (an answer is about the run as it is now, and it is
+   * newer than any read that started before the action). A state that never
+   * arrived yet is left alone: the next read brings it. The run id is checked
+   * against the one on screen, so a late answer of another run is dropped;
+   * the `run` object keeps the same identity when nothing changed.
+   *
+   * Every applied answer bumps the action counter: a read that started before
+   * it (recorded at its start in `perform`) lands with an older `run` and
+   * keeps the one on screen instead of putting it back.
+   */
+  const applyRun = useCallback((run: PwnAgentRunItem): void => {
+    if (run.id !== runIdRef.current) return;
+    actionSeqRef.current += 1;
+    setState((prev) => {
+      if (prev === null) return prev;
+      if (sameJsonValue(prev.run, run)) return prev;
+      return { ...prev, run };
+    });
+  }, []);
+
   const applyMessage = useCallback(
     (message: PwnAgentMessage): void => {
       const step = decideCursorStep(cursorRef.current, message.id);
@@ -686,6 +789,7 @@ export function useWorkspaceRun(opts: UseWorkspaceRunOptions): WorkspaceRunState
     retry,
     retryChat,
     refresh,
+    applyRun,
     applyMessage,
     applyTurn,
     applyTask,

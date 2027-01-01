@@ -38,6 +38,10 @@ export function OrchestratorLine({
 }: OrchestratorLineProps) {
   const state = orchestratorState(turns, runStatus, approvesPending, terminal);
   const error = hideError ? null : state.error;
+  // Red is for failures only: the text of a turn that was cancelled is the
+  // server's error field but the turn did not fail, so it stays neutral.
+  const lastTurn = turns.length > 0 ? turns[turns.length - 1] : null;
+  const title = (lastTurn?.state ?? "").trim();
   return (
     <div
       class="flex min-w-0 flex-1 items-baseline gap-1.5 text-[11px] text-neutral-300"
@@ -49,7 +53,10 @@ export function OrchestratorLine({
           {state.label}
         </span>
         {error !== null && (
-          <span class="min-w-0 truncate text-danger-300" title={error}>
+          <span
+            class={`min-w-0 truncate ${title === "failed" ? "text-danger-300" : "text-neutral-300"}`}
+            title={error}
+          >
             · {error}
           </span>
         )}

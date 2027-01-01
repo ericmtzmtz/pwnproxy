@@ -8,8 +8,9 @@ import {
   runStateView,
   runTimeView,
 } from "../src/components/agents/runState.ts";
+import { taskStateOf } from "../src/components/agents/boardModel.ts";
 import type { HuntApprovalItem, HuntRunItem } from "../src/api/hunt/types.ts";
-import type { PwnAgentTask, PwnAgentTurn } from "../src/api/pwnagent/types.ts";
+import type { PwnAgentTask, PwnAgentTurn, RunAutonomy } from "../src/api/pwnagent/types.ts";
 
 function run(over: Partial<HuntRunItem> = {}): HuntRunItem {
   return {
@@ -209,6 +210,8 @@ test("runStateView: working run with tasks and cost; the DATA half reads no cloc
     terminal: false,
     pwnagent: true,
     loading: false,
+    paused: false,
+    frozenElapsedSeconds: null,
   });
   // The time half, at the same clock, gives the same words the view used to.
   const time = timeOf(view);
@@ -314,4 +317,288 @@ test("runStateView: completed run reads Finished with its elapsed time", () => {
   assert.equal(timeOf(view).elapsedText, "1m 00s");
   assert.equal(view.failure, null);
   assert.equal(timeOf(view).ticks, false);
+});
+
+/** The server's autonomy object of a paused run (`docs/api.md`). */
+function autonomy(over: Partial<RunAutonomy> = {}): RunAutonomy {
+  return {
+    state: "paused",
+    state_label: "Paused: Paused by a person",
+    can_pause: false,
+    can_resume: true,
+    resume_blocked_reason: null,
+    pause: {
+      by: "person",
+      reason: "requested",
+      text: "Paused by a person",
+      since: "2026-12-31T11:00:10Z",
+    },
+    end_reason: null,
+    mode: null,
+    next_attempt: null,
+    limits: null,
+    usage: null,
+    ...over,
+  };
+}
+
+test("runStateView: a paused run reads Paused (neutral), never Working, and the server's pause text is the banner detail", () => {
+  // Tasks still in progress and a turn still `running` (a stale row): the
+  // banner derived from them would say «Working». The server says paused, and
+  // that wins, with its own sentence as the detail.
+  const view = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [task("w", "in_progress")],
+    turns: [turn("running")],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: 4,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy(),
+  });
+  assert.deepEqual(view.label, { word: "Paused", tone: "neutral" });
+  assert.equal(view.banner.kind, "idle");
+  assert.equal(view.banner.title, "Run paused");
+  assert.equal(view.banner.detail, "Paused by a person");
+  assert.equal(view.statusText, "Paused");
+  assert.equal(view.failure, null);
+  // The pause object alone (state pausing) reads Pausing, same neutral tone.
+  const pausing = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({ state: "pausing", state_label: "Pausing", pause: null }),
+  });
+  assert.deepEqual(pausing.label, { word: "Pausing", tone: "neutral" });
+  assert.equal(pausing.banner.title, "Pausing the run");
+  // No `pause.text` yet (pausing): the fallback sentence says the pause lands
+  // when the current TURN ends (the pause cuts the in-flight model call, not
+  // the current step) — the server emits no sentence of its own for this.
+  assert.equal(pausing.banner.detail, "The run pauses when the current turn ends.");
+});
+
+test("runStateView: a PAUSING run keeps its banner word but its in-progress tasks are still working (never Paused)", () => {
+  // `pausing`: accepted, the turn not cut yet. The header says «Pausing» and
+  // the banner «Pausing the run», but the task is still being worked on: the
+  // board-groups flag passed to `boardBanner` is `paused` (false here), so
+  // nothing reads Paused until the server says `paused`.
+  const view = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [task("w", "in_progress")],
+    turns: [turn("running")],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({ state: "pausing", state_label: "Pausing", pause: null }),
+  });
+  assert.deepEqual(view.label, { word: "Pausing", tone: "neutral" });
+  assert.equal(view.banner.title, "Pausing the run");
+  // `time.paused` is false too: the readout keeps moving until the cut lands.
+  assert.equal(view.time.paused, false);
+  // The board model a pausing run gets (paused=false) reads the task Working.
+  assert.deepEqual(taskStateOf("in_progress", view.time.paused), { id: "working", label: "Working" });
+});
+
+test("runStateView: no autonomy (older server / external run) keeps the derived word — never an invented Paused", () => {
+  const live = dataView({
+    tasks: [task("w", "in_progress")],
+    turns: [turn("running")],
+  });
+  assert.deepEqual(live.label, { word: "Working", tone: "active" });
+  assert.equal(live.time.paused, false);
+  // An external run with a paused status and no autonomy keeps the server's
+  // word through the neutral external path, and does not freeze as ours.
+  const ext = runStateView({
+    run: run({ origin: "external", status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: false,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: null,
+  });
+  assert.deepEqual(ext.label, { word: "Paused", tone: "neutral" });
+  assert.equal(ext.external, true);
+  assert.equal(ext.time.paused, false);
+});
+
+test("runTimeView: a paused run freezes the readout (ticks false) and does not count time as if working", () => {
+  const view = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy(),
+  });
+  // The elapsed comes from the pause's own `since` (11:00:10 → 10s), the same
+  // at any clock reading: a paused run is not working.
+  assert.equal(timeOf(view, { nowMs: NOW }).elapsedText, "10s");
+  assert.equal(timeOf(view, { nowMs: NOW + 3_600_000 }).elapsedText, "10s");
+  assert.equal(timeOf(view).ticks, false);
+  assert.equal(view.time.paused, true);
+  assert.equal(view.time.frozenElapsedSeconds, 10);
+  // A run with no pause stamp and no usage figure says "No data", never a count-up.
+  const noFigure = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({ pause: null, usage: null }),
+  });
+  assert.equal(timeOf(noFigure, { nowMs: NOW }).elapsedText, "No data");
+  assert.equal(timeOf(noFigure).ticks, false);
+});
+
+test("end_reason: a closed run shows the server's sentence verbatim, as the closed banner detail and the view field", () => {
+  const closed = autonomy({
+    state: "closed",
+    state_label: "Closed",
+    can_pause: false,
+    can_resume: false,
+    pause: null,
+    end_reason: { code: "closed_by_person", text: "Closed by a person" },
+  });
+  const view = runStateView({
+    run: run({ status: "completed", ended_at: "2026-12-31T11:01:00Z" }),
+    runStatus: "completed",
+    tasks: [task("d", "done")],
+    turns: [turn("done")],
+    loading: false,
+    terminal: true,
+    pwnagent: true,
+    totalRequests: 3,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: closed,
+  });
+  assert.deepEqual(view.label, { word: "Finished", tone: "success" });
+  assert.equal(view.banner.kind, "done");
+  assert.equal(view.banner.title, "Run completed");
+  assert.equal(view.banner.detail, "Closed by a person");
+  assert.equal(view.endReasonText, "Closed by a person");
+});
+
+test("end_reason: a closed run with no reason (null, absent or blank text) keeps the derived detail and exposes no end reason", () => {
+  const base = {
+    run: run({ status: "completed", ended_at: "2026-12-31T11:01:00Z" }),
+    runStatus: "completed",
+    tasks: [task("d", "done")],
+    turns: [turn("done")],
+    loading: false,
+    terminal: true,
+    pwnagent: true,
+    totalRequests: 3,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts: string) => ts,
+  };
+  const closedBase = { state: "closed", state_label: "Closed", can_pause: false, can_resume: false, pause: null };
+  for (const end_reason of [null, undefined, { code: "closed_by_person", text: "" }, { code: "closed_by_person", text: "   " }]) {
+    const view = runStateView({ ...base, autonomy: autonomy({ ...closedBase, end_reason }) });
+    assert.equal(view.endReasonText, null);
+    // The closed run keeps its own derived reason (the summary here, "No reason recorded" otherwise).
+    assert.equal(view.banner.detail, "No reason recorded");
+  }
+  // An older server's raw string is not an object: no reason, never invented.
+  const raw = runStateView({
+    ...base,
+    autonomy: autonomy({ ...closedBase, end_reason: "closed_by_person" as unknown as RunAutonomy["end_reason"] }),
+  });
+  assert.equal(raw.endReasonText, null);
+  assert.equal(raw.banner.detail, "No reason recorded");
+});
+
+test("end_reason: a paused run keeps the pause's own reason even when the server sends an end_reason", () => {
+  const view = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({
+      end_reason: { code: "closed_by_person", text: "Closed by a person" },
+    }),
+  });
+  assert.equal(view.banner.title, "Run paused");
+  assert.equal(view.banner.detail, "Paused by a person");
+  assert.equal(view.endReasonText, null);
+});
+
+test("end_reason: an unknown code with a sentence is shown as it comes (no code is translated nor invented)", () => {
+  const view = runStateView({
+    run: run({ status: "completed", ended_at: "2026-12-31T11:01:00Z" }),
+    runStatus: "completed",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: true,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({
+      state: "closed",
+      state_label: "Closed",
+      can_pause: false,
+      can_resume: false,
+      pause: null,
+      end_reason: { code: "some_future_code", text: "Ended by some future rule" },
+    }),
+  });
+  assert.equal(view.endReasonText, "Ended by some future rule");
+  assert.equal(view.banner.detail, "Ended by some future rule");
 });

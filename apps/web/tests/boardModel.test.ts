@@ -34,6 +34,7 @@ import {
   groupBoard,
   isActiveTask,
   orchestratorState,
+  proposedByLabel,
 
   requestsBandLabel,
   specialistLabel,
@@ -144,6 +145,44 @@ test("specialist label keeps acronyms as typed and turns separators into spaces"
   assert.equal(specialistLabel(null), "Unknown specialist");
 });
 
+// --- «Proposed by»: created_by from the server ----------------------------
+
+test("proposedByLabel reads the server's created_by: orchestrator tag, agent role, person, unknown", () => {
+  const names = { "api-audit": "API audit", "web-vulns": "Web vulns" };
+  const participantId = "7c0a1c55-1111-4222-8333-444455556666";
+  const participants = { [participantId]: "Eric" };
+  // The fixed tag the orchestrator loop writes (`orchestrator.py:2110`).
+  assert.equal(proposedByLabel("agent:orchestrator", names), "Orchestrator");
+  assert.equal(proposedByLabel("agent:orchestrator"), "Orchestrator");
+  assert.equal(proposedByLabel(" AGENT:Orchestrator ", names), "Orchestrator");
+  // The server's own machine tags: in words, never as a specialist.
+  assert.equal(proposedByLabel("agent:proposal", names), "Agent proposal");
+  assert.equal(proposedByLabel("agent:verification", names), "Automatic review");
+  assert.equal(proposedByLabel(" AGENT:Proposal ", names, participants), "Agent proposal");
+  // `agent:<role>` -> the specialist's display name, catalog name when known.
+  assert.equal(proposedByLabel("agent:api-audit", names), "API audit");
+  assert.equal(proposedByLabel("agent:api-audit"), "Api audit");
+  // A participant id the workspace knows -> that person's name, never the id.
+  assert.equal(proposedByLabel(participantId, names, participants), "Eric");
+  // A participant id the workspace does not know -> "A person", never the uuid.
+  assert.equal(proposedByLabel("7c0a1c55-1111-4222-8333-444455556666", names, {}), "A person");
+  assert.equal(proposedByLabel("7c0a1c55-1111-4222-8333-444455556666", names), "A person");
+  assert.equal(proposedByLabel("7C0A1C55-1111-4222-8333-444455556666", names), "A person");
+  assert.equal(proposedByLabel("7c0a1c55-1111-4222-8333-444455556666", names, { "7C0A1C55-1111-4222-8333-444455556666": "Eric" }), "Eric");
+  // The server's default author when no participant header was sent.
+  assert.equal(proposedByLabel("human"), "A person");
+  // A free-form name typed by a person stays as typed.
+  assert.equal(proposedByLabel("Eric"), "Eric");
+  // An unknown kind:value tag is shown as is, never guessed.
+  assert.equal(proposedByLabel("bot:scanner", names), "bot:scanner");
+  assert.equal(proposedByLabel("agent:", names), "agent:");
+  // Empty -> "Unknown".
+  assert.equal(proposedByLabel("", names), "Unknown");
+  assert.equal(proposedByLabel("   "), "Unknown");
+  assert.equal(proposedByLabel(null), "Unknown");
+  assert.equal(proposedByLabel(undefined), "Unknown");
+});
+
 // --- task states ----------------------------------------------------------
 
 test("only in_progress is Working; each status has its own state and label", () => {
@@ -159,7 +198,7 @@ test("only in_progress is Working; each status has its own state and label", () 
   assert.deepEqual(taskStateOf("  awaiting_review "), { id: "unknown", label: "awaiting_review" });
   assert.deepEqual(taskStateOf(""), { id: "unknown", label: "Unknown" });
   assert.deepEqual(taskStateOf(null), { id: "unknown", label: "Unknown" });
-  assert.deepEqual([...ACTIVE_STATE_ORDER], ["needs_you", "working", "blocked", "proposed"]);
+  assert.deepEqual([...ACTIVE_STATE_ORDER], ["needs_you", "working", "paused", "blocked", "proposed"]);
   assert.equal(stateCountLabel("working", 2), "2 working");
   assert.equal(stateCountLabel("needs_you", 1), "1 needs you");
   assert.equal(stateCountLabel("unknown", 2, "awaiting_review"), "2 awaiting_review");
@@ -176,6 +215,7 @@ test("an unknown status is opened, not counted as working nor proposed, and keep
     active: 4,
     needsYou: 0,
     working: 1,
+    paused: 0,
     blocked: 0,
     proposed: 1,
     unknown: 2,
@@ -287,6 +327,7 @@ test("countTasks counts every state once and counts active areas", () => {
     active: 5,
     needsYou: 1,
     working: 2,
+    paused: 0,
     blocked: 1,
     proposed: 1,
     unknown: 0,

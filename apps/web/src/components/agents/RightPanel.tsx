@@ -1,12 +1,15 @@
 /** @jsxImportSource preact */
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { PwnAgentParticipant } from "@/api/pwnagent/types";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
-import { BTN, CHIP_CLS } from "./agentsUi";
+import { BTN, BTN_DANGER, CHIP_CLS } from "./agentsUi";
 import { taskStatePaint } from "./asks";
-import { taskStateOf } from "./boardModel";
+import { type ParticipantNameMap, proposedByLabel, taskStateOf } from "./boardModel";
+import { DiscardTaskDialog } from "./DiscardTaskDialog";
+import { isFinishedTask } from "./graphLayout";
+import { TaskReview, WaitingForYou } from "./TaskReview";
 import { visibleSummary } from "./summaryPreview";
 import {
-  createdByLabel,
   participantCapLabel,
   triggerLabel,
   turnStateLabel,
@@ -133,6 +136,12 @@ export interface TaskDetailProps {
   areaLabel: string;
   specialist: string;
   onPatchStatus: (task: import("@/api/pwnagent/types").PwnAgentTask, status: string) => void;
+  /** Discard with an optional reason (`PATCH` with `status: "discarded"` and `reason`). */
+  onDiscard?: (
+    task: import("@/api/pwnagent/types").PwnAgentTask,
+    reason: string,
+  ) => Promise<string | null>;
+  /** General move (not a discard): same handler as before. */
   moveOptions: ReadonlyArray<{ status: string; label: string }>;
   /** Which central layout is on screen: the other one is one click away. */
   layout: "board" | "graph";
@@ -142,6 +151,21 @@ export interface TaskDetailProps {
   detailLoad?: TaskDetailLoad;
   /** Ask for the whole task again after a failed read. */
   onRetryDetail?: () => void;
+  /** Catalog names by role key (for the «Proposed by» role and the specialist). */
+  roleNames?: import("./boardModel").RoleNameMap;
+  /**
+   * Participant names by id, from the workspace's own list (no extra
+   * request): a task proposed by a participant shows that person's name,
+   * never the id.
+   */
+  participants?: PwnAgentParticipant[];
+  /** Open another task in the panel (the review task of a reviewed task). */
+  onOpenTask?: (taskId: string) => void;
+  /**
+   * True when the server's autonomy says the run is paused (or pausing): an
+   * `in_progress` task reads «Paused», never «Working».
+   */
+  paused?: boolean;
 }
 
 /** Detail of the selected task, shown in the right panel instead of the chat. */
@@ -151,14 +175,64 @@ export function TaskDetail({
   areaLabel,
   specialist,
   onPatchStatus,
+  onDiscard,
   moveOptions,
   layout,
   onShowIn,
   detailLoad = "idle",
   onRetryDetail,
+  roleNames,
+  participants,
+  onOpenTask,
+  paused = false,
 }: TaskDetailProps) {
+  // Participant names by id, built from the workspace's own list (no request):
+  // an author that is a participant id reads as that person's name, never the id.
+  const participantNames: Record<string, string> = {};
+  for (const participant of participants ?? []) {
+    participantNames[participant.id] = participant.name;
+  }
+  const participantNameMap: ParticipantNameMap = participantNames;
+  // The discard dialog is its own component, mounted with `key={task.id}`:
+  // another task is another instance, so its draft and any late answer die
+  // with the old one.
+  //
+  // The open state remembers WHICH task it belongs to, never a bare boolean:
+  // this panel keeps its state across tasks (the parent mounts it without a
+  // `key`), and the dialog itself is unmounted the moment its task stops
+  // being discardable (a successful discard, or the task ending another way).
+  // A boolean would then stay true and reopen the dialog on the next task.
+  const [discardFor, setDiscardFor] = useState<string | null>(null);
+  // Legal discard transitions (contracts.py: proposed, in_progress,
+  // awaiting_human and blocked may go to `discarded`; done and discarded are
+  // terminal): `isFinishedTask` is the Web's own reading of that set.
+  const discardHandler = onDiscard;
+  const canDiscard = canEditBoard && discardHandler !== undefined && !isFinishedTask(task);
+  const discardOpen = canDiscard && discardFor === task.id;
+
+  // When the dialog is unmounted while it was open (its task stopped being
+  // discardable), the browser drops its focus to `body`. Send it to a control
+  // that is still on screen — the «Discard task…» button if it is there, the
+  // panel's header button otherwise — so the keyboard path is never lost.
+  const lastDiscardOpenRef = useRef(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (lastDiscardOpenRef.current && !discardOpen) {
+      const root = rootRef.current;
+      const active = document.activeElement;
+      const focusLost = active === null || active === document.body || !active.isConnected;
+      if (root !== null && focusLost) {
+        const fallback =
+          root.querySelector<HTMLElement>("[data-discard-trigger]") ??
+          document.querySelector<HTMLElement>("[data-detail-header] button[type='button']");
+        fallback?.focus();
+      }
+    }
+    lastDiscardOpenRef.current = discardOpen;
+  }, [discardOpen]);
+
   // Known statuses in words; an unknown one shows the server's own text as is.
-  const stateInfo = taskStateOf(task.status);
+  const stateInfo = taskStateOf(task.status, paused);
   const state = stateInfo.label;
   const paint = taskStatePaint(stateInfo.id);
   const truncated = task.summary_truncated === true;
@@ -202,14 +276,14 @@ export function TaskDetail({
     ["Host", task.host || "No host"],
     ["Priority", String(task.priority)],
     ["Created", formatDateTimeShort(task.created_at)],
-    ["Proposed by", createdByLabel(task.created_by)],
+    ["Proposed by", proposedByLabel(task.created_by, roleNames, participantNameMap)],
     [
       "Budget",
       task.budget === null ? "No budget" : `${task.budget} requests`,
     ],
   ];
   return (
-    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+    <div ref={rootRef} class="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div class="min-h-0 flex-1 space-y-4 overflow-y-auto p-3 text-xs">
         <button type="button" class={BTN} onClick={() => onShowIn(layout === "board" ? "graph" : "board")}>
           {layout === "board" ? "Show in graph" : "Show in board"}
@@ -246,6 +320,7 @@ export function TaskDetail({
             ))}
           </dl>
         </section>
+        <WaitingForYou task={task} />
         {task.question && (
           <section aria-label="Question">
             <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Question</h3>
@@ -325,32 +400,59 @@ export function TaskDetail({
             </a>
           </section>
         ) : null}
-        <section aria-label="Move task">
-          <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">State</h3>
-          {canEditBoard ? (
-            <label class="mt-1.5 flex items-center gap-2 text-neutral-300">
-              Move to
-              <select
-                id={`agents-task-move-${task.id}`}
-                name={`agents-task-move-${task.id}`}
-                aria-label={`Move task ${task.title} to a new status`}
-                value={task.status}
-                onInput={(event) =>
-                  onPatchStatus(task, event.currentTarget.value)
-                }
-                class="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 outline-none focus:border-primary-500"
+        <TaskReview task={task} roleNames={roleNames} onOpenTask={onOpenTask} />
+        {/* A finished task (done or discarded) is terminal on the server
+            (`contracts.py` `_LEGAL_TASK_TRANSITIONS`: both map to the empty
+            set, so a move answers 409 and a discard is not allowed): the
+            whole «State» section is not offered for it — no select with no
+            valid option, no discard button. */}
+        {!isFinishedTask(task) && (
+          <section aria-label="Move task">
+            <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">State</h3>
+            {canEditBoard ? (
+              <label class="mt-1.5 flex items-center gap-2 text-neutral-300">
+                Move to
+                <select
+                  id={`agents-task-move-${task.id}`}
+                  name={`agents-task-move-${task.id}`}
+                  aria-label={`Move task ${task.title} to a new status`}
+                  value={task.status}
+                  onInput={(event) =>
+                    onPatchStatus(task, event.currentTarget.value)
+                  }
+                  class="rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 outline-none focus:border-primary-500"
+                >
+                  {moveOptions.map((option) => (
+                    <option key={option.status} value={option.status}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <p class="mt-1.5 text-neutral-400">{state} — read-only in this run.</p>
+            )}
+            {canDiscard && (
+              <button
+                type="button"
+                class={`${BTN_DANGER} mt-1.5`}
+                data-discard-trigger="true"
+                onClick={() => setDiscardFor(task.id)}
               >
-                {moveOptions.map((option) => (
-                  <option key={option.status} value={option.status}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : (
-            <p class="mt-1.5 text-neutral-400">{state} — read-only in this run.</p>
-          )}
-        </section>
+                Discard task…
+              </button>
+            )}
+          </section>
+        )}
+        {canDiscard && discardHandler !== undefined && (
+          <DiscardTaskDialog
+            key={task.id}
+            open={discardOpen}
+            task={task}
+            onClose={() => setDiscardFor((forId) => (forId === task.id ? null : forId))}
+            onDiscard={discardHandler}
+          />
+        )}
         <p class="flex flex-wrap gap-1.5">
           <span class={CHIP_CLS}>#{task.id.slice(0, 8)}</span>
           {task.closed_at && (

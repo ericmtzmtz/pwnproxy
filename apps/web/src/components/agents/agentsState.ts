@@ -15,7 +15,13 @@ export type RunOrigin = "pwnagent" | "external" | "unknown";
 /** Central layout of the Workspace: Board (task by task) or Graph (who takes part). */
 export type AgentsLayout = "board" | "graph";
 
-/** Run statuses that never move again (D3): no writes, no relay. */
+/**
+ * Run statuses that never move again (D3): no writes, no relay.
+ *
+ * `paused` is NOT terminal: a paused run keeps its tasks and progress and
+ * resumes from its checkpoint, so it is neither closed nor does it hold the
+ * single active slot (another run can be kicked meanwhile).
+ */
 const TERMINAL_RUN_STATUSES = new Set([
   "completed",
   "failed",
@@ -134,6 +140,7 @@ function labelOr(map: LabelMap, value: string | null | undefined, unknown: strin
 const RUN_STATUS_LABELS: LabelMap = {
   running: "Running",
   awaiting_approval: "Waiting for approval",
+  paused: "Paused",
   completed: "Completed",
   failed: "Failed",
   stopped_on_proof: "Stopped on proof",
@@ -229,14 +236,20 @@ interface RunLike {
 
 /**
  * Preferred run when none is pinned: a live run first (`running`, then
- * `awaiting_approval`), else the newest one (the server lists newest
- * first).
+ * `awaiting_approval`), else a `paused` one (alive, waiting to resume), else
+ * the newest one (the server lists newest first).
+ *
+ * A `paused` run is NOT active — it does not hold the single slot and another
+ * run can be kicked meanwhile (`docs/api.md` "Pause and resume") — so it never
+ * wins over a running or waiting run; it is only preferred over a closed row.
  */
 export function defaultRunId(runs: Array<Pick<RunLike, "id" | "status">>): string | null {
   const running = runs.find((run) => run.status === "running");
   if (running) return running.id;
   const awaiting = runs.find((run) => run.status === "awaiting_approval");
   if (awaiting) return awaiting.id;
+  const paused = runs.find((run) => run.status === "paused");
+  if (paused) return paused.id;
   return runs[0]?.id ?? null;
 }
 
@@ -283,7 +296,6 @@ export interface WorkspaceCapabilities {
   canAddTask: boolean;
   canAddParticipant: boolean;
   canRunTurn: boolean;
-  canStop: boolean;
   canEndRun: boolean;
   /** Approvals stay decidable while the run is live, whatever its origin. */
   canDecideApprovals: boolean;
@@ -291,7 +303,18 @@ export interface WorkspaceCapabilities {
   showConversation: boolean;
 }
 
-/** What the Workspace may offer for a run of this origin and status. */
+/**
+ * What the Workspace may offer for a run of this origin and status.
+ *
+ * A paused run (`autonomy.state` = `paused` | `pausing`) keeps every write
+ * the server still accepts — chat, answers, task edits, «Run a turn»,
+ * approvals — because the server only holds the worker back: the loop checks
+ * the pause at its step boundaries (`is_run_paused`), the routes and the turn
+ * claim do not refuse a paused run. What a pause does NOT hold is the single
+ * active slot, so it never blocks a kick. Its tasks stay `in_progress` until
+ * the resume picks them up: the board's card state (`Paused`, never
+ * `Working`) is handled where the board is built (`taskStateOf`).
+ */
 export function workspaceCapabilities(
   origin: string | null | undefined,
   status: string | null | undefined,
@@ -303,11 +326,11 @@ export function workspaceCapabilities(
     terminal,
     notice: workspaceNotice(origin),
     canCompose: interactive,
+    // A paused run's worker is held; editing its board writes and is kept.
     canEditBoard: interactive,
     canAddTask: interactive,
     canAddParticipant: interactive,
     canRunTurn: interactive,
-    canStop: interactive,
     canEndRun: interactive,
     canDecideApprovals: !terminal,
     showBoard: normalized === "pwnagent",
@@ -384,20 +407,6 @@ const ROLE_LABELS: LabelMap = {
 
 export function roleLabel(role: string | null | undefined): string {
   return labelOr(ROLE_LABELS, role, "Unknown role");
-}
-
-/**
- * How a `created_by` style value reads: a known role key becomes its role
- * label (“orchestrator” -> "Orchestrator"), a snake/kebab token is
- * humanised, and a plain name (`Eric`) stays exactly as typed.
- */
-export function createdByLabel(value: string | null | undefined): string {
-  const raw = (value ?? "").trim();
-  if (!raw) return "Unknown";
-  const key = raw.toLowerCase();
-  if (Object.prototype.hasOwnProperty.call(ROLE_LABELS, key)) return roleLabel(key);
-  if (/[_-]/.test(raw)) return humanizeToken(raw);
-  return raw;
 }
 
 const TRIGGER_LABELS: LabelMap = {
@@ -561,21 +570,6 @@ export function budgetPercent(
   return Math.min(100, Math.max(0, Math.round(pct)));
 }
 
-export interface StopRunResult {
-  cancelled_queued: boolean;
-  flagged_running: boolean;
-}
-
-/** Plain-word outcome of `POST /pwnagent/runs/{id}/stop`. */
-export function formatStopResult(result: StopRunResult): string {
-  if (result.cancelled_queued && result.flagged_running) {
-    return "Queued turn cancelled and the running turn was flagged to stop.";
-  }
-  if (result.cancelled_queued) return "Queued turn cancelled.";
-  if (result.flagged_running) return "The running turn was flagged to stop.";
-  return "Nothing queued or running to stop.";
-}
-
 /** Whether a failed kick was the server refusing because a run is already active. */
 export function isActiveRunConflict(message: string | null | undefined): boolean {
   return (message ?? "").toLowerCase().includes("already active");
@@ -585,6 +579,9 @@ export function isActiveRunConflict(message: string | null | undefined): boolean
  * The run that holds the single active slot, if the list knows it: a
  * `running` run first, then `awaiting_approval` (the server refuses a new
  * kick while ANY run is live, external runs included).
+ *
+ * A `paused` run is not active: the server reports the active statuses as
+ * `running` and `awaiting_approval` only, so a paused run never blocks a kick.
  */
 export function activeBlockingRun(
   runs: Array<Pick<RunLike, "id" | "status" | "origin">>,

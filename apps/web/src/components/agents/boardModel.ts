@@ -126,12 +126,81 @@ export function specialistName(role: string | null | undefined, names?: RoleName
 }
 
 /**
+ * Participant name by participant id (`list_participants` / `PwnAgentState`
+ * `participants`): an id the workspace knows reads as that person's name.
+ */
+export type ParticipantNameMap = Readonly<Record<string, string>>;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Fixed `agent:<tag>` author strings that are NOT a specialist role: they are
+ * written by the server's own machinery, so they read in words and never as a
+ * specialist name.
+ * - `agent:proposal` (`proposals.py` `PROPOSAL_CREATED_BY`): the proposal pass.
+ * - `agent:verification` (`verification.py`): the automatic review pass.
+ */
+const AGENT_TAG_LABELS: Record<string, string> = {
+  proposal: "Agent proposal",
+  verification: "Automatic review",
+};
+
+/**
+ * How one task's `created_by` reads («Proposed by»), from the author strings
+ * the server publishes (`pwnagent/service.py` `_participant_item`,
+ * `orchestrator.py`, `proposals.py`, `verification.py`):
+ *
+ * - `agent:orchestrator` (any case, trimmed) -> "Orchestrator";
+ * - `agent:proposal` -> "Agent proposal" (not a specialist);
+ * - `agent:verification` -> "Automatic review" (not a specialist);
+ * - `agent:<role>` -> the specialist's name (`specialistName`);
+ * - a participant id that the workspace's participant list knows -> that
+ *   person's name (never the id itself);
+ * - any other uuid (a participant id the workspace does not know) ->
+ *   "A person";
+ * - the literal "human" (the server's default author when no participant
+ *   header was sent, `pwnagent.py` `DEFAULT_AUTHOR`) -> "A person";
+ * - another free-form name typed by a person -> as typed;
+ * - an unknown `kind:value` tag -> shown as is, never guessed;
+ * - empty -> "Unknown".
+ */
+export function proposedByLabel(
+  value: string | null | undefined,
+  names?: RoleNameMap,
+  participants?: ParticipantNameMap,
+): string {
+  const raw = (value ?? "").trim();
+  if (!raw) return "Unknown";
+  if (raw.toLowerCase().startsWith("agent:")) {
+    const role = raw.slice("agent:".length).trim();
+    if (!role) return raw;
+    const lower = role.toLowerCase();
+    if (lower === "orchestrator") return "Orchestrator";
+    const tag = AGENT_TAG_LABELS[lower];
+    if (tag !== undefined) return tag;
+    return specialistName(role, names);
+  }
+  if (UUID_RE.test(raw)) {
+    const known = (participants?.[raw] ?? "").trim();
+    if (known) return known;
+    for (const [id, name] of Object.entries(participants ?? {})) {
+      const trimmed = name.trim();
+      if (id.trim().toLowerCase() === raw.toLowerCase() && trimmed) return trimmed;
+    }
+    return "A person";
+  }
+  if (raw.toLowerCase() === "human") return "A person";
+  return raw;
+}
+
+/**
  * `unknown` is any status the server sent that this UI does not know yet: it
  * is shown with the server's own words and is neither working nor proposed.
  */
 export type TaskStateId =
   | "needs_you"
   | "working"
+  | "paused"
   | "blocked"
   | "proposed"
   | "done"
@@ -146,6 +215,7 @@ export interface TaskStateInfo {
 const TASK_STATES: Record<TaskStateId, TaskStateInfo> = {
   needs_you: { id: "needs_you", label: "Needs you" },
   working: { id: "working", label: "Working" },
+  paused: { id: "paused", label: "Paused" },
   blocked: { id: "blocked", label: "Blocked" },
   proposed: { id: "proposed", label: "Proposed" },
   done: { id: "done", label: "Done" },
@@ -159,11 +229,14 @@ const TASK_STATES: Record<TaskStateId, TaskStateInfo> = {
  * move. Any other server value keeps the server's own text (never a guessed
  * label) under `unknown`, which is not counted as working nor proposed.
  */
-export function taskStateOf(status: string | null | undefined): TaskStateInfo {
+export function taskStateOf(
+  status: string | null | undefined,
+  paused = false,
+): TaskStateInfo {
   const raw = (status ?? "").trim();
   switch (raw) {
     case "in_progress":
-      return TASK_STATES.working;
+      return paused ? TASK_STATES.paused : TASK_STATES.working;
     case "awaiting_human":
       return TASK_STATES.needs_you;
     case "blocked":
@@ -182,36 +255,38 @@ export function taskStateOf(status: string | null | undefined): TaskStateInfo {
 const STATE_ORDER: Record<TaskStateId, number> = {
   needs_you: 0,
   working: 1,
-  blocked: 2,
-  proposed: 3,
-  unknown: 4,
-  done: 5,
-  discarded: 6,
+  paused: 2,
+  blocked: 3,
+  proposed: 4,
+  unknown: 5,
+  done: 6,
+  discarded: 7,
 };
 
 /** Active states, in the order the board reads them. */
 export const ACTIVE_STATE_ORDER: ReadonlyArray<TaskStateId> = [
   "needs_you",
   "working",
+  "paused",
   "blocked",
   "proposed",
 ];
 
-/** Open (not finished) states, after the four active ones; `unknown` is open until proven otherwise. */
+/** Open (not finished) states, after the active ones; `unknown` is open until proven otherwise. */
 export const OPEN_STATE_ORDER: ReadonlyArray<TaskStateId> = [
   ...ACTIVE_STATE_ORDER,
   "unknown",
 ];
 
-export function isActiveTask(task: Pick<PwnAgentTask, "status">): boolean {
-  return STATE_ORDER[taskStateOf(task.status).id] < STATE_ORDER.done;
+export function isActiveTask(task: Pick<PwnAgentTask, "status">, paused = false): boolean {
+  return STATE_ORDER[taskStateOf(task.status, paused).id] < STATE_ORDER.done;
 }
 
-/** Active tasks: most urgent first (needs you, working, blocked, proposed), then priority, then oldest. */
-export function sortActiveTasks(tasks: PwnAgentTask[]): PwnAgentTask[] {
+/** Active tasks: most urgent first (needs you, working, paused, blocked, proposed), then priority, then oldest. */
+export function sortActiveTasks(tasks: PwnAgentTask[], paused = false): PwnAgentTask[] {
   return [...tasks].sort(
     (a, b) =>
-      STATE_ORDER[taskStateOf(a.status).id] - STATE_ORDER[taskStateOf(b.status).id] ||
+      STATE_ORDER[taskStateOf(a.status, paused).id] - STATE_ORDER[taskStateOf(b.status, paused).id] ||
       a.priority - b.priority ||
       a.created_at.localeCompare(b.created_at),
   );
@@ -252,7 +327,7 @@ export interface BoardGrouping {
 }
 
 /** Group a run's tasks by area of work (role), then by state. */
-export function groupBoard(tasks: PwnAgentTask[]): BoardGrouping {
+export function groupBoard(tasks: PwnAgentTask[], paused = false): BoardGrouping {
   const byArea = new Map<BoardAreaId, { active: PwnAgentTask[]; done: PwnAgentTask[]; discarded: PwnAgentTask[] }>();
   for (const area of BOARD_AREAS) {
     byArea.set(area.id, { active: [], done: [], discarded: [] });
@@ -260,7 +335,7 @@ export function groupBoard(tasks: PwnAgentTask[]): BoardGrouping {
   for (const task of tasks) {
     const bucket = byArea.get(areaOf(task.role).id);
     if (!bucket) continue;
-    const state = taskStateOf(task.status).id;
+    const state = taskStateOf(task.status, paused).id;
     if (state === "done") bucket.done.push(task);
     else if (state === "discarded") bucket.discarded.push(task);
     else bucket.active.push(task);
@@ -298,10 +373,12 @@ export function groupBoard(tasks: PwnAgentTask[]): BoardGrouping {
 }
 
 export interface BoardCounts {
-  /** Open tasks (needs you, working, blocked, proposed, unknown). */
+  /** Open tasks (needs you, working, paused, blocked, proposed, unknown). */
   active: number;
   needsYou: number;
   working: number;
+  /** `in_progress` tasks of a paused run: kept for the resume, not working. */
+  paused: number;
   blocked: number;
   proposed: number;
   /** Open tasks with a status this UI does not know (server text). */
@@ -310,16 +387,17 @@ export interface BoardCounts {
   discarded: number;
   /** Every task of the run. */
   total: number;
-  /** Areas with at least one active task (needs you, working, blocked, proposed). */
+  /** Areas with at least one active task (needs you, working, paused, blocked, proposed). */
   activeAreas: number;
 }
 
 /** The one count used by the run state chip, the columns, the drawer tabs and the Findings strip. */
-export function countTasks(tasks: PwnAgentTask[]): BoardCounts {
+export function countTasks(tasks: PwnAgentTask[], paused = false): BoardCounts {
   const counts: BoardCounts = {
     active: 0,
     needsYou: 0,
     working: 0,
+    paused: 0,
     blocked: 0,
     proposed: 0,
     unknown: 0,
@@ -330,9 +408,10 @@ export function countTasks(tasks: PwnAgentTask[]): BoardCounts {
   };
   const areasWithActive = new Set<BoardAreaId>();
   for (const task of tasks) {
-    const state = taskStateOf(task.status).id;
+    const state = taskStateOf(task.status, paused).id;
     if (state === "needs_you") counts.needsYou += 1;
     else if (state === "working") counts.working += 1;
+    else if (state === "paused") counts.paused += 1;
     else if (state === "blocked") counts.blocked += 1;
     else if (state === "proposed") counts.proposed += 1;
     else if (state === "unknown") counts.unknown += 1;
@@ -352,10 +431,12 @@ export interface AgentSummary {
   role: string;
   label: string;
   area: BoardArea;
-  /** Open cards (needs you, working, blocked, proposed, unknown), in reading order. */
+  /** Open cards (needs you, working, paused, blocked, proposed, unknown), in reading order. */
   active: PwnAgentTask[];
   needsYou: number;
   working: number;
+  /** `in_progress` tasks of a paused run: kept for the resume, not working. */
+  paused: number;
   blocked: number;
   proposed: number;
   unknown: number;
@@ -369,14 +450,15 @@ export interface AgentGrouping {
   empty: boolean;
 }
 
-/** Open-work rank of an agent: needs you, working, blocked, proposed, unknown, then finished only. */
+/** Open-work rank of an agent: needs you, working, paused, blocked, proposed, unknown, then finished only. */
 function agentRank(agent: AgentSummary): number {
   if (agent.needsYou > 0) return 0;
   if (agent.working > 0) return 1;
-  if (agent.blocked > 0) return 2;
-  if (agent.proposed > 0) return 3;
-  if (agent.unknown > 0) return 4;
-  return 5;
+  if (agent.paused > 0) return 2;
+  if (agent.blocked > 0) return 3;
+  if (agent.proposed > 0) return 4;
+  if (agent.unknown > 0) return 5;
+  return 6;
 }
 
 const AREA_INDEX: Record<BoardAreaId, number> = Object.fromEntries(
@@ -384,11 +466,13 @@ const AREA_INDEX: Record<BoardAreaId, number> = Object.fromEntries(
 ) as Record<BoardAreaId, number>;
 
 /**
- * Open cards per agent (role): needs you first, then working, blocked,
+ * Open cards per agent (role): needs you first, then working, paused, blocked,
  * proposed, unknown, and the agents with only finished tasks last; ties go by
  * area in BOARD_AREAS order and then by name. Discarded is counted apart.
+ * `paused` reads an `in_progress` task of a paused run as `paused`, never as
+ * `working` (the same flag `taskStateOf` takes for the cards).
  */
-export function groupAgents(tasks: PwnAgentTask[]): AgentGrouping {
+export function groupAgents(tasks: PwnAgentTask[], paused = false): AgentGrouping {
   const byRole = new Map<string, PwnAgentTask[]>();
   for (const task of tasks) {
     const key = (task.role ?? "").trim() || "unknown";
@@ -398,8 +482,8 @@ export function groupAgents(tasks: PwnAgentTask[]): AgentGrouping {
   }
   const agents: AgentSummary[] = [];
   for (const [role, list] of byRole) {
-    const states = list.map((task) => taskStateOf(task.status).id);
-    const active = sortActiveTasks(list.filter((task) => isActiveTask(task)));
+    const states = list.map((task) => taskStateOf(task.status, paused).id);
+    const active = sortActiveTasks(list.filter((task) => isActiveTask(task, paused)), paused);
     agents.push({
       role,
       label: specialistLabel(role),
@@ -407,6 +491,7 @@ export function groupAgents(tasks: PwnAgentTask[]): AgentGrouping {
       active,
       needsYou: states.filter((s) => s === "needs_you").length,
       working: states.filter((s) => s === "working").length,
+      paused: states.filter((s) => s === "paused").length,
       blocked: states.filter((s) => s === "blocked").length,
       proposed: states.filter((s) => s === "proposed").length,
       unknown: states.filter((s) => s === "unknown").length,
@@ -433,6 +518,7 @@ export function stateCountLabel(state: TaskStateId, count: number, statusText?: 
   const noun: Record<Exclude<TaskStateId, "unknown">, string> = {
     needs_you: "needs you",
     working: "working",
+    paused: "paused",
     blocked: "blocked",
     proposed: "proposed",
     done: "done",
@@ -443,12 +529,18 @@ export function stateCountLabel(state: TaskStateId, count: number, statusText?: 
 
 /**
  * Counts of open tasks per state in words, in board order. Unknown statuses
- * keep the server's own text: "2 awaiting_review".
+ * keep the server's own text: "2 awaiting_review". `paused` (the server's
+ * autonomy says the run is paused) reads an `in_progress` task as "paused",
+ * never as "working".
  */
-export function stateBreakdown(tasks: PwnAgentTask[], states: ReadonlyArray<TaskStateId>): string {
+export function stateBreakdown(
+  tasks: PwnAgentTask[],
+  states: ReadonlyArray<TaskStateId>,
+  paused = false,
+): string {
   const parts: string[] = [];
   for (const state of states) {
-    const matching = tasks.filter((task) => taskStateOf(task.status).id === state);
+    const matching = tasks.filter((task) => taskStateOf(task.status, paused).id === state);
     if (matching.length === 0) continue;
     const text = state === "unknown" ? taskStateOf(matching[0].status).label : undefined;
     parts.push(stateCountLabel(state, matching.length, text));
@@ -461,9 +553,13 @@ export function stateBreakdown(tasks: PwnAgentTask[], states: ReadonlyArray<Task
  * empty. The "N done" is counted here, so a column whose only finished tasks
  * are folded carries the count ONCE: the fold toggle reads "Finished" instead
  * of repeating "1 done".
+ *
+ * `paused` (the server's autonomy says the run is paused) reads the `in_progress`
+ * tasks of the column as "N paused", never "N working"; while `pausing` it stays
+ * false and they keep counting as working.
  */
-export function columnSummary(column: BoardColumn): string {
-  const parts = stateBreakdown(column.active, OPEN_STATE_ORDER).split(" · ").filter(Boolean);
+export function columnSummary(column: BoardColumn, paused = false): string {
+  const parts = stateBreakdown(column.active, OPEN_STATE_ORDER, paused).split(" · ").filter(Boolean);
   if (column.done.length > 0) parts.push(`${column.done.length} done`);
   if (column.discarded.length > 0) parts.push(`${column.discarded.length} discarded`);
   return parts.join(" · ");
@@ -475,13 +571,17 @@ export interface TaskMoveOption {
   label: string;
 }
 
+/**
+ * Options of the task "Move to" select. `discarded` is NOT here: discarding
+ * is its own action with an optional reason (`DiscardTaskDialog`, one path
+ * per action), never a silent option of the move select.
+ */
 export const TASK_MOVE_OPTIONS: ReadonlyArray<TaskMoveOption> = [
   { status: "proposed", label: "Proposed" },
   { status: "in_progress", label: "In progress" },
   { status: "awaiting_human", label: "Needs you" },
   { status: "blocked", label: "Blocked" },
   { status: "done", label: "Done" },
-  { status: "discarded", label: "Discarded" },
 ];
 
 export type BannerKind =
@@ -516,21 +616,28 @@ export interface BannerInput {
   loading: boolean;
   /** True when there is not even a run to talk about. */
   noRun?: boolean;
+  /**
+   * True when the server's `autonomy` says the run is `paused` or `pausing`:
+   * its `in_progress` tasks are held for the resume, so they are not working
+   * and no "working" headline is derived from them. Default false.
+   */
+  paused?: boolean;
 }
 
-/** Tasks that are actually being worked on: only `in_progress`. */
-function workingTasks(tasks: PwnAgentTask[]): PwnAgentTask[] {
-  return tasks.filter((task) => taskStateOf(task.status).id === "working");
+/** Tasks that are actually being worked on: only `in_progress` (none of a paused run). */
+function workingTasks(tasks: PwnAgentTask[], paused = false): PwnAgentTask[] {
+  return tasks.filter((task) => taskStateOf(task.status, paused).id === "working");
 }
 
 /**
  * "X - 2 agents working on <host>", "X and Y - 3 agents working",
  * "X - 1 agent working". Areas, agents and hosts come only from tasks with
  * `in_progress`: a task that is proposed, blocked or awaiting a person is not
- * being worked on. Empty string when nothing is in progress.
+ * being worked on. Empty string when nothing is in progress — a paused run
+ * has nothing in progress (`paused`), so its title is empty too.
  */
-export function workingTitle(tasks: PwnAgentTask[]): string {
-  const working = workingTasks(tasks);
+export function workingTitle(tasks: PwnAgentTask[], paused = false): string {
+  const working = workingTasks(tasks, paused);
   if (working.length === 0) return "";
   const areaIds: BoardAreaId[] = [];
   const hosts: string[] = [];
@@ -564,8 +671,8 @@ export function workingTitle(tasks: PwnAgentTask[]): string {
  * ("Auth tester") otherwise; the separator is always there, so the name and
  * the task title never run together.
  */
-export function activeDetail(tasks: PwnAgentTask[], names?: RoleNameMap): string {
-  const working = sortActiveTasks(workingTasks(tasks));
+export function activeDetail(tasks: PwnAgentTask[], names?: RoleNameMap, paused = false): string {
+  const working = sortActiveTasks(workingTasks(tasks, paused), paused);
   if (working.length === 0) return "";
   const shown = working
     .slice(0, 3)
@@ -690,8 +797,8 @@ export function boardBanner(input: BannerInput): BoardBanner {
     };
   }
 
-  const working = workingTasks(input.tasks).length;
-  const waiting = input.tasks.filter((task) => taskStateOf(task.status).id === "needs_you").length;
+  const working = workingTasks(input.tasks, input.paused).length;
+  const waiting = input.tasks.filter((task) => taskStateOf(task.status, input.paused).id === "needs_you").length;
   if (waiting > 0) {
     return {
       kind: "needs_you",
@@ -704,14 +811,14 @@ export function boardBanner(input: BannerInput): BoardBanner {
   if (working > 0) {
     return {
       kind: "running",
-      title: workingTitle(input.tasks),
-      detail: activeDetail(input.tasks),
+      title: workingTitle(input.tasks, input.paused),
+      detail: activeDetail(input.tasks, undefined, input.paused),
       approvalNote,
     };
   }
 
   // Open tasks (proposed, blocked, unknown) but nothing in progress.
-  const counts = countTasks(input.tasks);
+  const counts = countTasks(input.tasks, input.paused);
   const open = counts.active;
   const turn = input.lastTurn ?? null;
   const turnState = (turn?.state ?? "").trim();
@@ -1010,13 +1117,20 @@ export const TASK_FILTERS: ReadonlyArray<{ id: TaskFilterId; label: string }> = 
  * apart (and labelled Discarded on its row). `open` is every task still
  * open: needs you, working, blocked, proposed, unknown (= countTasks().active).
  */
-export function filterTasks(tasks: PwnAgentTask[], filter: TaskFilterId): PwnAgentTask[] {
-  const open = sortActiveTasks(tasks.filter(isActiveTask));
-  const done = sortFinishedTasks(tasks.filter((t) => taskStateOf(t.status).id === "done"));
-  const discarded = sortFinishedTasks(tasks.filter((t) => taskStateOf(t.status).id === "discarded"));
+export function filterTasks(
+  tasks: PwnAgentTask[],
+  filter: TaskFilterId,
+  paused = false,
+): PwnAgentTask[] {
+  const open = sortActiveTasks(
+    tasks.filter((task) => isActiveTask(task, paused)),
+    paused,
+  );
+  const done = sortFinishedTasks(tasks.filter((t) => taskStateOf(t.status, paused).id === "done"));
+  const discarded = sortFinishedTasks(tasks.filter((t) => taskStateOf(t.status, paused).id === "discarded"));
   switch (filter) {
     case "needs_you":
-      return open.filter((t) => taskStateOf(t.status).id === "needs_you");
+      return open.filter((t) => taskStateOf(t.status, paused).id === "needs_you");
     case "done":
       return [...done, ...discarded];
     case "all":
@@ -1027,8 +1141,8 @@ export function filterTasks(tasks: PwnAgentTask[], filter: TaskFilterId): PwnAge
 }
 
 /** Count shown on a filter chip; it is the same number the chip/columns use for that state. */
-export function filterCount(tasks: PwnAgentTask[], filter: TaskFilterId): number {
-  return filterTasks(tasks, filter).length;
+export function filterCount(tasks: PwnAgentTask[], filter: TaskFilterId, paused = false): number {
+  return filterTasks(tasks, filter, paused).length;
 }
 
 /** What a station (an area of work) shows in the graph. */
@@ -1038,6 +1152,7 @@ export type AreaStationState =
   | "blocked"
   | "needs_you"
   | "working"
+  | "paused"
   | "done"
   | "discarded"
   | "unknown";
@@ -1055,13 +1170,19 @@ export type AreaStationState =
  * A finished task next to an open one does not make the station `done`: it
  * only counts when ALL of the area's tasks are finished. Discarded tasks
  * count as finished (they are closed, not open work).
+ *
+ * With the run paused an `in_progress` task reads `paused`; a task waiting for
+ * the person (`needs_you`) still wins over it: the person CAN answer during a
+ * pause, so the station keeps saying what they can do. Same order as
+ * `taskStateOf` / `sortActiveTasks` (`STATE_ORDER`).
  */
-export function areaStationState(column: BoardColumn): AreaStationState {
+export function areaStationState(column: BoardColumn, paused = false): AreaStationState {
   if (column.total === 0) return "empty";
   if (column.active.length === 0) return column.done.length > 0 ? "done" : "discarded";
-  const states = column.active.map((task) => taskStateOf(task.status).id);
+  const states = column.active.map((task) => taskStateOf(task.status, paused).id);
   if (states.includes("working")) return "working";
   if (states.includes("needs_you")) return "needs_you";
+  if (states.includes("paused")) return "paused";
   if (states.includes("blocked")) return "blocked";
   if (states.includes("proposed")) return "proposed";
   return "unknown";

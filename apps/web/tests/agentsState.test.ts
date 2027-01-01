@@ -23,7 +23,6 @@ import {
   candidateStatusLabel,
   chatAuthorLabel,
   chatScrollAction,
-  createdByLabel,
   decideCursorStep,
   effectiveRunStatus,
   newRunBlockNotice,
@@ -39,7 +38,6 @@ import {
   eventsLabel,
   eventTypeLabel,
   formatHostBudget,
-  formatStopResult,
   humanizeToken,
   chatComposerState,
   isActiveRunConflict,
@@ -78,6 +76,7 @@ test("humanizeToken: snake_case and kebab-case become capitalised words", () => 
 test("runStatusLabel: every contract status in words, unknown falls back, missing says so", () => {
   assert.equal(runStatusLabel("running"), "Running");
   assert.equal(runStatusLabel("awaiting_approval"), "Waiting for approval");
+  assert.equal(runStatusLabel("paused"), "Paused");
   assert.equal(runStatusLabel("completed"), "Completed");
   assert.equal(runStatusLabel("failed"), "Failed");
   assert.equal(runStatusLabel("stopped_on_proof"), "Stopped on proof");
@@ -86,6 +85,33 @@ test("runStatusLabel: every contract status in words, unknown falls back, missin
   assert.equal(runStatusLabel("pending_cleanup"), "Pending cleanup");
   assert.equal(runStatusLabel(""), "Unknown status");
   assert.equal(runStatusLabel(null), "Unknown status");
+});
+
+test("a paused run is not terminal and does not hold the active slot: another run can be kicked", () => {
+  // The server's active statuses are `running` and `awaiting_approval` only:
+  // a paused run is alive (it resumes from its checkpoint), not closed.
+  assert.equal(isTerminalRunStatus("paused"), false);
+  assert.deepEqual(
+    activeBlockingRun([
+      { id: "paused-1", status: "paused", origin: "pwnagent" },
+      { id: "done", status: "completed", origin: "pwnagent" },
+    ]),
+    null,
+  );
+  // A paused run stays in the list, but a live run still wins the default.
+  assert.equal(
+    defaultRunId([
+      { id: "paused-1", status: "paused" },
+      { id: "live", status: "running" },
+    ]),
+    "live",
+  );
+  // Nothing active: a paused run (alive, waiting to resume) still beats a
+  // closed row; only when nothing is alive does the newest row win.
+  assert.equal(defaultRunId([{ id: "done", status: "completed" }, { id: "paused-1", status: "paused" }]), "paused-1");
+  assert.equal(defaultRunId([{ id: "done", status: "completed" }, { id: "failed", status: "failed" }]), "done");
+  // The effective status keeps a paused status when the list says paused.
+  assert.equal(effectiveRunStatus("paused", "paused"), "paused");
 });
 
 test("event types, roles, triggers, turn states and task statuses are in words", () => {
@@ -347,7 +373,6 @@ test("workspace capabilities: a live pwnagent run gets every control", () => {
     canAddTask: true,
     canAddParticipant: true,
     canRunTurn: true,
-    canStop: true,
     canEndRun: true,
     canDecideApprovals: true,
     showBoard: true,
@@ -364,7 +389,6 @@ test("workspace capabilities: a live external run only decides approvals", () =>
     canAddTask: false,
     canAddParticipant: false,
     canRunTurn: false,
-    canStop: false,
     canEndRun: false,
     canDecideApprovals: true,
     showBoard: false,
@@ -381,7 +405,6 @@ test("workspace capabilities: a terminal run hides every write action", () => {
     assert.equal(caps.canAddTask, false, status);
     assert.equal(caps.canAddParticipant, false, status);
     assert.equal(caps.canRunTurn, false, status);
-    assert.equal(caps.canStop, false, status);
     assert.equal(caps.canEndRun, false, status);
     assert.equal(caps.canDecideApprovals, false, status);
     // Read-only views of the pwnagent run stay visible.
@@ -396,7 +419,6 @@ test("workspace capabilities: an unknown origin is read-only with its own notice
   assert.equal(caps.terminal, false);
   assert.equal(caps.notice, "Run origin is unknown: controls are hidden to stay safe");
   assert.equal(caps.canCompose, false);
-  assert.equal(caps.canStop, false);
   assert.equal(caps.canEndRun, false);
   assert.equal(caps.showBoard, false);
   assert.equal(caps.canDecideApprovals, true);
@@ -496,26 +518,7 @@ test("isOverBudget and budgetPercent clamp to the declared limit", () => {
   assert.equal(budgetPercent(null, 100), 0);
 });
 
-/* ---------- stop result, conflicts, title and errors ---------- */
-
-test("formatStopResult explains every boolean combination", () => {
-  assert.equal(
-    formatStopResult({ cancelled_queued: true, flagged_running: true }),
-    "Queued turn cancelled and the running turn was flagged to stop.",
-  );
-  assert.equal(
-    formatStopResult({ cancelled_queued: true, flagged_running: false }),
-    "Queued turn cancelled.",
-  );
-  assert.equal(
-    formatStopResult({ cancelled_queued: false, flagged_running: true }),
-    "The running turn was flagged to stop.",
-  );
-  assert.equal(
-    formatStopResult({ cancelled_queued: false, flagged_running: false }),
-    "Nothing queued or running to stop.",
-  );
-});
+/* ---------- conflicts, title and errors ---------- */
 
 test("isActiveRunConflict only matches the already-active refusal", () => {
   assert.equal(isActiveRunConflict("A pwnagent run is already active"), true);
@@ -582,16 +585,6 @@ test("chatAuthorLabel names agent and system roles in words and leaves people un
   assert.equal(chatAuthorLabel("", "human"), "Human");
   assert.equal(chatAuthorLabel("", "agent"), "Unknown author");
   assert.equal(chatAuthorLabel(null, null), "Unknown author");
-});
-
-test("createdByLabel words role keys and keeps people as typed", () => {
-  assert.equal(createdByLabel("orchestrator"), "Orchestrator");
-  assert.equal(createdByLabel("chain_builder"), "Chain builder");
-  assert.equal(createdByLabel("api-audit"), "Api audit");
-  assert.equal(createdByLabel("Eric"), "Eric");
-  assert.equal(createdByLabel("mary ann"), "mary ann");
-  assert.equal(createdByLabel(""), "Unknown");
-  assert.equal(createdByLabel(null), "Unknown");
 });
 
 test("effectiveRunStatus: a terminal status wins from either source", () => {
