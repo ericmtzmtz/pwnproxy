@@ -2326,6 +2326,20 @@ the list and the detail can never disagree.
 - The `pwnagent.board` WebSocket notification is unchanged: it still carries the full task row
   plus `session_id`.
 
+### Relaunch a blocked task (`POST /api/v1/pwnagent/board/{task_id}/redispatch`)
+
+Sends a `blocked` task back to `proposed` **keeping its saved progress** (`agent_state`), so it
+continues instead of starting over. Token `full`, no body; answers `200 {task}`.
+
+- In an active run it also queues a `manual` turn (or joins the one already queued). In a paused
+  run the task only becomes `proposed`: it runs after the run is resumed.
+- Every task of the board and of the task detail carries `can_redispatch` (boolean) and
+  `redispatch_blocked_reason` (`null` when it can be relaunched, else the server's text). The
+  route uses the same decision, so show the button only from `can_redispatch`.
+- `404 Task not found`; `409` without an active session; `409` `{detail: {code, text}}` with
+  `not_blocked` (the task is not blocked, also the loser of two simultaneous calls) or
+  `run_closed` (the run is terminal).
+
 ### Tool catalog (`GET /api/v1/pwnagent/tools`)
 
 Contract: `openspec/changes/pwnagent-framework-gaps/contracts/tools-catalog-api.md`. Any token
