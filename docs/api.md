@@ -2313,6 +2313,17 @@ and is not counted, and neither is a grant for a name the catalog does not publi
 configurable. Everything else in that response is unchanged, and `PUT /{key}/tools` still
 stores `deny` rows the same way (sending `deny` is equivalent to not having the tool).
 
+### Saved progress (`agent_state`, autonomy D2)
+
+The task checkpoint (`hunt_tasks.agent_state`, the same field the loop checkpoints after every
+step) holds **only the conversation**: the system message is saved as the placeholder marker
+`<<<PWNPROXY-PROGRESS-PREFIX>>>`. The role prompt, its skills and the scope block are **not**
+stored; on resume they are rebuilt from the task's fixed `role_version` snapshot plus the live
+scope (or the live role, with an `on_role_snapshot_missing` event, when the snapshot row is gone).
+Tool permissions are always read live. A checkpoint saved in the old format (prompt + skills +
+scope block) is still read: the old prompt is replaced, never duplicated nor sent next to the new
+one. The 64 KB cap on one checkpoint still applies.
+
 ### Schedules and external messages
 
 Five more routes under `/api/v1/pwnagent` cover scheduling (`hunt_schedules`, D9) and messages

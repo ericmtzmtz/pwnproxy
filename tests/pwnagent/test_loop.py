@@ -1284,8 +1284,12 @@ async def test_oldest_tool_results_are_pruned_in_the_saved_copy_only(make_env):
 
 @pytest.mark.asyncio
 async def test_state_too_large_blocks_without_writing_the_row(make_env):
-    env = await make_env(system_prompt="y" * 70_000)
-    fake = FakeLLMClient([_resp(calls=[_call("c1", "search_flows", {"host": "example.com"})])])
+    env = await make_env()
+    # Autonomy D2: the saved checkpoint no longer stores the prompt. A huge
+    # tool-call argument stays in the assistant message (arguments are never
+    # pruned), so the checkpoint exceeds the cap even after pruning.
+    calls = [_call("c1", "search_flows", {"host": "example.com/" + "q" * 70_000})]
+    fake = FakeLLMClient([_resp(calls=calls)])
     result = await _loop(env, fake).run(env.task_id)
     assert result == LoopResult(
         outcome=LoopOutcome.BLOCKED,

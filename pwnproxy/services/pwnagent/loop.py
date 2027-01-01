@@ -78,7 +78,7 @@ from pwnproxy.ai.llm.models import (
     response_hit_cap,
 )
 from pwnproxy.services.hunt.sanitize import sanitize_text, sanitize_value
-from pwnproxy.services.pwnagent import lifecycle
+from pwnproxy.services.pwnagent import lifecycle, progress
 from pwnproxy.services.pwnagent.content_guard import scan_content_flags, strip_hidden_chars
 from pwnproxy.services.pwnagent.evidence_handover import evidence_block
 from pwnproxy.services.pwnagent.first_prompt_context import compact_map_block
@@ -162,31 +162,10 @@ _PREVIEW_CHARS = 200
 #: Marker left when a tool answer is cut to TOOL_OUTPUT_MAX_BYTES.
 _TRUNCATION_MARKER = "\n…[truncated]"
 #: Delimiters of the scope-and-task block inside the system message (own
-#: lines). The block is rewritten on resume, so the delimiters are what
+#: lines). The block is rebuilt on resume, so the delimiters are what
 #: identifies it without reading the scope text itself.
 _SCOPE_BEGIN = "<<<PWNPROXY-SCOPE-BEGIN>>>"
 _SCOPE_END = "<<<PWNPROXY-SCOPE-END>>>"
-#: First line of a scope block written before the delimiters existed
-#: (checkpoints already in ``agent_state`` must still resume).
-_SCOPE_LEGACY_HEADER = "Scope and task:"
-
-
-def _find_legacy_scope_block(content: str) -> int | None:
-    """Start index of a pre-delimiter scope block in *content*, or ``None``.
-
-    The legacy block was appended as the last paragraph of the system
-    message (after the role prompt and its skills, joined with ``\\n\\n``),
-    so the signature is the header starting a paragraph; the LAST such
-    occurrence wins because anything imitating it in a prompt or skill comes
-    before the genuine block. The replacement then covers the tail.
-    """
-    signature = f"\n\n{_SCOPE_LEGACY_HEADER}\n"
-    index = content.rfind(signature)
-    if index != -1:
-        return index + 2
-    if content.startswith(f"{_SCOPE_LEGACY_HEADER}\n"):
-        return 0
-    return None
 #: Answer given to a call that was interrupted while running after being
 #: approved: it may have reached the target, so it is never re-executed and
 #: the model is told to check the current state first.
@@ -890,10 +869,10 @@ class SpecialistLoop:
         """The scope-and-task block of the system message, built from the LIVE scope.
 
         Delimited by :data:`_SCOPE_BEGIN` / :data:`_SCOPE_END` on their own
-        lines so :meth:`_refresh_scope_block` can replace exactly this block
-        on resume, whatever a role prompt or a skill contains (those are
-        editable data and may imitate the text; the genuine block is always
-        appended after them, so the last marker pair is the one).
+        lines so the block is identifiable on resume, whatever a role prompt or
+        a skill contains (those are editable data and may imitate the text; the
+        genuine block is always appended after them, so the last marker pair is
+        the one).
 
         *offers_propose_task* says whether ``propose_task`` is really offered
         to this task (not a review and the role's tool catalog allows it): the
@@ -982,48 +961,6 @@ class SpecialistLoop:
         if str(task.get("kind") or "") == TASK_KIND_REVIEW:
             return False
         return await self._agents.get_tool_mode(role, PROPOSE_TASK_TOOL) != "deny"
-
-    def _refresh_scope_block(
-        self,
-        history: list[LLMMessage],
-        task: dict[str, Any],
-        goal: str | None = None,
-        *,
-        offers_propose_task: bool = True,
-        is_explorer: bool = False,
-    ) -> None:
-        """Rewrite the scope block of the system message with the live scope.
-
-        Runs at start (nothing to do there: :meth:`_fresh_history` built the
-        block) and again on every resume, because the scope may have been
-        edited — or the session switched — while the task was paused, and the
-        checkpoint still holds the text built earlier.
-
-        Replaces the block in place: same message, same position, the rest of
-        the history untouched. The block is located by its marker pair (last
-        occurrence: prompts and skills come first and may imitate it). A
-        checkpoint written before the markers existed is located by the
-        legacy ``Scope and task:`` header starting a paragraph (the block
-        was appended last, after the prompt and its skills), and its whole
-        tail is replaced.
-        """
-        if not history or history[0].role != "system":
-            return
-        content = history[0].content
-        block = self._scope_block(
-            task, goal, offers_propose_task=offers_propose_task, is_explorer=is_explorer
-        )
-        begin = content.rfind(_SCOPE_BEGIN)
-        end = content.find(_SCOPE_END, begin) if begin != -1 else -1
-        if begin != -1 and end != -1:
-            new_content = content[:begin] + block + content[end + len(_SCOPE_END) :]
-        else:
-            legacy = _find_legacy_scope_block(content)
-            if legacy is None:
-                return
-            new_content = content[:legacy] + block
-        if new_content != content:
-            history[0] = history[0].model_copy(update={"content": new_content})
 
     async def _run_goal(self, run_id: str) -> str | None:
         """The run's goal text (its first human message), or ``None``.
@@ -1458,6 +1395,10 @@ class SpecialistLoop:
                 is written for this save.
         """
         serialized = _serialize_state(state)
+        # D2: the saved progress holds the conversation only -- never the role
+        # prompt, its skills nor the scope block. On resume the system message
+        # is rebuilt from the role version and the live scope.
+        progress.strip_built_prefix(serialized["history"])
         sanitized = sanitize_value(serialized)
         # The encoded provider state must survive patch_task's own
         # sanitize_value pass byte-identical (that pass is idempotent on the
@@ -2608,18 +2549,16 @@ class SpecialistLoop:
         if not state.history:
             state.history = await self._fresh_history(task, agent, role, goal, snapshot)
         else:
-            # Resumed from a checkpoint: rewrite the scope block with the
-            # scope in force now (it may have been edited or the session
-            # switched while the task was paused). The offer of propose_task
-            # is re-read for the same reason: a person may have changed the
-            # role's tool mode mid-task.
-            self._refresh_scope_block(
-                state.history,
-                task,
-                goal,
-                offers_propose_task=await self._propose_task_is_offered(task, role),
-                is_explorer=is_explorer,
-            )
+            # Resumed from a checkpoint (D2): the system message is rebuilt from
+            # the role version and the live scope, never from the stored one.
+            # An old-format checkpoint still holds the old prompt and skills;
+            # they are replaced, so the old prompt is not duplicated nor sent
+            # next to the new one.
+            fresh = await self._fresh_history(task, agent, role, goal, snapshot)
+            if state.history and state.history[0].role == "system":
+                state.history[0] = progress.system_message(fresh[0].content)
+            else:
+                state.history.insert(0, fresh[0])
         resolved = await self._resolve_loop_model(role, model_llm, model_legacy)
         if not resolved.usable and not self._pinned_model_fallback:
             return self._make_result(
