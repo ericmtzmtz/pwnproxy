@@ -16,7 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from pwnproxy.services.hunt.service import HuntService
-from pwnproxy.services.hunt.storage import HuntStorage
+from pwnproxy.services.hunt.storage import HuntRunORM, HuntStorage
 from pwnproxy.services.pwnagent.storage import HuntTurnORM, PwnAgentStorage
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.api_token import SCOPE_AGENT, write_token
@@ -258,6 +258,104 @@ class TestStateAutonomy:
             "limits": None,
             "usage": None,
         }
+
+    def test_closed_run_autonomy_carries_closed_by_person_end_reason(self, pwnagent_app):
+        """A run closed by a person publishes ``end_reason`` as ``{code, text}``."""
+        client = pwnagent_app.client
+        run_id = _kick(client)["run"]["id"]
+        asyncio.run(
+            HuntService(pwnagent_app.engine).close_run(
+                run_id, status="completed", end_reason="closed_by_person"
+            )
+        )
+        state = client.get(f"{BASE}/state", params={"run_id": run_id}).json()
+        assert (
+            state["run"]["status"],
+            state["run"]["autonomy"]["state"],
+            state["run"]["autonomy"]["end_reason"],
+        ) == (
+            "completed",
+            "closed",
+            {"code": "closed_by_person", "text": "Closed by a person"},
+        )
+
+    def test_swept_run_autonomy_carries_the_inactive_end_reason(self, pwnagent_app):
+        """An ``inactive``-ended run publishes that code with its text.
+
+        The sweep itself recording ``inactive`` is covered in
+        ``tests/hunt/test_service.py``; here the row is set to the state the
+        sweep leaves it in, so this test proves the API publishes it.
+        """
+        client = pwnagent_app.client
+        run_id = _kick(client)["run"]["id"]
+
+        async def _swept() -> None:
+            factory = async_sessionmaker(pwnagent_app.engine, expire_on_commit=False)
+            async with factory() as session:
+                row = await session.get(HuntRunORM, run_id)
+                assert row is not None
+                row.status = "abandoned"
+                row.ended_at = "2026-12-31T00:00:00+00:00"
+                row.end_reason = "inactive"
+                await session.commit()
+
+        asyncio.run(_swept())
+        state = client.get(f"{BASE}/state", params={"run_id": run_id}).json()
+        assert (
+            state["run"]["status"],
+            state["run"]["autonomy"]["state"],
+            state["run"]["autonomy"]["end_reason"],
+        ) == (
+            "abandoned",
+            "closed",
+            {"code": "inactive", "text": "Ended after a period without activity"},
+        )
+
+    def test_ended_row_without_end_reason_publishes_null(self, pwnagent_app):
+        """A run that ended before the column existed publishes ``null``."""
+        client = pwnagent_app.client
+        run_id = _kick(client)["run"]["id"]
+
+        async def _legacy_end() -> None:
+            factory = async_sessionmaker(pwnagent_app.engine, expire_on_commit=False)
+            async with factory() as session:
+                row = await session.get(HuntRunORM, run_id)
+                assert row is not None
+                row.status = "completed"
+                row.ended_at = "2026-12-31T00:00:00+00:00"
+                row.end_reason = None
+                await session.commit()
+
+        asyncio.run(_legacy_end())
+        state = client.get(f"{BASE}/state", params={"run_id": run_id}).json()
+        assert (
+            state["run"]["status"],
+            state["run"]["autonomy"]["state"],
+            state["run"]["autonomy"]["end_reason"],
+        ) == ("completed", "closed", None)
+
+    def test_terminal_row_with_unknown_end_reason_publishes_null(self, pwnagent_app):
+        """An ``end_reason`` code this server does not know publishes ``null``."""
+        client = pwnagent_app.client
+        run_id = _kick(client)["run"]["id"]
+
+        async def _unknown_code() -> None:
+            factory = async_sessionmaker(pwnagent_app.engine, expire_on_commit=False)
+            async with factory() as session:
+                row = await session.get(HuntRunORM, run_id)
+                assert row is not None
+                row.status = "completed"
+                row.ended_at = "2026-12-31T00:00:00+00:00"
+                row.end_reason = "some_future_code"
+                await session.commit()
+
+        asyncio.run(_unknown_code())
+        state = client.get(f"{BASE}/state", params={"run_id": run_id}).json()
+        assert (
+            state["run"]["status"],
+            state["run"]["autonomy"]["state"],
+            state["run"]["autonomy"]["end_reason"],
+        ) == ("completed", "closed", None)
 
     def test_state_external_run_has_null_autonomy(self, pwnagent_app):
         client = pwnagent_app.client

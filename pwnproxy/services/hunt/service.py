@@ -1,7 +1,8 @@
 """Hunt run service: the single mutation point for ``hunt.db`` (D3).
 
-Every write to ``hunt_runs.status`` / ``ended_at`` / ``summary`` happens here
-— no other module touches those columns. Reads and writes to the other three
+Every write to ``hunt_runs.status`` / ``ended_at`` / ``summary`` /
+``end_reason`` happens here — no other module touches those columns. Reads and
+writes to the other three
 tables (``hunt_events``, ``hunt_chain_candidates``, ``hunt_approvals``) also
 live here, so the lazy abandonment sweep (D3.1) and the lifecycle hooks
 (D12) always see a consistent picture inside the same transaction.
@@ -80,6 +81,12 @@ logger = logging.getLogger(__name__)
 #: (D3.1). Module constant, not configurable — the design review fixed both
 #: the mechanism and the value.
 HUNT_STALE_MINUTES = 60
+
+#: ``end_reason`` code of a run ended by the stale sweep (no activity for
+#: ``HUNT_STALE_MINUTES``).
+END_REASON_INACTIVE = "inactive"
+#: ``end_reason`` code of a run closed by a person through ``POST /close``.
+END_REASON_CLOSED_BY_PERSON = "closed_by_person"
 
 #: Fixed, never-echoing 404/409 detail strings (house style, see
 #: ``DISCARD_NOT_FOUND_DETAIL`` in
@@ -220,6 +227,7 @@ def _run_item(row: HuntRunORM, last_event_id: int | None) -> dict[str, Any]:
         "pause_by": row.pause_by,
         "pause_reason": row.pause_reason,
         "pause_since": row.pause_since,
+        "end_reason": row.end_reason,
     }
 
 
@@ -422,7 +430,11 @@ class HuntService:
             result = await session.execute(
                 update(HuntRunORM)
                 .where(HuntRunORM.id == run_id, HuntRunORM.status == HuntStatus.RUNNING.value)
-                .values(status=HuntStatus.ABANDONED.value, ended_at=now)
+                .values(
+                    status=HuntStatus.ABANDONED.value,
+                    ended_at=now,
+                    end_reason=END_REASON_INACTIVE,
+                )
             )
             if _rowcount(result) == 0:
                 await session.rollback()
@@ -716,7 +728,12 @@ class HuntService:
         return HuntChange(item=envelope, events=sweep_events)
 
     async def close_run(
-        self, run_id: str, *, status: str, summary: str | None = None
+        self,
+        run_id: str,
+        *,
+        status: str,
+        summary: str | None = None,
+        end_reason: str | None = None,
     ) -> HuntChange:
         """Terminate a run: ``completed`` / ``failed`` / ``stopped_on_proof`` (D3, D7).
 
@@ -724,6 +741,13 @@ class HuntService:
         and writes ``summary`` — the only place it is ever written. Does NOT
         trigger the lazy sweep: a client actively closing its own run is, by
         definition, not the run the sweep would have abandoned.
+
+        ``end_reason`` is an optional code written in this same transaction,
+        next to ``status``/``ended_at``. This service does not know who is
+        closing the run, so it does not claim one by default: the caller
+        passes :data:`END_REASON_CLOSED_BY_PERSON` only when a person closed
+        it, and ``None`` for any other caller (an agent closing its own run
+        leaves ``None``).
 
         Raises:
             HuntRunNotFound: Unknown run id (404).
@@ -738,6 +762,7 @@ class HuntService:
                 raise HuntRunTerminal(RUN_TERMINAL_DETAIL) from None
             run.status = new_status.value
             run.ended_at = utc_now_iso()
+            run.end_reason = end_reason
             run.summary = sanitized_summary
             await self._cancel_pending_approval(session, run_id)
             event_row = await self._insert_system_event(

@@ -57,6 +57,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from pwnproxy.services.hunt.contracts import InvalidCandidateTransition
 from pwnproxy.services.hunt.sanitize import FieldTooLarge, check_field_size
 from pwnproxy.services.hunt.service import (
+    END_REASON_CLOSED_BY_PERSON,
     CandidateConfirmationBlocked,
     HuntApprovalConflict,
     HuntApprovalNotFound,
@@ -66,6 +67,7 @@ from pwnproxy.services.hunt.service import (
     HuntService,
 )
 from pwnproxy.services.pwnagent.events_bus import publish_hunt_events
+from pwnproxy.shared.api_token import SCOPE_AGENT
 from pwnproxy.shared.db import FlowRecord
 from pwnproxy.shared.findings.storage import FindingStorage
 from pwnproxy.transport.rest.auth import require_scope
@@ -525,11 +527,20 @@ async def close_run(
 
     ``summary`` is written here and ONLY here. Cancels the run's pending
     approval, if any, in the same transaction as the close.
+
+    ``end_reason`` records who closed it: a ``full`` token (a person's own
+    action) writes ``closed_by_person``; the ``agent`` token (an external
+    agent closing its own run) leaves it ``null``.
     """
     context = _resolve_hunt_context(request)
+    end_reason = (
+        None
+        if _scope_of(request) == SCOPE_AGENT
+        else END_REASON_CLOSED_BY_PERSON
+    )
     try:
         change = await context.service.close_run(
-            run_id, status=body.status, summary=body.summary
+            run_id, status=body.status, summary=body.summary, end_reason=end_reason
         )
     except HuntRunNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

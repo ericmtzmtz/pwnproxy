@@ -323,6 +323,7 @@ class TestRuns:
                 "pause_by": None,
                 "pause_reason": None,
                 "pause_since": None,
+                "end_reason": None,
             },
             {"runs": [created], "total": 1},
             created,
@@ -382,9 +383,37 @@ class TestRuns:
             f"{BASE}/runs/{run_id}/close", json={"status": "completed", "summary": "done"}
         )
         body = closed.json()
-        assert (closed.status_code, body["status"], body["summary"], body["ended_at"] is not None) == (
-            200, "completed", "done", True,
+        assert (
+            closed.status_code,
+            body["status"],
+            body["summary"],
+            body["ended_at"] is not None,
+            body["end_reason"],
+        ) == (200, "completed", "done", True, "closed_by_person")
+
+    def test_close_with_the_agent_token_leaves_end_reason_null(self, hunt_app, agent_headers):
+        """Only a person's close records ``closed_by_person``: an external
+        agent closing its own run (``agent`` token) leaves ``end_reason`` null,
+        while the same call with the ``full`` token keeps the code."""
+        client = hunt_app.client
+        agent_run = _create_run(client)["id"]
+        person_run = _create_run(client)["id"]
+        agent_closed = client.post(
+            f"{BASE}/runs/{agent_run}/close",
+            json={"status": "completed"},
+            headers=agent_headers,
         )
+        person_closed = client.post(
+            f"{BASE}/runs/{person_run}/close", json={"status": "completed"}
+        )
+        assert (
+            agent_closed.status_code,
+            agent_closed.json()["status"],
+            agent_closed.json()["end_reason"],
+            person_closed.status_code,
+            person_closed.json()["status"],
+            person_closed.json()["end_reason"],
+        ) == (200, "completed", None, 200, "completed", "closed_by_person")
 
     def test_close_rejects_non_terminal_status(self, hunt_app):
         client = hunt_app.client
