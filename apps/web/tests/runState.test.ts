@@ -489,6 +489,44 @@ test("runTimeView: a paused run freezes the readout (ticks false) and does not c
   });
   assert.equal(timeOf(noFigure, { nowMs: NOW }).elapsedText, "No data");
   assert.equal(timeOf(noFigure).ticks, false);
+  // The server's working time (`autonomy.usage.duration_s`, `docs/api.md`)
+  // wins over the pause stamp while paused; `elapsed_seconds` is not part of
+  // the contract and never stands in for it.
+  const withUsage = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({ usage: { duration_s: 42 } }),
+  });
+  assert.equal(withUsage.time.frozenElapsedSeconds, 42);
+  assert.equal(timeOf(withUsage, { nowMs: NOW + 3_600_000 }).elapsedText, "42s");
+  const legacyName = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({
+      usage: { elapsed_seconds: 42 } as unknown as RunAutonomy["usage"],
+    }),
+  });
+  assert.equal(legacyName.time.frozenElapsedSeconds, 10);
 });
 
 test("end_reason: a closed run shows the server's sentence verbatim, as the closed banner detail and the view field", () => {
