@@ -31,6 +31,7 @@ from pwnproxy.transport.rest import (
     proxy,
     pwnagent,
     pwnagent_lessons,
+    pwnagent_limits,
     pwnagent_reports,
     pwnagent_schedules,
     repeater,
@@ -131,6 +132,7 @@ app.include_router(pwnagent)
 app.include_router(agent_policies)
 app.include_router(pwnagent_schedules)
 app.include_router(pwnagent_lessons)
+app.include_router(pwnagent_limits)
 app.include_router(pwnagent_reports)
 app.include_router(external_tools)
 app.include_router(notifications)

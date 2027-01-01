@@ -36,6 +36,8 @@ EXPECTED_TABLES = {
     # D11 repeat cutoff: the one reopen per line per run.
     "hunt_line_reopens",
     "pwnagent_background_jobs",
+    # Self-cleanup memory: resources a run created with a POST.
+    "hunt_created_resources",
 }
 
 #: Hunt's own four tables -- D1's additive pass must coexist with these in

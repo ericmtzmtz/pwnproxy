@@ -21,6 +21,7 @@ from pwnproxy.transport.rest.plugins import router as plugins
 from pwnproxy.transport.rest.proxy import router as proxy
 from pwnproxy.transport.rest.pwnagent import router as pwnagent
 from pwnproxy.transport.rest.pwnagent_lessons import router as pwnagent_lessons
+from pwnproxy.transport.rest.pwnagent_limits import router as pwnagent_limits
 from pwnproxy.transport.rest.pwnagent_reports import router as pwnagent_reports
 from pwnproxy.transport.rest.pwnagent_schedules import router as pwnagent_schedules
 from pwnproxy.transport.rest.repeater import router as repeater
@@ -56,6 +57,7 @@ __all__ = [
     "proxy",
     "pwnagent",
     "pwnagent_lessons",
+    "pwnagent_limits",
     "pwnagent_reports",
     "pwnagent_schedules",
     "repeater",

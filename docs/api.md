@@ -2403,6 +2403,36 @@ and is not counted, and neither is a grant for a name the catalog does not publi
 configurable. Everything else in that response is unchanged, and `PUT /{key}/tools` still
 stores `deny` rows the same way (sending `deny` is equivalent to not having the tool).
 
+### Run limits and mode (`GET`/`PUT /api/v1/pwnagent/limits`)
+
+The default mode and limits of PwnAgent runs. They are global (one row in `agents.db`) and both
+routes work **without an active session**. This version only stores and publishes them: nothing
+enforces these values yet.
+
+| Method and path | Body | Answer |
+|---|---|---|
+| `GET /api/v1/pwnagent/limits` | — (any token) | `200 {mode, modes, limits}` |
+| `PUT /api/v1/pwnagent/limits` | `{mode?, limits?: {key: number \| null}}` (token `full`; `agent` → `403`) | the same body as `GET` |
+
+- `mode` is `ask_me` (factory default) or `yolo`; `modes` lists both as `{id, label}`.
+- `limits` is a list in display order. Each entry carries its effective value, its factory value,
+  its bounds and the modes that require it:
+
+| Key | Unit | Factory | Range |
+|---|---|---|---|
+| `cost_usd` | USD (the only one that accepts decimals) | 5 | 0.5–500 |
+| `duration_s` | seconds | 14400 | 600–259200 |
+| `llm_calls` | model calls | 1000 | 10–50000 |
+| `requests_per_host` | requests | 1000 | 1–100000 |
+| `idle_turns` | turns without progress | 5 | 1–50 |
+
+- `PUT` changes only what is sent; `null` restores the factory value of that limit. An unknown
+  key or mode, a value out of range, a boolean or `NaN` is a `422` `{detail: {field, message}}`
+  that names the field and its range, and **nothing** of that request is saved.
+- The factory value of `cost_usd` and `idle_turns` is replaced by `[pwnagent]
+  max_cost_per_run_usd` and `max_turns_without_human` when `config.toml` sets them explicitly and
+  they are in range; an out-of-range config value is ignored with a log warning.
+
 ### Saved progress (`agent_state`, autonomy D2)
 
 The task checkpoint (`hunt_tasks.agent_state`, the same field the loop checkpoints after every
@@ -2682,15 +2712,19 @@ gate**: reads accept any token, writes need `full`. Error order: body `422` → 
 | Method and path | Body | Answer |
 |---|---|---|
 | `GET /api/v1/agents/policies` | — | `200 {data: [policy]}` (ordered by id) |
-| `POST /api/v1/agents/policies` | `{role?, tool?, host_glob?, method?, effect, reason?, enabled?}` | `201 policy` |
+| `POST /api/v1/agents/policies` | `{role?, tool?, host_glob?, method?, except_methods?, effect, reason?, enabled?}` | `201 policy` |
 | `GET /api/v1/agents/policies/{policy_id}` | — | `200 policy`; `404 No policy with id <id>` |
 | `PUT /api/v1/agents/policies/{policy_id}` | same body as `POST` (a full replace) | `200 policy`; `404` when unknown |
 | `DELETE /api/v1/agents/policies/{policy_id}` | — | `204`; `404` when unknown |
 
-- A policy is `{id, role, tool, host_glob, method, effect, reason, enabled}`. **`effect` is only
-  `ask` or `deny`** (`allow` is `422`: a policy can never loosen a role's own mode). At least one
-  filter is required (`role`, `tool`, `host_glob` or `method`; none → `422`). `method` is an HTTP
-  method token (`422` otherwise) and is stored uppercased; `reason` is capped at 500 chars;
+- A policy is `{id, role, tool, host_glob, method, except_methods, effect, reason, enabled}`.
+  **`effect` is `ask`, `ask_person` or `deny`** (`allow` is `422`: a policy can never loosen a
+  role's own mode). `ask_person` marks a question only a person may answer; today every `ask`
+  already waits for a person. At least one filter is required (`role`, `tool`, `host_glob`,
+  `method` or `except_methods`; none → `422`). `method` is an HTTP method token (`422`
+  otherwise) and is stored uppercased. `except_methods` is a non-empty list of method tokens and
+  means "every method except these"; it cannot be combined with `method` (`422`). `reason` is
+  capped at 500 chars;
   `host_glob` at 253. Unknown body fields are `422`. **`tool` must be a real registry tool and
   `role` a role of the catalog** (`422` naming the value: a policy that names something that
   never matches would make the author believe the target is protected). `host_glob` is a
@@ -2700,9 +2734,14 @@ gate**: reads accept any token, writes need `full`. Error order: body `422` → 
 - `policies` is a **reserved role key**: `POST /api/v1/agents` answers `422` for it (a role with
   that name would be unreachable, its routes shadowed by `/api/v1/agents/policies`).
 - **The fold, at call time:** the effective permission is the strictest of the role's tool mode,
-  every enabled policy covering the call, and the `pre_tool` hooks (`deny` > `ask` > `allow`).
-  `host_glob` and `method` are judged against the call's real target(s), compared with the host
-  lowercased and its trailing dot stripped. A **`local` tool never matches a `host_glob`/`method`
+  every enabled policy covering the call, and the `pre_tool` hooks (`deny` > `ask_person` > `ask`
+  > `allow`).
+  `host_glob`, `method` and `except_methods` are judged against the call's real target(s),
+  compared with the host lowercased and its trailing dot stripped. For `replay_flow` that is the
+  request that will really be sent: the stored flow merged with the call's changes. The method
+  counts as **unknown** when the flow cannot be read, when the request carries a method override
+  (`X-HTTP-Method-Override` and its variants, or a `_method` parameter) or when a GET/HEAD has a
+  body; an unknown method matches both `method` and `except_methods`. A **`local` tool never matches a `host_glob`/`method`
   filter** (it sends no traffic: `{method: DELETE, deny}` does not touch `list_flows`/`ask_human`;
   a role/tool-only policy does reach it). A `request` call that cannot say where it goes
   (`server_judged` with no target, or an extractor that raised) matches any host/method filter —

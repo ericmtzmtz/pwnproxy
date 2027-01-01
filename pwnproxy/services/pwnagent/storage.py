@@ -424,6 +424,7 @@ class PwnAgentStorage:
         this one at module level, hence the deferred import).
         """
         import pwnproxy.services.pwnagent.reports  # noqa: F401  (registers hunt_reports)
+        import pwnproxy.services.pwnagent.self_cleanup  # noqa: F401  (registers hunt_created_resources)
 
         async with self._engine.begin() as conn:
             await conn.run_sync(
@@ -447,8 +448,15 @@ class PwnAgentStorage:
         """
         added = 0
         from pwnproxy.services.pwnagent.reports import HuntReportORM  # registers hunt_reports
+        from pwnproxy.services.pwnagent.self_cleanup import (
+            HuntCreatedResourceORM,  # registers hunt_created_resources
+        )
 
-        tables: tuple[Table, ...] = (*_ALL_TABLES, cast(Table, HuntReportORM.__table__))
+        tables: tuple[Table, ...] = (
+            *_ALL_TABLES,
+            cast(Table, HuntReportORM.__table__),
+            cast(Table, HuntCreatedResourceORM.__table__),
+        )
         async with self._engine.begin() as conn:
             for table in tables:
                 result = await conn.execute(

@@ -91,6 +91,7 @@ __all__ = [
     "AgentNotFoundError",
     "AgentORM",
     "AgentRecord",
+    "AgentRunLimitsORM",
     "AgentSkillORM",
     "AgentSkillRecord",
     "AgentToolORM",
@@ -210,6 +211,23 @@ class AgentDefaultsORM(AgentsBase):
     """
 
     __tablename__ = "agent_defaults"
+
+    key: Mapped[str] = mapped_column(String(60), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[str] = mapped_column(String(40), default=_utc_now_iso)
+
+
+class AgentRunLimitsORM(AgentsBase):
+    """PwnAgent run limits and mode, one key/value row: ``agent_run_limits``.
+
+    Same shape as :class:`AgentDefaultsORM` (and created on an old ``agents.db``
+    by ``create_all`` in the additive migration): one row, ``key =
+    "run-limits"``, ``value`` = JSON of ``{"mode": str, "limits": {key: number}}``
+    holding ONLY what the user saved. A missing row means "nothing saved": every
+    limit and the mode read from their factory values.
+    """
+
+    __tablename__ = "agent_run_limits"
 
     key: Mapped[str] = mapped_column(String(60), primary_key=True)
     value: Mapped[str] = mapped_column(Text, default="")
@@ -383,6 +401,35 @@ def _llm_from_column(raw: str | None) -> dict[str, str | None]:
     return out
 
 
+#: The one limit whose value is a decimal (see ``services/pwnagent/run_limits``).
+_COST_LIMIT_KEY = "cost_usd"
+
+
+def _run_limits_from_column(raw: str | None) -> dict[str, Any]:
+    """Decode the ``agent_run_limits.value`` JSON into ``{"mode", "limits"}``."""
+    out: dict[str, Any] = {"mode": None, "limits": {}}
+    if not raw:
+        return out
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return out
+    if not isinstance(data, dict):
+        return out
+    mode = data.get("mode")
+    if isinstance(mode, str) and mode != "":
+        out["mode"] = mode
+    limits = data.get("limits")
+    if isinstance(limits, dict):
+        for key, value in limits.items():
+            if isinstance(key, str) and isinstance(value, (int, float)) and not isinstance(value, bool):
+                if key == _COST_LIMIT_KEY:
+                    # The catalogue allows decimals for cost_usd only.
+                    value = float(value) if not isinstance(value, float) else value
+                out["limits"][key] = value
+    return out
+
+
 def _agent_to_record(row: AgentORM) -> AgentRecord:
     return AgentRecord(
         key=row.key,
@@ -499,9 +546,23 @@ class AgentsStorage:
                     if column.name in existing or column.primary_key:
                         continue
                     ddl = _column_ddl(column)
-                    await conn.execute(
-                        text(f"ALTER TABLE {table.name} ADD COLUMN {column.name} {ddl}")
-                    )
+                    try:
+                        await conn.execute(
+                            text(f"ALTER TABLE {table.name} ADD COLUMN {column.name} {ddl}")
+                        )
+                    except Exception as exc:  # noqa: BLE001 - only the duplicate-column race is tolerated
+                        # Two stores can migrate the same file at once (the role
+                        # catalog and the policy store both open agents.db): the
+                        # other one just added this column and the error message
+                        # says so. Every other failure is real and re-raised.
+                        if "duplicate column name" not in str(exc).lower():
+                            raise
+                        logger.info(
+                            "Migrated %s table: %s column already added by another store",
+                            table.name,
+                            column.name,
+                        )
+                        continue
                     added += 1
                     logger.info("Migrated %s table: added %s column", table.name, column.name)
         return added
@@ -1386,6 +1447,38 @@ class AgentsStorage:
             if row is None:
                 session.add(
                     AgentDefaultsORM(key="agent-defaults", value=encoded, updated_at=_utc_now_iso())
+                )
+            else:
+                row.value = encoded
+                row.updated_at = _utc_now_iso()
+            await session.commit()
+        return payload
+
+    # -- run limits (PwnAgent-wide, one key/value row) ----------------------
+
+    async def get_run_limits(self) -> dict[str, Any]:
+        """What the user saved for the run limits, as stored.
+
+        Returns:
+            ``{"mode": str | None, "limits": {key: number}}`` — a missing row or
+            an unreadable value yields ``{"mode": None, "limits": {}}`` (the
+            caller applies the factory defaults). Only keys the user saved
+            appear; a key that was restored to default is absent.
+        """
+        await self.create_table()
+        async with self._factory() as session:
+            row = await session.get(AgentRunLimitsORM, "run-limits")
+            return _run_limits_from_column(row.value if row is not None else None)
+
+    async def set_run_limits(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Save the run limits payload (``{"mode", "limits"}``) as given."""
+        await self.create_table()
+        encoded = json.dumps(payload, sort_keys=True)
+        async with self._factory() as session:
+            row = await session.get(AgentRunLimitsORM, "run-limits")
+            if row is None:
+                session.add(
+                    AgentRunLimitsORM(key="run-limits", value=encoded, updated_at=_utc_now_iso())
                 )
             else:
                 row.value = encoded

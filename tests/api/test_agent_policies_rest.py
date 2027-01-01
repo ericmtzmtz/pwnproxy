@@ -103,6 +103,90 @@ def mcp_policies_app(policies_app, tmp_path, monkeypatch):
             delattr(app.state, "mcp_manager")
 
 
+class TestExceptMethodsAndAskPerson:
+    """Design D8 / contract §8: ``except_methods`` and ``ask_person`` over REST."""
+
+    def test_create_with_except_methods_returns_the_stored_list(self, policies_app):
+        response = policies_app.client.post(
+            BASE,
+            json={
+                "role": "api-audit",
+                "tool": "replay_flow",
+                "except_methods": ["get", "GET", "head"],
+                "effect": "ask",
+                "reason": "everything but GET",
+            },
+        )
+        assert response.status_code == 201, response.text
+        assert response.json() == {
+            "id": 1,
+            "role": "api-audit",
+            "tool": "replay_flow",
+            "host_glob": None,
+            "method": None,
+            "except_methods": ["GET", "HEAD"],
+            "effect": "ask",
+            "reason": "everything but GET",
+            "enabled": True,
+        }
+
+    def test_except_methods_with_method_is_422(self, policies_app):
+        response = policies_app.client.post(
+            BASE, json={"tool": "replay_flow", "method": "GET", "except_methods": ["POST"]}
+        )
+        assert response.status_code == 422
+        assert "mutually exclusive" in response.text
+
+    def test_empty_except_methods_is_422(self, policies_app):
+        response = policies_app.client.post(BASE, json={"tool": "replay_flow", "except_methods": []})
+        assert response.status_code == 422
+        assert "must not be empty" in response.text
+
+    def test_bad_item_in_except_methods_is_422(self, policies_app):
+        response = policies_app.client.post(
+            BASE, json={"tool": "replay_flow", "except_methods": ["GET", "P0ST"]}
+        )
+        assert response.status_code == 422
+        assert "except_methods must be an HTTP method token" in response.text
+
+    def test_ask_person_effect_is_accepted(self, policies_app):
+        response = policies_app.client.post(
+            BASE, json={"tool": "replay_flow", "effect": "ask_person"}
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["effect"] == "ask_person"
+
+    def test_agent_token_cannot_write_except_methods_or_ask_person(self, policies_app, agent_headers):
+        client = policies_app.client
+        created = client.post(
+            BASE, json={"tool": "repeater_send", "except_methods": ["GET"], "effect": "ask_person"}
+        )
+        assert created.status_code == 201, created.text
+        post = client.post(
+            BASE,
+            json={"tool": "repeater_send", "except_methods": ["GET"], "effect": "ask_person"},
+            headers=agent_headers,
+        )
+        put = client.put(
+            f"{BASE}/{created.json()['id']}",
+            json={"tool": "repeater_send", "except_methods": ["GET"], "effect": "ask_person"},
+            headers=agent_headers,
+        )
+        assert (post.status_code, put.status_code) == (403, 403)
+
+    def test_put_replaces_except_methods(self, policies_app):
+        created = policies_app.client.post(
+            BASE, json={"tool": "replay_flow", "except_methods": ["GET"], "effect": "ask"}
+        ).json()
+        response = policies_app.client.put(
+            f"{BASE}/{created['id']}",
+            json={"tool": "replay_flow", "except_methods": ["GET", "HEAD"], "effect": "ask_person"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["except_methods"] == ["GET", "HEAD"]
+        assert response.json()["effect"] == "ask_person"
+
+
 class TestGates:
     def test_no_token_is_401(self, policies_app):
         response = TestClient(app).get(BASE)
@@ -162,6 +246,7 @@ class TestCreate:
             "tool": "repeater_send",
             "host_glob": "*.example.com",
             "method": "POST",
+            "except_methods": None,
             "effect": "deny",
             "reason": "no POSTs",
             "enabled": True,
@@ -179,7 +264,7 @@ class TestCreate:
             BASE, json={"tool": "repeater_send", "effect": "allow"}
         )
         assert response.status_code == 422
-        assert "effect must be 'ask' or 'deny'" in response.text
+        assert "effect must be 'ask', 'ask_person' or 'deny'" in response.text
 
     def test_no_filter_is_422(self, policies_app):
         response = policies_app.client.post(BASE, json={"effect": "deny"})
@@ -233,6 +318,7 @@ class TestCreate:
             "tool": "mcp.files.read",
             "host_glob": None,
             "method": None,
+            "except_methods": None,
             "effect": "ask",
             "reason": "",
             "enabled": True,
@@ -299,6 +385,7 @@ class TestReadUpdateDelete:
             "tool": "repeater_send",
             "host_glob": None,
             "method": None,
+            "except_methods": None,
             "effect": "ask",
             "reason": "r2",
             "enabled": False,
