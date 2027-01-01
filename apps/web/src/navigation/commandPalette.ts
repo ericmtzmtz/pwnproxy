@@ -34,6 +34,8 @@ export type PaletteCommand = {
 /** Extra sections that are pages but not top-level nav items. */
 const EXTRA_GOTO: Array<{ href: string; label: string; group: string }> = [
   { href: "/agents/roles", label: "Agent roles", group: "Agents" },
+  { href: "/agents/lessons", label: "Agent lessons", group: "Agents" },
+  { href: "/agents/schedules", label: "Agent schedules", group: "Agents" },
 ];
 
 export const THEME_COMMANDS: ReadonlyArray<{ preference: ThemePreference; label: string }> = [
@@ -62,9 +64,11 @@ const SYNONYMS: Record<string, string[]> = {
   // No "theme": it would make "theme" open Settings ahead of the Theme rows.
   "/settings": ["settings", "config", "configuration", "preferences", "options"],
   "/agents/roles": ["roles", "role", "agent roles", "agents roles", "catalog", "skills", "specialists"],
+  "/agents/lessons": ["lessons", "lesson", "memory", "learned"],
+  "/agents/schedules": ["schedules", "schedule", "cron", "timer", "recurring"],
 };
 
-/** The static command list: nav items in display order + Agent roles + themes. */
+/** The static command list: nav items in display order + the Agent settings pages + themes. */
 export function buildCommands(): PaletteCommand[] {
   const goto: PaletteCommand[] = NAV_ITEMS.map((item) => ({
     id: `goto:${item.href}`,

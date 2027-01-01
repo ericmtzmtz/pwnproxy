@@ -65,7 +65,8 @@ export function groupHeadingId(heading: string): string {
 
 /**
  * The nav href that should carry aria-current="page" for a page path.
- * `/agents/roles` belongs to Agents; every other path must match exactly.
+ * Any `/agents/...` page (roles, lessons, schedules) belongs to Agents;
+ * every other path must match exactly.
  */
 export function activeHrefFor(current: string): string | null {
   if (NAV_ITEMS.some((item) => item.href === current)) return current;

@@ -28,6 +28,7 @@ import type {
   ScheduleKind,
 } from "@/api/schedules/types";
 import { formatTimestamp } from "@/utils/formatTimestamp";
+import { CatalogTabs } from "./CatalogTabs";
 import {
   ACTION_WORDS,
   EMPTY_IDS,
@@ -439,6 +440,7 @@ export function SchedulesPage() {
 
   return (
     <div>
+      <CatalogTabs current="schedules" />
       <div class="mb-6 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 class="text-xl font-bold text-neutral-50">Schedules</h1>

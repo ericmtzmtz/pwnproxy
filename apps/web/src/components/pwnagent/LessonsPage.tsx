@@ -11,6 +11,7 @@ import {
   LINK_BTN,
   SELECT_CLS,
 } from "@/components/agents/agentsUi";
+import { CatalogTabs } from "./CatalogTabs";
 import {
   activateLesson,
   archiveLesson,
@@ -504,6 +505,7 @@ export function LessonsPage() {
 
   const title = (
     <div class="mb-4">
+      <CatalogTabs current="lessons" />
       <h1 ref={titleRef} tabIndex={-1} class="inline-block text-xl font-bold text-neutral-50 outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400">
         Lessons
       </h1>
