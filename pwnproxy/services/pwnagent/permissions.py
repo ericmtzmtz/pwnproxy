@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -81,17 +82,24 @@ from sqlalchemy import Boolean, Integer, String, Text, delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.orm import Mapped, mapped_column
 
-from pwnproxy.services.agents.storage import AgentsBase
+from pwnproxy.services.agents.storage import AgentsBase, AgentsStorage
+from pwnproxy.services.pwnagent.request_method import (
+    RequestMethod,
+    repeater_send_method,
+    replay_flow_method,
+)
 from pwnproxy.services.pwnagent.tool_contract import RequestTarget, ToolDefinition
 from pwnproxy.services.session.host_judgment import host_part, url_host
 
 logger = logging.getLogger(__name__)
 
 #: Policy effects allowed (``allow`` is rejected: a policy only hardens).
-POLICY_EFFECTS: frozenset[str] = frozenset({"ask", "deny"})
+POLICY_EFFECTS: frozenset[str] = frozenset({"ask", "ask_person", "deny"})
 
 #: Order, most strict first (same fold as lifecycle's hooks).
-DECISION_ORDER: dict[str, int] = {"allow": 0, "ask": 1, "deny": 2}
+#: ``ask_person`` is stricter than ``ask`` (it goes to a person even in an
+#: autonomous run) and softer than ``deny``.
+DECISION_ORDER: dict[str, int] = {"allow": 0, "ask": 1, "ask_person": 2, "deny": 3}
 
 #: Maximum length of a policy reason (plain text, never echoed into the tool).
 MAX_REASON_CHARS = 500
@@ -125,6 +133,10 @@ class AgentPolicyORM(AgentsBase):
     host_glob: Mapped[str | None] = mapped_column(String(253), nullable=True, default=None)
     #: HTTP method, case-insensitive; ``None`` = any method.
     method: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    #: Design D8 «everything except»: a JSON list of uppercased HTTP methods;
+    #: ``None`` = not a method-exclusion policy. Covers every call whose method
+    #: is NOT in the list or cannot be determined. Exclusive with ``method``.
+    except_methods: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
     effect: Mapped[str] = mapped_column(String(10), default="deny")
     reason: Mapped[str] = mapped_column(Text, default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -142,6 +154,7 @@ class AgentPolicyRecord:
     effect: str
     reason: str
     enabled: bool
+    except_methods: tuple[str, ...] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -150,6 +163,7 @@ class AgentPolicyRecord:
             "tool": self.tool,
             "host_glob": self.host_glob,
             "method": self.method,
+            "except_methods": list(self.except_methods) if self.except_methods is not None else None,
             "effect": self.effect,
             "reason": self.reason,
             "enabled": self.enabled,
@@ -167,6 +181,7 @@ class PolicyInput:
     effect: str = "deny"
     reason: str = ""
     enabled: bool = True
+    except_methods: tuple[str, ...] | None = None
 
 
 def _clean_optional(value: Any, name: str) -> str | None:
@@ -210,22 +225,32 @@ def validate_host_glob(value: str) -> str:
     return _normalize_host(value)
 
 
+def _method_token(value: str, *, name: str) -> str:
+    """One HTTP method filter: letters only, at most 16 chars, uppercased."""
+    if not value.isalpha() or len(value) > 16:
+        raise PolicyValidationError(f"{name} must be an HTTP method token (letters, up to 16 chars)")
+    return value.upper()
+
+
 def validate_policy(
     *,
     role: str | None = None,
     tool: str | None = None,
     host_glob: str | None = None,
     method: str | None = None,
+    except_methods: Sequence[str] | None = None,
     effect: str = "deny",
     reason: str | None = "",
     enabled: bool = True,
 ) -> PolicyInput:
     """Validate and normalize one policy; raise :class:`PolicyValidationError`.
 
-    Rules (spec ``agent-lifecycle-policies``):
-    - at least ONE filter (role, tool, host_glob, method);
-    - ``effect`` only ``ask``/``deny``;
-    - ``method`` a lowercase HTTP token (letters, up to 16 chars);
+    Rules (spec ``agent-lifecycle-policies`` + design D8):
+    - at least ONE filter (role, tool, host_glob, method, except_methods);
+    - ``effect`` only ``ask``/``ask_person``/``deny``;
+    - ``method`` a method token (letters, up to 16 chars);
+    - ``except_methods`` a NON-EMPTY list of method tokens, exclusive with
+      ``method``; uppercased and deduplicated (first occurrence order);
     - ``host_glob`` is a host-only pattern: no scheme, port, path or spaces
       (``https://pay.example.test`` would never match and the author would
       think the target was protected);
@@ -235,18 +260,25 @@ def validate_policy(
     tool_value = _clean_optional(tool, "tool")
     host_value = _clean_optional(host_glob, "host_glob")
     method_value = _clean_optional(method, "method")
-    if role_value is None and tool_value is None and host_value is None and method_value is None:
+    except_value = _clean_except_methods(except_methods)
+    if (
+        role_value is None
+        and tool_value is None
+        and host_value is None
+        and method_value is None
+        and except_value is None
+    ):
         raise PolicyValidationError(
-            "a policy needs at least one filter: role, tool, host_glob or method"
+            "a policy needs at least one filter: role, tool, host_glob, method or except_methods"
         )
     if not isinstance(effect, str) or effect not in POLICY_EFFECTS:
-        raise PolicyValidationError("effect must be 'ask' or 'deny'")
+        raise PolicyValidationError("effect must be 'ask', 'ask_person' or 'deny'")
     if host_value is not None:
         host_value = validate_host_glob(host_value)
     if method_value is not None:
-        if not method_value.isalpha() or len(method_value) > 16:
-            raise PolicyValidationError("method must be an HTTP method token (letters, up to 16 chars)")
-        method_value = method_value.upper()
+        method_value = _method_token(method_value, name="method")
+    if method_value is not None and except_value is not None:
+        raise PolicyValidationError("method and except_methods are mutually exclusive")
     if reason is None:
         reason_value = ""
     elif not isinstance(reason, str):
@@ -263,7 +295,45 @@ def validate_policy(
         effect=effect,
         reason=reason_value,
         enabled=bool(enabled),
+        except_methods=except_value,
     )
+
+
+def _clean_except_methods(value: Sequence[str] | None) -> tuple[str, ...] | None:
+    """Validate the ``except_methods`` list: non-empty, tokens only, deduplicated.
+
+    ``None`` means the policy is not a method-exclusion one. A non-list, an
+    empty list, a blank or non-token item all raise: a list that looks like a
+    protection and would never match is refused (same rule as ``host_glob``).
+    """
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise PolicyValidationError("except_methods must be a list of HTTP method tokens")
+    if not value:
+        raise PolicyValidationError("except_methods must not be empty (use method for one method)")
+    methods: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise PolicyValidationError("except_methods must be a list of HTTP method tokens")
+        token = _method_token(item.strip(), name="except_methods")
+        if token not in methods:
+            methods.append(token)
+    return tuple(methods)
+
+
+def _decode_except_methods(raw: str | None) -> tuple[str, ...] | None:
+    """Read the stored JSON list back (``None`` when absent or unreadable)."""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        logger.warning("unreadable except_methods column; treating the policy as a method exclusion")
+        return None
+    if not isinstance(data, list):
+        return None
+    return tuple(str(item).upper() for item in data if isinstance(item, str) and item.strip())
 
 
 def _policy_record(row: AgentPolicyORM) -> AgentPolicyRecord:
@@ -276,6 +346,7 @@ def _policy_record(row: AgentPolicyORM) -> AgentPolicyRecord:
         effect=row.effect,
         reason=row.reason,
         enabled=row.enabled,
+        except_methods=_decode_except_methods(row.except_methods),
     )
 
 
@@ -299,13 +370,17 @@ class AgentPoliciesStorage:
         return self._engine
 
     async def create_table(self) -> None:
-        """Create ``agent_policies`` when missing. Idempotent, additive."""
+        """Create ``agent_policies`` and apply the additive migration.
+
+        Delegates to :meth:`AgentsStorage.create_table` so an old ``agents.db``
+        whose ``agent_policies`` table predates ``except_methods`` gains the
+        column even when nobody opened the role catalog first. Idempotent.
+        """
         if self._ready:
             return
         async with self._lock:
             if not self._ready:
-                async with self._engine.begin() as conn:
-                    await conn.run_sync(AgentsBase.metadata.create_all)
+                await AgentsStorage(self._engine).create_table()
                 self._ready = True
 
     async def list_policies(self, *, enabled_only: bool = False) -> list[AgentPolicyRecord]:
@@ -334,6 +409,11 @@ class AgentPoliciesStorage:
                 tool=policy.tool,
                 host_glob=policy.host_glob,
                 method=policy.method,
+                except_methods=(
+                    json.dumps(list(policy.except_methods))
+                    if policy.except_methods is not None
+                    else None
+                ),
                 effect=policy.effect,
                 reason=policy.reason,
                 enabled=policy.enabled,
@@ -354,6 +434,9 @@ class AgentPoliciesStorage:
             row.tool = policy.tool
             row.host_glob = policy.host_glob
             row.method = policy.method
+            row.except_methods = (
+                json.dumps(list(policy.except_methods)) if policy.except_methods is not None else None
+            )
             row.effect = policy.effect
             row.reason = policy.reason
             row.enabled = policy.enabled
@@ -396,6 +479,11 @@ class EffectivePermission:
     ``hardened`` is True when the strictest term is NOT the role's own mode:
     what ``hunt_events`` records (task 3.4) names the policy (``policy_id``)
     or the hook (``hook_name``) that tightened the call.
+
+    ``requires_person`` (design D8) is True when the winning term is an
+    ``ask_person`` policy: the question always goes to a person, even in an
+    autonomous run. ``decision`` stays ``"ask"`` so the loop needs no change
+    today (every ask already pauses for a person); task 2.12 reads the field.
     """
 
     decision: Literal["allow", "ask", "deny"]
@@ -404,6 +492,7 @@ class EffectivePermission:
     reason: str | None = None
     policy_id: int | None = None
     hook_name: str | None = None
+    requires_person: bool = False
 
     @property
     def hardened(self) -> bool:
@@ -420,6 +509,8 @@ class _Candidate:
     policy_id: int | None = None
     reason: str | None = None
     hook_name: str | None = None
+    #: True when this term's decision is an ``ask_person`` (design D8).
+    requires_person: bool = False
 
 
 #: Suffixes ``consult_pre_tool`` appends to an observer's name when it failed.
@@ -514,10 +605,123 @@ def _raw_request_method(validated: Any) -> str | None:
 _TargetsBlindness = Literal["known", "blind", "local"]
 
 
+def _flow_reader_for(definition: ToolDefinition) -> Any:
+    """The reader used to read a replay's stored flow: the tool definition's own
+    (set by :func:`~pwnproxy.services.pwnagent.tools.build_tool_registry`)."""
+    return getattr(definition, "flow_reader", None)
+
+
+@dataclass(frozen=True)
+class _CallView:
+    """What the policy fold knows about one call's destination and method."""
+
+    targets: tuple[ToolCallTarget, ...] = ()
+    blindness: _TargetsBlindness = "local"
+    method: str | None = None
+    hosts: tuple[str, ...] = ()
+    #: True when the request is ambiguous (override header/parameter or a
+    #: GET/HEAD with a body): the method counts as unknown (design D8).
+    ambiguous: bool = False
+
+
+def _read_call_view(definition: ToolDefinition, validated: Any) -> _CallView:
+    """The synchronous view: the arguments' own method plus the targets.
+
+    Anything that needs the stored flow (``replay_flow`` without a ``method``
+    or ``url`` argument) is filled by :func:`_resolve_call_view`.
+    """
+    if definition.tool_class != "request" or definition.targets is None:
+        return _CallView()
+    try:
+        raw: tuple[RequestTarget, ...] = definition.targets(validated)
+    except Exception:
+        logger.debug("target extractor for %s raised; policy matching is blind", definition.name, exc_info=True)
+        return _CallView(blindness="blind")
+    if not raw:
+        return _CallView(blindness="blind")
+    method = call_method(validated)
+    if method is None:
+        method = _raw_request_method(validated)
+    targets = tuple(
+        ToolCallTarget(url=t.url, host_header=t.host_header, method=method) for t in raw
+    )
+    return _CallView(targets=targets, blindness="known", method=method)
+
+
+async def _resolve_call_view(
+    definition: ToolDefinition, validated: Any, flow_reader: Any = None
+) -> _CallView:
+    """The view that judges policies: the arguments PLUS the merged final request.
+
+    ``replay_flow`` without an explicit ``method``/``url`` reads the stored
+    flow (method, URL, inner headers and body) before deciding, and both
+    ``replay_flow`` and ``repeater_send`` treat an override header, a
+    ``_method`` parameter or a GET/HEAD with a body as an UNKNOWN method
+    (:func:`~pwnproxy.services.pwnagent.request_method.replay_flow_method`,
+    repeated on every judgement, so an approved call that resumes is judged
+    against the same method it will send).
+    """
+    view = _read_call_view(definition, validated)
+    if definition.tool_class != "request":
+        return view
+    name = definition.name
+    if name == "replay_flow":
+        merged = await replay_flow_method(
+            validated, flow_reader=flow_reader or _flow_reader_for(definition)
+        )
+    elif name == "repeater_send":
+        merged = await repeater_send_method(validated)
+    else:
+        return view
+    return _merge_view(view, merged)
+
+
+def _merge_view(view: _CallView, merged: RequestMethod) -> _CallView:
+    """Combine the arguments' view with the merged final request's method.
+
+    The targets stay the arguments' own when the extractor read them (the
+    loop's scope gate reads the same extractor); the method and the hosts come
+    from the merged final request, because those are what the replay sends.
+    When the arguments named no target (``replay_flow`` without ``url``) the
+    stored flow's URL and hosts become the target, so a ``host_glob`` filter
+    sees the real host instead of matching blind.
+    """
+    method = None if merged.ambiguous else merged.method
+    targets = view.targets
+    blindness = view.blindness
+    if blindness != "known" and (merged.hosts or merged.url):
+        if merged.hosts:
+            targets = tuple(
+                ToolCallTarget(url=merged.url or "", host_header=host, method=None)
+                for host in merged.hosts
+            )
+        else:
+            targets = (ToolCallTarget(url=merged.url or "", host_header=None, method=None),)
+        blindness = "known"
+    coerced = tuple(
+        ToolCallTarget(url=t.url, host_header=t.host_header, method=method) for t in targets
+    )
+    return _CallView(
+        targets=coerced,
+        blindness=blindness,
+        method=method,
+        hosts=merged.hosts,
+        ambiguous=merged.ambiguous,
+    )
+
+
+async def call_targets_async(
+    definition: ToolDefinition, validated: Any, *, flow_reader: Any = None
+) -> tuple[tuple[ToolCallTarget, ...], _TargetsBlindness]:
+    """:func:`call_targets`, with the stored flow of a replay read first."""
+    view = await _resolve_call_view(definition, validated, flow_reader)
+    return view.targets, view.blindness
+
+
 def call_targets(
     definition: ToolDefinition, validated: Any
 ) -> tuple[tuple[ToolCallTarget, ...], _TargetsBlindness]:
-    """Read the policy view of a call's destination.
+    """Read the (synchronous) policy view of a call's destination.
 
     Returns ``(targets, blindness)``:
 
@@ -534,24 +738,12 @@ def call_targets(
     ``ReplayFlowArgs``), or the raw request line's method for
     ``repeater_send`` (read with the Repeater's own parser). Without either,
     ``method`` stays ``None`` and a ``method`` policy matches (blind for
-    method).
+    method). The stored flow of a ``replay_flow`` is read by the async
+    judgement (:func:`calculate_effective_permission`); this helper stays for
+    callers that only need the arguments' own view.
     """
-    if definition.tool_class != "request" or definition.targets is None:
-        return (), "local"
-    try:
-        raw: tuple[RequestTarget, ...] = definition.targets(validated)
-    except Exception:
-        logger.debug("target extractor for %s raised; policy matching is blind", definition.name, exc_info=True)
-        return (), "blind"
-    if not raw:
-        return (), "blind"
-    method = call_method(validated)
-    if method is None:
-        method = _raw_request_method(validated)
-    coerced = tuple(
-        ToolCallTarget(url=t.url, host_header=t.host_header, method=method) for t in raw
-    )
-    return coerced, "known"
+    view = _read_call_view(definition, validated)
+    return view.targets, view.blindness
 
 
 def _policy_matches(
@@ -562,6 +754,8 @@ def _policy_matches(
     targets: Sequence[ToolCallTarget],
     blindness: _TargetsBlindness,
     method: str | None,
+    hosts: tuple[str, ...] = (),
+    ambiguous: bool = False,
 ) -> bool:
     """True when *policy* covers this call (ALL of its filters must match).
 
@@ -575,6 +769,11 @@ def _policy_matches(
     traffic). A ``blind`` ``request`` call, or one that names no method,
     matches any ``host_glob``/``method`` filter: the safe reading hardens, it
     never skips the policy.
+
+    ``except_methods`` (design D8) counts as a method filter: the policy covers
+    every call whose method is NOT in the list or cannot be determined (an
+    ambiguous request -- override header, ``_method`` parameter or a GET/HEAD
+    with a body -- is an unknown method). An empty list never matches.
     """
     if not policy.enabled:
         return False
@@ -582,25 +781,50 @@ def _policy_matches(
         return False
     if policy.tool is not None and policy.tool != tool:
         return False
-    if policy.host_glob is None and policy.method is None:
+    if (
+        policy.host_glob is None
+        and policy.method is None
+        and policy.except_methods is None
+    ):
         return True
     if blindness == "local":
         # A local tool sends no traffic: a host/method filter cannot reach it.
         return False
     if blindness == "blind" or not targets:
+        # The destination is unknown: any host/method filter matches (the safe
+        # reading hardens, it never skips the policy).
         return True
     pattern = _normalize_host(policy.host_glob) if policy.host_glob is not None else None
     wanted_method = policy.method.upper() if policy.method is not None else None
+    except_set = (
+        {item.upper() for item in policy.except_methods}
+        if policy.except_methods is not None
+        else None
+    )
+    if except_set is not None and not except_set:
+        return False  # an empty exclusion list never matches anything
+    # The method is unknown: an override header, a ``_method`` parameter, a
+    # GET/HEAD with a body, an unreadable stored flow or a call that names no
+    # method. The host filter still has to match, and then BOTH ``method`` and
+    # ``except_methods`` count the call as covered (the safe reading hardens,
+    # it never skips the policy).
+    method_unknown = ambiguous or (method is None and not any(t.method is not None for t in targets))
     for target in targets:
-        if wanted_method is not None:
-            target_method = target.method or method
-            if target_method is None:
-                return True  # cannot know the method: harden
-            if target_method.upper() != wanted_method:
-                continue
+        target_hosts = _host_candidates(target)
+        if not target_hosts and hosts:
+            target_hosts = hosts
         if pattern is not None and not any(
-            fnmatch.fnmatchcase(host, pattern) for host in _host_candidates(target)
+            fnmatch.fnmatchcase(host, pattern) for host in target_hosts
         ):
+            continue
+        if method_unknown:
+            return True
+        target_method = target.method if target.method is not None else method
+        if target_method is None:
+            return True
+        if wanted_method is not None and target_method.upper() != wanted_method:
+            continue
+        if except_set is not None and target_method.upper() in except_set:
             continue
         return True
     return False
@@ -635,6 +859,7 @@ async def calculate_effective_permission(
     consult_hooks: Callable[[Mapping[str, Any]], Any] | None = None,
     hook_event: Mapping[str, Any] | None = None,
     max_mode: Literal["ask", "allow"] | None = None,
+    flow_reader: Any = None,
 ) -> EffectivePermission:
     """The ONE effective-permission function (tasks 3.3 + the lot-7 ceiling).
 
@@ -647,15 +872,18 @@ async def calculate_effective_permission(
     1. the role mode (:meth:`AgentsStorage.get_tool_mode`, a missing row or a
        read that raises is ``deny``);
     2. every enabled policy that covers the call (role + tool equality,
-       ``host_glob``/``method`` against the call's real targets);
+       ``host_glob``/``method``/``except_methods`` against the call's real
+       targets);
     3. every ``pre_tool`` hook, through :func:`lifecycle.consult_pre_tool`
        (a raising hook, an invalid verdict or a failing consultation is
        ``deny``).
 
     Then ``max_mode`` caps the result: ``"ask"`` turns an ``allow`` into
-    ``ask``; anything already at ``ask``/``deny`` is untouched, and
-    ``"allow"`` (or ``None``) is no ceiling. Nothing can ever raise a
-    decision: a hook or policy that allows leaves a role ``deny`` in place.
+    ``ask``; anything already at ``ask``/``ask_person``/``deny`` is untouched,
+    and ``"allow"`` (or ``None``) is no ceiling. Nothing can ever raise a
+    decision: a hook or policy that allows leaves a role ``deny`` in place,
+    and an ``ask_person`` stays ``ask_person`` (it becomes ``decision="ask"``
+    with ``requires_person=True``).
 
     Args:
         definition: The tool being called.
@@ -670,12 +898,20 @@ async def calculate_effective_permission(
         hook_event: The ``pre_tool`` event data (ids/types only).
         max_mode: Optional per-tool ceiling (lot 7): ``"ask"`` caps an
             ``allow`` at ``ask``; ``"allow"`` (or None) is no ceiling.
+        flow_reader: ``flow_id -> flow mapping | None`` used to read the stored
+            flow of a ``replay_flow`` call before judging it (design D8). May be
+            sync or async. Without it the replay's method is unknown and a
+            method/``except_methods`` policy matches (the safe reading).
 
     Returns:
         :class:`EffectivePermission` with the strictest decision and its source.
     """
-    targets, blindness = call_targets(definition, validated)
-    method = call_method(validated)
+    view = await _resolve_call_view(definition, validated, flow_reader)
+    targets = view.targets
+    blindness = view.blindness
+    method = view.method
+    ambiguous = view.ambiguous
+    hosts = view.hosts
 
     # 1) Role mode (a missing row is ``deny`` -- the catalog is opt-in).
     try:
@@ -699,7 +935,14 @@ async def calculate_effective_permission(
     # 2) Policies covering the call.
     for policy in policies:
         if not _policy_matches(
-            policy, role=role, tool=tool, targets=targets, blindness=blindness, method=method
+            policy,
+            role=role,
+            tool=tool,
+            targets=targets,
+            blindness=blindness,
+            method=method,
+            hosts=hosts,
+            ambiguous=ambiguous,
         ):
             continue
         candidates.append(
@@ -708,6 +951,7 @@ async def calculate_effective_permission(
                 source="policy",
                 policy_id=policy.id,
                 reason=policy.reason or f"policy {policy.id}",
+                requires_person=policy.effect == "ask_person",
             )
         )
 
@@ -755,21 +999,27 @@ async def calculate_effective_permission(
             )
 
     # 4) Fold: the strictest wins; ties keep the FIRST term seen (role, then
-    # policy, then hook) so the source is deterministic.
+    # policy, then hook) so the source is deterministic. ``ask_person`` is
+    # stricter than ``ask`` and softer than ``deny``.
     best = _fold_candidates(candidates)
-    decision = best.decision
+    folded = best.decision
     source = best.source
     policy_id = best.policy_id
     hook_name = best.hook_name
     reason_text = best.reason
+    requires_person = folded == "ask_person"
 
     # 5) Per-tool ceiling (lot 7): only lowers an ``allow`` to ``ask``.
-    if max_mode == "ask" and decision == "allow":
-        decision = "ask"
+    if max_mode == "ask" and folded == "allow":
+        folded = "ask"
         source = "ceiling"
         policy_id = None
         hook_name = None
         reason_text = "tool permission is capped at ask"
+
+    # The loop acts on ``allow``/``ask``/``deny``; ``ask_person`` reaches it as
+    # ``ask`` with ``requires_person`` True (task 2.12 will read the flag).
+    decision = "ask" if folded == "ask_person" else folded
 
     return EffectivePermission(
         decision=decision,  # type: ignore[arg-type]  # validated membership above
@@ -778,6 +1028,7 @@ async def calculate_effective_permission(
         reason=reason_text,
         policy_id=policy_id,
         hook_name=hook_name,
+        requires_person=requires_person,
     )
 
 
@@ -795,6 +1046,7 @@ __all__ = [
     "ToolCallTarget",
     "calculate_effective_permission",
     "call_targets",
+    "call_targets_async",
     "fold_decision",
     "validate_policy",
 ]

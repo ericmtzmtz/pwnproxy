@@ -129,6 +129,13 @@ class ToolDefinition:
     #: (``[pwnagent.mcp_servers.<name>] trusted = true``). ``allow`` needs it;
     #: without it the ceiling is ``ask`` even if the role says ``allow`` (D12).
     trusted: bool = False
+    #: Server-side reader for the stored flow a ``replay_flow`` call names
+    #: (design D8): ``flow_id -> flow mapping | None``, sync or async. Filled by
+    #: ``build_tool_registry`` so the policy fold judges the method and URL the
+    #: template really sends. Server-side only: never published by the tool
+    #: catalog and never sent to the model (``spec`` builds from ``args_model``
+    #: only).
+    flow_reader: Callable[[Any], Any] | None = None
 
     def __post_init__(self) -> None:
         if self.tool_class == "request":
