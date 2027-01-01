@@ -10,6 +10,7 @@ when the stored identity (provider, ``base_url``, requested model) matches
 the current call: one model's trace is not another model's context.
 """
 import copy
+import logging
 from typing import ClassVar
 
 import httpx
@@ -18,6 +19,8 @@ from pwnproxy.ai.llm.config import resolve_model_and_effort
 from pwnproxy.ai.llm.errors import LLMUnavailable
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse, LLMToolCall
 from pwnproxy.ai.llm.providers.base import Provider, function_tool_specs, provider_state_matches
+
+logger = logging.getLogger(__name__)
 
 
 def _render_message(
@@ -135,10 +138,45 @@ class OllamaProvider(Provider):
             cached_input_price_per_mtok=cached_input_price_per_mtok,
         )
 
+    def _apply_thinking(self, payload: dict, thinking: str | None) -> None:
+        """Ollama's ``think`` flag (https://docs.ollama.com/api/chat).
+
+        ``on`` -> ``true``, ``off`` -> ``false``; ``None`` sends nothing (the
+        model's own default). A model that does not support thinking answers
+        with a provider error, not a silent ignore.
+        """
+        if thinking is None:
+            return
+        payload["think"] = thinking == "on"
+
+    def _apply_effort(self, payload: dict, effort: str, *, thinking: str | None) -> None:
+        """Ollama's ``think`` can only express ``none`` (as ``think: false``).
+
+        Ollama's ``think`` accepts a boolean, plus model-defined *string*
+        names that differ per model (``/api/show``); the project's six levels
+        are not documented values there. So only ``none`` is sent, and any
+        other explicit level is left out with a warning — never translated.
+        ``thinking`` wins over a contradictory effort (point 4): ``on`` with
+        ``none`` sends nothing extra; ``off`` with any effort sends only the
+        ``off`` switch.
+        """
+        if thinking == "on" and effort == "none":
+            return
+        if thinking == "off":
+            return
+        if effort == "none":
+            payload["think"] = False
+            return
+        logger.warning(
+            "ollama provider cannot express effort=%r (only 'none' maps to think=false); not sent",
+            effort,
+        )
+
     async def generate(self, request: LLMRequest, http: httpx.AsyncClient) -> LLMResponse:
-        # Ollama has no effort knob: strip any ``#effort`` suffix so the wire
-        # model is always the clean id.
-        request_model, _ = resolve_model_and_effort(request.model, None)
+        # ``request.model`` may carry a ``#effort`` suffix in code. The wire
+        # model is always the clean id; the suffix is dropped and, as in
+        # master, Ollama has no effort knob for that legacy path.
+        request_model, _suffix_effort = resolve_model_and_effort(request.model, None)
         payload_model: str = request_model or self.model or self.default_model
         payload: dict = {
             "model": payload_model,
@@ -153,6 +191,10 @@ class OllamaProvider(Provider):
             payload["format"] = "json"
         if request.tools:
             payload["tools"] = function_tool_specs(request.tools)
+        if request.thinking is not None:
+            self._apply_thinking(payload, request.thinking)
+        if request.effort is not None:
+            self._apply_effort(payload, request.effort, thinking=request.thinking)
         data = await self._post(
             http, f"{self.base_url}/api/chat", {}, payload, timeout_s=request.timeout_s,
         )

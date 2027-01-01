@@ -13,6 +13,7 @@ another.
 """
 import copy
 import json
+import logging
 import math
 from typing import ClassVar
 
@@ -27,10 +28,114 @@ from pwnproxy.ai.llm.providers.base import (
     provider_state_matches,
     valid_usd_amount,
 )
+from pwnproxy.ai.llm.providers.reasoning import (
+    openai_capabilities,
+    openai_service,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def _is_openrouter(base_url: str) -> bool:
+    """Legacy substring check (kept byte-identical for the old effort path)."""
     return "openrouter.ai" in base_url.lower()
+
+
+def _is_deepseek(base_url: str) -> bool:
+    """Legacy substring check (kept byte-identical for the old effort path)."""
+    return "deepseek" in base_url.lower()
+
+
+#: Legacy OpenAI ``reasoning_effort`` levels (the old path, unchanged).
+_OPENAI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
+
+
+# -- legacy path (no explicit LLMRequest.effort/thinking) -------------------
+# Existing consumers (Cartographer, triage, reports) send ``model#effort`` or
+# a configured ``reasoning_effort``; their payload must stay byte-identical to
+# master ``7f12974``. Only an EXPLICIT ``request.effort`` or
+# ``request.thinking`` uses the newer per-service mapping below.
+
+
+def _legacy_effort_keys(effort: str, *, base_url: str) -> dict:
+    """Wire keys for the LEGACY effort path — unchanged from master.
+
+    OpenRouter: ``reasoning: {"effort": X}`` / ``{"enabled": false}``;
+    other compatible services: top-level ``reasoning_effort``.
+    """
+    if _is_openrouter(base_url):
+        return {"reasoning": {"enabled": False} if effort == "none" else {"effort": effort}}
+    if effort not in _OPENAI_EFFORTS:
+        logger.warning(
+            "openai provider cannot express effort=%r (expected one of: %s); not sent",
+            effort,
+            ", ".join(sorted(_OPENAI_EFFORTS)),
+        )
+        return {}
+    return {"reasoning_effort": effort}
+
+
+# -- explicit path (LLMRequest.effort / LLMRequest.thinking) ----------------
+
+
+def _explicit_thinking(payload: dict, thinking: str, *, service: str) -> None:
+    """Send an EXPLICIT ``thinking`` through this service's documented field."""
+    capabilities = openai_capabilities(service)  # type: ignore[arg-type]
+    if thinking not in capabilities.thinking:
+        logger.warning(
+            "openai provider (%s) cannot express thinking=%r (expected one of: %s); not sent",
+            service,
+            thinking,
+            ", ".join(capabilities.thinking) or "none",
+        )
+        return
+    if service == "openrouter":
+        existing = payload.get("reasoning")
+        reasoning = dict(existing) if isinstance(existing, dict) else {}
+        reasoning["enabled"] = thinking == "on"
+        payload["reasoning"] = reasoning
+    else:
+        # DeepSeek, Wafer: ``thinking: {"type": "enabled"|"disabled"}``.
+        payload["thinking"] = {"type": "enabled" if thinking == "on" else "disabled"}
+
+
+def _explicit_effort(
+    payload: dict, effort: str, *, service: str, thinking: str | None
+) -> None:
+    """Send an EXPLICIT ``effort`` through this service's documented field.
+
+    *thinking* is the request's explicit thinking value; when it contradicts
+    *effort* the thinking wins and the effort is not sent (point 4).
+    """
+    capabilities = openai_capabilities(service)  # type: ignore[arg-type]
+    if thinking == "off" and effort != "none":
+        return  # ``off`` wins; never send a contradictory effort
+    if thinking == "on" and effort == "none":
+        return  # ``on`` wins; ``none`` would contradict it
+    if effort not in capabilities.effort:
+        logger.warning(
+            "openai provider (%s) cannot express effort=%r (expected one of: %s); not sent",
+            service,
+            effort,
+            ", ".join(capabilities.effort) or "none",
+        )
+        return
+    if service == "openrouter":
+        existing = payload.get("reasoning")
+        reasoning = dict(existing) if isinstance(existing, dict) else {}
+        reasoning["effort"] = effort
+        payload["reasoning"] = reasoning
+    elif service == "deepseek":
+        if effort == "none":
+            # DeepSeek's documented off switch: ``none`` is not an effort there.
+            payload["thinking"] = {"type": "disabled"}
+        else:
+            payload["reasoning_effort"] = effort
+    elif service == "wafer":
+        payload["reasoning_effort"] = effort
+    else:
+        # Generic OpenAI-compatible services: top-level field.
+        payload["reasoning_effort"] = effort
 
 
 def _openrouter_cost(usage: dict) -> float | None:
@@ -262,8 +367,7 @@ class OpenAIProvider(Provider):
     async def generate(self, request: LLMRequest, http: httpx.AsyncClient) -> LLMResponse:
         # ``request.model`` may carry a ``#effort`` suffix in code; the request
         # level wins over the provider-level ``reasoning_effort`` setting.
-        request_model, request_effort = resolve_model_and_effort(request.model, None)
-        effort = request_effort if request_effort is not None else self.reasoning_effort
+        request_model, suffix_effort = resolve_model_and_effort(request.model, None)
         payload_model: str = request_model or self.model or self.default_model
         payload: dict = {
             # The wire model is ALWAYS the clean id — never ``base#effort``.
@@ -279,13 +383,30 @@ class OpenAIProvider(Provider):
             payload["response_format"] = {"type": "json_object"}
         if request.tools:
             payload["tools"] = function_tool_specs(request.tools)
-        if effort is not None:
-            if _is_openrouter(self.base_url):
-                # OpenRouter /api/v1/chat/completions contract.
-                payload["reasoning"] = {"enabled": False} if effort == "none" else {"effort": effort}
-            else:
-                # OpenAI-direct / compatible endpoints contract.
-                payload["reasoning_effort"] = effort
+        # Explicit fields (``request.effort`` / ``request.thinking``) use the
+        # per-service documented mapping; without them the payload stays
+        # byte-identical to master (legacy suffix/settings path).
+        service = openai_service(self.base_url)
+        if request.effort is not None:
+            _explicit_effort(
+                payload, request.effort, service=service, thinking=request.thinking
+            )
+        elif not request.effort_resolved and request.thinking != "off":
+            # Legacy suffix/config effort, byte-identical to master; an
+            # explicit ``thinking="off"`` wins over it and suppresses it.
+            # An explicit ``thinking="on"`` is not contradicted by an inherited
+            # legacy effort of ``none`` (bug B, 31-dic-2026): ``none`` would
+            # turn reasoning off next to an enabled thinking switch, so it is
+            # not sent. Any other inherited level still merges. A resolved
+            # request (``effort_resolved``) already dropped what the route
+            # ignored: the config effort must not sneak back in.
+            legacy_effort = suffix_effort if suffix_effort is not None else self.reasoning_effort
+            if legacy_effort is not None and not (
+                request.thinking == "on" and legacy_effort == "none"
+            ):
+                payload.update(_legacy_effort_keys(legacy_effort, base_url=self.base_url))
+        if request.thinking is not None:
+            _explicit_thinking(payload, request.thinking, service=service)
         data = await self._post(
             http,
             f"{self.base_url}/chat/completions",

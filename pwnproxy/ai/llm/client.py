@@ -269,20 +269,75 @@ class UnifiedLLMClient:
         ``request.run_id`` (the hunt run) rides along on every one of those
         rows the same way; it never reaches the provider.
 
+        A request with ``provider`` set is **pinned**: only that provider is
+        called and any failure — unconfigured with no key, open circuit,
+        timeout, provider error after its rate-limit retries — ends the call
+        with that error, never trying another provider (``design.md`` D2).
+        Without ``provider`` the chain, retries and circuit breaker behave
+        exactly as before.
+
         Raises:
             LLMTimeout: when the last provider tried ran out of time.
             LLMUnavailable: when it failed, or when none is configured.
         """
+        pinned = request.provider
+        # D2: a pinned provider is the ONLY attempt unless
+        # ``pinned_model_fallback`` is on -- then the chain follows the pinned
+        # provider, each later provider on ITS OWN configured model.
+        allow_fallback = bool(pinned and request.pinned_fallback)
+        if pinned and allow_fallback:
+            names = [pinned, *[n for n in self._chain if n != pinned]]
+        elif pinned:
+            names = [pinned]
+        else:
+            names = list(self._chain)
         last_error: Exception | None = None
         fallback_from: str = ""
-        for name in self._chain:
+        # "First" is the first name of the candidate list, not the first one
+        # that happens to answer: a skipped head (provider absent or circuit
+        # open) must not hand its resolved effort/thinking to the next
+        # provider. The error branch for a pinned request keeps the same
+        # rule (`i == 0`).
+        for index, name in enumerate(names):
             provider = self._providers.get(name)
-            if provider is None or self.circuit.is_open(name):
+            if provider is None:
+                if pinned and index == 0:
+                    # Never fall back silently: an unknown/unbuilt pinned
+                    # provider is named in the error instead of being skipped.
+                    raise LLMUnavailable(pinned, f"pinned provider '{pinned}' is not configured")
                 continue
+            if self.circuit.is_open(name):
+                if pinned and index == 0:
+                    raise LLMUnavailable(
+                        pinned, f"pinned provider '{pinned}' is unavailable (circuit open)"
+                    )
+                continue
+            # A fallback attempt uses the provider's OWN configured model, not
+            # the pinned model: for a pinned request clear `model`/`provider`
+            # on the copy sent to it (design D2). An unpinned chain request
+            # keeps `model` as before; every non-first attempt clears the
+            # per-attempt effort/thinking decision (`effort_resolved` back to
+            # False) so each provider's own legacy config applies.
+            if index == 0:
+                attempt_request = request
+            elif pinned:
+                attempt_request = request.model_copy(
+                    update={
+                        "model": None,
+                        "provider": None,
+                        "effort": None,
+                        "thinking": None,
+                        "effort_resolved": False,
+                    }
+                )
+            else:
+                attempt_request = request.model_copy(
+                    update={"effort": None, "thinking": None, "effort_resolved": False}
+                )
             circuit = self.circuit.circuit_state(name)
             try:
                 resp = await self._try_provider(
-                    provider, name, request, workflow, operation, agent, schema_retry, circuit
+                    provider, name, attempt_request, workflow, operation, agent, schema_retry, circuit
                 )
                 self.circuit.record_success(name)
                 if self._ledger is not None:
@@ -297,14 +352,18 @@ class UnifiedLLMClient:
             except (LLMTimeout, LLMUnavailable) as e:
                 self.circuit.record_failure(name)
                 last_error = e
-                logger.warning("LLM provider %s failed: %s (falling through chain)", name, e)
+                if pinned and not allow_fallback:
+                    logger.warning("LLM provider %s failed: %s (pinned, no fallback)", name, e)
+                else:
+                    logger.warning("LLM provider %s failed: %s (falling through chain)", name, e)
                 if self._ledger is not None:
                     status = "timeout" if isinstance(e, LLMTimeout) else "error"
+                    last_attempt = name == names[-1]
                     await self._ledger.record_error(
                         name, status, str(e), self._summary(request),
                         workflow=workflow, operation=operation,
                         fallback_from=fallback_from,
-                        fallback_to=self._next_candidate(name),
+                        fallback_to="" if (pinned and not allow_fallback) or last_attempt else self._next_candidate(name),
                         circuit_state=circuit,
                         schema_retry=schema_retry, agent=agent,
                         run_id=request.run_id or "",

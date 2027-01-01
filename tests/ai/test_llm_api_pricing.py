@@ -21,8 +21,9 @@ import logging
 import httpx
 import pytest
 
+from pwnproxy.ai.llm.client import UnifiedLLMClient
 from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings
-from pwnproxy.ai.llm.models import LLMMessage, LLMRequest
+from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse
 from pwnproxy.ai.llm.pricing import (
     CACHE_TTL_S,
     FAILURE_TTL_S,
@@ -644,3 +645,110 @@ class TestBuildProvidersWiring:
             openai=ProviderSettings(model=WAFER_MODEL, api_key="k", base_url="https://api.wafer.ai/v1"),
         )
         assert build_providers(settings, price_source=source)["openai"].price_source is source
+
+
+class TestPinnedProviderPricing:
+    """A role pinned to ANOTHER provider/model is priced with THAT provider and model.
+
+    The role route puts ``provider`` and ``model`` on the LLMRequest. The pinned
+    provider object (built from its own ``[ai.<provider>]`` section: base_url,
+    api_key, configured prices) receives that request, so the price lookup uses
+    the pinned provider's base_url and api_key and the pinned model id — never
+    the chain default's model or its configured tariff.
+    """
+
+    @pytest.mark.asyncio
+    async def test_role_pinned_to_another_model_is_priced_from_that_model_catalogue(self):
+        handler = _Handler(_wafer_catalog(model="OTHER-MODEL"))
+        settings = LLMSettings(
+            provider="openai",
+            openai=ProviderSettings(
+                model=WAFER_MODEL,
+                api_key="sk-openai-key",
+                base_url="https://api.wafer.ai/v1",
+                input_price_per_mtok=1.0,
+                output_price_per_mtok=2.0,
+            ),
+            anthropic=ProviderSettings(model="claude-x", api_key=None),
+            ollama=ProviderSettings(model="llama-x"),
+        )
+        providers = build_providers(settings, price_source=PriceSource())
+        client = UnifiedLLMClient(
+            providers=providers,
+            chain=["openai"],
+            transport=httpx.MockTransport(handler),
+        )
+        request = LLMRequest(
+            messages=[LLMMessage(role="user", content="hi")],
+            provider="openai",
+            model="OTHER-MODEL",
+        )
+        resp = await client.generate(request)
+        assert (resp.provider, resp.model) == ("openai", "OTHER-MODEL")
+        # The published catalogue price of OTHER-MODEL wins over the config's
+        # WAFER_MODEL tariff (which applies to the configured model only).
+        assert resp.cost_usd == pytest.approx(_RUN_COST)
+        await client.aclose()
+
+    @pytest.mark.asyncio
+    async def test_pinned_other_provider_is_priced_by_that_provider_and_model(self):
+        """Pinned to ``anthropic`` while the chain head is ``openai``: the
+        OpenAI-compatible provider is never called or priced for the call; the
+        pinned provider answers and its response is what carries the cost.
+        """
+        openai = _Handler(_wafer_catalog())
+        settings = LLMSettings(
+            provider="openai",
+            openai=ProviderSettings(
+                model=WAFER_MODEL, api_key="k", base_url="https://api.wafer.ai/v1"
+            ),
+            anthropic=ProviderSettings(model="claude-x", api_key="sk-ant-key"),
+            ollama=ProviderSettings(model="llama-x"),
+        )
+        providers = build_providers(settings, price_source=PriceSource())
+        seen: list[tuple[str | None, str | None]] = []
+        providers["anthropic"] = _PinnedProviderProbe("anthropic", seen, cost_usd=0.5)
+        client = UnifiedLLMClient(
+            providers=providers,
+            chain=["openai", "anthropic"],
+            transport=httpx.MockTransport(openai),
+        )
+        request = LLMRequest(
+            messages=[LLMMessage(role="user", content="hi")],
+            provider="anthropic",
+            model="claude-pinned",
+        )
+        resp = await client.generate(request)
+        assert (
+            resp.provider,
+            resp.model,
+            resp.cost_usd,
+            seen,
+            openai.chat_calls,
+            openai.catalog_calls,
+        ) == ("anthropic", "claude-pinned", 0.5, [("anthropic", "claude-pinned")], 0, 0)
+        await client.aclose()
+
+
+class _PinnedProviderProbe:
+    """Minimal provider double: records the pinned request and returns a cost."""
+
+    def __init__(
+        self,
+        name: str,
+        seen: list[tuple[str | None, str | None]],
+        *,
+        cost_usd: float,
+    ) -> None:
+        self.name = name
+        self._seen = seen
+        self._cost_usd = cost_usd
+
+    async def generate(self, request, http):  # noqa: ARG002 - provider signature
+        self._seen.append((request.provider, request.model))
+        return LLMResponse(
+            text="from anthropic",
+            provider=self.name,
+            model=request.model or "m",
+            cost_usd=self._cost_usd,
+        )

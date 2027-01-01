@@ -1,7 +1,7 @@
 """Provider registry + factory with fallback chain resolution."""
 import httpx
 
-from pwnproxy.ai.llm.config import LLMSettings, load_llm_config
+from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings, load_llm_config
 from pwnproxy.ai.llm.pricing import PriceSource, default_price_source
 from pwnproxy.ai.llm.providers.anthropic import AnthropicProvider
 from pwnproxy.ai.llm.providers.base import Provider
@@ -15,7 +15,32 @@ PROVIDER_CLASSES: dict[str, type[Provider]] = {
     AnthropicProvider.name: AnthropicProvider,
 }
 
-__all__ = ["PROVIDER_CLASSES", "Provider", "build_providers", "create_client_from_config"]
+
+def provider_default_base_url(name: str) -> str:
+    """Default ``base_url`` of a provider (taken from its own class)."""
+    return PROVIDER_CLASSES[name]().default_base_url
+
+
+def official_base_url(settings: LLMSettings, name: str) -> str:
+    """The base URL actually used for *name*: configured or the official default.
+
+    Used to derive the published ``service`` host and the model-list probe
+    URL without building a provider that could reject a bad config.
+    """
+    section = getattr(settings, name, None)
+    base_url = getattr(section, "base_url", None) if isinstance(section, ProviderSettings) else None
+    return (base_url or provider_default_base_url(name)).rstrip("/")
+
+
+__all__ = [
+    "PROVIDER_CLASSES",
+    "Provider",
+    "build_providers",
+    "create_client_from_config",
+    "official_base_url",
+    "provider_default_base_url",
+    "resolve_chain",
+]
 
 
 def build_providers(
@@ -32,20 +57,26 @@ def build_providers(
     source = price_source if price_source is not None else default_price_source()
     providers: dict[str, Provider] = {}
     for name, cls in PROVIDER_CLASSES.items():
-        provider_settings = getattr(settings, name)
+        section = getattr(settings, name)
         kwargs: dict = {
-            "model": provider_settings.model,
-            "api_key": provider_settings.api_key,
-            "base_url": provider_settings.base_url,
+            "model": section.model,
+            "api_key": section.api_key,
+            "base_url": section.base_url,
             "timeout_s": settings.timeout_s,
-            "reasoning_effort": provider_settings.reasoning_effort,
-            "input_price_per_mtok": provider_settings.input_price_per_mtok,
-            "output_price_per_mtok": provider_settings.output_price_per_mtok,
-            "cached_input_price_per_mtok": provider_settings.cached_input_price_per_mtok,
+            "reasoning_effort": section.reasoning_effort,
+            "input_price_per_mtok": section.input_price_per_mtok,
+            "output_price_per_mtok": section.output_price_per_mtok,
+            "cached_input_price_per_mtok": section.cached_input_price_per_mtok,
         }
         if cls is OpenAIProvider:
             kwargs["price_source"] = source
-        providers[name] = cls(**kwargs)
+        provider = cls(**kwargs)
+        # ``model_ids`` is the openai provider's own setting (D1): only it
+        # knows about prefixed vs bare ids. Attach it as an attribute rather
+        # than changing every Provider.__init__ signature.
+        if name == "openai":
+            provider.model_ids = section.model_ids
+        providers[name] = provider
     return providers
 
 
