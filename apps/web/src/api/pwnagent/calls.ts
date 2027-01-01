@@ -19,13 +19,19 @@ import type {
 /** Cooperative attribution header (D10): optional on every write. */
 const PARTICIPANT_HEADER = "X-PwnAgent-Participant";
 
-/** One failed pwnagent call: the message is for people, `status` is for rules. */
+/**
+ * One failed pwnagent call: the message is for people, `status` is for rules.
+ * `field` is the dotted field a `422 {detail: {field, message}}` names
+ * (`mode`, `limits.cost_usd`), or `null` when the answer named none.
+ */
 export class PwnAgentRequestError extends Error {
   readonly status: number;
-  constructor(message: string, status: number) {
+  readonly field: string | null;
+  constructor(message: string, status: number, field: string | null = null) {
     super(message);
     this.name = "PwnAgentRequestError";
     this.status = status;
+    this.field = field;
   }
 }
 
@@ -56,14 +62,34 @@ export class PwnAgentRunControlError extends Error {
   }
 }
 
-/** Already-split `detail` of a failed answer: a sentence or a `{code, text}` object. */
-function errorParts(detail: unknown): { text: string | null; code: string | null; runId: string | null } {
+/**
+ * Already-split `detail` of a failed answer: a sentence, a `{code, text}`
+ * object or the `422` limit shape `{field, message}` that `PUT /limits` and
+ * `POST /kick` answer.
+ */
+function errorParts(detail: unknown): {
+  text: string | null;
+  code: string | null;
+  runId: string | null;
+  field: string | null;
+} {
   const text = (value: unknown): string | null =>
     typeof value === "string" && value.trim() !== "" ? value : null;
-  if (typeof detail === "string") return { text: text(detail), code: null, runId: null };
+  if (typeof detail === "string") return { text: text(detail), code: null, runId: null, field: null };
   if (detail && typeof detail === "object" && !Array.isArray(detail)) {
-    const obj = detail as { code?: unknown; text?: unknown; run_id?: unknown };
-    return { text: text(obj.text), code: text(obj.code), runId: text(obj.run_id) };
+    const obj = detail as {
+      code?: unknown;
+      text?: unknown;
+      run_id?: unknown;
+      field?: unknown;
+      message?: unknown;
+    };
+    return {
+      text: text(obj.text) ?? text(obj.message),
+      code: text(obj.code),
+      runId: text(obj.run_id),
+      field: text(obj.field),
+    };
   }
   if (Array.isArray(detail)) {
     const msgs = detail
@@ -71,27 +97,41 @@ function errorParts(detail: unknown): { text: string | null; code: string | null
         item && typeof item === "object" && "msg" in item ? String(item.msg) : "",
       )
       .filter(Boolean);
-    return { text: msgs.length > 0 ? msgs.join("; ") : null, code: null, runId: null };
+    return { text: msgs.length > 0 ? msgs.join("; ") : null, code: null, runId: null, field: null };
   }
-  return { text: null, code: null, runId: null };
+  return { text: null, code: null, runId: null, field: null };
+}
+
+async function errorPartsOf(res: Response): Promise<{
+  text: string | null;
+  field: string | null;
+}> {
+  const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
+  const parts = errorParts(err?.detail);
+  return { text: parts.text, field: parts.field };
 }
 
 async function errorDetail(res: Response): Promise<string> {
-  const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
-  const parts = errorParts(err?.detail);
+  const parts = await errorPartsOf(res);
   if (parts.text) return parts.text;
   return `Request failed (${res.status})`;
 }
 
 async function getJson<T>(path: string): Promise<T> {
   const res = await apiFetch(`${API_BASE}${path}`);
-  if (!res.ok) throw new PwnAgentRequestError(await errorDetail(res), res.status);
+  if (!res.ok) {
+    const parts = await errorPartsOf(res);
+    throw new PwnAgentRequestError(parts.text ?? `Request failed (${res.status})`, res.status, parts.field);
+  }
   return res.json() as Promise<T>;
 }
 
 async function sendJson<T>(path: string, init: RequestInit): Promise<T> {
   const res = await apiFetch(`${API_BASE}${path}`, init);
-  if (!res.ok) throw new PwnAgentRequestError(await errorDetail(res), res.status);
+  if (!res.ok) {
+    const parts = await errorPartsOf(res);
+    throw new PwnAgentRequestError(parts.text ?? `Request failed (${res.status})`, res.status, parts.field);
+  }
   return res.json() as Promise<T>;
 }
 
@@ -138,9 +178,17 @@ function writeHeaders(participantId?: string): Record<string, string> {
   return headers;
 }
 
+/**
+ * `POST /pwnagent/kick`: `mode` and `limits` are the run's own copy for this
+ * run only. Omitted takes the saved default; a sent value overrides it for
+ * this run. An explicit `null`, an unknown mode/key or an out-of-range number
+ * answers `422 {detail: {field, message}}` and creates no run.
+ */
 export async function kickPwnAgent(body: {
   goal?: string;
   title?: string;
+  mode?: string;
+  limits?: Record<string, number>;
 }): Promise<PwnAgentKickResponse> {
   return sendJson<PwnAgentKickResponse>("/pwnagent/kick", {
     method: "POST",
