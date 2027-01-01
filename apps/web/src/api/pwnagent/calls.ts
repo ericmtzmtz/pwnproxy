@@ -6,6 +6,7 @@ import type {
   PwnAgentCreateParticipantResponse,
   PwnAgentKickResponse,
   PwnAgentPostChatResponse,
+  PwnAgentRunResponse,
   PwnAgentState,
   PwnAgentStopResponse,
   PwnAgentTask,
@@ -28,18 +29,57 @@ export class PwnAgentRequestError extends Error {
   }
 }
 
-async function errorDetail(res: Response): Promise<string> {
-  const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
-  const detail = err?.detail;
-  if (typeof detail === "string" && detail) return detail;
+/**
+ * Answer of the pause/resume routes (docs/api.md "Pause and resume"): `409`
+ * `{detail: {code, text, run_id?}}` with `code` one of `run_closed`,
+ * `external_run`, `other_run_active` (carries the active run's `run_id`),
+ * `scope_disabled`; `404`/`403` carry a plain-text `detail`. `code` and
+ * `run_id` stay `null` for those text answers so the caller reads them as text.
+ */
+export class PwnAgentRunControlError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+  readonly text: string;
+  readonly runId: string | null;
+  constructor(args: {
+    status: number;
+    code: string | null;
+    text: string;
+    runId: string | null;
+  }) {
+    super(args.text);
+    this.name = "PwnAgentRunControlError";
+    this.status = args.status;
+    this.code = args.code;
+    this.text = args.text;
+    this.runId = args.runId;
+  }
+}
+
+/** Already-split `detail` of a failed answer: a sentence or a `{code, text}` object. */
+function errorParts(detail: unknown): { text: string | null; code: string | null; runId: string | null } {
+  const text = (value: unknown): string | null =>
+    typeof value === "string" && value.trim() !== "" ? value : null;
+  if (typeof detail === "string") return { text: text(detail), code: null, runId: null };
+  if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+    const obj = detail as { code?: unknown; text?: unknown; run_id?: unknown };
+    return { text: text(obj.text), code: text(obj.code), runId: text(obj.run_id) };
+  }
   if (Array.isArray(detail)) {
     const msgs = detail
       .map((item) =>
         item && typeof item === "object" && "msg" in item ? String(item.msg) : "",
       )
       .filter(Boolean);
-    if (msgs.length > 0) return msgs.join("; ");
+    return { text: msgs.length > 0 ? msgs.join("; ") : null, code: null, runId: null };
   }
+  return { text: null, code: null, runId: null };
+}
+
+async function errorDetail(res: Response): Promise<string> {
+  const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
+  const parts = errorParts(err?.detail);
+  if (parts.text) return parts.text;
   return `Request failed (${res.status})`;
 }
 
@@ -53,6 +93,28 @@ async function sendJson<T>(path: string, init: RequestInit): Promise<T> {
   const res = await apiFetch(`${API_BASE}${path}`, init);
   if (!res.ok) throw new PwnAgentRequestError(await errorDetail(res), res.status);
   return res.json() as Promise<T>;
+}
+
+/** POST a pause/resume route and keep its structured error (status, code, text, run_id). */
+async function sendRunControl(
+  runId: string,
+  action: "pause" | "resume",
+): Promise<PwnAgentRunResponse> {
+  const res = await apiFetch(
+    `${API_BASE}/pwnagent/runs/${encodeURIComponent(runId)}/${action}`,
+    { method: "POST" },
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
+    const parts = errorParts(err?.detail);
+    throw new PwnAgentRunControlError({
+      status: res.status,
+      code: parts.code,
+      text: parts.text ?? `Request failed (${res.status})`,
+      runId: parts.runId,
+    });
+  }
+  return res.json() as Promise<PwnAgentRunResponse>;
 }
 
 function withParams(
@@ -202,6 +264,26 @@ export async function stopPwnAgentRun(runId: string): Promise<PwnAgentStopRespon
     `/pwnagent/runs/${encodeURIComponent(runId)}/stop`,
     { method: "POST" },
   );
+}
+
+/**
+ * Pause a run (`POST /pwnagent/runs/{run_id}/pause`, no body): `200 {run}`.
+ * Throws `PwnAgentRunControlError` on `404`/`403`/`409` (`run_closed`,
+ * `external_run`). The pause takes effect at the current step: the answered
+ * `autonomy.state` is `pausing` until the in-flight turn is cut.
+ */
+export async function pausePwnAgentRun(runId: string): Promise<PwnAgentRunResponse> {
+  return sendRunControl(runId, "pause");
+}
+
+/**
+ * Resume a paused run (`POST /pwnagent/runs/{run_id}/resume`, no body):
+ * `200 {run}`. Idempotent when the run is already active. Throws
+ * `PwnAgentRunControlError` on `409` (`run_closed`, `external_run`,
+ * `other_run_active` with `runId`, `scope_disabled`).
+ */
+export async function resumePwnAgentRun(runId: string): Promise<PwnAgentRunResponse> {
+  return sendRunControl(runId, "resume");
 }
 
 export async function createPwnAgentParticipant(

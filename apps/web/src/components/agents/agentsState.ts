@@ -15,7 +15,13 @@ export type RunOrigin = "pwnagent" | "external" | "unknown";
 /** Central layout of the Workspace: Board (task by task) or Graph (who takes part). */
 export type AgentsLayout = "board" | "graph";
 
-/** Run statuses that never move again (D3): no writes, no relay. */
+/**
+ * Run statuses that never move again (D3): no writes, no relay.
+ *
+ * `paused` is NOT terminal: a paused run keeps its tasks and progress and
+ * resumes from its checkpoint, so it is neither closed nor does it hold the
+ * single active slot (another run can be kicked meanwhile).
+ */
 const TERMINAL_RUN_STATUSES = new Set([
   "completed",
   "failed",
@@ -134,6 +140,7 @@ function labelOr(map: LabelMap, value: string | null | undefined, unknown: strin
 const RUN_STATUS_LABELS: LabelMap = {
   running: "Running",
   awaiting_approval: "Waiting for approval",
+  paused: "Paused",
   completed: "Completed",
   failed: "Failed",
   stopped_on_proof: "Stopped on proof",
@@ -229,14 +236,20 @@ interface RunLike {
 
 /**
  * Preferred run when none is pinned: a live run first (`running`, then
- * `awaiting_approval`), else the newest one (the server lists newest
- * first).
+ * `awaiting_approval`), else a `paused` one (alive, waiting to resume), else
+ * the newest one (the server lists newest first).
+ *
+ * A `paused` run is NOT active — it does not hold the single slot and another
+ * run can be kicked meanwhile (`docs/api.md` "Pause and resume") — so it never
+ * wins over a running or waiting run; it is only preferred over a closed row.
  */
 export function defaultRunId(runs: Array<Pick<RunLike, "id" | "status">>): string | null {
   const running = runs.find((run) => run.status === "running");
   if (running) return running.id;
   const awaiting = runs.find((run) => run.status === "awaiting_approval");
   if (awaiting) return awaiting.id;
+  const paused = runs.find((run) => run.status === "paused");
+  if (paused) return paused.id;
   return runs[0]?.id ?? null;
 }
 
@@ -493,6 +506,28 @@ export function chatAuthorLabel(
   return raw;
 }
 
+/**
+ * Why the server says a run was paused (`autonomy.pause.reason`, part A only
+ * knows `requested`). Part B's reasons arrive as codes the server also sends
+ * in words (`pause.text`), so a reason not in this map falls back to that
+ * server text — never a derived guess.
+ */
+const PAUSE_REASON_LABELS: LabelMap = {
+  requested: "Paused by a person",
+};
+
+export function pauseReasonLabel(
+  reason: string | null | undefined,
+  serverText?: string | null,
+): string {
+  const key = (reason ?? "").trim();
+  const known = key ? PAUSE_REASON_LABELS[key] : undefined;
+  if (known) return known;
+  const text = (serverText ?? "").trim();
+  if (text) return text;
+  return labelOr(PAUSE_REASON_LABELS, reason, "Paused");
+}
+
 const BRAKE_LABELS: LabelMap = {
   cost: "Cost limit",
   turns: "Turn limit",
@@ -585,6 +620,9 @@ export function isActiveRunConflict(message: string | null | undefined): boolean
  * The run that holds the single active slot, if the list knows it: a
  * `running` run first, then `awaiting_approval` (the server refuses a new
  * kick while ANY run is live, external runs included).
+ *
+ * A `paused` run is not active: the server reports the active statuses as
+ * `running` and `awaiting_approval` only, so a paused run never blocks a kick.
  */
 export function activeBlockingRun(
   runs: Array<Pick<RunLike, "id" | "status" | "origin">>,

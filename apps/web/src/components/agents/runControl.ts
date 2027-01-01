@@ -1,0 +1,99 @@
+/**
+ * Pause / resume controls of one run, as a pure projection of the server's
+ * `autonomy` object (`docs/api.md` "Pause and resume") and of the error a
+ * pause/resume call throws.
+ *
+ * The server decides: `can_pause`, `can_resume`, `resume_blocked_reason` and
+ * the pause's own `text` come straight from it. Nothing here derives a state,
+ * a limit or a percentage from the tasks or the turns, and a missing value
+ * (`null` or absent on an older server) means "no button", never a guess.
+ */
+import type { RunAutonomy } from "../../api/pwnagent/types";
+
+export interface RunControlView {
+  /** Offer «Pause»: the server says the run can be paused. */
+  showPause: boolean;
+  /** Offer «Continue»: the server says a paused/pausing run can resume. */
+  showResume: boolean;
+  /** The run is cutting its in-flight turn (`state: "pausing"`). */
+  pausing: boolean;
+  /** Why «Continue» is not offered right now (the server's sentence), else null. */
+  resumeNote: string | null;
+  /** The server's own label for the autonomy state (never derived here). */
+  label: string;
+  /** The server's text of the pause (`pause.text`), else null. */
+  pauseText: string | null;
+  /** True when this run is paused or pausing, so the header reads it as such. */
+  paused: boolean;
+}
+
+const EMPTY: RunControlView = {
+  showPause: false,
+  showResume: false,
+  pausing: false,
+  resumeNote: null,
+  label: "",
+  pauseText: null,
+  paused: false,
+};
+
+function trimmed(value: string | null | undefined): string | null {
+  const text = (value ?? "").trim();
+  return text === "" ? null : text;
+}
+
+export function runControlView(autonomy: RunAutonomy | null | undefined): RunControlView {
+  if (!autonomy) return EMPTY;
+  const state = (autonomy.state ?? "").trim();
+  const pausing = state === "pausing";
+  const paused = pausing || state === "paused";
+  // A run that is not paused and not pausing offers no buttons at all: a
+  // ``can_resume`` on a live run would be a server bug, never a button here.
+  const showPause = autonomy.can_pause === true;
+  const showResume = paused && autonomy.can_resume === true;
+  const resumeNote = paused && autonomy.can_resume !== true ? trimmed(autonomy.resume_blocked_reason) : null;
+  return {
+    showPause,
+    showResume,
+    pausing,
+    resumeNote,
+    label: trimmed(autonomy.state_label) ?? "",
+    pauseText: paused ? trimmed(autonomy.pause?.text) : null,
+    paused,
+  };
+}
+
+export interface RunControlErrorView {
+  /** Sentence for the person: the server's `text`, or the thrown message. */
+  text: string;
+  /** The active run that holds the slot (`other_run_active`), else null. */
+  otherRunId: string | null;
+}
+
+function readableError(err: unknown): { text: string | null; otherRunId: string | null } {
+  if (!err) return { text: null, otherRunId: null };
+  if (typeof err === "string") return { text: trimmed(err), otherRunId: null };
+  if (typeof err !== "object") return { text: null, otherRunId: null };
+  const obj = err as { text?: unknown; message?: unknown; runId?: unknown; run_id?: unknown };
+  const text =
+    typeof obj.text === "string" && obj.text.trim() !== ""
+      ? obj.text
+      : typeof obj.message === "string" && obj.message.trim() !== ""
+        ? obj.message
+        : null;
+  const runId = typeof obj.runId === "string" && obj.runId.trim() !== ""
+    ? obj.runId
+    : typeof obj.run_id === "string" && obj.run_id.trim() !== ""
+      ? obj.run_id
+      : null;
+  return { text, otherRunId: runId };
+}
+
+/**
+ * A failed pause/resume call in words, and the run that holds the active
+ * slot when the refusal is `other_run_active` (`run_id` from `detail`).
+ */
+export function runControlError(err: unknown): RunControlErrorView {
+  const { text, otherRunId } = readableError(err);
+  return { text: text ?? "The request failed.", otherRunId };
+}

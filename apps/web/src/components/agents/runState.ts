@@ -6,9 +6,14 @@
  * headline) into a short word. Nothing new is decided here: the states are
  * the ones the banner already knows (`BannerKind`), so the label, its detail
  * and the long-standing headline can never disagree.
+ *
+ * The one exception is the pause: when the server's `autonomy` object says
+ * the run is `pausing` or `paused`, that is what the run IS, and its own text
+ * (what the pause says and why) beats anything derived from the tasks and the
+ * turns. The pause is read from the server, never guessed from a turn.
  */
 import type { HuntApprovalItem, HuntRunItem } from "../../api/hunt/types.ts";
-import type { PwnAgentTask, PwnAgentTurn } from "../../api/pwnagent/types.ts";
+import type { PwnAgentTask, PwnAgentTurn, RunAutonomy } from "../../api/pwnagent/types.ts";
 import type { BannerKind, BoardBanner } from "./boardModel";
 import {
   boardBanner,
@@ -20,6 +25,7 @@ import {
   taskStateOf,
 } from "./boardModel.ts";
 import { runStatusLabel } from "./agentsState.ts";
+import { runControlView } from "./runControl.ts";
 
 export type RunStateTone = "active" | "waiting" | "success" | "danger" | "neutral";
 
@@ -38,9 +44,27 @@ export interface RunStateLabel {
  * «Waiting for approval»…) in the neutral tone — never a «Paused» the server
  * did not say. For every other run the word follows the banner derived from
  * its own tasks and turns.
+ *
+ * The pause is the one state the banner cannot derive: `autonomyState` is the
+ * server's `autonomy.state` (`pausing` | `paused`), passed by the view when
+ * the run carries an autonomy object. Such a run reads «Pausing» / «Paused»
+ * in the neutral tone and NEVER «Working».
  */
-export function runStateLabel(kind: BannerKind, external: boolean, runStatus: string): RunStateLabel {
+export function runStateLabel(
+  kind: BannerKind,
+  external: boolean,
+  runStatus: string,
+  autonomyState?: string | null,
+): RunStateLabel {
   if (external) return { word: runStatusLabel(runStatus), tone: "neutral" };
+  switch ((autonomyState ?? "").trim()) {
+    case "pausing":
+      return { word: "Pausing", tone: "neutral" };
+    case "paused":
+      return { word: "Paused", tone: "neutral" };
+    default:
+      break;
+  }
   switch (kind) {
     case "running":
       return { word: "Working", tone: "active" };
@@ -133,6 +157,12 @@ export interface RunStateInput {
   originNote: string | null;
   /** Date stamp formatter (the caller passes `formatDateTimeShort`). */
   formatDate: (ts: string) => string;
+  /**
+   * The server's autonomy object of this run (`run.autonomy`), when the run
+   * carries one. `null` (external run) or absent (older server) means no
+   * pause state and no pause buttons: never guessed from the tasks or turns.
+   */
+  autonomy?: RunAutonomy | null;
 }
 
 export interface RunStateView {
@@ -163,20 +193,22 @@ export interface RunStateView {
   time: RunTimeData;
 }
 
-/** The run's own time data: what the elapsing readout depends on, without the clock. */
+/**
+ * The run's own time data: what the elapsing readout depends on, without the
+ * clock. `paused` freezes the readout: a paused run is not working, so its
+ * elapsed text does not grow with the clock (`runTimeView` answers
+ * `ticks: false`). `frozenElapsedSeconds` is the figure to print while
+ * paused — the server's `autonomy.usage.elapsed_seconds` when it sends one,
+ * else the figure computed once at the pause (`autonomy.pause.since`) — and
+ * `null` when there is none ("No data", never a counting clock).
+ */
 export interface RunTimeData {
   run: Pick<HuntRunItem, "started_at" | "ended_at">;
   terminal: boolean;
   pwnagent: boolean;
   loading: boolean;
-}
-
-/** The run's own time data: what the elapsing readout depends on, without the clock. */
-export interface RunTimeData {
-  run: Pick<HuntRunItem, "started_at" | "ended_at">;
-  terminal: boolean;
-  pwnagent: boolean;
-  loading: boolean;
+  paused: boolean;
+  frozenElapsedSeconds: number | null;
 }
 
 /**
@@ -202,10 +234,26 @@ export function runStateView(input: RunStateInput): RunStateView {
     lastTurn: input.turns.length > 0 ? input.turns[input.turns.length - 1] : null,
     loading: input.loading,
   });
+  // The server's autonomy object decides whether this run is paused: a
+  // `null` (external run) or absent object means no pause at all.
+  const control = runControlView(input.autonomy ?? null);
+  const pausedBanner: BoardBanner | null = control.paused
+    ? {
+        kind: "idle",
+        title: control.pausing ? "Pausing the run" : "Run paused",
+        // The server's own text beats anything derived from tasks and turns.
+        detail:
+          control.pauseText ??
+          (control.pausing
+            ? "The current step is being cut; the run pauses when it ends."
+            : "The run is paused and resumes from its checkpoint."),
+        approvalNote: null,
+      }
+    : null;
   // A run that is not ours has no board or turns here: only its status and
   // its approvals can be stated (never a task headline we cannot know).
   const banner: BoardBanner = input.pwnagent
-    ? derived
+    ? pausedBanner ?? derived
     : derived.kind === "approval"
       ? derived
       : input.terminal
@@ -222,7 +270,7 @@ export function runStateView(input: RunStateInput): RunStateView {
             approvalNote: null,
           };
   const external = !input.pwnagent && !input.terminal;
-  const label = runStateLabel(banner.kind, external, input.runStatus);
+  const label = runStateLabel(banner.kind, external, input.runStatus, control.paused ? input.autonomy?.state : null);
   const range = `${input.formatDate(input.run.started_at)}${
     input.run.ended_at ? ` – ${input.formatDate(input.run.ended_at)}` : " – now"
   }`;
@@ -253,8 +301,28 @@ export function runStateView(input: RunStateInput): RunStateView {
       terminal: input.terminal,
       pwnagent: input.pwnagent,
       loading: input.loading,
+      paused: control.paused,
+      frozenElapsedSeconds: frozenElapsed(input.run, control.paused ? input.autonomy ?? null : null),
     },
   };
+}
+
+/**
+ * The elapsed figure a paused run prints, without a clock: the server's
+ * `autonomy.usage.elapsed_seconds` when it is a real number, else the figure
+ * from the pause's own `since` stamp (which needs no clock either), else
+ * `null` ("No data"). Never a count-up: a paused run is not working.
+ */
+function frozenElapsed(run: HuntRunItem, autonomy: RunAutonomy | null): number | null {
+  if (!autonomy) return null;
+  const usage = autonomy.usage;
+  if (usage && typeof usage === "object" && "elapsed_seconds" in usage) {
+    const value = (usage as { elapsed_seconds?: unknown }).elapsed_seconds;
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.trunc(value);
+  }
+  const since = autonomy.pause?.since ?? null;
+  if (!since) return null;
+  return elapsedSeconds(run.started_at, since, 0);
 }
 
 /**
@@ -267,7 +335,11 @@ export function runStateView(input: RunStateInput): RunStateView {
  *
  * `range` keeps its start (the data) and prints the end as "now" for a live
  * run; a terminal run prints both real stamps. `ticks` says whether the
- * readout can change with the clock (a live PwnAgent run with a start).
+ * readout can change with the clock (a live PwnAgent run with a start, not
+ * paused).
+ *
+ * A paused run is NOT working: its readout is frozen (`ticks: false`) and the
+ * elapsed is a fixed figure, never growing as if the agents kept working.
  */
 export interface RunTimeView {
   elapsedText: string;
@@ -287,9 +359,21 @@ export interface RunTimeInput {
 }
 
 export function runTimeView(input: RunTimeInput): RunTimeView {
-  const { run, terminal } = input.time;
-  const seconds = elapsedSeconds(run.started_at, terminal ? run.ended_at : null, input.nowMs);
-  const elapsedText = formatDuration(seconds);
+  const { run, terminal, paused, frozenElapsedSeconds } = input.time;
+  // While paused the readout is frozen: the server's elapsed figure wins (the
+  // run is not working, so the clock must not keep adding time). `null` means
+  // the page has no such figure: it says "No data" rather than counting up.
+  const seconds = elapsedSeconds(
+    run.started_at,
+    terminal ? run.ended_at : null,
+    input.nowMs,
+  );
+  const elapsedText =
+    paused && !terminal
+      ? frozenElapsedSeconds === null
+        ? "No data"
+        : formatDuration(frozenElapsedSeconds)
+      : formatDuration(seconds);
   const endText = run.ended_at ? input.formatDate(run.ended_at) : "now";
   const range = run.started_at ? `${input.formatDate(run.started_at)} – ${endText}` : "";
   return {
@@ -297,7 +381,8 @@ export function runTimeView(input: RunTimeInput): RunTimeView {
     range,
     metrics: runMetrics({ elapsedText, costText: input.costText, requestsText: input.requestsText }),
     // The readout changes with the clock only while a live run has a start to
-    // count from; a terminal run's elapsed is a fixed figure.
-    ticks: !terminal && Boolean(run.started_at),
+    // count from and is not paused; a terminal or paused run's elapsed is a
+    // fixed figure.
+    ticks: !terminal && !paused && Boolean(run.started_at),
   };
 }

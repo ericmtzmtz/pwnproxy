@@ -3,6 +3,7 @@
 export type HuntRunStatus =
   | "running"
   | "awaiting_approval"
+  | "paused"
   | "completed"
   | "failed"
   | "stopped_on_proof"

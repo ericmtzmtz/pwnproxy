@@ -9,7 +9,7 @@ import {
   runTimeView,
 } from "../src/components/agents/runState.ts";
 import type { HuntApprovalItem, HuntRunItem } from "../src/api/hunt/types.ts";
-import type { PwnAgentTask, PwnAgentTurn } from "../src/api/pwnagent/types.ts";
+import type { PwnAgentTask, PwnAgentTurn, RunAutonomy } from "../src/api/pwnagent/types.ts";
 
 function run(over: Partial<HuntRunItem> = {}): HuntRunItem {
   return {
@@ -209,6 +209,8 @@ test("runStateView: working run with tasks and cost; the DATA half reads no cloc
     terminal: false,
     pwnagent: true,
     loading: false,
+    paused: false,
+    frozenElapsedSeconds: null,
   });
   // The time half, at the same clock, gives the same words the view used to.
   const time = timeOf(view);
@@ -314,4 +316,145 @@ test("runStateView: completed run reads Finished with its elapsed time", () => {
   assert.equal(timeOf(view).elapsedText, "1m 00s");
   assert.equal(view.failure, null);
   assert.equal(timeOf(view).ticks, false);
+});
+
+/** The server's autonomy object of a paused run (`docs/api.md`). */
+function autonomy(over: Partial<RunAutonomy> = {}): RunAutonomy {
+  return {
+    state: "paused",
+    state_label: "Paused: Paused by a person",
+    can_pause: false,
+    can_resume: true,
+    resume_blocked_reason: null,
+    pause: {
+      by: "person",
+      reason: "requested",
+      text: "Paused by a person",
+      since: "2026-12-31T11:00:10Z",
+    },
+    end_reason: null,
+    mode: null,
+    next_attempt: null,
+    limits: null,
+    usage: null,
+    ...over,
+  };
+}
+
+test("runStateView: a paused run reads Paused (neutral), never Working, and the server's pause text is the banner detail", () => {
+  // Tasks still in progress and a turn still `running` (a stale row): the
+  // banner derived from them would say «Working». The server says paused, and
+  // that wins, with its own sentence as the detail.
+  const view = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [task("w", "in_progress")],
+    turns: [turn("running")],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: 4,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy(),
+  });
+  assert.deepEqual(view.label, { word: "Paused", tone: "neutral" });
+  assert.equal(view.banner.kind, "idle");
+  assert.equal(view.banner.title, "Run paused");
+  assert.equal(view.banner.detail, "Paused by a person");
+  assert.equal(view.statusText, "Paused");
+  assert.equal(view.failure, null);
+  // The pause object alone (state pausing) reads Pausing, same neutral tone.
+  const pausing = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({ state: "pausing", state_label: "Pausing", pause: null }),
+  });
+  assert.deepEqual(pausing.label, { word: "Pausing", tone: "neutral" });
+  assert.equal(pausing.banner.title, "Pausing the run");
+  assert.equal(pausing.banner.detail, "The current step is being cut; the run pauses when it ends.");
+});
+
+test("runStateView: no autonomy (older server / external run) keeps the derived word — never an invented Paused", () => {
+  const live = dataView({
+    tasks: [task("w", "in_progress")],
+    turns: [turn("running")],
+  });
+  assert.deepEqual(live.label, { word: "Working", tone: "active" });
+  assert.equal(live.time.paused, false);
+  // An external run with a paused status and no autonomy keeps the server's
+  // word through the neutral external path, and does not freeze as ours.
+  const ext = runStateView({
+    run: run({ origin: "external", status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: false,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: null,
+  });
+  assert.deepEqual(ext.label, { word: "Paused", tone: "neutral" });
+  assert.equal(ext.external, true);
+  assert.equal(ext.time.paused, false);
+});
+
+test("runTimeView: a paused run freezes the readout (ticks false) and does not count time as if working", () => {
+  const view = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy(),
+  });
+  // The elapsed comes from the pause's own `since` (11:00:10 → 10s), the same
+  // at any clock reading: a paused run is not working.
+  assert.equal(timeOf(view, { nowMs: NOW }).elapsedText, "10s");
+  assert.equal(timeOf(view, { nowMs: NOW + 3_600_000 }).elapsedText, "10s");
+  assert.equal(timeOf(view).ticks, false);
+  assert.equal(view.time.paused, true);
+  assert.equal(view.time.frozenElapsedSeconds, 10);
+  // A run with no pause stamp and no usage figure says "No data", never a count-up.
+  const noFigure = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({ pause: null, usage: null }),
+  });
+  assert.equal(timeOf(noFigure, { nowMs: NOW }).elapsedText, "No data");
+  assert.equal(timeOf(noFigure).ticks, false);
 });

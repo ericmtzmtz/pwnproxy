@@ -48,6 +48,7 @@ import {
   isTerminalRunStatus,
   normalizeRunOrigin,
   parseAgentsQuery,
+  pauseReasonLabel,
   participantCapLabel,
   requestsLabel,
   resolveRunId,
@@ -78,6 +79,7 @@ test("humanizeToken: snake_case and kebab-case become capitalised words", () => 
 test("runStatusLabel: every contract status in words, unknown falls back, missing says so", () => {
   assert.equal(runStatusLabel("running"), "Running");
   assert.equal(runStatusLabel("awaiting_approval"), "Waiting for approval");
+  assert.equal(runStatusLabel("paused"), "Paused");
   assert.equal(runStatusLabel("completed"), "Completed");
   assert.equal(runStatusLabel("failed"), "Failed");
   assert.equal(runStatusLabel("stopped_on_proof"), "Stopped on proof");
@@ -86,6 +88,40 @@ test("runStatusLabel: every contract status in words, unknown falls back, missin
   assert.equal(runStatusLabel("pending_cleanup"), "Pending cleanup");
   assert.equal(runStatusLabel(""), "Unknown status");
   assert.equal(runStatusLabel(null), "Unknown status");
+});
+
+test("a paused run is not terminal and does not hold the active slot: another run can be kicked", () => {
+  // The server's active statuses are `running` and `awaiting_approval` only:
+  // a paused run is alive (it resumes from its checkpoint), not closed.
+  assert.equal(isTerminalRunStatus("paused"), false);
+  assert.deepEqual(
+    activeBlockingRun([
+      { id: "paused-1", status: "paused", origin: "pwnagent" },
+      { id: "done", status: "completed", origin: "pwnagent" },
+    ]),
+    null,
+  );
+  // A paused run stays in the list, but a live run still wins the default.
+  assert.equal(
+    defaultRunId([
+      { id: "paused-1", status: "paused" },
+      { id: "live", status: "running" },
+    ]),
+    "live",
+  );
+  // Nothing active: a paused run (alive, waiting to resume) still beats a
+  // closed row; only when nothing is alive does the newest row win.
+  assert.equal(defaultRunId([{ id: "done", status: "completed" }, { id: "paused-1", status: "paused" }]), "paused-1");
+  assert.equal(defaultRunId([{ id: "done", status: "completed" }, { id: "failed", status: "failed" }]), "done");
+  // The effective status keeps a paused status when the list says paused.
+  assert.equal(effectiveRunStatus("paused", "paused"), "paused");
+  // Its pause reason reads in the server's words: a known code, else the
+  // server's own text, else its code in words (never a derived sentence).
+  assert.equal(pauseReasonLabel("requested"), "Paused by a person");
+  assert.equal(pauseReasonLabel("cost_cap", "Paused by the cost limit"), "Paused by the cost limit");
+  assert.equal(pauseReasonLabel(null, "Paused by the supervisor"), "Paused by the supervisor");
+  assert.equal(pauseReasonLabel("cost_cap"), "Cost cap");
+  assert.equal(pauseReasonLabel(null), "Paused");
 });
 
 test("event types, roles, triggers, turn states and task statuses are in words", () => {

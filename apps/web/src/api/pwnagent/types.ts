@@ -13,10 +13,49 @@ export type PwnAgentTaskStatus =
   | "done"
   | "discarded";
 
+/**
+ * The server's autonomy object of a run (`pwnagent/services/pwnagent/autonomy.py`,
+ * `build_autonomy`; `docs/api.md` "Pause and resume"). `null` for an external
+ * run. The server decides every flag here: the page never derives a state, a
+ * limit or a percentage.
+ */
+export interface RunAutonomyPause {
+  by: string;
+  reason: string;
+  /** Sentence the server wrote for the pause (never HTML). */
+  text: string;
+  since: string | null;
+}
+
+/** `end_reason` is `null` today; the contract allows `{code, text}`. */
+export interface RunAutonomyEndReason {
+  code: string;
+  text: string;
+}
+
+export interface RunAutonomy {
+  /** `running | waiting | pausing | paused | closed` (unknown values read as-is). */
+  state: string;
+  /** The server's own label, e.g. "Paused: Paused by a person". */
+  state_label: string;
+  can_pause: boolean;
+  can_resume: boolean;
+  /** Set when another run is active and holds the slot: `can_resume` is false then. */
+  resume_blocked_reason: string | null;
+  pause: RunAutonomyPause | null;
+  /** `null` today; `{code, text}` once the server fills it. */
+  end_reason?: RunAutonomyEndReason | string | null;
+  mode: unknown;
+  next_attempt: unknown;
+  limits: unknown;
+  usage: unknown;
+}
+
 export interface PwnAgentRunItem {
   id: string;
   /** Absent on older servers: treat as unknown, never guess. */
   origin?: "pwnagent" | "external" | string | null;
+  /** Status in words; `paused` is one of its values on the pause/resume server. */
   status: string;
   started_at: string;
   ended_at: string | null;
@@ -24,6 +63,8 @@ export interface PwnAgentRunItem {
   host_request_budget: number | null;
   summary: string | null;
   last_event_id: number | null;
+  /** Autonomy object of the run; `null` for an external run; absent on older servers. */
+  autonomy?: RunAutonomy | null;
 }
 
 /** Card payload of a `kind: "card"` message (plus the brake marker). */
@@ -223,4 +264,12 @@ export interface PwnAgentCreateParticipantResponse {
 export interface PwnAgentStopResponse {
   cancelled_queued: boolean;
   flagged_running: boolean;
+}
+
+/**
+ * Answer of `POST /pwnagent/runs/{run_id}/pause` and `/resume`: `200 {run}`,
+ * the run carrying its `autonomy` object.
+ */
+export interface PwnAgentRunResponse {
+  run: PwnAgentRunItem;
 }
