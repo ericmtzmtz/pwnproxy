@@ -160,6 +160,28 @@ class _HostArgs(BaseModel):
     host: str = Field(min_length=1)
 
 
+def _test_llm_settings():
+    """``[ai]`` settings that route the fixture's ``fake/model-1`` pin through the
+    OpenAI-compatible service (D1 row 4: unknown prefix + own base_url + prefixed
+    ids -> openai with the full id). The ``FakeLLMClient`` never talks to the
+    network, so the base_url is a placeholder.
+    """
+    from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings
+
+    return LLMSettings(
+        provider=None,
+        fallback_chain=[],
+        openai=ProviderSettings(
+            model="fake-1",
+            api_key="sk-test-openai-0000000000",
+            base_url="https://fake.invalid/api/v1",
+            model_ids="prefixed",
+        ),
+        anthropic=ProviderSettings(model="claude-3-5-haiku-latest", api_key=None),
+        ollama=ProviderSettings(model="llama3.2"),
+    )
+
+
 def _loop(env: _Env, fake: FakeLLMClient, *, role: str):
     return SpecialistLoop(
         service=env.service,
@@ -168,6 +190,7 @@ def _loop(env: _Env, fake: FakeLLMClient, *, role: str):
         llm=fake,
         registry=_registry(env.recorder, role=role),
         limits=LoopLimits(),
+        llm_settings=_test_llm_settings(),
     )
 
 
@@ -472,6 +495,7 @@ async def test_review_closing_with_free_text_on_cost_cap_is_inconclusive(make_en
         llm=fake,
         registry=_registry(env.recorder, role=ROLE),
         limits=LoopLimits(max_cost_usd=0.1),
+        llm_settings=_test_llm_settings(),
     )
     result = await loop.run(env.task_id)
     assert result == LoopResult(

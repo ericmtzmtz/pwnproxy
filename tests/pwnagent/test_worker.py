@@ -123,14 +123,19 @@ class FakeLoop:
         limits,
         on_progress=None,
         on_scope_refused=None,
+        on_role_snapshot_missing=None,
         get_dns_domain=None,
         get_policies=None,
         on_permission_hardened=None,
         get_cartographer_map=None,
         external_provider=None,
+        llm_settings=None,
+        model_catalog=None,
+        pinned_model_fallback=False,
     ):
         self._on_progress = on_progress
         self._on_scope_refused = on_scope_refused
+        self._on_role_snapshot_missing = on_role_snapshot_missing
         self._get_policies = get_policies
         self._on_permission_hardened = on_permission_hardened
         self._get_cartographer_map = get_cartographer_map

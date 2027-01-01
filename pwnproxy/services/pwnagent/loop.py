@@ -77,7 +77,6 @@ from pwnproxy.ai.llm.models import (
     LLMToolCall,
     response_hit_cap,
 )
-from pwnproxy.services.agents.resolution import resolve_agent_model
 from pwnproxy.services.hunt.sanitize import sanitize_text, sanitize_value
 from pwnproxy.services.pwnagent import lifecycle
 from pwnproxy.services.pwnagent.content_guard import scan_content_flags, strip_hidden_chars
@@ -340,6 +339,22 @@ class ScopeRefusal:
     tool: str
     host: str
     reason: str
+
+
+@dataclass(frozen=True)
+class RoleSnapshotMissing:
+    """A task ran without its ``role_version`` snapshot (design D3, task 1.6).
+
+    Delivered to the loop's ``on_role_snapshot_missing`` callback so the
+    caller can record it in ``hunt_events``: a legacy task (born before the
+    snapshot, ``role_version`` None) or one whose snapshot row is gone uses
+    the live role instead of the snapshot the spec promises. ``role_version``
+    is what the task carried (``None`` for a legacy task).
+    """
+
+    task_id: str
+    role: str
+    role_version: int | None
 
 
 class _StateTooLarge(Exception):
@@ -830,6 +845,10 @@ class SpecialistLoop:
         on_permission_hardened: Callable[[EffectivePermission], Awaitable[None]] | None = None,
         get_cartographer_map: Callable[[str | None], Awaitable[dict[str, Any] | None]] | None = None,
         external_provider: Callable[[], Mapping[str, ToolDefinition]] | None = None,
+        llm_settings: Any = None,
+        model_catalog: Any = None,
+        on_role_snapshot_missing: Callable[[RoleSnapshotMissing], Awaitable[None]] | None = None,
+        pinned_model_fallback: bool = False,
     ) -> None:
         self._service = service
         self._agents = agents
@@ -848,6 +867,15 @@ class SpecialistLoop:
         # acceptance, a server that finished starting or a config change is
         # seen without a restart. ``None`` keeps the boot-time registry as-is.
         self._external_provider = external_provider
+        self._on_role_snapshot_missing = on_role_snapshot_missing
+        # D2: `[pwnagent] pinned_model_fallback` -- when True, a failing pinned
+        # provider lets the call continue through the chain (each provider on
+        # its own configured model; the ledger records `fallback_from`).
+        self._pinned_model_fallback = pinned_model_fallback
+        # Injectable for tests; production reads ``[ai]`` / the process catalog
+        # lazily (D1: the same resolution the published ``model_route`` uses).
+        self._llm_settings = llm_settings
+        self._model_catalog = model_catalog
 
     # -- prompt ----------------------------------------------------------------
 
@@ -949,7 +977,8 @@ class SpecialistLoop:
 
     async def _propose_task_is_offered(self, task: dict[str, Any], role: str) -> bool:
         """Whether ``propose_task`` is really offered to *task* (not a review
-        and the role's tool catalog does not deny it)."""
+        and the role's tool catalog does not deny it). The role's tool mode is
+        read LIVE (spec: tool permissions are read live on every call)."""
         if str(task.get("kind") or "") == TASK_KIND_REVIEW:
             return False
         return await self._agents.get_tool_mode(role, PROPOSE_TASK_TOOL) != "deny"
@@ -1044,8 +1073,73 @@ class SpecialistLoop:
                 return candidate
         return None
 
+    async def _role_snapshot(self, task: dict[str, Any], role: str) -> dict[str, Any] | None:
+        """The ``agent_versions`` snapshot of the task's ``role_version``, or ``None``.
+
+        D3 (task 1.6): a task born with a ``role_version`` uses the prompt,
+        skills and model recorded in that snapshot. A legacy task (no
+        ``role_version``) or one whose snapshot row is missing returns ``None``:
+        the caller uses the live role and (once) leaves an event.
+        """
+        role_version = task.get("role_version")
+        if not isinstance(role_version, int) or isinstance(role_version, bool):
+            return None
+        record = await self._agents.get_version(role, role_version)
+        if record is None:
+            return None
+        try:
+            data = json.loads(record.snapshot)
+        except (ValueError, TypeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    async def _resolve_loop_model(
+        self, role: str, role_llm: dict[str, str | None] | None, role_legacy: str | None
+    ) -> Any:
+        """Resolve the role's LLM fields (D1/D2, contract §3) for this loop run.
+
+        Reads the PwnAgent agent defaults from ``agents.db`` and the ``[ai]``
+        settings, and applies the same ``build_model_route`` the published
+        ``model_route`` uses. ``pinned_model_fallback`` (D2) only affects what
+        happens when a pinned provider FAILS at call time, handled by the
+        caller; this function only answers what to send and whether it is
+        routable.
+        """
+        from pwnproxy.services.agents.resolution import resolve_role_llm
+
+        settings = self._get_llm_settings()
+        defaults_llm = await self._agents.get_agent_llm_defaults()
+        return resolve_role_llm(
+            role_llm,
+            role_legacy,
+            defaults_llm=defaults_llm,
+            settings=settings,
+            catalog=self._get_model_catalog(),
+        )
+
+    def _get_llm_settings(self) -> Any:
+        """``[ai]`` LLMSettings for this loop (injectable for tests)."""
+        if self._llm_settings is not None:
+            return self._llm_settings
+        from pwnproxy.ai.llm.config import load_llm_config
+
+        return load_llm_config()
+
+    def _get_model_catalog(self) -> Any:
+        """The process model catalog (for offline capability filtering)."""
+        if self._model_catalog is not None:
+            return self._model_catalog
+        from pwnproxy.ai.llm.model_catalog import default_catalog
+
+        return default_catalog()
+
     async def _fresh_history(
-        self, task: dict[str, Any], agent: AgentRecord, role: str, goal: str | None = None
+        self,
+        task: dict[str, Any],
+        agent: AgentRecord,
+        role: str,
+        goal: str | None = None,
+        snapshot: dict[str, Any] | None = None,
     ) -> list[LLMMessage]:
         """System + user messages for a task that has no checkpoint yet.
 
@@ -1054,12 +1148,27 @@ class SpecialistLoop:
         author's evidence ids only, NEVER the author's summary nor any chat
         history (the reviewer must not inherit the author's conclusion). The
         scope block and skills are the same for both.
+
+        D3 (task 1.6): when *snapshot* is the ``agent_versions`` snapshot of the
+        task's ``role_version``, the system prompt and skills come from it (a
+        role edited mid-run does not change a task already born). Tool
+        permissions wing from the live catalog, never from the snapshot.
         """
         parts: list[str] = []
-        if agent.system_prompt:
-            parts.append(agent.system_prompt)
-        for skill in await self._agents.list_skills(role, enabled_only=True):
-            parts.append(f"Skill {skill.name}:\n{skill.content}")
+        system_prompt = agent.system_prompt
+        skills: list[tuple[str, str]] = []
+        if snapshot is not None:
+            system_prompt = str(snapshot.get("system_prompt") or "")
+            for skill in snapshot.get("skills") or []:
+                if isinstance(skill, dict) and skill.get("enabled", True):
+                    skills.append((str(skill.get("name", "")), str(skill.get("content", ""))))
+        else:
+            for record in await self._agents.list_skills(role, enabled_only=True):
+                skills.append((record.name, record.content))
+        if system_prompt:
+            parts.append(system_prompt)
+        for name, content in skills:
+            parts.append(f"Skill {name}:\n{content}")
         parts.append(
             self._scope_block(
                 task,
@@ -1426,6 +1535,26 @@ class SpecialistLoop:
                 exc_info=True,
             )
 
+    async def _emit_role_snapshot_missing(
+        self, task_id: str, role: str, role_version: int | None
+    ) -> None:
+        """Notify the caller a task ran without its role snapshot (D3); errors are logged."""
+        if self._on_role_snapshot_missing is None:
+            return
+        try:
+            await self._on_role_snapshot_missing(
+                RoleSnapshotMissing(task_id=task_id, role=role, role_version=role_version)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "pwnagent on_role_snapshot_missing callback failed (task=%s role=%s)",
+                task_id,
+                role,
+                exc_info=True,
+            )
+
     async def _check_scope(
         self,
         definition: ToolDefinition,
@@ -1511,6 +1640,11 @@ class SpecialistLoop:
             validated,
             role=role,
             tool=definition.name,
+            # The role's tool mode is read LIVE on every call (spec: "Los
+            # permisos de herramientas SHALL leerse en vivo en cada llamada"):
+            # a person who grants or removes a tool mid-run sees it apply in
+            # the running task. Only prompt, skills and model come from the
+            # pinned role version.
             get_role_mode=self._agents.get_tool_mode,
             policies=policies,
             consult_hooks=lifecycle.consult_pre_tool,
@@ -2149,7 +2283,12 @@ class SpecialistLoop:
                             # The SAME function that judged the fresh call is
                             # consulted again here.
                             permission = await self._effective_permission(
-                                definition, validated, task_id, run_id, role, resumed=True
+                                definition,
+                                validated,
+                                task_id,
+                                run_id,
+                                role,
+                                resumed=True,
                             )
                         if scope_refusal is not None:
                             # Approved earlier, but the scope may have been edited
@@ -2447,8 +2586,27 @@ class SpecialistLoop:
 
         definitions = self._definitions()
         goal = await self._run_goal(run_id)
+        # D3 (task 1.6): the prompt, skills and model of a task come from the
+        # ``agent_versions`` snapshot of the ``role_version`` the task was born
+        # with; tool permissions stay LIVE (read on every call inside the
+        # loop), and a legacy task with no snapshot falls back to the live role
+        # and leaves an event (see ``_fresh_history``). The snapshot is read
+        # once per run here and reused for the history and the model request.
+        snapshot = await self._role_snapshot(task, role)
+        if snapshot is not None:
+            model_llm = snapshot.get("llm") if isinstance(snapshot.get("llm"), dict) else None
+            model_legacy = (
+                snapshot.get("model") if isinstance(snapshot.get("model"), str) else None
+            )
+        else:
+            # Design D3: a legacy task (no `role_version`) or one whose
+            # snapshot row is gone uses the live role -- and leaves an event
+            # so the gap is visible instead of silently rereading the role.
+            await self._emit_role_snapshot_missing(task_id, role, task.get("role_version"))
+            model_llm = agent.llm
+            model_legacy = agent.model
         if not state.history:
-            state.history = await self._fresh_history(task, agent, role, goal)
+            state.history = await self._fresh_history(task, agent, role, goal, snapshot)
         else:
             # Resumed from a checkpoint: rewrite the scope block with the
             # scope in force now (it may have been edited or the session
@@ -2462,7 +2620,34 @@ class SpecialistLoop:
                 offers_propose_task=await self._propose_task_is_offered(task, role),
                 is_explorer=is_explorer,
             )
-        request_model = resolve_agent_model(role, agent.model).request_model
+        resolved = await self._resolve_loop_model(role, model_llm, model_legacy)
+        if not resolved.usable and not self._pinned_model_fallback:
+            return self._make_result(
+                state,
+                ctx,
+                LoopOutcome.BLOCKED,
+                reason=f"model not usable: {resolved.reason or 'unknown'}",
+            )
+        if not resolved.usable:
+            # D2 with `pinned_model_fallback = true`: the pin cannot be routed
+            # (provider unconfigured / untranslatable) -> follow the `[ai]`
+            # chain instead of blocking; each provider uses its own model AND
+            # its own effort/thinking (`UnifiedLLMClient` clears all four for
+            # its fallback attempts too, so the wire body matches).
+            request_model = None
+            request_provider = None
+            request_effort = None
+            request_thinking = None
+            request_effort_resolved = False
+        else:
+            request_model = resolved.model
+            request_provider = resolved.provider
+            request_effort = resolved.effort
+            request_thinking = resolved.thinking
+            # The route already decided effort/thinking (dropping what the
+            # provider cannot express): the provider must not inject its own
+            # configured ``reasoning_effort`` behind that decision.
+            request_effort_resolved = True
 
         if state.pending is not None:
             if state.pending.started:
@@ -2501,7 +2686,11 @@ class SpecialistLoop:
             step_number = state.steps + 1
             remaining = max_steps - state.steps if max_steps > 0 else None
             specs, offered = await self._offered_tools(
-                role, budget, definitions, is_review=is_review, is_explorer=is_explorer
+                role,
+                budget,
+                definitions,
+                is_review=is_review,
+                is_explorer=is_explorer,
             )
             last_step = max_steps > 0 and step_number == max_steps
             if last_step:
@@ -2528,7 +2717,12 @@ class SpecialistLoop:
                 messages.append(LLMMessage(role="user", content=body))
             request = LLMRequest(
                 messages=messages,
+                provider=request_provider,
                 model=request_model,
+                effort=request_effort,
+                thinking=request_thinking,
+                effort_resolved=request_effort_resolved,
+                pinned_fallback=self._pinned_model_fallback,
                 max_tokens=self._limits.max_output_tokens,
                 timeout_s=self._limits.request_timeout_s,
                 tools=specs,
@@ -2539,6 +2733,10 @@ class SpecialistLoop:
                     request, workflow="pwnagent", operation="specialist_step", agent=role
                 )
             except LLMError as exc:
+                # D2: with a pinned provider there is no silent fallback; a
+                # failure blocks the task with the reason. ``pinned_model_fallback``
+                # (default False) allows continuing through the chain with each
+                # provider's own model (handled inside UnifiedLLMClient).
                 blocked_save = await self._try_save(state, task_id, ctx)
                 if blocked_save is not None:
                     return blocked_save

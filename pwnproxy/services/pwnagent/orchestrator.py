@@ -34,7 +34,7 @@ from typing import Any
 from pwnproxy.ai.llm.client import extract_json
 from pwnproxy.ai.llm.errors import LLMError
 from pwnproxy.ai.llm.models import LLMMessage, LLMRequest, LLMResponse
-from pwnproxy.services.agents.resolution import resolve_agent_model
+from pwnproxy.services.agents.resolution import resolve_role_llm
 from pwnproxy.services.agents.storage import AgentRecord, AgentSkillRecord, AgentsStorage
 from pwnproxy.services.hunt.contracts import InvalidCandidateTransition, transition_candidate
 from pwnproxy.services.hunt.sanitize import FieldTooLarge, normalize_host
@@ -139,6 +139,13 @@ _DIGEST_PROTECTED_MESSAGES = 5
 _TERMINAL_TASK_STATUSES: frozenset[str] = frozenset({"done", "discarded"})
 
 _ORCHESTRATOR_KEY = "orchestrator"
+
+
+def _orchestrator_model_catalog():
+    """The process model catalog for offline capability filtering (D1)."""
+    from pwnproxy.ai.llm.model_catalog import default_catalog
+
+    return default_catalog()
 
 #: Per-turn action caps (D5): more is rejected, never silently dropped.
 _MAX_ACTIONS_PER_TURN = 8
@@ -393,6 +400,11 @@ class OrchestratorDeps:
     #: hand-built deps in tests: the digest then carries no ``coverage``
     #: section (additive, contract section 4).
     get_cartographer: Callable[[], Any] | None = None
+    #: ``[pwnagent] pinned_model_fallback`` (design D2): when True, a failing
+    #: pinned provider lets the call continue through the chain (each later
+    #: provider uses its own configured model; the ledger records
+    #: ``fallback_from``). Default False: never fall back silently.
+    pinned_model_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -2475,7 +2487,7 @@ async def run_orchestrator_turn(
     """Run one orchestrator turn: digest, one LLM call, validated actions.
 
     The model is resolved from the ``orchestrator`` role
-    (:func:`~pwnproxy.services.agents.resolution.resolve_agent_model`); the
+    (:func:`~pwnproxy.services.agents.resolution.resolve_role_llm`); the
     call uses ``json_mode`` with ``max_tokens=8192`` and ``timeout_s=120``,
     labelled ``workflow="pwnagent"``, ``operation="orchestrator_turn"``,
     ``agent="orchestrator"`` in the usage ledger. A reply that is not a
@@ -2525,12 +2537,47 @@ async def run_orchestrator_turn(
     if kept_lessons:
         await record_lesson_uses(deps, run_id=run_id, lesson_ids=kept_lessons)
     messages = build_messages(inputs, digest=digest, orchestrator=orchestrator, skills=skills, catalog=catalog)
-    resolved = resolve_agent_model(_ORCHESTRATOR_KEY, orchestrator.model if orchestrator is not None else None)
+    # D1/D2 + contract §3: the same resolution the specialist loop uses. The
+    # orchestrator role's own `llm` (or legacy pin) wins, then the PwnAgent
+    # defaults, then `[ai]`; an unusable pin does NOT silently fall back.
+    defaults_llm = await deps.agents.get_agent_llm_defaults()
+    resolved = resolve_role_llm(
+        orchestrator.llm if orchestrator is not None else None,
+        orchestrator.model if orchestrator is not None else None,
+        defaults_llm=defaults_llm,
+        catalog=_orchestrator_model_catalog(),
+    )
+    if not resolved.usable and not deps.pinned_model_fallback:
+        return OrchestratorTurnResult(
+            applied=(),
+            rejected=(),
+            dispatched_task_ids=(),
+            responses=(),
+            failed=True,
+            error=f"model not usable: {resolved.reason or 'unknown'}",
+        )
+    # D2 with `pinned_model_fallback = true`: an unroutable pin follows the
+    # `[ai]` chain (each provider on its own model) instead of blocking, and
+    # the role's effort/thinking are cleared too so the wire body matches the
+    # fallback attempts `UnifiedLLMClient` builds.
+    provider = resolved.provider if resolved.usable else None
+    model = resolved.model if resolved.usable else None
+    effort = resolved.effort if resolved.usable else None
+    thinking = resolved.thinking if resolved.usable else None
+    # A usable request carries the route's effort/thinking decision (the
+    # provider must not fall back to its configured reasoning_effort); the
+    # fallback chain branch leaves the request unresolved.
+    effort_resolved = resolved.usable
 
     def _request(prompt_messages: list[LLMMessage]) -> LLMRequest:
         return LLMRequest(
             messages=prompt_messages,
-            model=resolved.request_model,
+            provider=provider,
+            model=model,
+            effort=effort,  # type: ignore[arg-type]
+            thinking=thinking,  # type: ignore[arg-type]
+            effort_resolved=effort_resolved,
+            pinned_fallback=deps.pinned_model_fallback,
             json_mode=True,
             max_tokens=8192,
             timeout_s=120,

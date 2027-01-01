@@ -61,6 +61,26 @@ ROLE = "api-audit"
 _ACC = [{"id": "c1", "text": "the answer is recorded"}]
 
 
+def _test_llm_settings():
+    """``[ai]`` settings that route the fixture's ``fake/model-1`` pin (D1
+    row 4) through the OpenAI-compatible service; ``FakeLLMClient`` never
+    talks to the network."""
+    from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings
+
+    return LLMSettings(
+        provider=None,
+        fallback_chain=[],
+        openai=ProviderSettings(
+            model="fake-1",
+            api_key="sk-test-openai-0000000000",
+            base_url="https://fake.invalid/api/v1",
+            model_ids="prefixed",
+        ),
+        anthropic=ProviderSettings(model="claude-3-5-haiku-latest", api_key=None),
+        ollama=ProviderSettings(model="llama3.2"),
+    )
+
+
 def _scope(**data) -> ScopeConfig:
     return ScopeConfig(data)
 
@@ -391,6 +411,7 @@ async def _make_loop_env(
             llm=llm,
             registry=_registry(recorder),
             limits=LoopLimits(),
+            llm_settings=_test_llm_settings(),
         )
 
     return {

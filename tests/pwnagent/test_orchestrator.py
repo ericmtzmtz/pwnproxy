@@ -2030,3 +2030,126 @@ class TestSuggestStopAction:
             assert await _db_messages(env, run_id) == []
         finally:
             await env.close()
+
+
+# ── D2: pinned_model_fallback on the orchestrator request ────────────────────
+
+
+class TestOrchestratorPinnedFallback:
+    """An unroutable orchestrator pin with the fallback on sends the chain's
+    own model AND drops the role's effort/thinking (the same shape
+    ``UnifiedLLMClient`` builds for its fallback attempts: all four cleared)."""
+
+    @pytest.mark.asyncio
+    async def test_unusable_pin_with_fallback_clears_provider_model_effort_and_thinking(
+        self, tmp_path, monkeypatch
+    ):
+        # Isolated [ai]: no provider key, bare ids -> `anthropic/claude-x#high`
+        # is a native pin whose provider is NOT configured.
+        config_dir = tmp_path / "ai-config"
+        config_dir.mkdir()
+        monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(config_dir))
+        for var in (
+            "PWNPROXY_AI_PROVIDER",
+            "PWNPROXY_AI_FALLBACK_CHAIN",
+            "PWNPROXY_AI_OPENAI_API_KEY",
+            "PWNPROXY_AI_ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        (config_dir / "config.toml").write_text('[ai.openai]\nmodel_ids = "bare"\n', encoding="utf-8")
+
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            await env.agents_store.update_agent(
+                "orchestrator",
+                model="anthropic/claude-x#high",
+                llm={"provider": None, "model": None, "effort": None, "thinking": "on"},
+            )
+            deps = OrchestratorDeps(
+                pwnagent=env.pwnagent,
+                hunt=env.hunt,
+                agents=env.agents_store,
+                get_scope=lambda: SCOPE,
+                pinned_model_fallback=True,
+            )
+            llm = FakeLLMClient([_actions_payload([])])
+            result = await run_orchestrator_turn(
+                deps, llm, run_id=run_id, trigger="kickoff", trigger_ref=None, max_parallel_tasks=3
+            )
+            sent = llm.calls[0]
+            assert (
+                result.failed,
+                result.error,
+                (sent.provider, sent.model, sent.effort, sent.thinking),
+                sent.pinned_fallback,
+            ) == (False, None, (None, None, None, None), True)
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_usable_orchestrator_request_marks_effort_resolved(self, tmp_path, monkeypatch):
+        config_dir = tmp_path / "ai-config"
+        config_dir.mkdir()
+        monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(config_dir))
+        for var in (
+            "PWNPROXY_AI_PROVIDER",
+            "PWNPROXY_AI_FALLBACK_CHAIN",
+            "PWNPROXY_AI_OPENAI_API_KEY",
+            "PWNPROXY_AI_ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        (config_dir / "config.toml").write_text(
+            '[ai]\nprovider = "openai"\n'
+            '[ai.openai]\nmodel = "vendor/model-a"\napi_key = "sk-test-openai-0000000000"\n'
+            'base_url = "https://openrouter.ai/api/v1"\n',
+            encoding="utf-8",
+        )
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            # An orchestrator with its own llm pin: provider/model/effort go on
+            # the request and effort_resolved marks the route decision.
+            await env.agents_store.update_agent(
+                "orchestrator",
+                llm={"provider": "openai", "model": "vendor/model-a", "effort": "high", "thinking": None},
+            )
+            deps = OrchestratorDeps(
+                pwnagent=env.pwnagent,
+                hunt=env.hunt,
+                agents=env.agents_store,
+                get_scope=lambda: SCOPE,
+            )
+            llm = FakeLLMClient([_actions_payload([])])
+            result = await run_orchestrator_turn(
+                deps, llm, run_id=run_id, trigger="kickoff", trigger_ref=None, max_parallel_tasks=3
+            )
+            sent = llm.calls[0]
+            assert (
+                result.failed,
+                (sent.provider, sent.model, sent.effort, sent.thinking),
+                sent.effort_resolved,
+            ) == (False, ("openai", "vendor/model-a", "high", None), True)
+
+            # All-default orchestrator: nothing pinned, the chain decides
+            # provider/model, but the route effort decision is still marked.
+            await env.agents_store.update_agent(
+                "orchestrator",
+                llm={"provider": None, "model": None, "effort": None, "thinking": None},
+            )
+            llm_default = FakeLLMClient([_actions_payload([])])
+            result_default = await run_orchestrator_turn(
+                deps, llm_default, run_id=run_id, trigger="kickoff", trigger_ref=None, max_parallel_tasks=3
+            )
+            sent_default = llm_default.calls[0]
+            assert (
+                result_default.failed,
+                (sent_default.provider, sent_default.model, sent_default.effort, sent_default.thinking),
+                sent_default.effort_resolved,
+            ) == (False, (None, None, None, None), True)
+        finally:
+            await env.close()

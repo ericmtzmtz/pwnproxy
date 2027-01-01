@@ -134,6 +134,12 @@ class PwnAgentConfig:
             use their in-process implementations.
         max_external_calls_per_task: Ceiling for external tool calls
             (``web_search`` + MCP, D12/D13), shared per task. Default 10.
+        pinned_model_fallback: ``design.md`` D2: when a task's model is pinned
+            (role or agent defaults) and that provider fails, ``False`` (the
+            default) blocks the task with the reason instead of trying another
+            provider; ``True`` allows continuing through the ``[ai]`` fallback
+            chain, where each provider uses **its own** configured model, and
+            the ledger records ``fallback_from``.
     """
 
     max_steps: int = DEFAULT_MAX_STEPS_IN_LIMIT
@@ -148,6 +154,7 @@ class PwnAgentConfig:
     max_parallel_tasks: int = 3
     redis_url: str = ""
     max_external_calls_per_task: int = 10
+    pinned_model_fallback: bool = False
 
 
 def _section(config_dir: Path) -> dict[str, Any]:
@@ -322,4 +329,19 @@ def load_pwnagent_config(config_dir: Path | None = None) -> PwnAgentConfig:
             defaults.max_external_calls_per_task,
             minimum=1,
         ),
+        pinned_model_fallback=_bool_value(
+            "pinned_model_fallback",
+            section.get("pinned_model_fallback"),
+            defaults.pinned_model_fallback,
+        ),
     )
+
+
+def _bool_value(key: str, raw: Any, default: bool) -> bool:
+    """A boolean as-is, or *default* (an error logged) when not a boolean."""
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        _invalid(key, raw, default)
+        return default
+    return raw

@@ -246,6 +246,28 @@ def _registry(recorder):
     }
 
 
+def _test_llm_settings():
+    """``[ai]`` settings that route the fixture's ``fake/model-1`` pin through the
+    OpenAI-compatible service (D1 row 4: unknown prefix + own base_url + prefixed
+    ids -> openai with the full id). The ``FakeLLMClient`` never talks to the
+    network, so the base_url is a placeholder.
+    """
+    from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings
+
+    return LLMSettings(
+        provider=None,
+        fallback_chain=[],
+        openai=ProviderSettings(
+            model="fake-1",
+            api_key="sk-test-openai-0000000000",
+            base_url="https://fake.invalid/api/v1",
+            model_ids="prefixed",
+        ),
+        anthropic=ProviderSettings(model="claude-3-5-haiku-latest", api_key=None),
+        ollama=ProviderSettings(model="ollama-model"),
+    )
+
+
 def _loop(env: _Env, fake: FakeLLMClient, *, limits=None, get_cartographer_map=None):
     return SpecialistLoop(
         service=env.service,
@@ -255,6 +277,7 @@ def _loop(env: _Env, fake: FakeLLMClient, *, limits=None, get_cartographer_map=N
         registry=_registry(env.recorder),
         limits=limits if limits is not None else LoopLimits(),
         get_cartographer_map=get_cartographer_map,
+        llm_settings=_test_llm_settings(),
     )
 
 
@@ -1020,6 +1043,7 @@ async def test_specialist_first_prompt_carries_full_summary_of_evidence_tasks(tm
             llm=fake,
             registry=_registry(env.recorder),
             limits=LoopLimits(max_steps=5),
+            llm_settings=_test_llm_settings(),
         )
         result = await loop.run(new_task["id"])
         assert result.outcome is LoopOutcome.DONE
@@ -1165,6 +1189,7 @@ async def test_first_prompt_includes_the_map_block_when_a_provider_answers(tmp_p
             registry=_registry(env.recorder),
             limits=LoopLimits(max_steps=5),
             get_cartographer_map=provide_map,
+            llm_settings=_test_llm_settings(),
         )
         await loop.run(env.task_id)
         user_message = _history_messages(fake.calls[0].messages)[1].content
@@ -1190,6 +1215,7 @@ async def test_first_prompt_omits_the_map_block_without_a_map(tmp_path):
             registry=_registry(env.recorder),
             limits=LoopLimits(max_steps=5),
             get_cartographer_map=no_map,
+            llm_settings=_test_llm_settings(),
         )
         await loop.run(env.task_id)
         user_message = _history_messages(fake.calls[0].messages)[1].content

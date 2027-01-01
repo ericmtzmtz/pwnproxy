@@ -96,6 +96,7 @@ async def _make_env(
     budget: int | None = 3,
     role_enabled: bool = True,
     role_model: str | None = "fake/model-1",
+    role_llm: dict[str, str | None] | None = None,
     create_role: bool = True,
     system_prompt: str = "You are a specialist.",
     modes: dict[str, str] | None = None,
@@ -114,7 +115,12 @@ async def _make_env(
     run_id = (await hunt.create_run()).item["id"]
     if create_role:
         await agents.create_agent(
-            ROLE, name="API Audit", system_prompt=system_prompt, model=role_model, enabled=role_enabled
+            ROLE,
+            name="API Audit",
+            system_prompt=system_prompt,
+            model=role_model,
+            llm=role_llm,
+            enabled=role_enabled,
         )
         merged = {name: "allow" for name in ALL_TOOLS}
         merged.update(modes or {})
@@ -208,6 +214,28 @@ def _registry(recorder, *, contents: dict[str, str] | None = None, handlers: dic
     }
 
 
+def _test_llm_settings():
+    """``[ai]`` settings that route the fixture's ``fake/model-1`` pin through the
+    OpenAI-compatible service (D1 row 4: unknown prefix + own base_url + prefixed
+    ids -> openai with the full id). The ``FakeLLMClient`` never talks to the
+    network, so the base_url is a placeholder.
+    """
+    from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings
+
+    return LLMSettings(
+        provider=None,
+        fallback_chain=[],
+        openai=ProviderSettings(
+            model="fake-1",
+            api_key="sk-test-openai-0000000000",
+            base_url="https://fake.invalid/api/v1",
+            model_ids="prefixed",
+        ),
+        anthropic=ProviderSettings(model="claude-3-5-haiku-latest", api_key=None),
+        ollama=ProviderSettings(model="llama3.2"),
+    )
+
+
 def _loop(env: _Env, fake: FakeLLMClient, *, limits=None, on_progress=None, registry=None, get_scope=None):
     return SpecialistLoop(
         service=env.service,
@@ -218,6 +246,7 @@ def _loop(env: _Env, fake: FakeLLMClient, *, limits=None, on_progress=None, regi
         registry=registry if registry is not None else _registry(env.recorder),
         limits=limits if limits is not None else LoopLimits(),
         on_progress=on_progress,
+        llm_settings=_test_llm_settings(),
     )
 
 
@@ -1488,3 +1517,378 @@ async def test_llm_error_reason_carries_sanitized_detail_capped_at_200(make_env)
     assert "SECRETTOKEN" not in result.reason
     assert "[redacted]" in result.reason
     assert len(result.reason) == 200
+
+
+# -- D3 (task 1.6): role snapshot for prompt, skills and model -----------------
+
+
+@pytest.mark.asyncio
+async def test_task_runs_with_the_snapshot_prompt_skills_and_model(make_env):
+    """A task born at version N runs with version N's prompt/skills/model even
+    after the role is edited (version N+1)."""
+    env = await make_env(
+        system_prompt="V1 prompt",
+        skills=[("skill-a", "content a", True, 0)],
+    )
+    # bump_version takes a snapshot of the CURRENT state at the new version: the
+    # v2 snapshot has the V1 prompt/skills/model. The task is born at v2.
+    v = await env.agents.bump_version(ROLE, created_by="test")  # v2 snapshot (V1 state)
+    assert v == 2
+    task = await env.service.create_task(
+        env.run_id,
+        title="snapshot test",
+        role=ROLE,
+        created_by="agent:orchestrator",
+        role_version=2,
+        host="example.com",
+        budget=2,
+    )
+    task_id = task.item["id"]
+    await env.service.patch_task(task_id, status="in_progress")
+
+    # Edit the role (v3): new prompt, new skill, new model.
+    await env.agents.update_agent(
+        ROLE,
+        system_prompt="V3 prompt",
+        llm={"provider": "openai", "model": "other-model", "effort": None, "thinking": None},
+    )
+    await env.agents.add_skill(ROLE, "skill-b", "content b", position=1)
+    await env.agents.bump_version(ROLE, created_by="test")  # v3
+
+    fake = FakeLLMClient([_resp(calls=[_finish()])])
+    result = await _loop(env, fake).run(task_id)
+    assert result.outcome is LoopOutcome.DONE
+    sent = fake.calls[0]
+    system_content = sent.messages[0].content
+    assert "V1 prompt" in system_content
+    assert "V3 prompt" not in system_content
+    assert "skill-a" in system_content
+    assert "skill-b" not in system_content
+    # The model came from the snapshot (v1: role_model fake/model-1 ->
+    # openai/fake/model-1 after D1 row 4), not the edited llm pin.
+    assert sent.model == "fake/model-1"
+    assert sent.provider == "openai"
+
+
+@pytest.mark.asyncio
+async def test_editing_role_mid_run_does_not_change_a_task_already_in_progress(make_env):
+    """A task in progress keeps the role version it was born with even when
+    the role is edited while it waits to be dispatched."""
+    env = await make_env(system_prompt="Original prompt")
+    await env.agents.bump_version(ROLE)  # v2 snapshot of the original state
+    task = await env.service.create_task(
+        env.run_id,
+        title="mid-run edit",
+        role=ROLE,
+        created_by="agent:orchestrator",
+        role_version=2,
+        host="example.com",
+        budget=2,
+    )
+    task_id = task.item["id"]
+    await env.agents.update_agent(ROLE, system_prompt="Edited prompt")
+    await env.agents.bump_version(ROLE)  # v3
+    await env.service.patch_task(task_id, status="in_progress")
+
+    fake = FakeLLMClient([_resp(calls=[_finish()])])
+    result = await _loop(env, fake).run(task_id)
+    assert result.outcome is LoopOutcome.DONE
+    assert "Original prompt" in fake.calls[0].messages[0].content
+    assert "Edited prompt" not in fake.calls[0].messages[0].content
+
+
+@pytest.mark.asyncio
+async def test_legacy_task_without_snapshot_uses_live_role_and_emits_event(make_env):
+    """A task with no role_version (or missing snapshot) uses the live role and
+    leaves an event on the callback (design D3)."""
+    env = await make_env(system_prompt="Live prompt", role_model="fake/model-1")
+    # The task created by _make_env has role_version=None (legacy task).
+    missing: list = []
+    loop = SpecialistLoop(
+        service=env.service,
+        agents=env.agents,
+        get_scope=lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        llm=FakeLLMClient([_resp(calls=[_finish()])]),
+        registry=_registry(env.recorder),
+        limits=LoopLimits(),
+        llm_settings=_test_llm_settings(),
+        on_role_snapshot_missing=missing.append,
+    )
+    result = await loop.run(env.task_id)
+    assert result.outcome is LoopOutcome.DONE
+    assert [(m.task_id, m.role, m.role_version) for m in missing] == [(env.task_id, ROLE, None)]
+
+
+@pytest.mark.asyncio
+async def test_task_with_missing_snapshot_row_also_emits_event(make_env):
+    """role_version set but no agent_versions row: live role + event."""
+    env = await make_env(system_prompt="Live prompt")
+    task = await env.service.create_task(
+        env.run_id,
+        title="missing snapshot",
+        role=ROLE,
+        created_by="agent:orchestrator",
+        role_version=99,
+        host="example.com",
+        budget=2,
+    )
+    task_id = task.item["id"]
+    await env.service.patch_task(task_id, status="in_progress")
+    missing: list = []
+    loop = SpecialistLoop(
+        service=env.service,
+        agents=env.agents,
+        get_scope=lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        llm=FakeLLMClient([_resp(calls=[_finish()])]),
+        registry=_registry(env.recorder),
+        limits=LoopLimits(),
+        llm_settings=_test_llm_settings(),
+        on_role_snapshot_missing=missing.append,
+    )
+    result = await loop.run(task_id)
+    assert result.outcome is LoopOutcome.DONE
+    assert [(m.task_id, m.role, m.role_version) for m in missing] == [(task_id, ROLE, 99)]
+
+
+@pytest.mark.asyncio
+async def test_edited_skill_reaches_a_task_born_after_it(make_env):
+    """Spec (task 8.1) "Skill editada": editing a skill bumps the role version
+    (contract v2 §0), so a task born after the edit carries the new version's
+    photo and the specialist receives the edited skill."""
+    env = await make_env(
+        system_prompt="Prompt",
+        skills=[("skill-a", "original content", True, 0)],
+    )
+    skill = (await env.agents.list_skills(ROLE))[0]
+    # What the REST skill route does: one bump in the same transaction.
+    edited = await env.agents.update_skill(
+        ROLE, skill.id, content="edited content", bump=True, created_by="full"
+    )
+    assert edited is not None
+    role = await env.agents.get_agent(ROLE)
+    assert role is not None and role.version == 2
+
+    # A task born after the edit gets role_version = the role's current one.
+    task = await env.service.create_task(
+        env.run_id,
+        title="after the skill edit",
+        role=ROLE,
+        created_by="agent:orchestrator",
+        role_version=role.version,
+        host="example.com",
+        budget=2,
+    )
+    task_id = task.item["id"]
+    await env.service.patch_task(task_id, status="in_progress")
+
+    fake = FakeLLMClient([_resp(calls=[_finish()])])
+    result = await _loop(env, fake).run(task_id)
+    assert result.outcome is LoopOutcome.DONE
+    system_content = fake.calls[0].messages[0].content
+    assert "edited content" in system_content
+    assert "original content" not in system_content
+
+
+@pytest.mark.asyncio
+async def test_tool_permissions_are_read_live_not_from_the_pinned_snapshot(make_env):
+    """Spec: "Los permisos de herramientas SHALL leerse en vivo en cada llamada".
+
+    The task is born at role version 2, whose snapshot DENIES ``get_flow`` and
+    ALLOWS ``search_flows``. Afterwards, live, a person grants ``get_flow`` and
+    removes ``search_flows``: both changes apply to the running task (offered
+    and executed for get_flow; refused for search_flows), while the prompt and
+    skills still come from the pinned snapshot."""
+    env = await make_env(skills=[("skill-a", "original content", True, 0)])
+    # v2 snapshot: get_flow denied, search_flows allowed (all others allowed).
+    await env.agents.set_tool(ROLE, "get_flow", "deny", bump=True)
+    role = await env.agents.get_agent(ROLE)
+    assert role is not None and role.version == 2
+    task = await env.service.create_task(
+        env.run_id,
+        title="live tool modes",
+        role=ROLE,
+        created_by="agent:orchestrator",
+        role_version=2,
+        host="example.com",
+        budget=2,
+    )
+    task_id = task.item["id"]
+    await env.service.patch_task(task_id, status="in_progress")
+
+    # A person changes grants mid-run (live), and edits prompt/skill (bumped).
+    await env.agents.set_tool(ROLE, "get_flow", "allow")
+    await env.agents.set_tool(ROLE, "search_flows", "deny")
+    await env.agents.update_agent(ROLE, system_prompt="Edited prompt")
+    await env.agents.bump_version(ROLE, created_by="test")  # v3
+
+    fake = FakeLLMClient(
+        [
+            _resp(
+                calls=[
+                    _call("c1", "get_flow", {"flow_id": 1}),
+                    _call("c2", "search_flows", {"host": "example.com"}),
+                ]
+            ),
+            _resp(calls=[_finish()]),
+        ]
+    )
+    result = await _loop(env, fake).run(task_id)
+    assert result.outcome is LoopOutcome.DONE
+    offered = {spec.name for spec in (fake.calls[0].tools or [])}
+    assert "get_flow" in offered
+    assert "search_flows" not in offered
+    sent = _tool_messages(fake.calls[1].messages)
+    assert "<tool_output tool=\"get_flow\">" in sent["c1"].content
+    assert "get_flow result" in sent["c1"].content
+    assert sent["c2"].content == "error: tool not permitted for this role"
+    assert _executed_names(env) == ["get_flow"]
+    # Prompt and skills still come from the pinned v2 snapshot.
+    system_content = fake.calls[0].messages[0].content
+    assert "Edited prompt" not in system_content
+    assert "original content" in system_content
+
+
+# -- D2: an unusable pin blocks unless pinned_model_fallback is on ---------------
+
+
+def _unconfigured_llm_settings():
+    """``[ai]`` settings with no provider configured and bare ids: an
+    ``anthropic/...`` pin cannot be routed (D1 row 5 -> "No API key configured")."""
+    from pwnproxy.ai.llm.config import LLMSettings, ProviderSettings
+
+    return LLMSettings(
+        provider=None,
+        fallback_chain=[],
+        openai=ProviderSettings(model="gpt-4o-mini", api_key=None, model_ids="bare"),
+        anthropic=ProviderSettings(model="claude-3-5-haiku-latest", api_key=None),
+        ollama=ProviderSettings(model="llama3.2"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_unusable_model_pin_blocks_the_task_without_calling_llm(make_env):
+    """A pinned model that cannot be routed (provider not configured) blocks
+    the task with its reason and sends nothing (D2, no silent fallback)."""
+    env = await make_env(role_model="anthropic/claude-x")
+    fake = FakeLLMClient([_resp(calls=[_finish()])])
+    loop = SpecialistLoop(
+        service=env.service,
+        agents=env.agents,
+        get_scope=lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        llm=fake,
+        registry=_registry(env.recorder),
+        limits=LoopLimits(),
+        llm_settings=_unconfigured_llm_settings(),
+    )
+    result = await loop.run(env.task_id)
+    assert result.outcome is LoopOutcome.BLOCKED
+    assert result.reason == "model not usable: No API key configured"
+    assert fake.calls == []
+
+
+@pytest.mark.asyncio
+async def test_pinned_model_fallback_lets_unusable_pin_follow_the_chain(make_env):
+    """With pinned_model_fallback on (D2), an unroutable pin does not block:
+    the request goes out unpinned so the [ai] chain decides."""
+    env = await make_env(role_model="anthropic/claude-x")
+    fake = FakeLLMClient([_resp(calls=[_finish()])])
+    loop = SpecialistLoop(
+        service=env.service,
+        agents=env.agents,
+        get_scope=lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        llm=fake,
+        registry=_registry(env.recorder),
+        limits=LoopLimits(),
+        llm_settings=_unconfigured_llm_settings(),
+        pinned_model_fallback=True,
+    )
+    result = await loop.run(env.task_id)
+    assert result.outcome is LoopOutcome.DONE
+    assert (fake.calls[0].provider, fake.calls[0].model) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_pinned_model_fallback_also_clears_the_role_effort_and_thinking(make_env):
+    """D2: with the fallback on, an unroutable pin sends the chain's own model
+    AND drops the role's effort/thinking, exactly like the fallback attempts
+    `UnifiedLLMClient` builds (it clears all four fields)."""
+    env = await make_env(role_model="anthropic/claude-x#high", role_llm={"provider": None, "model": None, "effort": None, "thinking": "on"})
+    fake = FakeLLMClient([_resp(calls=[_finish()])])
+    loop = SpecialistLoop(
+        service=env.service,
+        agents=env.agents,
+        get_scope=lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        llm=fake,
+        registry=_registry(env.recorder),
+        limits=LoopLimits(),
+        llm_settings=_unconfigured_llm_settings(),
+        pinned_model_fallback=True,
+    )
+    result = await loop.run(env.task_id)
+    assert result.outcome is LoopOutcome.DONE
+    sent = fake.calls[0]
+    assert (sent.provider, sent.model, sent.effort, sent.thinking) == (None, None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_loop_passes_pinned_model_fallback_on_the_request(make_env):
+    """The loop copies its pinned_model_fallback flag onto every LLMRequest."""
+    env = await make_env(role_model="fake/model-1")
+    fake = FakeLLMClient([_resp(calls=[_finish()])])
+    loop = SpecialistLoop(
+        service=env.service,
+        agents=env.agents,
+        get_scope=lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        llm=fake,
+        registry=_registry(env.recorder),
+        limits=LoopLimits(),
+        llm_settings=_test_llm_settings(),
+        pinned_model_fallback=True,
+    )
+    result = await loop.run(env.task_id)
+    assert result.outcome is LoopOutcome.DONE
+    assert fake.calls[0].pinned_fallback is True
+    assert (fake.calls[0].provider, fake.calls[0].model) == ("openai", "fake/model-1")
+
+
+@pytest.mark.asyncio
+async def test_loop_marks_a_usable_request_effort_resolved(make_env):
+    """A usable request carries the resolved effort/thinking decision, so the
+    provider must not inject its configured ``reasoning_effort`` behind it."""
+    env = await make_env(role_model="fake/model-1")
+    fake = FakeLLMClient([_resp(calls=[_finish()])])
+    loop = SpecialistLoop(
+        service=env.service,
+        agents=env.agents,
+        get_scope=lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        llm=fake,
+        registry=_registry(env.recorder),
+        limits=LoopLimits(),
+        llm_settings=_test_llm_settings(),
+    )
+    result = await loop.run(env.task_id)
+    assert result.outcome is LoopOutcome.DONE
+    assert (fake.calls[0].effort_resolved, fake.calls[0].effort) == (True, None)
+
+
+@pytest.mark.asyncio
+async def test_loop_pinned_fallback_chain_branch_leaves_effort_unresolved(make_env):
+    """With ``pinned_model_fallback`` on and an unroutable pin, the chain
+    decides: effort/thinking are cleared and the request is NOT marked
+    resolved (each provider's own legacy config applies)."""
+    env = await make_env(role_model="anthropic/claude-x")
+    fake = FakeLLMClient([_resp(calls=[_finish()])])
+    loop = SpecialistLoop(
+        service=env.service,
+        agents=env.agents,
+        get_scope=lambda: ScopeConfig({"enabled": True, "in_scope": ["example.com"], "out_of_scope": []}),
+        llm=fake,
+        registry=_registry(env.recorder),
+        limits=LoopLimits(),
+        llm_settings=_unconfigured_llm_settings(),
+        pinned_model_fallback=True,
+    )
+    result = await loop.run(env.task_id)
+    assert result.outcome is LoopOutcome.DONE
+    sent = fake.calls[0]
+    assert (sent.effort, sent.thinking, sent.effort_resolved) == (None, None, False)
