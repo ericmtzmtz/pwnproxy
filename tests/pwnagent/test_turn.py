@@ -572,6 +572,118 @@ class TestRunTurn:
         assert result.cost_unknown_calls == 3
 
 
+class TestSiblingCancellation:
+    @pytest.mark.asyncio
+    async def test_a_raising_sibling_cancels_and_waits_for_the_others(self, make_env, monkeypatch):
+        """One loop raises: the sibling still running is cancelled, finished
+        (``cancelled`` recorded BEFORE the turn ends) and the original
+        exception is what reaches the caller."""
+        from pwnproxy.services.pwnagent.metering import RunLimitReached
+
+        loop_cls = _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        raising = await _task(env, role="api-audit")
+        sibling = await _task(env, role="web-vulns")
+        await _in_progress(env, raising)
+        await _in_progress(env, sibling)
+
+        sibling_started = asyncio.Event()
+        sibling_state = {"cancelled": False, "finished": False}
+
+        async def runaway_sibling() -> None:
+            sibling_started.set()
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                sibling_state["cancelled"] = True
+                raise
+            finally:
+                sibling_state["finished"] = True
+
+        async def raise_limit() -> None:
+            await sibling_started.wait()
+            raise RunLimitReached("llm_calls", "Model call limit reached")
+
+        loop_cls.behaviors[raising] = {"result": _done(), "during": raise_limit}
+        loop_cls.behaviors[sibling] = {"result": _done(), "during": runaway_sibling}
+
+        with pytest.raises(RunLimitReached) as caught:
+            await _run(env, max_parallel_tasks=2)
+
+        assert str(caught.value) == "Model call limit reached"
+        # The sibling was cancelled and settled before run_turn returned: no
+        # loop of the turn outlives it.
+        assert (sibling_state["cancelled"], sibling_state["finished"]) == (True, True)
+
+    @pytest.mark.asyncio
+    async def test_cancelling_the_turn_cancels_and_waits_for_its_loops(
+        self, make_env, monkeypatch
+    ):
+        """A loop already in its pause grace is NOT cancelled a second time.
+
+        ``grace`` has been cancelled once (the observer's ``turn_task.cancel``
+        reached its own task) and is inside the loop's pause grace step when
+        the sibling raises ``RunLimitReached``: the turn then cancels the
+        running siblings, and it must leave a task that is already cancelling
+        alone -- a second cancel would cut the grace short. Recorded: the
+        grace step finished and there was exactly one cancel of it.
+        """
+        from pwnproxy.services.pwnagent.metering import RunLimitReached
+
+        loop_cls = _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        grace = await _task(env, role="api-audit")
+        raiser = await _task(env, role="web-vulns")
+        await _in_progress(env, grace)
+        await _in_progress(env, raiser)
+        state = {"cancels": 0, "grace_done": 0, "finished": 0, "raising": False}
+        grace_cancelled = asyncio.Event()
+        release_raiser = asyncio.Event()
+
+        async def grace_step() -> None:
+            # The loop's own pause cut: it cancels its OWN task, runs the
+            # grace step (a real request would be finishing), then settles.
+            asyncio.current_task().cancel()
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                state["cancels"] += 1
+                grace_cancelled.set()
+                try:
+                    await asyncio.sleep(0.25)  # the loop's pause grace
+                except asyncio.CancelledError:
+                    state["cancels"] += 1  # a second cancel cut the grace
+                    raise
+                state["grace_done"] += 1
+                raise
+            finally:
+                state["finished"] += 1
+
+        async def raise_after_grace_started() -> None:
+            await grace_cancelled.wait()
+            await release_raiser.wait()
+            state["raising"] = True
+            raise RunLimitReached("llm_calls", "Model call limit reached")
+
+        loop_cls.behaviors[grace] = {"result": _done(), "during": grace_step}
+        loop_cls.behaviors[raiser] = {
+            "result": _done(),
+            "during": raise_after_grace_started,
+        }
+
+        # The grace loop is inside its grace step when the sibling raises: the
+        # turn's sibling-cancellation loop must not cancel that task again.
+        turn_task = asyncio.create_task(_run(env, max_parallel_tasks=2))
+        await asyncio.wait_for(grace_cancelled.wait(), timeout=10.0)
+        release_raiser.set()
+        with pytest.raises(RunLimitReached):
+            await asyncio.wait_for(turn_task, timeout=10.0)
+        assert state["raising"] is True
+        assert (state["cancels"], state["grace_done"], state["finished"]) == (1, 1, 1)
+
+
 class TestApplyResult:
     @pytest.mark.asyncio
     async def test_done_patches_and_posts_summary(self, make_env, monkeypatch):

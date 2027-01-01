@@ -50,6 +50,11 @@ from pwnproxy.services.hunt.service import (
     HuntActiveRunConflict,
     HuntService,
 )
+from pwnproxy.services.pwnagent.limit_guard import (
+    PAUSE_BY_LIMIT,
+    reached_limit,
+)
+from pwnproxy.services.pwnagent.run_usage import RunUsage, read_run_usage
 from pwnproxy.services.pwnagent.storage import HuntTurnORM, pwnagent_background_jobs
 
 logger = logging.getLogger(__name__)
@@ -78,9 +83,13 @@ _STATE_LABELS: dict[str, str] = {
     STATE_CLOSED: "Closed",
 }
 
-#: Server-side text of each ``pause.reason`` code known in part A.
+#: Server-side text of each ``pause.reason`` code known to this module: the
+#: person reason and the three enforced limit keys (``pause.by == "limit"``).
 _PAUSE_TEXTS: dict[str, str] = {
     PAUSE_REASON_REQUESTED: "Paused by a person",
+    "cost_usd": "Cost limit reached",
+    "duration_s": "Duration limit reached",
+    "llm_calls": "Model call limit reached",
 }
 
 #: Active run statuses (a paused run is NOT active: it neither blocks a kick
@@ -320,6 +329,7 @@ def build_autonomy(
     *,
     state: str,
     resume_blocked_reason: str | None = None,
+    usage: RunUsage | None = None,
 ) -> dict[str, Any]:
     """The ``autonomy`` object of one run (contract section 1, part A).
 
@@ -331,7 +341,13 @@ def build_autonomy(
 
     ``mode`` and ``limits`` are the run's own copy taken when it was launched
     (:mod:`pwnproxy.services.pwnagent.run_settings`); both ``None`` for a run
-    created before those columns existed. ``usage`` is still ``None``.
+    created before those columns existed. ``usage`` is the run's measured
+    consumption (:func:`read_run_usage`) published as a plain object, or
+    ``None`` when the caller could not measure it.
+
+    ``resume_blocked_reason`` is the blocking reason the caller already knows
+    (``other_run_active``) or the one of an enforced limit the run still
+    reaches; the first one wins when both apply.
 
     ``end_reason`` is ``{"code", "text"}`` for a terminal run whose stored
     ``end_reason`` code is known, and ``None`` otherwise (an open run, a run
@@ -349,27 +365,50 @@ def build_autonomy(
             "since": run_item.get("pause_since"),
         }
     label = _STATE_LABELS.get(state, state)
+    limit = reached_limit(usage, run_item.get("run_limits")) if usage is not None else None
     if state == STATE_PAUSED and pause is not None:
-        label = f"{label}: {pause['text']}"
+        if pause["by"] == PAUSE_BY_LIMIT and limit is not None:
+            label = f"{label}: {limit.label_detail}"
+        else:
+            label = f"{label}: {pause['text']}"
     is_paused_state = state in (STATE_PAUSED, STATE_PAUSING)
+    effective_block = resume_blocked_reason
+    if effective_block is None and is_paused_state and limit is not None:
+        effective_block = limit.resume_blocked_reason
     end_reason = (
         end_reason_object(run_item.get("end_reason"))
         if status in TERMINAL_STATES
         else None
     )
+    usage_object: dict[str, Any] | None = None
+    if usage is not None:
+        usage_object = {**usage.as_dict(), "idle_turns": None, "requests": None}
     return {
         "state": state,
         "state_label": label,
         "can_pause": status in _ACTIVE_STATUSES and str(run_item.get("origin") or "") == "pwnagent",
-        "can_resume": is_paused_state and resume_blocked_reason is None,
-        "resume_blocked_reason": resume_blocked_reason if is_paused_state else None,
+        "can_resume": is_paused_state and effective_block is None,
+        "resume_blocked_reason": effective_block if is_paused_state else None,
         "pause": pause,
         "end_reason": end_reason,
         "mode": run_item.get("run_mode"),
         "next_attempt": None,
         "limits": run_item.get("run_limits"),
-        "usage": None,
+        "usage": usage_object,
     }
+
+
+async def _read_usage_or_log(engine: AsyncEngine, run_id: str) -> RunUsage | None:
+    """The run's measured usage, or ``None`` when it cannot be read.
+
+    A read failure is logged and never breaks an autonomy object: the caller
+    publishes ``usage: null`` (not measured) and treats no limit as reached.
+    """
+    try:
+        return await read_run_usage(engine, run_id)
+    except Exception:  # pragma: no cover - a read failure publishes no usage
+        logger.warning("could not read usage of run %s", run_id, exc_info=True)
+        return None
 
 
 async def autonomy_for_run(
@@ -383,7 +422,9 @@ async def autonomy_for_run(
     ``active_other_run`` is the id of another active pwnagent run in the
     session, when one exists: a paused run cannot resume while another run is
     active (contract section 4, ``other_run_active``), so ``can_resume`` is
-    ``False`` with the reason explained.
+    ``False`` with the reason explained. A paused run whose usage still
+    reaches one of its limits cannot resume either (``limit_reached``), and
+    ``other_run_active`` keeps priority over it.
     """
     if str(run_item.get("origin") or "") != "pwnagent":
         return None
@@ -399,7 +440,10 @@ async def autonomy_for_run(
     blocked: str | None = None
     if state in (STATE_PAUSED, STATE_PAUSING) and active_other_run:
         blocked = "Another run is active; finish or pause it first"
-    return build_autonomy(run_item, state=state, resume_blocked_reason=blocked)
+    usage = await _read_usage_or_log(engine, str(run_item["id"]))
+    return build_autonomy(
+        run_item, state=state, resume_blocked_reason=blocked, usage=usage
+    )
 
 
 async def active_other_pwnagent_run(
@@ -550,10 +594,14 @@ async def resume_run(
     applies, ``_kick_scope_gate``), or ``None`` when the scope allows work.
     It is consulted only when the run is paused and would go back to work.
 
+    The gates when the run is paused, in this order: the scope gate, then the
+    limits (:func:`reached_limit` over the run's measured usage and its own
+    ``run_limits`` -- the same judgement that publishes ``can_resume``).
+
     Raises:
         HuntRunNotFound: Unknown run id (404).
-        PauseRefused: ``external_run``, ``run_closed``, ``other_run_active`` or
-            ``scope_disabled`` (409).
+        PauseRefused: ``external_run``, ``run_closed``, ``other_run_active``,
+            ``scope_disabled`` or ``limit_reached`` (409).
     """
     hunt = HuntService(engine)
     run_change = await hunt.get_run(run_id)
@@ -567,6 +615,14 @@ async def resume_run(
         blocked = scope_gate()
         if blocked:
             raise PauseRefused("scope_disabled", str(blocked))
+    if was_paused:
+        # The same judgement that publishes ``can_resume``: a usage that
+        # cannot be read answers no limit reached, so a database hiccup never
+        # locks a paused run out of resuming.
+        usage = await _read_usage_or_log(engine, run_id)
+        limit = reached_limit(usage, run_item.get("run_limits")) if usage is not None else None
+        if limit is not None:
+            raise PauseRefused("limit_reached", limit.resume_blocked_reason)
     try:
         resume_change = await hunt.resume_run(run_id)
     except HuntActiveRunConflict as exc:

@@ -717,7 +717,29 @@ async def run_turn(
                 return to_run, result, after
             return to_run, result, after
 
-    outcomes = await asyncio.gather(*(_run_one(to_run) for to_run in scan))
+    # Every loop of the turn runs as its own task so the turn can cancel the
+    # siblings and WAIT for them before it ends: a loop left running after
+    # the turn is orphaned (its spend is lost and it keeps working on a turn
+    # that no longer exists). The gather below still re-raises the first
+    # exception (RunLimitReached, TurnCostCapReached) and every normal result
+    # keeps its ``scan`` order.
+    loop_tasks = [asyncio.create_task(_run_one(to_run)) for to_run in scan]
+    gather_task = asyncio.gather(*loop_tasks)
+    try:
+        outcomes = await gather_task
+    except BaseException:
+        # A sibling raised (or the turn itself was cancelled): cancel the
+        # siblings still running, wait for all of them, then re-raise the
+        # original exception. A paused run gives its in-flight request the
+        # loop's own pause grace on cancel; that is the loop's, not ours --
+        # so a task the gather already cancelled (``cancelling() > 0``) is
+        # NOT cancelled a second time: a second cancel would cut that grace
+        # short. Only a sibling nobody has cancelled yet gets a cancel.
+        for loop_task in loop_tasks:
+            if not loop_task.done() and loop_task.cancelling() == 0:
+                loop_task.cancel()
+        await asyncio.gather(*loop_tasks, return_exceptions=True)
+        raise
 
     ended_task_ids: list[str] = []
     for entry in outcomes:

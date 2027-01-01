@@ -22,7 +22,7 @@ from pwnproxy.ai.llm.testing import FakeLLMClient
 from pwnproxy.services.agents.storage import AgentsStorage
 from pwnproxy.services.hunt.contracts import HuntRunOrigin
 from pwnproxy.services.hunt.service import HuntService
-from pwnproxy.services.hunt.storage import HuntStorage
+from pwnproxy.services.hunt.storage import HuntStorage, utc_now_iso
 from pwnproxy.services.pwnagent import autonomy as autonomy_module
 from pwnproxy.services.pwnagent import turn as turn_module
 from pwnproxy.services.pwnagent.config import PwnAgentConfig
@@ -287,13 +287,14 @@ async def test_recover_interrupted_heals_pausing_to_paused_and_keeps_tasks(env):
     task_id = await _in_progress_task(env)
     factory = async_sessionmaker(env.engine, expire_on_commit=False)
     async with factory() as session:
+        now = utc_now_iso()
         session.add(
             HuntTurnORM(
                 run_id=env.run_id,
                 state="running",
                 trigger="kickoff",
-                created_at="2026-12-31T00:00:00+00:00",
-                started_at="2026-12-31T00:00:00+00:00",
+                created_at=now,
+                started_at=now,
             )
         )
         await session.commit()
@@ -481,6 +482,8 @@ def test_build_autonomy_parts_a_fields():
         "limits": None,
         "usage": None,
     }
+    # ``usage`` is ``None`` only when the caller did not measure the run;
+    # when given, it is the ``RunUsage`` object plus the two unmeasured keys.
     assert autonomy_module.derive_state("running", running_turn=False) == "running"
     assert autonomy_module.derive_state("awaiting_approval", running_turn=False) == "waiting"
     assert autonomy_module.derive_state("paused", running_turn=True) == "pausing"
