@@ -18,7 +18,7 @@
  * Invented data only: the network is stubbed at `apiFetch`.
  */
 
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { Window } from "happy-dom";
 import { createRequire, registerHooks } from "node:module";
@@ -240,17 +240,30 @@ async function waitFor(what: string, predicate: () => boolean, timeoutMs = 5000)
   }
 }
 
+const mountedHosts = new Set<HTMLElement>();
+
 function mount(): HTMLElement {
   const host = win.document.createElement("div");
   win.document.body.appendChild(host);
+  mountedHosts.add(host as unknown as HTMLElement);
   preact.render(preact.h(ExternalToolsSection as never, {}), host as never);
   return host as unknown as HTMLElement;
 }
 
+/** Safe to call twice: a test's own `unmount` and the `afterEach` sweep. */
 function unmount(host: HTMLElement): void {
+  mountedHosts.delete(host);
+  if (!host.isConnected) return;
   preact.render(null, host as never);
   host.remove();
 }
+
+// A failing test skips its `unmount`: the leaked section would keep its 5 s
+// poll alive and the process would never exit (`npm test` does not pass
+// --test-force-exit). Unmount whatever is left.
+afterEach(() => {
+  for (const host of [...mountedHosts]) unmount(host);
+});
 
 function acceptButtons(host: HTMLElement): HTMLButtonElement[] {
   return Array.from(host.querySelectorAll("button")).filter(
@@ -525,7 +538,9 @@ test("the 5 s poll re-reads while a server is starting and stops once none is", 
   });
   const host = mount();
   await waitFor("'Starting' to show", () => (host.textContent ?? "").includes("Starting"));
-  // A 5 s poll was armed.
+  // A 5 s poll was armed: it is set from a `useEffect` that runs after paint,
+  // so it is awaited rather than assumed present the moment the text shows.
+  await waitFor("the poll to be armed", () => intervals.filter((t) => t.ms === 5000).length >= 1);
   assert.equal(intervals.filter((t) => t.ms === 5000).length >= 1, true, "poll armed");
   const before = transport.calls.filter((c) => c.method === "GET" && c.path === "external-tools").length;
   tickTimers(5000);
@@ -549,6 +564,7 @@ test("unmount stops the 5 s poll", async () => {
   });
   const host = mount();
   await waitFor("'Starting' to show", () => (host.textContent ?? "").includes("Starting"));
+  await waitFor("the poll to be armed", () => intervals.filter((t) => t.ms === 5000).length >= 1);
   assert.equal(intervals.filter((t) => t.ms === 5000).length >= 1, true);
   unmount(host);
   await waitFor("the poll to be cleared on unmount", () => intervals.filter((t) => t.ms === 5000).length === 0);
