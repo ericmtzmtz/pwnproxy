@@ -103,7 +103,15 @@ class _ExplodingBus:
 
 @pytest.fixture
 def pwnagent_app(api_client, tmp_path):
-    """The real API app over a fresh ``hunt.db`` of session ``demo``."""
+    """The real API app over a fresh ``hunt.db`` of session ``demo``.
+
+    Clears a leftover ``app.state.agents_storage`` before yielding (the kick
+    route resolves it) and disposes the engine the route created on teardown,
+    so a previous test's temporary ``agents.db`` never leaks in.
+    """
+    previous_agents_storage = getattr(app.state, "agents_storage", None)
+    if hasattr(app.state, "agents_storage"):
+        delattr(app.state, "agents_storage")
     engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'hunt.db').as_posix()}")
 
     async def _init() -> None:
@@ -118,12 +126,24 @@ def pwnagent_app(api_client, tmp_path):
     sm.scope = ScopeConfig({"enabled": True, "in_scope": ["*"]})
     app.state.session_manager = sm
     app.state.hook_bus = HookBus()
-    with api_client(app) as client:
-        yield SimpleNamespace(client=client, sm=sm, engine=engine, tmp_path=tmp_path)
-    asyncio.run(engine.dispose())
-    for attribute in ("session_manager", "hook_bus", "hunt_engine"):
-        if hasattr(app.state, attribute):
-            delattr(app.state, attribute)
+    try:
+        with api_client(app) as client:
+            yield SimpleNamespace(client=client, sm=sm, engine=engine, tmp_path=tmp_path)
+    finally:
+        route_storage = getattr(app.state, "agents_storage", None)
+        if route_storage is not None and route_storage is not previous_agents_storage:
+            route_engine = getattr(route_storage, "engine", None)
+            if route_engine is not None:
+                asyncio.run(route_engine.dispose())
+        if previous_agents_storage is None:
+            if hasattr(app.state, "agents_storage"):
+                delattr(app.state, "agents_storage")
+        else:
+            app.state.agents_storage = previous_agents_storage
+        asyncio.run(engine.dispose())
+        for attribute in ("session_manager", "hook_bus", "hunt_engine"):
+            if hasattr(app.state, attribute):
+                delattr(app.state, attribute)
 
 
 @pytest.fixture
