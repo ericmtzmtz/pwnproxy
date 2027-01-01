@@ -490,3 +490,115 @@ test("runTimeView: a paused run freezes the readout (ticks false) and does not c
   assert.equal(timeOf(noFigure, { nowMs: NOW }).elapsedText, "No data");
   assert.equal(timeOf(noFigure).ticks, false);
 });
+
+test("end_reason: a closed run shows the server's sentence verbatim, as the closed banner detail and the view field", () => {
+  const closed = autonomy({
+    state: "closed",
+    state_label: "Closed",
+    can_pause: false,
+    can_resume: false,
+    pause: null,
+    end_reason: { code: "closed_by_person", text: "Closed by a person" },
+  });
+  const view = runStateView({
+    run: run({ status: "completed", ended_at: "2026-12-31T11:01:00Z" }),
+    runStatus: "completed",
+    tasks: [task("d", "done")],
+    turns: [turn("done")],
+    loading: false,
+    terminal: true,
+    pwnagent: true,
+    totalRequests: 3,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: closed,
+  });
+  assert.deepEqual(view.label, { word: "Finished", tone: "success" });
+  assert.equal(view.banner.kind, "done");
+  assert.equal(view.banner.title, "Run completed");
+  assert.equal(view.banner.detail, "Closed by a person");
+  assert.equal(view.endReasonText, "Closed by a person");
+});
+
+test("end_reason: a closed run with no reason (null, absent or blank text) keeps the derived detail and exposes no end reason", () => {
+  const base = {
+    run: run({ status: "completed", ended_at: "2026-12-31T11:01:00Z" }),
+    runStatus: "completed",
+    tasks: [task("d", "done")],
+    turns: [turn("done")],
+    loading: false,
+    terminal: true,
+    pwnagent: true,
+    totalRequests: 3,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts: string) => ts,
+  };
+  const closedBase = { state: "closed", state_label: "Closed", can_pause: false, can_resume: false, pause: null };
+  for (const end_reason of [null, undefined, { code: "closed_by_person", text: "" }, { code: "closed_by_person", text: "   " }]) {
+    const view = runStateView({ ...base, autonomy: autonomy({ ...closedBase, end_reason }) });
+    assert.equal(view.endReasonText, null);
+    // The closed run keeps its own derived reason (the summary here, "No reason recorded" otherwise).
+    assert.equal(view.banner.detail, "No reason recorded");
+  }
+  // An older server's raw string is not an object: no reason, never invented.
+  const raw = runStateView({
+    ...base,
+    autonomy: autonomy({ ...closedBase, end_reason: "closed_by_person" as unknown as RunAutonomy["end_reason"] }),
+  });
+  assert.equal(raw.endReasonText, null);
+  assert.equal(raw.banner.detail, "No reason recorded");
+});
+
+test("end_reason: a paused run keeps the pause's own reason even when the server sends an end_reason", () => {
+  const view = runStateView({
+    run: run({ status: "paused" }),
+    runStatus: "paused",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: false,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({
+      end_reason: { code: "closed_by_person", text: "Closed by a person" },
+    }),
+  });
+  assert.equal(view.banner.title, "Run paused");
+  assert.equal(view.banner.detail, "Paused by a person");
+  assert.equal(view.endReasonText, null);
+});
+
+test("end_reason: an unknown code with a sentence is shown as it comes (no code is translated nor invented)", () => {
+  const view = runStateView({
+    run: run({ status: "completed", ended_at: "2026-12-31T11:01:00Z" }),
+    runStatus: "completed",
+    tasks: [],
+    turns: [],
+    loading: false,
+    terminal: true,
+    pwnagent: true,
+    totalRequests: null,
+    pendingApprovals: [],
+    waitingForPerson: 0,
+    originNote: null,
+    formatDate: (ts) => ts,
+    autonomy: autonomy({
+      state: "closed",
+      state_label: "Closed",
+      can_pause: false,
+      can_resume: false,
+      pause: null,
+      end_reason: { code: "some_future_code", text: "Ended by some future rule" },
+    }),
+  });
+  assert.equal(view.endReasonText, "Ended by some future rule");
+  assert.equal(view.banner.detail, "Ended by some future rule");
+});

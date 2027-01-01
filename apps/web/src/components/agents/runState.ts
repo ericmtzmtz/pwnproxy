@@ -180,6 +180,13 @@ export interface RunStateView {
   /** Task waiting for the person (needs_you), for the dialog's shortcut; null when none. */
   waitingTaskId: string | null;
   /**
+   * The server's sentence for why a closed run ended (`end_reason.text`,
+   * verbatim), else null. Only when `autonomy.state === "closed"`, so on a
+   * pause the pause's own reason is the one that shows; null for a run that
+   * is open, ended before the field existed, an external one or a blank text.
+   */
+  endReasonText: string | null;
+  /**
    * Literal failure for the notice, and the key that tells one failure from
    * another: null when the run has not failed (or is not a failed state).
    */
@@ -256,10 +263,17 @@ export function runStateView(input: RunStateInput): RunStateView {
         approvalNote: null,
       }
     : null;
+  // The server's reason for the end of a closed run beats any reason derived
+  // from the tasks/turns/summary, and is the detail of the closed banner
+  // (instead of adding a second notice). Null when the server sent none.
+  const endReasonStatement: BoardBanner | null =
+    control.endReasonText === null || derived.kind === "failed"
+      ? null
+      : { ...derived, detail: control.endReasonText };
   // A run that is not ours has no board or turns here: only its status and
   // its approvals can be stated (never a task headline we cannot know).
   const banner: BoardBanner = input.pwnagent
-    ? pausedBanner ?? derived
+    ? pausedBanner ?? endReasonStatement ?? derived
     : derived.kind === "approval"
       ? derived
       : input.terminal
@@ -305,6 +319,7 @@ export function runStateView(input: RunStateInput): RunStateView {
     costText,
     requestsText,
     waitingTaskId: waiting ? waiting.id : null,
+    endReasonText: control.endReasonText,
     failure:
       failureText === null
         ? null

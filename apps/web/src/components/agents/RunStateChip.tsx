@@ -81,6 +81,19 @@ export function RunStateChip({ state, open, onOpenChange, onOpenTask }: RunState
               {banner.detail}
             </p>
           )}
+          {/* Why the closed run ended (`state.endReasonText`, the server's
+              sentence verbatim) is already `banner.detail` above for a closed
+              run: the server's reason beats the derived one, so it is not
+              repeated here and no second notice is created. */}
+          {state.endReasonText !== null && state.endReasonText !== banner.detail && (
+            <p
+              class="mt-2 line-clamp-3 break-words text-xs text-neutral-400 [overflow-wrap:anywhere]"
+              title={state.endReasonText}
+              data-run-end-reason="true"
+            >
+              {state.endReasonText}
+            </p>
+          )}
           <dl class="mt-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
             <dt class={DT}>Status</dt>
             <dd class={DD}>{state.statusText}</dd>

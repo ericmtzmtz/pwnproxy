@@ -27,9 +27,15 @@ export interface RunAutonomyPause {
   since: string | null;
 }
 
-/** `end_reason` is `null` today; the contract allows `{code, text}`. */
+/**
+ * Why a closed run ended (`docs/api.md` "Pause and resume"): the server's
+ * `{code, text}`. `code` is the server's vocabulary (`closed_by_person`,
+ * `inactive`, …) and is kept as text: the page neither translates it nor
+ * invents a reason, and an unknown code with a `text` is shown as it comes.
+ */
 export interface RunAutonomyEndReason {
   code: string;
+  /** Sentence the server wrote for the end of the run (never HTML). */
   text: string;
 }
 
@@ -43,8 +49,12 @@ export interface RunAutonomy {
   /** Set when another run is active and holds the slot: `can_resume` is false then. */
   resume_blocked_reason: string | null;
   pause: RunAutonomyPause | null;
-  /** `null` today; `{code, text}` once the server fills it. */
-  end_reason?: RunAutonomyEndReason | string | null;
+  /**
+   * `{code, text}` once the run has ended and the server knows why; `null`
+   * while it is open, when it ended before this field existed and when an
+   * external agent closed its own run. Absent on older servers reads as null.
+   */
+  end_reason?: RunAutonomyEndReason | null;
   mode: unknown;
   next_attempt: unknown;
   limits: unknown;

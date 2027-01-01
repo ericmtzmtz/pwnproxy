@@ -3,10 +3,13 @@
  * `autonomy` object (`docs/api.md` "Pause and resume") and of the error a
  * pause/resume call throws.
  *
- * The server decides: `can_pause`, `can_resume`, `resume_blocked_reason` and
- * the pause's own `text` come straight from it. Nothing here derives a state,
- * a limit or a percentage from the tasks or the turns, and a missing value
- * (`null` or absent on an older server) means "no button", never a guess.
+ * The server decides: `can_pause`, `can_resume`, `resume_blocked_reason`, the
+ * pause's own `text` and the `end_reason` of a closed run come straight from
+ * it. Nothing here derives a state, a limit or a percentage from the tasks or
+ * the turns, and a missing value (`null` or absent on an older server) means
+ * "no button" / "no end reason", never a guess. The page never translates the
+ * `end_reason.code` nor invents a reason: an empty `text` or `null` shows
+ * nothing new, and an unknown code with a `text` is shown as it comes.
  */
 import type { RunAutonomy } from "../../api/pwnagent/types";
 
@@ -31,6 +34,14 @@ export interface RunControlView {
    * banner word («Pausing the run»).
    */
   paused: boolean;
+  /**
+   * The server's sentence for why a CLOSED run ended (`end_reason.text`, the
+   * `text` verbatim), else null. Only when `autonomy.state === "closed"`: on a
+   * paused/pausing run the pause's own reason is the one that shows. `null`
+   * for a run that is still open, one that ended before the field existed, an
+   * external one, or an `end_reason` with no `text`.
+   */
+  endReasonText: string | null;
 }
 
 const EMPTY: RunControlView = {
@@ -41,6 +52,7 @@ const EMPTY: RunControlView = {
   label: "",
   pauseText: null,
   paused: false,
+  endReasonText: null,
 };
 
 function trimmed(value: string | null | undefined): string | null {
@@ -53,6 +65,7 @@ export function runControlView(autonomy: RunAutonomy | null | undefined): RunCon
   const state = (autonomy.state ?? "").trim();
   const pausing = state === "pausing";
   const paused = state === "paused";
+  const closed = state === "closed";
   // A run that is neither paused nor pausing offers no resume (and no pause
   // text) at all: a ``can_resume`` on a live run would be a server bug, never a
   // button here.
@@ -68,6 +81,23 @@ export function runControlView(autonomy: RunAutonomy | null | undefined): RunCon
     label: trimmed(autonomy.state_label) ?? "",
     pauseText: holdable ? trimmed(autonomy.pause?.text) : null,
     paused,
+    // Only a closed run shows why it ended; on a pause the pause's own text
+    // is the reason. The server's sentence goes as it comes (never the code).
+    endReasonText: closed ? trimmed(endReasonOf(autonomy.end_reason)?.text) : null,
+  };
+}
+
+/**
+ * The `end_reason` object as the server sent it, or null. The contract is
+ * `{code, text}`, or `null`/absent; anything else (an older server's raw
+ * string, a payload with no object) reads as "no reason" — never invented.
+ */
+function endReasonOf(value: unknown): { code: string; text: string } | null {
+  if (value === null || typeof value !== "object") return null;
+  const obj = value as { code?: unknown; text?: unknown };
+  return {
+    code: typeof obj.code === "string" ? obj.code : "",
+    text: typeof obj.text === "string" ? obj.text : "",
   };
 }
 

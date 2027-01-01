@@ -112,6 +112,7 @@ test("paused: Continue offered, Pause not, server text kept", () => {
     label: "Paused: Paused by a person",
     pauseText: "Paused by a person",
     paused: true,
+    endReasonText: null,
   });
 });
 
@@ -175,6 +176,7 @@ test("absent or null autonomy offers no button at all (older server, external ru
       label: "",
       pauseText: null,
       paused: false,
+      endReasonText: null,
     });
   }
   // A closed run: the server says it cannot pause or resume.
@@ -199,6 +201,47 @@ test("end_reason is accepted as null and as {code, text}", () => {
   );
   // The pause view does not invent a word for it; the state still reads paused.
   assert.equal(withReason.paused, true);
+  // On a PAUSED run the pause's reason is the one that shows: the end reason
+  // is not surfaced there.
+  assert.equal(withReason.endReasonText, null);
+});
+
+test("closed: endReasonText is the server's sentence verbatim; null, blank or a raw string shows nothing", () => {
+  const closed = autonomy({
+    state: "closed",
+    state_label: "Closed",
+    can_pause: false,
+    can_resume: false,
+    pause: null,
+  });
+  assert.equal(
+    runControlView({ ...closed, end_reason: { code: "closed_by_person", text: "Closed by a person" } })
+      .endReasonText,
+    "Closed by a person",
+  );
+  // An unknown code with a sentence is shown as it comes; the code is not translated.
+  assert.equal(
+    runControlView({ ...closed, end_reason: { code: "some_future_code", text: "Ended by a future rule" } })
+      .endReasonText,
+    "Ended by a future rule",
+  );
+  for (const end_reason of [null, undefined, { code: "closed_by_person", text: "" }, { code: "inactive", text: "   " }]) {
+    assert.equal(runControlView({ ...closed, end_reason }).endReasonText, null);
+  }
+  // An older server's raw string is not the {code, text} object: never invented.
+  assert.equal(
+    runControlView({ ...closed, end_reason: "closed_by_person" as unknown as RunAutonomy["end_reason"] })
+      .endReasonText,
+    null,
+  );
+  // A run that is not closed (running) never surfaces an end reason.
+  assert.equal(
+    runControlView({
+      ...autonomy({ state: "running", state_label: "Running", pause: null, can_pause: true, can_resume: false }),
+      end_reason: { code: "inactive", text: "Ended after a period without activity" },
+    }).endReasonText,
+    null,
+  );
 });
 
 test("pausePwnAgentRun: POST /runs/{id}/pause with no body, answers the run (200 {run})", async () => {
