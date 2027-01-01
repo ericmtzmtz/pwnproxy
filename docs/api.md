@@ -2144,7 +2144,7 @@ never the token gate.
 
 | Method and path | Body | Answer |
 |---|---|---|
-| `POST /kick` | `{goal?, title?}` (body itself optional) | `201 {run, turn}` |
+| `POST /kick` | `{goal?, title?, mode?, limits?}` (body itself optional) | `201 {run, turn}` |
 | `GET /state?run_id=` | — | `200 {run, counts, pending_approvals, last_message_id, participants}` |
 | `GET /chat?after_id=&limit=&run_id=` | — | `200 {data: [message]}` |
 | `POST /chat` | `{text, in_reply_to?, run_id?}` | `201 {message, turn}` |
@@ -2168,7 +2168,10 @@ Details that are part of the contract:
   `awaiting_approval`). `goal`/`title` have no column of their own: when either is present they
   are posted, joined by a blank line, as the run's first human chat message, and the kickoff
   turn's `trigger_ref` points at that message, so the orchestrator reads the engagement goal
-  from the chat itself.
+  from the chat itself. `mode` and `limits` (`{key: number}`, any subset of the
+  [limit keys](#run-limits-and-mode-getput-apiv1pwnagentlimits)) override the saved defaults for
+  this run only; an unknown key, an out-of-range value or `null` is a `422`
+  `{detail: {field, message}}` and no run is created.
 - **`GET /state` and the other run-scoped reads** take an optional `run_id`; omitted means the
   newest active run (`409` when there is none, "kick one first"). An explicit unknown `run_id`
   is `404` — a run from another session never leaks. `counts` always carries all six task
@@ -2289,6 +2292,10 @@ whether a turn of the run is still `running`.
 `closed_by_person` (closed with the `full` token) or `inactive` (ended by the sweep after a period
 without activity). It is `null` while the run is open, when it ended before this field existed and
 when an external agent closed its own run. The run itself carries the raw code in `end_reason`.
+
+`mode` and `limits` (`{key: value}`, always the five keys) are the run's **own copy**, taken when
+it was launched by a person or by a schedule: changing the defaults later does not change a run
+that already exists. Both are `null` in a run created before this field existed.
 
 **Events** (`hunt.event` channel; see [Live events](#live-events-pwnagent-channels-and-the-huntsession-room)):
 a person pause/resume emits nothing. A pause or resume requested by anything other than a
