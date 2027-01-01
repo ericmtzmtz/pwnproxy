@@ -845,8 +845,18 @@ class TestSupervisorRespectsBrakeAndScope:
         from pwnproxy.services.pwnagent.supervisor import load_state
 
         state = await load_state(env.engine, env.run_id)
-        assert (state.next_kind, state.next_at) == ("continue", state.next_at)
-        assert state.next_at is not None
+        if scope is None:
+            # No scope at all: the turn is not even evaluated (there is
+            # nothing to measure progress against), so nothing is scheduled.
+            assert (
+                state.evaluated_turn_id,
+                state.idle_turns,
+                state.waiting,
+                state.next_kind,
+            ) == (0, 0, False, None)
+        else:
+            assert (state.next_kind, state.next_at) == ("continue", state.next_at)
+            assert state.next_at is not None
 
 
 # ── 10. hardening rules: old DB, progress mark, pause order, person question,
@@ -1119,6 +1129,80 @@ class TestSupervisorHardening:
         assert writes == []
         state = await load_state(env.engine, env.run_id)
         assert state.idle_turns == 1
+
+    @pytest.mark.asyncio
+    async def test_no_scope_means_the_turn_is_not_evaluated(
+        self, make_env, monkeypatch
+    ):
+        """With no session scope the progress read has nothing to measure
+        against: the turn is judged not at all (``evaluated_turn_id`` and
+        ``idle_turns`` stay at zero) instead of counting as no progress."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        worker = _make_worker(env, scope=None)
+        kick = await _enqueue(env, "kickoff")
+        claimed = await env.service.claim_turn()
+        assert claimed is not None and claimed.item["id"] == kick
+        await worker._run_claimed_turn(claimed.item, session_name="session-a")  # noqa: SLF001
+
+        from pwnproxy.services.pwnagent.supervisor import load_state
+
+        state = await load_state(env.engine, env.run_id)
+        assert (state.evaluated_turn_id, state.idle_turns) == (0, 0)
+
+    @pytest.mark.asyncio
+    async def test_waiting_run_leaves_the_wait_when_a_new_turn_finds_coverage_gaps(
+        self, make_env, monkeypatch
+    ):
+        """Waiting on an open person question, a NEW finished turn re-reads
+        the coverage: gaps are work, so the run stops waiting and a
+        ``continue`` step is scheduled (even though the question is open)."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        worker = _make_worker(env)
+        kick = await _enqueue(env, "kickoff")
+        claimed = await env.service.claim_turn()
+        assert claimed is not None and claimed.item["id"] == kick
+        await worker._run_claimed_turn(claimed.item, session_name="session-a")  # noqa: SLF001
+
+        # An open question from a person: the next due pass waits for them.
+        await env.service.post_message(
+            env.run_id,
+            author_kind="agent",
+            author="agent:orchestrator",
+            kind="question",
+            body="Approve the login flow?",
+        )
+        run_item = (await env.hunt.get_run(env.run_id)).item
+        await _set_next_at(env)
+        await worker._supervise_run(run_item)  # noqa: SLF001
+        from pwnproxy.services.pwnagent.supervisor import load_state
+
+        waiting_state = await load_state(env.engine, env.run_id)
+        assert (waiting_state.waiting, waiting_state.next_kind) == (True, None)
+
+        # Coverage with gaps, in the shape ``finish_blockers`` reads.
+        async def fake_coverage(*args, **kwargs):
+            return {
+                "available": True,
+                "gaps_total": 1,
+                "gaps": [{"host": "example.com"}],
+            }
+
+        monkeypatch.setattr(
+            "pwnproxy.services.pwnagent.worker.collect_coverage", fake_coverage
+        )
+        # A new turn finishes; its supervisory pass must see the gaps.
+        second = await _enqueue(env, "supervisor")
+        claimed = await env.service.claim_turn()
+        assert claimed is not None and claimed.item["id"] == second
+        await worker._run_claimed_turn(claimed.item, session_name="session-a")  # noqa: SLF001
+
+        state = await load_state(env.engine, env.run_id)
+        assert (state.waiting, state.next_kind) == (False, "continue")
+        assert state.next_at is not None
 
 
 async def _state_idle_in(env: _Env, expected: int) -> bool:

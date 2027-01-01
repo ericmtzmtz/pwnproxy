@@ -906,7 +906,7 @@ class PwnAgentWorker:
             needs_person_only = await self._only_person_left(
                 run_id=run_id,
                 run_item=run_item,
-                include_coverage=not state.waiting,
+                include_coverage=observed_now or not state.waiting,
             )
             if needs_person_only is None:
                 return False  # the board read failed; keep the stored state
@@ -1114,15 +1114,16 @@ class PwnAgentWorker:
                 before = ProgressMark.from_json(state.progress_mark)
             scope = self._get_scope()
             if not isinstance(scope, ScopeConfig):
-                after = ProgressMark()
-            else:
-                after = await collect_progress(
-                    self._service,
-                    self._get_cartographer(),
-                    scope,
-                    run_id=run_id,
-                    hunt=self._hunt,
-                )
+                # No scope to measure against: judge no turn this pass (an
+                # empty mark would read as "no progress" and burn idle cap).
+                return None
+            after = await collect_progress(
+                self._service,
+                self._get_cartographer(),
+                scope,
+                run_id=run_id,
+                hunt=self._hunt,
+            )
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -40,6 +40,8 @@ EXPECTED_TABLES = {
     "hunt_created_resources",
     # Requests measured per run and host, with a cap.
     "hunt_host_requests",
+    # The run supervisor's per-run state (idle/retry counters, next action).
+    "pwnagent_supervisor",
 }
 
 #: Hunt's own four tables -- D1's additive pass must coexist with these in
