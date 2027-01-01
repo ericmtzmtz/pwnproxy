@@ -2752,3 +2752,239 @@ class TestFinishRunAction:
             assert (run["status"], run["end_reason"]) == ("running", None)
         finally:
             await env.close()
+
+
+#: The three hosts of the correction tests; ``*.example.com`` is in scope.
+_CORRECTION_HOSTS = ("a.example.com", "b.example.com", "c.example.com")
+_ACCEPTANCE_REQUIRED = "acceptance is required: 1 to 6 {id, text} criteria"
+
+
+def _creates_without_acceptance() -> list[dict]:
+    """Three ``create_task`` actions, none carrying an ``acceptance``."""
+    return [
+        {"action": "create_task", "role": "api-audit", "title": f"task {n}", "host": host}
+        for n, host in enumerate(_CORRECTION_HOSTS)
+    ]
+
+
+def _creates_with_acceptance() -> list[dict]:
+    """The same three actions with the missing ``acceptance`` filled in."""
+    return [{**item, "acceptance": _ACC} for item in _creates_without_acceptance()]
+
+
+def _correction_message(rejections: list[tuple[str, str]]) -> str:
+    return "\n".join(
+        [
+            "None of the actions in your previous reply was applied. The rejected actions were:",
+            *[f"- {action}: {reason}" for action, reason in rejections],
+            'Reply with the complete corrected JSON object {"actions": [...]} and nothing else.',
+            'Every create_task needs a non-empty "acceptance": 1 to 6 criteria, for example '
+            '"acceptance": [{"id": "c1", "text": "the answer is recorded"}].',
+        ]
+    )
+
+
+class TestAcceptanceCorrection:
+    @pytest.mark.asyncio
+    async def test_three_rejected_creates_get_one_correction_and_all_three_apply(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            first = _actions_payload(_creates_without_acceptance())
+            corrected = _actions_payload(_creates_with_acceptance())
+            llm = FakeLLMClient([first, corrected])
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _yolo_result(
+                [
+                    LLMResponse(text=first, provider="fake", model="fake-1"),
+                    LLMResponse(text=corrected, provider="fake", model="fake-1"),
+                ],
+                applied=tuple(AppliedAction(i, "create_task", task["id"]) for i, task in enumerate(tasks)),
+                rejected=tuple(
+                    RejectedAction(i, "create_task", _ACCEPTANCE_REQUIRED) for i in range(3)
+                ),
+            )
+            assert llm.call_kwargs == [
+                {"workflow": "pwnagent", "operation": "orchestrator_turn", "agent": "orchestrator"},
+                {"workflow": "pwnagent", "operation": "orchestrator_correction", "agent": "orchestrator"},
+            ]
+            correction = llm.calls[1].messages
+            assert (
+                [m.role for m in correction],
+                [m.content for m in correction[2:]],
+                [(t["role"], t["title"], t["host"], t["status"]) for t in tasks],
+            ) == (
+                ["system", "user", "assistant", "user"],
+                [
+                    first,
+                    _correction_message([("create_task", _ACCEPTANCE_REQUIRED)] * 3),
+                ],
+                [("api-audit", f"task {n}", host, "proposed") for n, host in enumerate(_CORRECTION_HOSTS)],
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_a_correction_that_fails_again_ends_with_all_actions_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            first = _actions_payload(_creates_without_acceptance())
+            again = _actions_payload(_creates_without_acceptance())
+            llm = FakeLLMClient([first, again])
+            result = await _turn(env, llm, run_id)
+            assert result == _yolo_result(
+                [
+                    LLMResponse(text=first, provider="fake", model="fake-1"),
+                    LLMResponse(text=again, provider="fake", model="fake-1"),
+                ],
+                rejected=tuple(
+                    RejectedAction(i, "create_task", _ACCEPTANCE_REQUIRED) for i in range(3)
+                )
+                * 2,
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (len(llm.calls), await _db_tasks(env, run_id)) == (2, [])
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_llm_error_on_the_correction_keeps_the_paid_response_and_fails(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            first = _actions_payload(_creates_without_acceptance())
+            llm = FakeLLMClient([first, LLMError("provider down")])
+            result = await _turn(env, llm, run_id)
+            assert result == _yolo_result(
+                [LLMResponse(text=first, provider="fake", model="fake-1")],
+                rejected=tuple(
+                    RejectedAction(i, "create_task", _ACCEPTANCE_REQUIRED) for i in range(3)
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (len(llm.calls), await _db_tasks(env, run_id)) == (2, [])
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_a_rejection_for_another_reason_makes_no_correction_call(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [{"action": "create_task", "acceptance": _ACC, "role": "api-audit", "title": "x", "host": "evil.org"}]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "create_task", "host out of scope (out_of_scope)"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (len(llm.calls), await _db_tasks(env, run_id)) == (1, [])
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_corrected_action_out_of_scope_is_rejected_and_creates_nothing(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            first = _actions_payload(_creates_without_acceptance())
+            corrected = _actions_payload(
+                [_creates_with_acceptance()[0], {**_creates_with_acceptance()[1], "host": "evil.org"}]
+            )
+            llm = FakeLLMClient([first, corrected])
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _yolo_result(
+                [
+                    LLMResponse(text=first, provider="fake", model="fake-1"),
+                    LLMResponse(text=corrected, provider="fake", model="fake-1"),
+                ],
+                applied=(AppliedAction(0, "create_task", tasks[0]["id"]),),
+                rejected=(
+                    RejectedAction(0, "create_task", _ACCEPTANCE_REQUIRED),
+                    RejectedAction(1, "create_task", _ACCEPTANCE_REQUIRED),
+                    RejectedAction(2, "create_task", _ACCEPTANCE_REQUIRED),
+                    RejectedAction(1, "create_task", "host out of scope (out_of_scope)"),
+                ),
+            )
+            assert [(t["title"], t["host"]) for t in tasks] == [("task 0", "a.example.com")]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_correction_with_an_empty_action_list_fails_the_turn(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            first = _actions_payload(_creates_without_acceptance())
+            empty = _actions_payload([])
+            llm = FakeLLMClient([first, empty])
+            result = await _turn(env, llm, run_id)
+            assert result == _yolo_result(
+                [
+                    LLMResponse(text=first, provider="fake", model="fake-1"),
+                    LLMResponse(text=empty, provider="fake", model="fake-1"),
+                ],
+                rejected=tuple(
+                    RejectedAction(i, "create_task", _ACCEPTANCE_REQUIRED) for i in range(3)
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (len(llm.calls), await _db_tasks(env, run_id)) == (2, [])
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_correction_message_lists_every_rejection_of_the_turn_in_order(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            first = _actions_payload(
+                [
+                    {"action": "create_task", "role": "api-audit", "title": "task 0", "host": "a.example.com"},
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "api-audit",
+                        "title": "task 1",
+                        "host": "evil.org",
+                    },
+                ]
+            )
+            corrected = _actions_payload(_creates_with_acceptance())
+            llm = FakeLLMClient([first, corrected])
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _yolo_result(
+                [
+                    LLMResponse(text=first, provider="fake", model="fake-1"),
+                    LLMResponse(text=corrected, provider="fake", model="fake-1"),
+                ],
+                applied=tuple(AppliedAction(i, "create_task", task["id"]) for i, task in enumerate(tasks)),
+                rejected=(
+                    RejectedAction(0, "create_task", _ACCEPTANCE_REQUIRED),
+                    RejectedAction(1, "create_task", "host out of scope (out_of_scope)"),
+                ),
+            )
+            assert (
+                llm.calls[1].messages[-1].content,
+                [(t["title"], t["host"]) for t in tasks],
+            ) == (
+                _correction_message(
+                    [
+                        ("create_task", _ACCEPTANCE_REQUIRED),
+                        ("create_task", "host out of scope (out_of_scope)"),
+                    ]
+                ),
+                [(f"task {n}", host) for n, host in enumerate(_CORRECTION_HOSTS)],
+            )
+        finally:
+            await env.close()
