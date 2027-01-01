@@ -666,6 +666,26 @@ async def catalog_tools():
     return build_tool_catalog(registry).as_dict()
 
 
+@router.get("/readiness")
+async def readiness(request: Request):
+    """Whether the ``orchestrator`` and ``reviewer`` roles are in place.
+
+    Any valid token may read it; there is no session gate and it needs no
+    active session (the role catalog is global, ``agents.db``). It only
+    informs: nothing is changed or blocked. The consequence sentences and
+    the status of each role are :mod:`pwnproxy.services.pwnagent.readiness`.
+    """
+    from pwnproxy.services.pwnagent.readiness import ROLES, readiness_report
+
+    storage = getattr(request.app.state, "agents_storage", None)
+    if storage is None:
+        from pwnproxy.services.agents.storage import AgentsStorage, default_agents_engine
+
+        storage = AgentsStorage(default_agents_engine())
+    records: list[Any] = [await storage.get_agent(role) for role in ROLES]
+    return {"roles": readiness_report(records)}
+
+
 class _CatalogNamesOnlyApi:
     """``AgentApi`` double that only exists so the registry can be built for
     its tool NAMES and classes (the tool catalog); no handler is invoked."""
