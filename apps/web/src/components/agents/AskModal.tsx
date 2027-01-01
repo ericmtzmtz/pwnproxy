@@ -6,9 +6,11 @@ import {
   actionHost,
   actionReason,
   actionSummary,
+  approvalDecidable,
   askId,
   askTitle,
   composerKeyAction,
+  deciderNote,
   positionLabel,
   questionSummary,
   questionText,
@@ -55,6 +57,13 @@ export interface AskModalProps {
   questionElsewhere: QuestionElsewhere | null;
   /** Open a task whose question cannot be answered inline. */
   onOpenTask: (taskId: string) => void;
+  /**
+   * The fresh data of a STILL-PENDING approval that just stopped being this
+   * caller's to decide (`can_decide` flipped to false on a live re-read, so it
+   * left `asks`): the modal holds it read-only instead of claiming nothing is
+   * waiting. Null when there is none.
+   */
+  pendingReadOnly?: HuntApprovalItem | null;
   /** Answer a `awaiting_human` question: replies to `replyToId`; null on success or the error. */
   onAnswer: (taskId: string, text: string, replyToId: number | null) => Promise<string | null>;
   /** Drafts, keyed by task id: kept across navigation and modal close. */
@@ -92,6 +101,11 @@ export interface AskModalProps {
  * at with certainty (`resolveQuestionLink` not `linked`) shows an «Open task»
  * button instead of a text field: the server only resumes a task when the
  * reply names its own question.
+ *
+ * Approve/Reject/Reason exist ONLY while the server says `can_decide:
+ * true` on that approval; `false` or missing is a read-only view that prints
+ * «Who decides» with the server's `decider_label` (and `decider_reason` when
+ * sent). Nothing here derives the rule from `decider`, `status` or the token.
  */
 export function AskModal({
   open,
@@ -107,6 +121,7 @@ export function AskModal({
   onDismissDecidedElsewhere,
   questionElsewhere,
   onOpenTask,
+  pendingReadOnly = null,
   onAnswer,
   answerDrafts,
   onAnswerDraft,
@@ -166,11 +181,28 @@ export function AskModal({
   // Approve/Reject and no text field.
   const showDecidedElsewhere = decidedElsewhere !== null;
   const showQuestionElsewhere = questionElsewhere !== null;
+  const currentApproval: HuntApprovalItem | null =
+    ask !== null && ask.kind === "approval" ? ask.approval : null;
+  // An approval the server stopped letting this caller decide (`can_decide`
+  // flipped to false on a live re-read) leaves `asks` (`buildAsks` drops it)
+  // and the page hands it here as `pendingReadOnly`: the modal keeps showing
+  // it, read-only — it never says «nothing waiting» about a request that is
+  // still pending, and never keeps the stale buttons.
+  const readOnlyApproval = pendingReadOnly !== null && pendingReadOnly.status === "pending" ? pendingReadOnly : null;
+  // Only when NOTHING else is on screen: a QUESTION selected must never turn
+  // into the stale approval `pendingReadOnly` is holding.
+  const showReadOnlyApproval =
+    !showDecidedElsewhere &&
+    !showQuestionElsewhere &&
+    ask === null &&
+    readOnlyApproval !== null;
   const viewApproval: HuntApprovalItem | null = showDecidedElsewhere
     ? decidedElsewhere.approval
-    : ask !== null && ask.kind === "approval"
-      ? ask.approval
-      : null;
+    : currentApproval !== null
+      ? currentApproval
+      : showReadOnlyApproval
+        ? readOnlyApproval
+        : null;
   const viewQuestion: QuestionElsewhere | null =
     showQuestionElsewhere
       ? questionElsewhere
@@ -178,6 +210,12 @@ export function AskModal({
         ? { taskId: ask.taskId, title: ask.task.title ?? "", question: questionText(ask.task) }
         : null;
   const isDecidedView = showDecidedElsewhere || showQuestionElsewhere;
+  // The server's `can_decide` is the ONLY thing that draws Approve/Reject.
+  // False or missing -> the approval is read-only here: the decider note and
+  // no buttons. Re-read on every render, so a live update to `can_decide:
+  // false` while the modal is open takes the buttons away.
+  const decidable =
+    !isDecidedView && ask !== null && ask.kind === "approval" && approvalDecidable(ask.approval);
   const viewTaskId = viewQuestion !== null ? viewQuestion.taskId : null;
   const link: QuestionLink | null =
     viewTaskId !== null && !isDecidedView ? resolveQuestionLink(viewTaskId, messages) : null;
@@ -226,7 +264,9 @@ export function AskModal({
     : showQuestionElsewhere
       ? "Question already answered"
       : ask === null
-        ? "Waiting for you"
+        ? showReadOnlyApproval
+          ? "Approval needed"
+          : "Waiting for you"
         : modalTitle(ask, asks);
   // The prev/next position counts within the current KIND, matching the
   // counter in the title: «2 of 3» approvals next to «2 of 5» asks would be
@@ -291,14 +331,24 @@ export function AskModal({
               )}
             </>
           ) : ask === null ? (
-            <p class="text-xs text-neutral-300" data-ask-modal-gone="true">
-              Nothing is waiting for you here any more.
-            </p>
+            showReadOnlyApproval && viewApproval !== null ? (
+              <ApprovalDetails
+                approval={viewApproval}
+                reason=""
+                onReasonChange={null}
+                readOnly
+              />
+            ) : (
+              <p class="text-xs text-neutral-300" data-ask-modal-gone="true">
+                Nothing is waiting for you here any more.
+              </p>
+            )
           ) : ask.kind === "approval" ? (
             <ApprovalDetails
               approval={ask.approval}
               reason={decisionReasons[ask.approval.id] ?? ""}
               onReasonChange={(value) => onReasonChange(ask.approval.id, value)}
+              readOnly={!decidable}
             />
           ) : (
             <QuestionDetails
@@ -365,7 +415,7 @@ export function AskModal({
             </button>
           )}
           <span class="flex-1" />
-          {!isDecidedView && ask !== null && ask.kind === "approval" && (
+          {decidable && ask !== null && ask.kind === "approval" && (
             <>
               <button
                 type="button"
@@ -444,11 +494,18 @@ function ApprovalDetails({
   approval,
   reason,
   onReasonChange,
+  readOnly = false,
 }: {
   approval: HuntApprovalItem;
   reason: string;
   /** Null in the decided-elsewhere view: the reason box is not editable. */
   onReasonChange: ((value: string) => void) | null;
+  /**
+   * The caller cannot decide this one (`can_decide` false or missing): no
+   * reason box, and the decider the server names is read out verbatim under
+   * «Who decides» (`decider_label`, then `decider_reason` when sent).
+   */
+  readOnly?: boolean;
 }) {
   const summary = actionSummary(approval.action);
   const route = routeTemplateRows(approval.action.route_template);
@@ -456,6 +513,7 @@ function ApprovalDetails({
   // A plain-path route_template is already the path read on the first line
   // («POST /password-reset»): showing it again under «Parameters» repeats it.
   const plainPath = route.kind === "text" && summary.line.includes(route.text);
+  const decider = readOnly ? deciderNote(approval) : null;
   return (
     <div class="space-y-3">
       <dl class="space-y-1.5">
@@ -463,6 +521,22 @@ function ApprovalDetails({
         <Row label="Host" value={actionHost(approval.action)} mono />
         <Row label="Requested" value={formatDateTimeShort(approval.requested_at)} />
       </dl>
+      {readOnly && decider !== null && (
+        <section aria-label="Who decides" data-ask-modal-decider="true">
+          <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Who decides</h3>
+          <p class="mt-1 break-words text-xs text-neutral-100" data-ask-modal-decider-label="true">
+            {decider.label}
+          </p>
+          {decider.reason !== null && (
+            <p
+              class="mt-1 whitespace-pre-wrap break-words text-xs text-neutral-300 [overflow-wrap:anywhere]"
+              data-ask-modal-decider-reason="true"
+            >
+              {decider.reason}
+            </p>
+          )}
+        </section>
+      )}
       <section aria-label="Reason">
         <h3 class="text-[11px] font-semibold uppercase tracking-wider text-muted-500">Reason</h3>
         <p
@@ -508,7 +582,7 @@ function ApprovalDetails({
           )}
         </section>
       )}
-      {onReasonChange !== null && (
+      {!readOnly && onReasonChange !== null && (
         <div>
           <label class={FIELD_LABEL_CLS} for={inputId}>
             Decision reason (optional)

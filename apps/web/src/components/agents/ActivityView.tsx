@@ -19,6 +19,7 @@ import {
 } from "./agentsState";
 import { BTN, LINK_BTN, PANEL_CLS, SELECT_CLS } from "./agentsUi";
 import { formatHuntEventPayload, summarizeHuntEventsByRoleAndHost } from "./huntState";
+import { approvalWaitsForYou } from "./asks";
 import { useActivityEvents } from "./useActivityEvents";
 import type { RegisterWsHandler } from "./useWorkspaceRun";
 
@@ -88,8 +89,11 @@ export function ActivityView({
   );
 
   const details = act.details;
-  const pendingApprovals = (details?.approvals ?? []).filter(
-    (approval) => approval.status === "pending",
+  // Same rule as the Workspace count/notice (`approvalWaitsForYou`): an
+  // orchestrator's pending request is not this page's to review, so it never
+  // brings up «Approval pending … Review in Workspace».
+  const pendingApprovals = (details?.approvals ?? []).filter((approval) =>
+    approvalWaitsForYou(approval),
   );
   const budget = details?.budget ?? null;
   const candidates = details?.candidates ?? [];

@@ -5,6 +5,7 @@ import {
   actionHost,
   actionReason,
   actionSummary,
+  approvalDecidable,
   askTitle,
   questionSummary,
   questionText,
@@ -159,6 +160,10 @@ export function AskNotice({
   const link = questionAsk !== null ? questionLink?.(questionAsk.taskId) ?? null : null;
   const canAnswerInline = link === null || link.reason === "linked";
   const summary = approvalAsk !== null ? actionSummary(approvalAsk.approval.action) : null;
+  // The server decides whether Approve/Reject exist at all (`can_decide`);
+  // with false or missing there are no decide buttons, only the way into the
+  // details. Never derived from `decider`, `status` or this page's token.
+  const decidable = approvalAsk !== null && approvalDecidable(approvalAsk.approval);
 
   return (
     <div
@@ -292,24 +297,28 @@ export function AskNotice({
         <div class="flex flex-wrap items-center gap-2 border-t border-neutral-800 px-3 py-2">
           {approvalAsk !== null ? (
             <>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onDecide(approvalAsk.approval, "approved")}
-                class={BTN_PRIMARY}
-                data-ask-approve="true"
-              >
-                Approve
-              </button>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => onDecide(approvalAsk.approval, "rejected")}
-                class={BTN}
-                data-ask-reject="true"
-              >
-                Reject
-              </button>
+              {decidable && (
+                <>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onDecide(approvalAsk.approval, "approved")}
+                    class={BTN_PRIMARY}
+                    data-ask-approve="true"
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onDecide(approvalAsk.approval, "rejected")}
+                    class={BTN}
+                    data-ask-reject="true"
+                  >
+                    Reject
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={onOpenDetails}

@@ -11,6 +11,7 @@ import {
   patchPwnAgentTask,
   pausePwnAgentRun,
   postPwnAgentChat,
+  redispatchPwnAgentTask,
   resumePwnAgentRun,
 } from "@/api/pwnagent/calls";
 import type { PwnAgentTask, PwnAgentTaskStatus } from "@/api/pwnagent/types";
@@ -36,6 +37,8 @@ import { TaskGraph } from "./TaskGraph";
 import { TurnDialog } from "./TurnDialog";
 import {
   approvalAskId,
+  approvalDecidable,
+  approvalWaitsForYou,
   askDeparture,
   askId,
   buildAsks,
@@ -67,6 +70,11 @@ import {
   type RoleNameMap,
 } from "./boardModel";
 import { discardPatchBody } from "./taskReviewModel";
+import {
+  REDISPATCH_DONE_NOTICE,
+  createRedispatchGuard,
+  redispatchErrorMessage,
+} from "./redispatchState";
 import { useTaskDetail } from "./useTaskDetail";
 import { useWorkspaceRun, type RegisterWsHandler } from "./useWorkspaceRun";
 
@@ -340,8 +348,13 @@ export function WorkspaceView({
   const [turnOpen, setTurnOpen] = useState(false);
   const [endOpen, setEndOpen] = useState(false);
 
+  // Pending approvals THIS page waits for: the one shared rule
+  // `approvalWaitsForYou` (decidable, or a person's decision this token
+  // cannot make, shown read-only). An orchestrator's request is not this
+  // page's «Waiting for you»: no count, no notice, no ask (`buildAsks` agrees,
+  // and so does the Activity banner).
   const pendingApprovals = useMemo(
-    () => ws.approvals.filter((approval) => approval.status === "pending"),
+    () => ws.approvals.filter((approval) => approvalWaitsForYou(approval)),
     [ws.approvals],
   );
   // Everything the run waits on the person for: approvals first, then
@@ -575,6 +588,22 @@ export function WorkspaceView({
   useEffect(() => {
     for (const approval of ws.approvals) knownApprovalsRef.current.set(approval.id, approval);
   }, [ws.approvals]);
+  // The approval the modal was last showing as an ask: if the server flips it
+  // to `can_decide: false` while still pending, it leaves `asks` and the
+  // modal keeps its fresh row read-only instead of claiming nothing waits.
+  const modalApprovalIdRef = useRef<number | null>(null);
+  if (askModalOpen && selectedAsk !== null && selectedAsk.kind === "approval") {
+    modalApprovalIdRef.current = selectedAsk.approval.id;
+  } else if (!askModalOpen) {
+    modalApprovalIdRef.current = null;
+  }
+  const pendingReadOnly = useMemo(() => {
+    const id = modalApprovalIdRef.current;
+    if (!askModalOpen || id === null) return null;
+    const row = ws.approvals.find((approval) => approval.id === id) ?? null;
+    if (row === null) return null;
+    return row.status === "pending" && !approvalDecidable(row) ? row : null;
+  }, [askModalOpen, ws.approvals]);
   const knownQuestionsRef = useRef<Map<string, QuestionAsk>>(new Map());
   useEffect(() => {
     for (const question of asks.questions) knownQuestionsRef.current.set(question.taskId, question);
@@ -1078,6 +1107,57 @@ export function WorkspaceView({
     }
   };
 
+  // Relaunch of a blocked task (`POST /board/{id}/redispatch`, `docs/api.md`
+  // "Relaunch a blocked task"): the same board row, now `proposed` with its
+  // saved progress kept. `redispatchRef` is the synchronous guard: a double
+  // click (two calls before the re-render) sends one request, not two. A reply
+  // is applied only if it still belongs to the task and the run on screen —
+  // a late answer of another task, another run, or an unmounted view is
+  // dropped without touching the board or the notice stack.
+  const redispatchRef = useRef(createRedispatchGuard());
+  const [redispatching, setRedispatching] = useState<string | null>(null);
+  // A switched run (or an unmounted view) closes any attempt still on the
+  // wire: its late answer can no longer apply anywhere.
+  useEffect(() => {
+    redispatchRef.current.reset();
+    setRedispatching(null);
+  }, [runId]);
+  useEffect(
+    () => () => {
+      redispatchRef.current.reset();
+    },
+    [],
+  );
+  const onRedispatchTask = async (task: PwnAgentTask): Promise<void> => {
+    const guard = redispatchRef.current;
+    const attempt = { taskId: task.id, runId: runIdRef.current };
+    if (!guard.begin(attempt.taskId, attempt.runId)) return;
+    clearStatus();
+    setRedispatching(task.id);
+    // A reply is the one this screen waits for only while the view is alive
+    // AND the attempt is still the current one (same task, same run, not
+    // closed or superseded): a late answer of another task or of a switched
+    // run is dropped silently (no board write, no notice, no re-read).
+    const stillMine = (): boolean =>
+      aliveRef.current && guard.accepts(attempt, attempt.taskId, attempt.runId);
+    try {
+      const updated = await redispatchPwnAgentTask(task.id);
+      if (!stillMine()) return;
+      ws.applyTask(updated);
+      notify(REDISPATCH_DONE_NOTICE);
+      void ws.refresh();
+    } catch (err) {
+      if (!stillMine()) return;
+      fail(redispatchErrorMessage(err, "Failed to relaunch the task."));
+      void ws.refresh();
+    } finally {
+      guard.end(attempt.taskId, attempt.runId);
+      if (aliveRef.current) {
+        setRedispatching((pending) => (pending === task.id ? null : pending));
+      }
+    }
+  };
+
   const handleClosed = async (closed: HuntRunItem): Promise<void> => {
     notify(`Run ended as ${runStatusLabel(closed.status)}.`);
     await ws.refresh();
@@ -1453,6 +1533,8 @@ export function WorkspaceView({
                       specialist={specialistName(selectedTask.role, roleNames)}
                       onPatchStatus={(task, status) => void onPatchTaskStatus(task, status)}
                       onDiscard={onDiscardTask}
+                      onRedispatch={onRedispatchTask}
+                      redispatching={redispatching === selectedTask.id}
                       roleNames={roleNames}
                       participants={ws.state?.participants ?? []}
                       onOpenTask={openTask}
@@ -1594,6 +1676,7 @@ export function WorkspaceView({
           setQuestionElsewhere(null);
         }}
         questionElsewhere={questionElsewhere}
+        pendingReadOnly={pendingReadOnly}
         onOpenTask={(taskId) => openTask(taskId)}
         onAnswer={onAnswer}
         messages={chatMessages}
