@@ -2303,7 +2303,7 @@ resume.
   "state_label": "Paused: Paused by a person",
   "can_pause": false,
   "can_resume": true,
-  "resume_blocked_reason": null,  // set when another run is active
+  "resume_blocked_reason": null,  // another run is active, or a limit is still reached
   "pause": {"by": "person", "reason": "requested", "text": "Paused by a person", "since": "<ISO>"},
   "end_reason": null,
   "mode": null, "next_attempt": null, "limits": null, "usage": null
@@ -2321,6 +2321,17 @@ when an external agent closed its own run. The run itself carries the raw code i
 `mode` and `limits` (`{key: value}`, always the five keys) are the run's **own copy**, taken when
 it was launched by a person or by a schedule: changing the defaults later does not change a run
 that already exists. Both are `null` in a run created before this field existed.
+
+`usage` is what the run has used so far: `{cost_usd, cost_unknown_calls, llm_calls, duration_s,
+idle_turns, requests}`. `duration_s` adds up the time of its turns, not the time since launch.
+`idle_turns` and `requests` are `null` until they are measured (not zero). The whole object is
+`null` when it could not be read.
+
+**Limits pause, they never close.** Before every model call the run is compared with its own
+`cost_usd`, `duration_s` and `llm_calls`. On reaching one it is paused with `pause.by: "limit"`
+and `pause.reason` set to that key, its tasks stay where they were, and `resume` answers `409
+limit_reached` until the limit is raised with `PATCH /runs/{run_id}/limits`. A run with its own
+`cost_usd` limit no longer asks the cost-brake question. Runs without limits behave as before.
 
 **Events** (`hunt.event` channel; see [Live events](#live-events-pwnagent-channels-and-the-huntsession-room)):
 a person pause/resume emits nothing. A pause or resume requested by anything other than a
@@ -2457,8 +2468,9 @@ stores `deny` rows the same way (sending `deny` is equivalent to not having the 
 ### Run limits and mode (`GET`/`PUT /api/v1/pwnagent/limits`)
 
 The default mode and limits of PwnAgent runs. They are global (one row in `agents.db`) and both
-routes work **without an active session**. This version only stores and publishes them: nothing
-enforces these values yet.
+routes work **without an active session**. Each run takes its own copy at launch. `cost_usd`,
+`duration_s` and `llm_calls` are enforced; `requests_per_host` and `idle_turns` are only stored
+and published for now.
 
 | Method and path | Body | Answer |
 |---|---|---|
