@@ -1,0 +1,400 @@
+/** @jsxImportSource preact */
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { getRunCoverage, getRunMetrics } from "@/api/pwnagent/insights/calls";
+import type { RoleMetrics, RunCoverage, RunMetrics } from "@/api/pwnagent/insights/types";
+import { BTN } from "./agentsUi";
+import { errorMessage } from "./agentsState";
+import { specialistName, type RoleNameMap } from "./boardModel";
+import {
+  NO_DATA,
+  NO_RATIO,
+  PROPOSAL_COLUMNS,
+  TASK_COLUMNS,
+  costText,
+  costUnknownNote,
+  coverageHeadline,
+  gapRows,
+  gapsShowingNote,
+  proposalCells,
+  reviewCells,
+  sortedRoles,
+  taskCells,
+} from "./insightsModel";
+
+export interface RunInsightsProps {
+  /** Run whose coverage and metrics are shown; changing it discards the previous answer. */
+  runId: string;
+  /** Catalog display names by role key (`listAgents`), like `specialistName`. */
+  roleNames?: RoleNameMap;
+}
+
+/** One read's own state: the answer, whether it is in flight and the failure. */
+interface ReadState<T> {
+  data: T | null;
+  loading: boolean;
+  error: string | null;
+}
+
+const EMPTY = { data: null, loading: true, error: null };
+
+/**
+ * Coverage tab of the Agents bottom drawer: the run's host coverage and its
+ * per-role metrics, both computed by the server (`GET /pwnagent/coverage` and
+ * `GET /pwnagent/metrics`, board contract sections 4 and 5).
+ *
+ * The two reads are independent: each has its own state and its own Retry, so
+ * a refusal of one never hides the answer of the other, and a failed reload
+ * keeps the last answer on screen. A late answer from a previous run (or an
+ * unmounted component) is dropped, never painted over the current one.
+ *
+ * Mounted only while the tab is open: nothing is requested with the tab closed,
+ * and there is no polling — opening the tab and the Refresh button are the
+ * only triggers.
+ */
+export function RunInsights({ runId, roleNames }: RunInsightsProps) {
+  const [coverage, setCoverage] = useState<ReadState<RunCoverage>>(EMPTY);
+  const [metrics, setMetrics] = useState<ReadState<RunMetrics>>(EMPTY);
+  const coverageSeq = useRef(0);
+  const metricsSeq = useRef(0);
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      coverageSeq.current += 1;
+      metricsSeq.current += 1;
+    };
+  }, []);
+
+  const loadCoverage = useCallback((): void => {
+    const seq = ++coverageSeq.current;
+    setCoverage((prev) => ({ ...prev, loading: true, error: null }));
+    getRunCoverage(runId)
+      .then((data) => {
+        if (!alive.current || seq !== coverageSeq.current) return;
+        setCoverage({ data, loading: false, error: null });
+      })
+      .catch((err: unknown) => {
+        if (!alive.current || seq !== coverageSeq.current) return;
+        // Keep the last good answer; only say the reload failed.
+        setCoverage((prev) => ({
+          data: prev.data,
+          loading: false,
+          error: errorMessage(err, "Failed to load coverage."),
+        }));
+      });
+  }, [runId]);
+
+  const loadMetrics = useCallback((): void => {
+    const seq = ++metricsSeq.current;
+    setMetrics((prev) => ({ ...prev, loading: true, error: null }));
+    getRunMetrics(runId)
+      .then((data) => {
+        if (!alive.current || seq !== metricsSeq.current) return;
+        setMetrics({ data, loading: false, error: null });
+      })
+      .catch((err: unknown) => {
+        if (!alive.current || seq !== metricsSeq.current) return;
+        setMetrics((prev) => ({
+          data: prev.data,
+          loading: false,
+          error: errorMessage(err, "Failed to load metrics."),
+        }));
+      });
+  }, [runId]);
+
+  // Open the tab (mount) and a change of run: discard what came from the
+  // previous run and read both blocks again, each on its own.
+  useEffect(() => {
+    coverageSeq.current += 1;
+    metricsSeq.current += 1;
+    setCoverage(EMPTY);
+    setMetrics(EMPTY);
+    loadCoverage();
+    loadMetrics();
+    return () => {
+      coverageSeq.current += 1;
+      metricsSeq.current += 1;
+    };
+  }, [runId, loadCoverage, loadMetrics]);
+
+  const refresh = (): void => {
+    loadCoverage();
+    loadMetrics();
+  };
+
+  const busy = coverage.loading || metrics.loading;
+
+  return (
+    <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div class="flex flex-none items-center gap-2 border-b border-neutral-800 px-3 py-1.5">
+        <p class="text-xs font-medium text-neutral-300">Coverage and metrics of this run</p>
+        <button
+          type="button"
+          class={`${BTN} ml-auto`}
+          onClick={refresh}
+          disabled={busy}
+        >
+          Refresh
+        </button>
+      </div>
+      <div class="grid min-h-0 flex-1 gap-3 overflow-y-auto p-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]">
+        <CoveragePanel state={coverage} onRetry={loadCoverage} />
+        <MetricsPanel state={metrics} roleNames={roleNames} onRetry={loadMetrics} />
+      </div>
+    </div>
+  );
+}
+
+function PanelError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <div
+      role="alert"
+      class="flex flex-wrap items-center gap-2 rounded-lg border border-danger-800 bg-danger-900/20 px-3 py-2 text-xs text-danger-300"
+    >
+      <span class="min-w-0 flex-1 break-words">{message}</span>
+      <button type="button" class={BTN} onClick={onRetry}>
+        Retry
+      </button>
+    </div>
+  );
+}
+
+function CoveragePanel({
+  state,
+  onRetry,
+}: {
+  state: ReadState<RunCoverage>;
+  onRetry: () => void;
+}) {
+  const coverage = state.data;
+  return (
+    <section class="flex min-h-0 min-w-0 flex-col gap-2" aria-label="Host coverage">
+      {state.error !== null && <PanelError message={state.error} onRetry={onRetry} />}
+      {coverage === null ? (
+        state.loading ? (
+          <p class="text-xs text-neutral-400">Loading coverage…</p>
+        ) : state.error === null ? (
+          <p class="text-xs text-neutral-400">{NO_DATA}</p>
+        ) : null
+      ) : !coverage.available ? (
+        <p class="text-xs text-neutral-400">
+          Coverage is not available: {coverage.reason ?? NO_DATA}
+        </p>
+      ) : (
+        <>
+          <p class="text-sm font-medium text-neutral-50">{coverageHeadline(coverage)}</p>
+          <GapList coverage={coverage} />
+        </>
+      )}
+    </section>
+  );
+}
+
+function GapList({ coverage }: { coverage: RunCoverage }) {
+  const rows = gapRows(coverage);
+  const note = gapsShowingNote(coverage);
+  if (rows.length === 0) {
+    return <p class="text-xs text-neutral-400">No gaps in this run.</p>;
+  }
+  return (
+    <>
+      <h3 class="text-xs font-medium text-neutral-300">Gaps ({coverage.gaps_total ?? rows.length})</h3>
+      <div
+        role="region"
+        tabIndex={0}
+        aria-label="Host gaps"
+        data-gap-list="true"
+        class={`${SCROLL_REGION} min-h-0 overflow-y-auto rounded-md border border-neutral-800`}
+      >
+        <ul>
+          {rows.map((gap, index) => (
+            <li
+              key={`${gap.host}-${index}`}
+              class="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 border-b border-neutral-800 px-2 py-1 text-xs last:border-b-0"
+            >
+              <span class="min-w-0 truncate text-neutral-100" title={gap.host}>
+                {gap.host === "" ? NO_DATA : gap.host}
+              </span>
+              <span class="ml-auto min-w-0 max-w-full whitespace-normal break-words text-right text-muted-500">
+                {gap.reason}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
+      {note !== null && <p class="text-[11px] text-muted-500">{note}</p>}
+    </>
+  );
+}
+
+function MetricsPanel({
+  state,
+  roleNames,
+  onRetry,
+}: {
+  state: ReadState<RunMetrics>;
+  roleNames?: RoleNameMap;
+  onRetry: () => void;
+}) {
+  const metrics = state.data;
+  const nameOf = (role: string): string => specialistName(role, roleNames);
+  const rows = metrics === null ? [] : sortedRoles(metrics, nameOf);
+  return (
+    <section class="flex min-h-0 min-w-0 flex-col gap-2" aria-label="Metrics per role">
+      {state.error !== null && <PanelError message={state.error} onRetry={onRetry} />}
+      {metrics === null ? (
+        state.loading ? (
+          <p class="text-xs text-neutral-400">Loading metrics…</p>
+        ) : state.error === null ? (
+          <p class="text-xs text-neutral-400">{NO_DATA}</p>
+        ) : null
+      ) : rows.length === 0 ? (
+        <p class="text-xs text-neutral-400">No role worked, reviewed or proposed a task in this run.</p>
+      ) : (
+        <div
+          role="region"
+          tabIndex={0}
+          aria-label="Metrics per role table"
+          class={`${SCROLL_REGION} min-h-0 overflow-auto rounded-md border border-neutral-800`}
+        >
+          <table class="w-max min-w-full border-collapse text-xs">
+            <caption class="px-2 py-1 text-left text-[11px] text-muted-500">
+              Tasks, cost, reviews and proposals per role in this run. A covered host only
+              means it has a finished task.
+            </caption>
+            <colgroup>
+              <col class="w-40" />
+              {TASK_COLUMNS.map((column) => (
+                <col key={column.key} />
+              ))}
+              <col />
+              <col />
+              <col />
+              <col />
+              {PROPOSAL_COLUMNS.map((column) => (
+                <col key={column.key} />
+              ))}
+            </colgroup>
+            <thead class="sticky top-0 z-20 bg-neutral-900">
+              <tr class="border-b border-neutral-700">
+                <th
+                  scope="col"
+                  rowSpan={2}
+                  class={`${TH_LEFT} sticky left-0 z-30 w-40 bg-neutral-900 align-bottom`}
+                >
+                  Role
+                </th>
+                <th scope="colgroup" colSpan={TASK_COLUMNS.length} class={`${GROUP_HEAD} ${GROUP_START}`}>
+                  Tasks
+                </th>
+                <th scope="colgroup" class={`${GROUP_HEAD} ${GROUP_START}`}>Cost</th>
+                <th scope="colgroup" colSpan={3} class={`${GROUP_HEAD} ${GROUP_START}`}>Reviews</th>
+                <th scope="colgroup" colSpan={PROPOSAL_COLUMNS.length} class={`${GROUP_HEAD} ${GROUP_START}`}>
+                  Proposals
+                </th>
+              </tr>
+              <tr class="whitespace-nowrap">
+                {TASK_COLUMNS.map((column, index) => (
+                  <th
+                    key={column.key}
+                    scope="col"
+                    class={index === 0 ? `${TH_NUM} ${GROUP_START}` : TH_NUM}
+                    title={column.hint}
+                  >
+                    {column.label}
+                  </th>
+                ))}
+                <th scope="col" class={`${TH_NUM} ${GROUP_START}`}>Cost</th>
+                <th scope="col" class={`${TH_NUM} ${GROUP_START}`}>Reviewed</th>
+                <th scope="col" class={TH_NUM}>Refuted</th>
+                <th scope="col" class={TH_NUM}>Refuted %</th>
+                {PROPOSAL_COLUMNS.map((column, index) => (
+                  <th
+                    key={column.key}
+                    scope="col"
+                    class={index === 0 ? `${TH_NUM} ${GROUP_START}` : TH_NUM}
+                    title={column.hint}
+                  >
+                    {column.label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <RoleRow key={row.role} row={row} name={nameOf(row.role)} />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function RoleRow({ row, name }: { row: RoleMetrics; name: string }) {
+  const tasks = taskCells(row.tasks);
+  const proposals = proposalCells(row.proposals);
+  const review = reviewCells(row);
+  const unknownNote = costUnknownNote(row.cost_unknown_calls);
+  return (
+    <tr class="border-t border-neutral-800">
+      <th
+        scope="row"
+        class={`${TH_LEFT} sticky left-0 z-10 w-40 bg-neutral-950 font-medium text-neutral-100`}
+        title={name}
+      >
+        <span class="block truncate">{name}</span>
+      </th>
+      {tasks.map((cell, index) => (
+        <td
+          key={TASK_COLUMNS[index].key}
+          class={index === 0 ? `${tdClass(cell)} ${GROUP_START}` : tdClass(cell)}
+        >
+          {cell.text}
+        </td>
+      ))}
+      <td
+        class={`${GROUP_START} whitespace-nowrap px-2 py-1 text-right tabular-nums text-neutral-100`}
+      >
+        {costText(row.cost)}
+        {unknownNote !== null && (
+          <span class="block text-[11px] text-muted-600">{unknownNote}</span>
+        )}
+      </td>
+      <td class={`${tdClass(review.reviewed)} ${GROUP_START}`}>{review.reviewed.text}</td>
+      <td class={tdClass(review.refuted)}>{review.refuted.text}</td>
+      <td class={`${NUM_TD} ${review.percent === NO_RATIO ? "text-muted-600" : "text-neutral-100"}`}>
+        {review.percent}
+      </td>
+      {proposals.map((cell, index) => (
+        <td
+          key={PROPOSAL_COLUMNS[index].key}
+          class={index === 0 ? `${tdClass(cell)} ${GROUP_START}` : tdClass(cell)}
+        >
+          {cell.text}
+        </td>
+      ))}
+    </tr>
+  );
+}
+
+function tdClass(cell: { zero: boolean; missing: boolean }): string {
+  if (cell.missing) return `${NUM_TD} text-muted-500`;
+  if (cell.zero) return `${NUM_TD} text-muted-600`;
+  return `${NUM_TD} text-neutral-100`;
+}
+
+/** A scrollable region reachable with Tab (the keyboard can scroll it with the arrows). */
+const SCROLL_REGION = "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400";
+/** A table group label of the first header row ("Tasks", "Cost", "Reviews", "Proposals"). */
+const GROUP_HEAD =
+  "px-2 py-1 text-left text-[11px] font-semibold uppercase tracking-wider text-muted-500";
+/** A thin vertical divider at the first column of a group. */
+const GROUP_START = "border-l border-neutral-700";
+const TH_LEFT =
+  "px-2 py-1.5 text-left text-[11px] font-semibold uppercase tracking-wider text-muted-500";
+const TH_NUM = `${TH_LEFT} text-right`;
+const NUM_TD = "whitespace-nowrap px-2 py-1 text-right tabular-nums";

@@ -24,6 +24,7 @@ import { EndRunDialog } from "./EndRunDialog";
 import { FindingsStrip } from "./FindingsStrip";
 import { OrchestratorLine } from "./OrchestratorStrip";
 import { ParticipantsTurns, TaskDetail } from "./RightPanel";
+import { RunInsights } from "./RunInsights";
 import { StatusRegions } from "./StatusRegions";
 import { runStateView, type RunStateView } from "./runState";
 import { useElementBox } from "./useObstacleEndPadding";
@@ -1033,6 +1034,7 @@ export function WorkspaceView({
           onOpenWorkspace={() => setDrawerOpen(false)}
         />
       }
+      coverage={<RunInsights runId={runId} roleNames={roleNames} />}
     />
   );
 
