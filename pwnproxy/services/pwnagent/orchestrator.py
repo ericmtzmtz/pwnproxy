@@ -1622,6 +1622,16 @@ class _RejectAction(Exception):
         self.reason = reason
 
 
+class _RejectFixableAction(_RejectAction):
+    """One action is refused for a fixable reason the model can correct in place.
+
+    Carried as its own class so the turn can tell an action whose ``acceptance``
+    was missing or invalid (a job for one correction call) apart from every
+    other rejection (scope, role, limits) without reading reason text. The
+    reason is still the literal ``_RejectAction`` text recorded everywhere.
+    """
+
+
 class _RunClosed(Exception):
     """The run went terminal mid-turn; stop executing further actions."""
 
@@ -1666,6 +1676,11 @@ class _TurnContext:
     #: True while executing the YOLO follow-up reply: a second ``ask_human``
     #: is rejected and never causes another call (task 2.12a).
     in_yolo_followup: bool = False
+    #: True when at least one rejection so far was caused by a missing or
+    #: invalid ``acceptance``. When the first reply applied nothing and this is
+    #: True, the turn makes ONE correction call listing every rejection of the
+    #: turn; any other rejection alone makes no extra call.
+    has_fixable_rejection: bool = False
 
     @property
     def yolo(self) -> bool:
@@ -2089,11 +2104,11 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
     candidate_id = _optional_int(item, "candidate_id")
     acceptance = item.get("acceptance")
     if not isinstance(acceptance, list) or not acceptance:
-        raise _RejectAction("acceptance is required: 1 to 6 {id, text} criteria")
+        raise _RejectFixableAction("acceptance is required: 1 to 6 {id, text} criteria")
     try:
         normalized_acceptance = normalize_acceptance(acceptance)
     except AcceptanceError as exc:
-        raise _RejectAction(f"invalid acceptance: {exc}") from None
+        raise _RejectFixableAction(f"invalid acceptance: {exc}") from None
     record = ctx.role_by_key.get(role)
     if record is None or role == _ORCHESTRATOR_KEY:
         raise _RejectAction("unknown or disabled role")
@@ -2790,6 +2805,23 @@ def _yolo_followup_message(questions: Sequence[tuple[int, str]]) -> str:
     return "\n".join(lines)
 
 
+def _rejection_correction_message(rejections: Sequence[tuple[str, str]]) -> str:
+    """The one correction message: every rejection, its literal reason, the fix.
+
+    Nothing of the turn was applied (the correction only runs then), so the
+    model is asked for the whole JSON reply again with the ``acceptance``
+    criterion fixed; the server never invents one.
+    """
+    lines = [
+        "None of the actions in your previous reply was applied. The rejected actions were:",
+        *[f"- {action}: {reason}" for action, reason in rejections],
+        'Reply with the complete corrected JSON object {"actions": [...]} and nothing else.',
+        "Every create_task needs a non-empty \"acceptance\": 1 to 6 criteria, for example "
+        "\"acceptance\": [{\"id\": \"c1\", \"text\": \"the answer is recorded\"}].",
+    ]
+    return "\n".join(lines)
+
+
 async def _run_actions(
     ctx: _TurnContext,
     actions: Sequence[Any],
@@ -2827,6 +2859,8 @@ async def _run_actions(
             await _execute_action(ctx, index, item)
         except _RejectAction as rejected:
             await _record_rejection(ctx, index, action, rejected.reason)
+            if isinstance(rejected, _RejectFixableAction):
+                ctx.has_fixable_rejection = True
         except FieldTooLarge as exc:
             await _record_rejection(ctx, index, action, f"field too large: {exc.field}")
         except (_RunClosed, PwnAgentRunTerminal, HuntRunTerminal):
@@ -2962,6 +2996,22 @@ async def run_orchestrator_turn(
     error; a turn in which actions existed but none applied fails with
     ``"all actions rejected"``.
 
+    Acceptance correction (31-dic-2026): when the first reply applied nothing
+    and at least one action was rejected for a missing or invalid
+    ``acceptance``, ONE correction call
+    (``operation="orchestrator_correction"``) carries the turn's messages, the
+    assistant's reply and a user message listing each rejection with its
+    literal reason, asking for the whole ``{"actions": [...]}`` again. Nothing
+    had applied, so the corrected reply starts the per-turn caps (8 actions, 3
+    ``create_task``) from zero. The same strict validation (scope included)
+    applies and the server never invents criteria. The message lists every
+    rejection of the turn with its literal reason. Never a second correction:
+    a bad reply, an empty action list or ``LLMError`` there leaves the turn as
+    "all actions rejected" (keeping the paid responses); ``TurnCostCapReached``
+    propagates.
+    ``ctx.rejected`` keeps the rejections of both replies; other rejection
+    reasons (scope, role, limits) make no extra call.
+
     YOLO (task 2.12a): in a run with ``run_mode == "yolo"`` nobody waits. An
     ``ask_human`` posts the question and a system answer saying no person is
     available; the task is NOT moved to awaiting_human. After the first
@@ -3091,6 +3141,43 @@ async def run_orchestrator_turn(
         run_mode=run_mode,
     )
     run_closed, create_count = await _run_actions(ctx, actions, first_index=0, create_count=0)
+    # One correction call: when the reply applied NOTHING and at least one
+    # action was rejected for a missing or invalid ``acceptance``, the model
+    # gets the turn's messages, its own reply and a user message listing each
+    # rejection of the turn with its literal reason, and is asked once for the
+    # whole corrected ``{"actions": [...]}``. Nothing was applied, so the
+    # corrected reply starts the per-turn caps from zero (8 actions, 3
+    # create_task). The same strict validation (scope included) applies to it,
+    # and the server never invents acceptance criteria. A second correction is
+    # never made; an ``LLMError``, an unparseable reply or an empty action list
+    # leaves the turn as "all actions rejected" (the paid responses stay).
+    # ``TurnCostCapReached`` propagates. Other rejection reasons (scope, role,
+    # limits) make no call.
+    if not run_closed and not ctx.applied and ctx.has_fixable_rejection:
+        rejections = [(rejected.action, rejected.reason) for rejected in ctx.rejected]
+        correction_messages: list[LLMMessage] = [
+            *messages,
+            LLMMessage(role="assistant", content=responses[-1].text),
+            LLMMessage(role="user", content=_rejection_correction_message(rejections)),
+        ]
+        corrected: list[Any] | None = None
+        try:
+            correction = await llm.generate(
+                _request(correction_messages),
+                workflow="pwnagent",
+                operation="orchestrator_correction",
+                agent=_ORCHESTRATOR_KEY,
+            )
+        except LLMError:
+            corrected = None
+        else:
+            responses.append(correction)
+            corrected = _parse_actions(correction.text)
+        if corrected:
+            actions = corrected
+            run_closed, create_count = await _run_actions(
+                ctx, actions, first_index=0, create_count=0
+            )
     # YOLO (task 2.12a): when the first reply asked a question, nobody answers
     # it -- make ONE follow-up call in the same turn for the orchestrator to
     # decide with what it has, sharing the per-turn caps and continuing the
