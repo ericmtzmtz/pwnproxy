@@ -255,6 +255,10 @@ def hunt_app(api_client, tmp_path):
     hook_bus = HookBus()
     app.state.session_manager = sm
     app.state.hook_bus = hook_bus
+    # No role-catalog storage: a leftover one from a previous test would point
+    # at that test's temporary agents.db.
+    if hasattr(app.state, "agents_storage"):
+        delattr(app.state, "agents_storage")
     with api_client(app) as client:
         yield SimpleNamespace(
             client=client,
@@ -266,7 +270,7 @@ def hunt_app(api_client, tmp_path):
         )
     asyncio.run(engine.dispose())
     asyncio.run(findings_engine.dispose())
-    for attribute in ("session_manager", "hook_bus", "hunt_engine"):
+    for attribute in ("session_manager", "hook_bus", "hunt_engine", "agents_storage"):
         if hasattr(app.state, attribute):
             delattr(app.state, attribute)
 
