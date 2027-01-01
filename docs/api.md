@@ -2649,15 +2649,19 @@ gate**: reads accept any token, writes need `full`. Error order: body `422` → 
 | Method and path | Body | Answer |
 |---|---|---|
 | `GET /api/v1/agents/policies` | — | `200 {data: [policy]}` (ordered by id) |
-| `POST /api/v1/agents/policies` | `{role?, tool?, host_glob?, method?, effect, reason?, enabled?}` | `201 policy` |
+| `POST /api/v1/agents/policies` | `{role?, tool?, host_glob?, method?, except_methods?, effect, reason?, enabled?}` | `201 policy` |
 | `GET /api/v1/agents/policies/{policy_id}` | — | `200 policy`; `404 No policy with id <id>` |
 | `PUT /api/v1/agents/policies/{policy_id}` | same body as `POST` (a full replace) | `200 policy`; `404` when unknown |
 | `DELETE /api/v1/agents/policies/{policy_id}` | — | `204`; `404` when unknown |
 
-- A policy is `{id, role, tool, host_glob, method, effect, reason, enabled}`. **`effect` is only
-  `ask` or `deny`** (`allow` is `422`: a policy can never loosen a role's own mode). At least one
-  filter is required (`role`, `tool`, `host_glob` or `method`; none → `422`). `method` is an HTTP
-  method token (`422` otherwise) and is stored uppercased; `reason` is capped at 500 chars;
+- A policy is `{id, role, tool, host_glob, method, except_methods, effect, reason, enabled}`.
+  **`effect` is `ask`, `ask_person` or `deny`** (`allow` is `422`: a policy can never loosen a
+  role's own mode). `ask_person` marks a question only a person may answer; today every `ask`
+  already waits for a person. At least one filter is required (`role`, `tool`, `host_glob`,
+  `method` or `except_methods`; none → `422`). `method` is an HTTP method token (`422`
+  otherwise) and is stored uppercased. `except_methods` is a non-empty list of method tokens and
+  means "every method except these"; it cannot be combined with `method` (`422`). `reason` is
+  capped at 500 chars;
   `host_glob` at 253. Unknown body fields are `422`. **`tool` must be a real registry tool and
   `role` a role of the catalog** (`422` naming the value: a policy that names something that
   never matches would make the author believe the target is protected). `host_glob` is a
@@ -2667,9 +2671,14 @@ gate**: reads accept any token, writes need `full`. Error order: body `422` → 
 - `policies` is a **reserved role key**: `POST /api/v1/agents` answers `422` for it (a role with
   that name would be unreachable, its routes shadowed by `/api/v1/agents/policies`).
 - **The fold, at call time:** the effective permission is the strictest of the role's tool mode,
-  every enabled policy covering the call, and the `pre_tool` hooks (`deny` > `ask` > `allow`).
-  `host_glob` and `method` are judged against the call's real target(s), compared with the host
-  lowercased and its trailing dot stripped. A **`local` tool never matches a `host_glob`/`method`
+  every enabled policy covering the call, and the `pre_tool` hooks (`deny` > `ask_person` > `ask`
+  > `allow`).
+  `host_glob`, `method` and `except_methods` are judged against the call's real target(s),
+  compared with the host lowercased and its trailing dot stripped. For `replay_flow` that is the
+  request that will really be sent: the stored flow merged with the call's changes. The method
+  counts as **unknown** when the flow cannot be read, when the request carries a method override
+  (`X-HTTP-Method-Override` and its variants, or a `_method` parameter) or when a GET/HEAD has a
+  body; an unknown method matches both `method` and `except_methods`. A **`local` tool never matches a `host_glob`/`method`
   filter** (it sends no traffic: `{method: DELETE, deny}` does not touch `list_flows`/`ask_human`;
   a role/tool-only policy does reach it). A `request` call that cannot say where it goes
   (`server_judged` with no target, or an extractor that raised) matches any host/method filter —
