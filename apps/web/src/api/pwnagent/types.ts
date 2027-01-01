@@ -102,6 +102,72 @@ export interface PwnAgentTask {
    * treat a missing value as "no report", never invent an id.
    */
   report_id?: number | null;
+  /*
+   * Board contract v1 additions (openspec/changes/pwnagent-framework-gaps/
+   * contracts/board-api.md, sections 1 and 2). All optional: an older server
+   * does not publish them and "absent" reads exactly like `null` — no data,
+   * never a default. Text is the server's own (it may repeat the target) and
+   * is painted as plain text.
+   */
+  kind?: "work" | "review" | string | null;
+  /** 0 with no origin; a lead is its origin's + 1 (max 2). */
+  depth?: number | null;
+  /** Only when a specialist proposed the task; otherwise null. */
+  proposal?: PwnAgentTaskProposal | null;
+  /** Criteria as `{id, text}`; null when the task has none (people's tasks, old rows). */
+  acceptance?: PwnAgentAcceptanceCriterion[] | null;
+  /** Answers to `acceptance`, joined by `id`; null until the task closes. */
+  criteria_result?: PwnAgentCriteriaResult[] | null;
+  /** How the specialist closed it; null when open, a review, or not recorded. */
+  result?: string | null;
+  candidate_id?: string | null;
+  /** The review of a reviewed task; one review per task at most. */
+  review?: PwnAgentTaskReview | null;
+  /** Only on `kind: "review"` tasks (contract: `upheld`, `refuted`, `inconclusive`). */
+  verdict?: string | null;
+  verdict_reasons?: string | null;
+  /** Why the task waits for a person; null when it is not waiting. */
+  waiting?: PwnAgentTaskWaiting | null;
+  /** The reason given when the task was discarded; null otherwise. */
+  discard_reason?: string | null;
+}
+
+export interface PwnAgentTaskProposalEvidence {
+  type: string;
+  id: string;
+}
+
+export interface PwnAgentTaskProposal {
+  by_role: string | null;
+  reason: string | null;
+  evidence: PwnAgentTaskProposalEvidence[] | null;
+}
+
+export interface PwnAgentAcceptanceCriterion {
+  id: string;
+  text: string;
+}
+
+export interface PwnAgentCriteriaResult {
+  id: string;
+  /** `yes`, `no` or `unknown`; an unknown value is kept as text. */
+  met: string | null;
+  evidence: string | null;
+}
+
+export interface PwnAgentTaskReview {
+  task_id: string | null;
+  status: string | null;
+  verdict: string | null;
+  reasons: string | null;
+}
+
+export interface PwnAgentTaskWaiting {
+  /** `account`, `question` or `approval`; an unknown value is kept as text. */
+  kind: string | null;
+  text: string | null;
+  message_id: number | null;
+  since: string | null;
 }
 
 export interface PwnAgentParticipant {

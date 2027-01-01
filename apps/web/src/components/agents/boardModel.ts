@@ -475,13 +475,17 @@ export interface TaskMoveOption {
   label: string;
 }
 
+/**
+ * Options of the task "Move to" select. `discarded` is NOT here: discarding
+ * is its own action with an optional reason (`DiscardTaskDialog`, one path
+ * per action), never a silent option of the move select.
+ */
 export const TASK_MOVE_OPTIONS: ReadonlyArray<TaskMoveOption> = [
   { status: "proposed", label: "Proposed" },
   { status: "in_progress", label: "In progress" },
   { status: "awaiting_human", label: "Needs you" },
   { status: "blocked", label: "Blocked" },
   { status: "done", label: "Done" },
-  { status: "discarded", label: "Discarded" },
 ];
 
 export type BannerKind =

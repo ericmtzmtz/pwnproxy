@@ -64,6 +64,7 @@ import {
   specialistName,
   type RoleNameMap,
 } from "./boardModel";
+import { discardPatchBody } from "./taskReviewModel";
 import { useTaskDetail } from "./useTaskDetail";
 import { useWorkspaceRun, type RegisterWsHandler } from "./useWorkspaceRun";
 
@@ -946,6 +947,30 @@ export function WorkspaceView({
     }
   };
 
+  /**
+   * Discard one task with an optional reason (contract section 3: `reason`
+   * 1..500 chars, only with `status: "discarded"`, optional for a person).
+   * A blank reason sends no `reason` key at all. Returns the server's detail
+   * (or the fallback) instead of a toast so the dialog shows it beside the
+   * kept draft; the board re-read still runs so the screen stays truthful.
+   */
+  const onDiscardTask = async (task: PwnAgentTask, reason: string): Promise<string | null> => {
+    clearStatus();
+    try {
+      const updated = await patchPwnAgentTask(
+        task.id,
+        discardPatchBody(reason),
+        participantId || undefined,
+      );
+      ws.applyTask(updated);
+      await ws.refresh();
+      return null;
+    } catch (err) {
+      await ws.refresh();
+      return errorMessage(err, "Failed to discard the task.");
+    }
+  };
+
   const handleClosed = async (closed: HuntRunItem): Promise<void> => {
     notify(`Run ended as ${runStatusLabel(closed.status)}.`);
     await ws.refresh();
@@ -1237,7 +1262,10 @@ export function WorkspaceView({
                 </div>
               ) : (
                 <>
-                  <div class="flex flex-none items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-3 py-1.5">
+                  <div
+                    data-detail-header="true"
+                    class="flex flex-none items-center gap-2 border-b border-neutral-800 bg-neutral-900 px-3 py-1.5"
+                  >
                     <h2 class="min-w-0 flex-1 truncate text-xs font-semibold text-neutral-50">
                       {selectedTask
                         ? "Task detail"
@@ -1297,6 +1325,9 @@ export function WorkspaceView({
                       areaLabel={areaOf(selectedTask.role).label}
                       specialist={specialistName(selectedTask.role, roleNames)}
                       onPatchStatus={(task, status) => void onPatchTaskStatus(task, status)}
+                      onDiscard={onDiscardTask}
+                      roleNames={roleNames}
+                      onOpenTask={openTask}
                       moveOptions={TASK_MOVE_OPTIONS}
                       layout={layout}
                       onShowIn={(next) => {

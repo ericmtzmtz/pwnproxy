@@ -161,9 +161,14 @@ export async function createPwnAgentTask(
   });
 }
 
+/**
+ * `PATCH /pwnagent/board/{task_id}`. `reason` (1..500 chars) only travels with
+ * `status: "discarded"` (contract section 3): with any other status the
+ * server answers `422`.
+ */
 export async function patchPwnAgentTask(
   taskId: string,
-  body: { status?: PwnAgentTaskStatus; priority?: number },
+  body: { status?: PwnAgentTaskStatus; priority?: number; reason?: string },
   participantId?: string,
 ): Promise<PwnAgentTask> {
   return sendJson<PwnAgentTask>(`/pwnagent/board/${encodeURIComponent(taskId)}`, {
