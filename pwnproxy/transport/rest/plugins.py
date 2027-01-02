@@ -82,6 +82,7 @@ class BurpImportResponse(BaseModel):
     imported: int = 0
     include_count: int | None = None
     exclude_count: int | None = None
+    skipped: list[str] = Field(default_factory=list)
     detail: str | None = None
 
 
@@ -578,14 +579,20 @@ async def import_burp(request: Request, body: BurpImportRequest):
     except json.JSONDecodeError as e:
         raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}") from e
 
-    from pwnproxy.services.session.burp_import import parse_burp_scope
+    from pwnproxy.services.session.burp_import import BurpScopeError, parse_burp_scope
 
-    raw = parse_burp_scope(data)
+    try:
+        raw = parse_burp_scope(data)
+    except BurpScopeError as e:
+        # An exclude that cannot be converted is fatal: importing without it
+        # would allow forbidden hosts, so the session scope stays untouched.
+        raise HTTPException(status_code=422, detail=str(e)) from e
     if raw is None:
         return {"status": "ok", "imported": 0, "detail": "No scope found"}
 
     in_scope = [r for r in raw.get("include", []) if r]
     out_scope = [r for r in raw.get("exclude", []) if r]
+    skipped = list(raw.get("skipped", []))
 
     manager = getattr(request.app.state, "session_manager", None)
     if manager:
@@ -595,9 +602,12 @@ async def import_burp(request: Request, body: BurpImportRequest):
         from pwnproxy.transport.rest.session import push_scope
         await push_scope(request)
 
+    detail = f"Skipped {len(skipped)} unreadable include rule(s): " + "; ".join(skipped) if skipped else None
     return {
         "status": "ok",
         "imported": len(in_scope) + len(out_scope),
         "include_count": len(in_scope),
         "exclude_count": len(out_scope),
+        "skipped": skipped,
+        "detail": detail,
     }
