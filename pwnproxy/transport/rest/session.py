@@ -124,7 +124,11 @@ async def push_scope(request: Request) -> None:
                     if callable(get_scope)
                     else None
                 )
-                session_filter = FlowFilter(manager.scope, scope_provider=provider)
+                session_filter = FlowFilter(
+                    manager.scope,
+                    scope_provider=provider,
+                    auto_scan_provider=lambda: manager.proxy_config.auto_scan_enabled,
+                )
             set_scope_filter(session_filter)
 
     # Proxy: the embedded engine hot-swaps its FlowFilter; the subprocess

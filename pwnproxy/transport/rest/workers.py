@@ -5,16 +5,18 @@ what have they done recently" — a single endpoint for the UI status strip.
 """
 
 import logging
-from typing import Any
+from collections.abc import Callable
+from typing import Any, cast
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from pwnproxy.services.session.manager import ScopeConfig
+from pwnproxy.services.session.manager import ProxyConfig, ScopeConfig
 from pwnproxy.services.session.target_policy import (
     TARGET_SCOPE_OFF,
     build_target_blocked_message,
 )
+from pwnproxy.shared.flow_filter import FlowFilter
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +99,26 @@ class WorkersResponse(BaseModel):
         default=None,
         description="Why the auto-scan is paused, ready to display; null when allowed.",
     )
+    #: The per-session proxy auto-scan switch and the full verdict of the
+    #: main-process filter (the same rule ``GET /proxy/status`` publishes):
+    #: env brake, switch and scope, in that order. ``active_scan_allowed``
+    #: above stays scope-only and is not changed by the switch.
+    auto_scan_enabled: bool = Field(
+        default=False,
+        description="The per-session proxy auto-scan switch in force right now.",
+    )
+    auto_scan_allowed: bool = Field(
+        default=False,
+        description=(
+            "Whether captured flows reach the active scanners: env brake, the "
+            "per-session switch and the scope, all required. Same verdict as "
+            "GET /proxy/status."
+        ),
+    )
+    auto_scan_blocked_reason: str | None = Field(
+        default=None,
+        description="Why the auto-scan is paused, ready to display; null when allowed.",
+    )
     #: Target policy for anything that generates traffic on its own (crawler,
     #: bruteforce). Same gate the two start endpoints enforce before creating
     #: a job; the Web UI disables «Start» and shows ``crawl_blocked_reason``.
@@ -159,6 +181,51 @@ def _crawl_policy_status(session_manager) -> tuple[bool, str | None]:
     return False, build_target_blocked_message(code)
 
 
+def _auto_scan_verdict(
+    session_manager, proxy_engine: Any
+) -> tuple[bool, bool, str | None]:
+    """The per-session switch and the full auto-scan verdict (env, switch, scope).
+
+    Asked of the main-process filter — the one holder that knows the whole rule
+    (the main-process ``FlowFilter`` wired at boot, or the embedded engine's
+    ``flow_filter`` when boot left none) — and otherwise rebuilt from the same
+    inputs the boot wiring passes it (live scope provider plus the manager's
+    switch). A manager that cannot be asked claims nothing is blocked, the
+    same defensive edge as :func:`_active_scan_status`. This never touches
+    ``active_scan_allowed``, which stays the scope-only verdict of
+    ``GET /sessions/scope``.
+    """
+    switch_owner = getattr(session_manager, "proxy_config", None)
+    if session_manager is None or not isinstance(switch_owner, ProxyConfig):
+        # No manager or a stand-in: claim nothing, like ``_active_scan_status``.
+        return False, False, None
+    enabled = bool(switch_owner.auto_scan_enabled)
+    flow_filter = getattr(session_manager, "flow_filter", None)
+    if not isinstance(flow_filter, FlowFilter):
+        flow_filter = getattr(proxy_engine, "flow_filter", None)
+    if not isinstance(flow_filter, FlowFilter):
+        scope = getattr(session_manager, "scope", None)
+        get_scope = getattr(session_manager, "get_scope", None)
+        if not isinstance(scope, ScopeConfig) or not callable(get_scope):
+            return enabled, False, None
+        scope_provider = cast("Callable[[], ScopeConfig]", get_scope)
+        flow_filter = FlowFilter(
+            scope,
+            scope_provider=scope_provider,
+            auto_scan_provider=lambda: enabled,
+        )
+    try:
+        blocked_reason = flow_filter.active_scan_blocked_reason()
+    except (AttributeError, TypeError) as exc:
+        logger.warning("workers: could not read the auto-scan rule: %s", exc)
+        return enabled, False, None
+    if blocked_reason is not None and not isinstance(blocked_reason, str):
+        # A stand-in scope answered something that is not a sentence: claim
+        # nothing rather than let Pydantic 500 the endpoint.
+        return enabled, False, None
+    return enabled, blocked_reason is None, blocked_reason
+
+
 def _active_task_store(request: Request, session_manager) -> Any:
     """Task store of the session that is active now.
 
@@ -216,6 +283,7 @@ async def workers_status(request: Request):
             logger.warning("workers: autoscan status failed: %s", exc)
 
     proxy = ProxyStatus()
+    pe = None
     if sm is not None:
         pe = sm.get_proxy_engine()
         if pe is not None:
@@ -241,6 +309,9 @@ async def workers_status(request: Request):
 
     active_scan_allowed, active_scan_blocked_reason = _active_scan_status(sm)
     crawl_allowed, crawl_blocked_reason = _crawl_policy_status(sm)
+    auto_scan_enabled, auto_scan_allowed, auto_scan_blocked_reason = (
+        _auto_scan_verdict(sm, pe)
+    )
 
     return WorkersResponse(
         tasks=tasks,
@@ -250,6 +321,9 @@ async def workers_status(request: Request):
         dropped_flows=dropped_flows,
         active_scan_allowed=active_scan_allowed,
         active_scan_blocked_reason=active_scan_blocked_reason,
+        auto_scan_enabled=auto_scan_enabled,
+        auto_scan_allowed=auto_scan_allowed,
+        auto_scan_blocked_reason=auto_scan_blocked_reason,
         crawl_allowed=crawl_allowed,
         crawl_blocked_reason=crawl_blocked_reason,
     )

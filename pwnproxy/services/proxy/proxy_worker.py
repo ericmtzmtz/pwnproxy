@@ -3,8 +3,9 @@
 Control arrives on stdin as JSON lines (see
 :class:`~pwnproxy.shared.parent_channel.ParentChannel`): the first line is
 always ``scope.updated`` with the scope in force, read before anything is
-opened; later lines replace the scope or the capture switch
-(``capture.updated``) live, and the end of stdin means
+opened; later lines replace the scope, the capture switch
+(``capture.updated``) or the auto-scan switch (``auto_scan.updated``) live,
+and the end of stdin means
 "finish" (the pending flows are stored by mitmproxy's ``done`` hook before
 this process exits).
 
@@ -51,6 +52,12 @@ def _parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="capture traffic (use --no-capture-enabled to disable)",
+    )
+    p.add_argument(
+        "--auto-scan",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="hand captured flows to the active scanners (off by default)",
     )
     p.add_argument("--db-path", default=None)
     p.add_argument("--confdir", default="~/.mitmproxy")
@@ -120,6 +127,9 @@ class ProxyWorker:
         self._flow_filter.set_capture_enabled(
             bool(getattr(args, "capture_enabled", True))
         )
+        self._flow_filter.set_auto_scan_enabled(
+            bool(getattr(args, "auto_scan", False))
+        )
         self._stop_requested = False
         self._stop_started = False
         self._announced = False
@@ -144,6 +154,9 @@ class ProxyWorker:
         elif topic == "capture.updated":
             if self._flow_filter is not None:
                 self._flow_filter.set_capture_enabled(bool(data.get("enabled", True)))
+        elif topic == "auto_scan.updated":
+            if self._flow_filter is not None:
+                self._flow_filter.set_auto_scan_enabled(bool(data.get("enabled", False)))
         else:
             logger.debug("Ignoring parent message topic %r", topic)
 

@@ -321,7 +321,14 @@ def start(
         # ``scope_provider`` makes every decision read the scope in force: the
         # REST API replaces ``session_manager.scope`` on each change, and this
         # filter is what gates the auto-scan delivery below.
-        flow_filter = FlowFilter(session_manager.scope, scope_provider=session_manager.get_scope)
+        # ``auto_scan_provider`` reads the switch through the manager on every
+        # check: ``load()`` replaces the ``ProxyConfig`` instance, and the REST
+        # endpoint may flip it without touching this filter.
+        flow_filter = FlowFilter(
+            session_manager.scope,
+            scope_provider=session_manager.get_scope,
+            auto_scan_provider=lambda: session_manager.proxy_config.auto_scan_enabled,
+        )
         # REST endpoints reach this same instance for the live capture
         # toggle and for the interceptor scope re-wire.
         session_manager.flow_filter = flow_filter

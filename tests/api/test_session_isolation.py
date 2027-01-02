@@ -30,6 +30,7 @@ class TestProxyProcessArgs:
             "--listen-port",
             "8080",
             "--ssl-insecure",
+            "--no-auto-scan",
         ]
 
     def test_args_with_db_path_and_no_tls_skipping(self):
@@ -97,7 +98,10 @@ class TestProxyProcessArgs:
         await proc.start(config, db_path="/db", scope_json=json.dumps(scope_json))
 
         assert proc._worker is fake
-        assert sent == [("scope.updated", scope_json)]
+        assert sent == [
+            ("scope.updated", scope_json),
+            ("auto_scan.updated", {"enabled": False}),
+        ]
 
     @pytest.mark.asyncio
     async def test_restart_forwards_db_and_scope(self):
