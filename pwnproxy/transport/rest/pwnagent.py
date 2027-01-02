@@ -65,8 +65,10 @@ from pwnproxy.services.pwnagent.api_client import ApiReply
 from pwnproxy.services.pwnagent.brake import brake_status
 from pwnproxy.services.pwnagent.checkers import (
     FlowIdChecker,
+    FlowsSinceReader,
     RoleChecker,
     build_flow_id_checker,
+    build_flows_since_reader,
     build_role_checker,
 )
 from pwnproxy.services.pwnagent.config import load_pwnagent_config
@@ -394,6 +396,7 @@ def _resolve_pwnagent_context(request: Request) -> _PwnAgentContext:
             engine,
             on_change=on_change,
             flow_id_checker=_flow_id_checker_for(mgr),
+            flows_since_reader=_flows_since_reader_for(mgr),
             role_checker=_role_checker_for(request),
         ),
         hunt=HuntService(engine),
@@ -413,6 +416,18 @@ def _flow_id_checker_for(mgr: Any) -> FlowIdChecker | None:
     stub manager): the service's own fallback applies.
     """
     return build_flow_id_checker(mgr)
+
+
+def _flows_since_reader_for(mgr: Any) -> FlowsSinceReader | None:
+    """Flows captured after a line was exhausted: this session's traffic.db.
+
+    Thin delegate to :func:`pwnproxy.services.pwnagent.checkers
+    .build_flows_since_reader`, shared with the worker wiring in
+    ``apps/api/server.py``. ``None`` when the session manager exposes no real
+    traffic engine (route-level tests with a stub manager): the service falls
+    back to its own engine.
+    """
+    return build_flows_since_reader(mgr)
 
 
 def _role_checker_for(request: Request) -> RoleChecker:

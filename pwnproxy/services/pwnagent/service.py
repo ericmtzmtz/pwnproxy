@@ -211,6 +211,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from sqlalchemy import func, or_, select, update
@@ -228,6 +229,13 @@ from pwnproxy.services.hunt.sanitize import FieldTooLarge, normalize_host, sanit
 from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntRunORM, utc_now_iso
 from pwnproxy.services.pwnagent import lifecycle
+from pwnproxy.services.pwnagent.checkers import (
+    FLOWS_SINCE_LIMIT,
+    FlowsSinceReader,
+    flow_clause,
+    flow_matches_host,
+    flow_row,
+)
 from pwnproxy.services.pwnagent.contracts import (
     PWNAGENT_EVENT_TYPES,
     TERMINAL_TASK_STATES,
@@ -636,11 +644,13 @@ class PwnAgentService:
         *,
         on_change: ChangeListener | None = None,
         flow_id_checker: Callable[[list[int]], Awaitable[set[int]]] | None = None,
+        flows_since_reader: FlowsSinceReader | None = None,
         role_checker: Callable[[str], Awaitable[bool]] | None = None,
     ) -> None:
         self._engine = engine
         self._on_change = on_change
         self._flow_id_checker = flow_id_checker
+        self._flows_since_reader = flows_since_reader
         self._role_checker = role_checker
         self._factory = async_sessionmaker(engine, expire_on_commit=False)
         #: Cheap to construct (holds only the engine and a session factory,
@@ -1981,6 +1991,54 @@ class PwnAgentService:
         except Exception:
             logger.debug("no flows table in this engine db (evidence check sees none)")
             return set()
+
+    async def flows_since(
+        self, *, host: str, since: datetime, limit: int = FLOWS_SINCE_LIMIT
+    ) -> list[dict[str, Any]]:
+        """Captured flows of *host* newer than *since*, newest first.
+
+        Every entry carries ``id``, ``method``, ``url`` and ``timestamp`` of
+        one :class:`~pwnproxy.shared.db.FlowRecord`. Same mechanism as
+        :meth:`session_flow_ids`: delegates on ``_flows_since_reader`` when
+        the wiring supplied one (the session's ``traffic.db``, the database
+        the proxy actually wrote -- in production the service's own engine
+        holds no flows at all), and without it (hand-built service in tests)
+        tries the ``flows`` table of its own engine.
+
+        *since* is normalized to UTC without a zone before comparing: the
+        column stores naive UTC. The host is compared exactly after parsing
+        each URL; the ``LIKE`` of the query only prefilters. A read failure
+        is logged and answers the empty list: the caller never fails a turn
+        over this read.
+        """
+        normalized = normalize_host(host)
+        if not normalized or limit <= 0:
+            return []
+        moment = since if since.tzinfo is None else since.astimezone(UTC)
+        if self._flows_since_reader is not None:
+            try:
+                rows = await self._flows_since_reader(normalized, moment, limit)
+            except Exception:
+                logger.warning(
+                    "could not read session flows since the line exhaustion", exc_info=True
+                )
+                return []
+            return [dict(row) for row in rows]
+        try:
+            from pwnproxy.shared.db import FlowRecord
+
+            async with self._factory() as session:
+                result = await session.execute(
+                    select(FlowRecord)
+                    .where(flow_clause(normalized, moment))
+                    .order_by(FlowRecord.timestamp.desc(), FlowRecord.id.desc())
+                    .limit(limit)
+                )
+                rows = result.scalars().all()
+        except Exception:
+            logger.debug("no flows table in this engine db (flows_since sees none)")
+            return []
+        return [flow_row(row) for row in rows if flow_matches_host(row.url, normalized)]
 
     async def read_proposal_metrics(self, run_id: str) -> dict[str, dict[str, int]]:
         """Per-role lead outcomes of one run (task 2b.7; contract section 5).

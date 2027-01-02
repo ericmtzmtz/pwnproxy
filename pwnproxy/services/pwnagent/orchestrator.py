@@ -27,8 +27,8 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any
 
 from pwnproxy.ai.llm.client import extract_json
@@ -71,6 +71,7 @@ from pwnproxy.services.pwnagent.service import (
 from pwnproxy.services.pwnagent.session_history import (
     SessionHistory,
     find_past,
+    newer_flow_ids,
     past_lines_digest,
     past_refusal,
     read_session_history,
@@ -240,6 +241,7 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
             "reopen_evidence_task_ids",
             "focus_reason",
             "builds_on_finding_id",
+            "revisit_flow_ids",
         }
     ),
     "dispatch_task": frozenset({"action", "task_id"}),
@@ -292,12 +294,17 @@ bytes>, "budget": <optional integer 0..1000>, "priority": <optional integer \
 candidate of this run>, "evidence_task_ids": <optional list of up to 10 \
 earlier task ids of this run>, "focus_reason": <optional, max 500 bytes>, \
 "builds_on_finding_id": <optional integer: the confirmed finding of this \
-line in an earlier run this task builds on>} \
+line in an earlier run this task builds on>, "revisit_flow_ids": <optional \
+list of 1 to 5 flow ids: flows captured on this line after an earlier run \
+exhausted it>} \
 -- creates a proposed task; with "dispatch": true the task also starts \
 running in this same turn. A line an earlier run already confirmed, exhausted \
 or marked as a false positive is refused: "builds_on_finding_id" is the one \
 way to use a confirmed line as a step towards another flaw, and it counts \
-once per run. "acceptance" is required: the specialist MUST \
+once per run. An exhausted line is retaken only by citing in \
+"revisit_flow_ids" a flow captured on that line after it was exhausted (the \
+refusal names the flows when there are any); the server checks the flows, \
+never the text. "acceptance" is required: the specialist MUST \
 answer every criterion when closing with finish_task (met yes|no|unknown + \
 evidence). Criterion ids are 1 to 40 characters of [A-Za-z0-9_-]. "review": \
 true asks for an independent review when the task closes clean (a candidate \
@@ -442,7 +449,8 @@ whose URL, path, query or body changed answers `same_identity: null` \
 `partial` lines first. Do not create tasks on `settled` lines: they are \
 refused (already confirmed, exhausted or marked false positive), except the \
 report of a confirmed one without `has_report`, or a task that builds on it \
-with `builds_on_finding_id`.
+with `builds_on_finding_id`, or a task on an exhausted line that cites in \
+`revisit_flow_ids` a flow captured on that line after it was exhausted.
 - If you neither dispatch a task nor ask the human anything this turn, the \
 run simply waits for a person. Waiting is a valid answer.
 - A task created by a specialist's propose_task is a lead: it appears in \
@@ -2104,6 +2112,35 @@ def _optional_int_list(item: dict[str, Any], name: str) -> list[int] | None:
     return [int(entry) for entry in value]
 
 
+#: How many flows one ``revisit_flow_ids`` citation may name.
+_REVISIT_FLOW_IDS_MAX = 5
+#: How many of the task host's newer flows are read to look for the line's
+#: own (the service's default cap, named here so the read is explicit).
+_REVISIT_FLOW_READ = 200
+
+
+def _revisit_flow_ids(item: dict[str, Any]) -> list[int]:
+    """Optional ``revisit_flow_ids``: 1 to 5 positive flow ids, never booleans.
+
+    Absent/null reads as the empty list (the task cites no flow). A present
+    value must be a list of 1 to 5 real positive integers: an empty list, a
+    boolean, a string or a non-positive id rejects the whole action.
+    """
+    if "revisit_flow_ids" not in item or item["revisit_flow_ids"] is None:
+        return []
+    value = item["revisit_flow_ids"]
+    if not isinstance(value, list) or any(not _is_plain_int(entry) for entry in value):
+        raise _RejectAction("invalid action: revisit_flow_ids must be a list of flow ids")
+    if not 1 <= len(value) <= _REVISIT_FLOW_IDS_MAX:
+        raise _RejectAction(
+            "invalid action: revisit_flow_ids allows 1 to "
+            f"{_REVISIT_FLOW_IDS_MAX} flow ids"
+        )
+    if any(int(entry) <= 0 for entry in value):
+        raise _RejectAction("invalid action: revisit_flow_ids must be positive integers")
+    return [int(entry) for entry in value]
+
+
 def _optional_id(item: dict[str, Any], name: str) -> int | str | None:
     """Optional id carried as int or string (``finding_id`` side of ``present``)."""
     if name not in item or item[name] is None:
@@ -2264,12 +2301,22 @@ async def _history_refusal(
     key: Any,
     role: str,
     builds_on_finding_id: int | None,
+    revisit_flow_ids: Sequence[int] = (),
 ) -> str | None:
     """The session-history refusal for one line, or ``None`` when allowed.
 
     ``line_used_in_run`` is true when this run already has a task (never a
     review row) of the same line: a confirmed line may be used as a step
     once.
+
+    Only an *exhausted* line reads the session's captured flows: the flows
+    of the task's host newer than the exhaustion stamp
+    (:meth:`~pwnproxy.services.pwnagent.service.PwnAgentService
+    .flows_since`, which is the session's traffic.db in production), matched
+    against the line by :func:`~pwnproxy.services.pwnagent.session_history
+    .newer_flow_ids`. ``revisit_flow_ids`` is what the task cites. A failed
+    read is logged and counts as no newer flow: the guard never takes the
+    turn down.
     """
     if key is None:
         return None
@@ -2280,9 +2327,58 @@ async def _history_refusal(
         str(task.get("kind") or "work") != "review" and line_of(task) == key
         for task in ctx.tasks
     )
+    newer: list[int] = []
+    if past.state == "exhausted":
+        # The line the task declares: with same_app the past line may sit on
+        # another host of the app (and the flows read are the ones of the
+        # host this task names), and the stamp is the exhaustion's.
+        line = past if past.key == tuple(key) else replace(past, key=key)
+        newer = await _newer_flows_of_line(ctx, line)
     return past_refusal(
-        past, role=role, builds_on_finding_id=builds_on_finding_id, line_used_in_run=line_used
+        past,
+        role=role,
+        builds_on_finding_id=builds_on_finding_id,
+        line_used_in_run=line_used,
+        revisit_flow_ids=revisit_flow_ids,
+        newer_flow_ids=newer,
     )
+
+
+async def _newer_flows_of_line(ctx: _TurnContext, line: Any) -> list[int]:
+    """Ids of the flows captured on *line* after it was exhausted (async).
+
+    Reads the task host's flows newer than the line's stamp through the
+    service and keeps the ones that belong to the line. A failure of either
+    half is logged and answers the empty list.
+    """
+    stamp = _timestamp_of(line.stamp)
+    if stamp is None:
+        return []
+    try:
+        flows = await ctx.deps.pwnagent.flows_since(
+            host=line.key[1], since=stamp, limit=_REVISIT_FLOW_READ
+        )
+    except Exception:
+        logger.warning("flows since a line exhaustion could not be read", exc_info=True)
+        return []
+    try:
+        return newer_flow_ids(line, flows)
+    except Exception:
+        logger.warning("newer flows of a line could not be matched", exc_info=True)
+        return []
+
+
+def _timestamp_of(value: Any) -> datetime | None:
+    """The instant of an ISO stamp of the history, or ``None`` when unusable."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        moment = datetime.fromisoformat(value.strip().replace(" ", "T", 1))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment
 
 
 async def _line_findings(
@@ -2433,6 +2529,7 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
     review = _optional_bool(item, "review")
     candidate_id = _optional_int(item, "candidate_id")
     builds_on_finding_id = _optional_int(item, "builds_on_finding_id")
+    revisit_flow_ids = _revisit_flow_ids(item)
     acceptance = item.get("acceptance")
     if not isinstance(acceptance, list) or not acceptance:
         raise _RejectFixableAction("acceptance is required: 1 to 6 {id, text} criteria")
@@ -2492,7 +2589,11 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
     # false positive is refused before the reopen logic (a reopen is for an
     # exhausted line of THIS run, never a way past the session's past).
     history_refusal = await _history_refusal(
-        ctx, key=candidate_key, role=role, builds_on_finding_id=builds_on_finding_id
+        ctx,
+        key=candidate_key,
+        role=role,
+        builds_on_finding_id=builds_on_finding_id,
+        revisit_flow_ids=revisit_flow_ids,
     )
     if history_refusal is not None:
         raise _RejectAction(history_refusal)
