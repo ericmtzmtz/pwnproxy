@@ -39,10 +39,16 @@ Rules:
 An abandoned run is no exception: the close hook discarded its open tasks
 (``status = "discarded"``, a fixed system summary), so they read as *partial*
 — never as exhausted attempts.
+
+:func:`read_session_history` is the ONE async read of that past (a kick turns
+it into :class:`SessionHistory` once, and both the digest and the refusal of
+the turn judge against the same answer). :func:`past_lines_digest` renders it
+for the orchestrator digest (``past_lines``).
 """
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -55,6 +61,7 @@ from pwnproxy.services.pwnagent.task_lines import (
     EXHAUSTED_AFTER,
     LineKey,
     line_key_digest,
+    line_key_text,
     line_of,
     line_states,
 )
@@ -64,16 +71,26 @@ from pwnproxy.shared.scan.urls import endpoint_pattern
 
 __all__ = [
     "HISTORY_RUNS",
+    "PAST_DIGEST_ROWS",
     "PastLine",
+    "SessionHistory",
     "find_past",
     "host_shape",
     "load_past_lines",
     "past_lines",
+    "past_lines_digest",
     "past_refusal",
+    "read_session_history",
 ]
+
+logger = logging.getLogger(__name__)
 
 #: How many earlier runs of the session are read at most.
 HISTORY_RUNS = 10
+
+#: Rows of ONE group of the ``past_lines`` digest section (``partial`` or
+#: ``settled``); the rest is counted in ``omitted``.
+PAST_DIGEST_ROWS = 8
 
 #: A long hexadecimal run (a machine name, a subdomain label) of at least 12
 #: characters that holds at least one digit becomes ``{id}``. Only whole
@@ -665,3 +682,140 @@ async def load_past_lines(
             }
         )
     return past_lines(packed, findings)
+
+
+# ── one read, shared by the digest and the refusal ──────────────────────────
+
+
+@dataclass(frozen=True)
+class SessionHistory:
+    """What the earlier runs of the session left behind, read ONCE.
+
+    ``lines`` is every past line (:func:`past_lines`) and ``same_app`` the
+    run's session-history setting (a sibling host of the same app counts as
+    the same line). Both the digest and the refusal of the turn
+    (:func:`find_past` + :func:`past_refusal`) judge against this very
+    answer: one read per kick, never two that could disagree.
+    """
+
+    lines: tuple[PastLine, ...]
+    same_app: bool
+
+
+async def read_session_history(
+    *,
+    hunt: Any,
+    pwnagent: Any,
+    finding_reader: Callable[[int], Awaitable[list[dict[str, Any]]]] | None,
+    run_id: str,
+) -> SessionHistory:
+    """Read the session's past for *run_id* (async, never raises).
+
+    The run is read through ``hunt.get_run``: ``ignore_history`` makes the past
+    empty and ``same_app`` is kept for the line matching. A missing
+    ``finding_reader`` reads no findings (every past line still comes from the
+    runs' tasks and candidates). Any failure is logged and counts as no
+    history (``same_app`` keeps the run's own setting when the run was read
+    before the failure): the guard never takes the turn down.
+    """
+    same_app = False
+    try:
+        run = (await hunt.get_run(run_id)).item
+        same_app = bool(run.get("same_app"))
+        if run.get("ignore_history"):
+            return SessionHistory(lines=(), same_app=same_app)
+
+        async def _no_findings(_limit: int) -> list[dict[str, Any]]:
+            return []
+
+        lines = await load_past_lines(
+            hunt=hunt,
+            pwnagent=pwnagent,
+            finding_reader=finding_reader or _no_findings,
+            current_run_id=run_id,
+        )
+        return SessionHistory(lines=tuple(lines), same_app=same_app)
+    except Exception:
+        logger.warning(
+            "session history read for the digest and the line refusal failed", exc_info=True
+        )
+        return SessionHistory(lines=(), same_app=same_app)
+
+
+# ── the digest section (pure) ────────────────────────────────────────────────
+
+#: States of the ``settled`` group, in the order a row wins a place: a
+#: confirmed finding first (it carries a finding to report or build on), then
+#: an exhausted line, then a false positive.
+_SETTLED_STATES = ("confirmed", "exhausted", "false_positive")
+
+
+def _past_digest_row(line: PastLine) -> dict[str, Any]:
+    """One row of ``past_lines``: the key as ``lines`` spells it, state, flags.
+
+    The key is the canonical line (:func:`~pwnproxy.services.pwnagent
+    .task_lines.line_of`), spelled exactly as the ``lines`` section spells
+    its own ``line`` field (``METHOD host route class``, sanitized and cut,
+    :func:`~pwnproxy.services.pwnagent.task_lines.line_key_text`), never the
+    raw components: host and route are target-controlled text. ``state`` is
+    the past state, ``finding_id`` only when there is one and ``has_report``
+    only when it is true.
+    """
+    row: dict[str, Any] = {
+        "line": line_key_text(line.key),
+        "state": line.state,
+    }
+    if line.finding_id is not None:
+        row["finding_id"] = line.finding_id
+    if line.has_report:
+        row["has_report"] = True
+    return row
+
+
+def _newest_first(lines: Sequence[PastLine]) -> list[PastLine]:
+    """The lines with the newest ``stamp`` first (no stamp counts as oldest)."""
+    return sorted(lines, key=lambda line: line.stamp or "", reverse=True)
+
+
+def past_lines_digest(
+    history: SessionHistory | None, *, host_allowed: Callable[[str], bool]
+) -> dict[str, Any] | None:
+    """The bounded ``past_lines`` section of the digest, or ``None`` (pure).
+
+    ``history`` is the past read by :func:`read_session_history`. Without
+    ``same_app`` only the lines whose host passes ``host_allowed`` travel (a
+    host the scope refuses cannot be worked anyway); with ``same_app`` every
+    line does. The rows split in two groups:
+
+    * ``partial`` -- the lines a run left unfinished: the first thing to
+      retake;
+    * ``settled`` -- the lines a run closed (``confirmed`` first, then
+      ``exhausted`` and ``false_positive``): a task on one of them is refused
+      unless it is the report of a confirmed one without ``has_report`` or it
+      carries a matching ``builds_on_finding_id``.
+
+    Inside each group the newest ``stamp`` comes first, at most
+    :data:`PAST_DIGEST_ROWS` rows travel and the rest is counted in
+    ``omitted``. With no row left the present returns ``None``.
+    """
+    if history is None:
+        return None
+    lines = list(history.lines)
+    if not history.same_app:
+        lines = [line for line in lines if host_allowed(line.key[1])]
+    if not lines:
+        return None
+    partial = _newest_first([line for line in lines if line.state == "partial"])
+    settled: list[PastLine] = []
+    for state in _SETTLED_STATES:
+        settled.extend(_newest_first([line for line in lines if line.state == state]))
+    shown_partial = partial[:PAST_DIGEST_ROWS]
+    shown_settled = settled[:PAST_DIGEST_ROWS]
+    omitted = len(partial) - len(shown_partial) + len(settled) - len(shown_settled)
+    section: dict[str, Any] = {
+        "partial": [_past_digest_row(line) for line in shown_partial],
+        "settled": [_past_digest_row(line) for line in shown_settled],
+    }
+    if omitted:
+        section["omitted"] = omitted
+    return section

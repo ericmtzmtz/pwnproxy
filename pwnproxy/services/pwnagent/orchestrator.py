@@ -69,10 +69,11 @@ from pwnproxy.services.pwnagent.service import (
     PwnAgentTaskNotFound,
 )
 from pwnproxy.services.pwnagent.session_history import (
-    PastLine,
+    SessionHistory,
     find_past,
-    load_past_lines,
+    past_lines_digest,
     past_refusal,
+    read_session_history,
 )
 from pwnproxy.services.pwnagent.session_identity import identities_block
 from pwnproxy.services.pwnagent.task_lines import (
@@ -437,6 +438,11 @@ that answers `same_identity: true` sent the owner's own session to the owner's \
 own resource, so it proves nothing about another user's access; a replay \
 whose URL, path, query or body changed answers `same_identity: null` \
 (`target_changed: true`) because the owner of the new target is unknown.
+- `past_lines` is what earlier runs of this session left behind. Retake \
+`partial` lines first. Do not create tasks on `settled` lines: they are \
+refused (already confirmed, exhausted or marked false positive), except the \
+report of a confirmed one without `has_report`, or a task that builds on it \
+with `builds_on_finding_id`.
 - If you neither dispatch a task nor ask the human anything this turn, the \
 run simply waits for a person. Waiting is a valid answer.
 - A task created by a specialist's propose_task is a lead: it appears in \
@@ -681,11 +687,43 @@ class DigestInputs:
     #: renders no ``person_waiting`` key at all. The newest id here is the
     #: one a ``reply`` points at with ``in_reply_to``.
     person_waiting: tuple[dict[str, Any], ...] = ()
+    #: What the earlier runs of the session left on each line, read ONCE by
+    #: ``collect_digest_inputs`` through
+    #: :func:`~pwnproxy.services.pwnagent.session_history.read_session_history`
+    #: and shared with the turn's refusal guard. ``None`` (the default, for
+    #: hand-built inputs) renders no ``past_lines`` key at all.
+    session_history: SessionHistory | None = None
 
 
 #: UTF-8 byte cap of ``run.goal`` in the digest. A longer goal is cut with a
 #: visible marker; it is still never dropped by the trimming loop.
 DIGEST_GOAL_MAX_BYTES = 2048
+
+
+def _scope_host_allowed(inputs: DigestInputs) -> Callable[[str], bool]:
+    """Whether a host of the session's past may travel in this digest.
+
+    The pure renderer has no live scope: a past line on a host the digest's
+    own scope refuses is a host no task may target, so it does not travel.
+    Judged with the very rule :func:`host_scope_refusal` uses (the same one
+    the host gate of a task applies) over the scope patterns the digest
+    already carries, and a scope with no include rule accepts nothing.
+    """
+    scope = ScopeConfig(
+        {
+            "in_scope": list(inputs.scope_in),
+            "out_of_scope": list(inputs.scope_out),
+            "enabled": bool(inputs.scope_in),
+        }
+    )
+
+    def _allowed(host: str) -> bool:
+        normalized = normalize_host(host)
+        if not normalized:
+            return False
+        return host_scope_refusal(scope, normalized) is None
+
+    return _allowed
 
 
 def _cap_goal(text: str, max_bytes: int) -> str:
@@ -843,6 +881,15 @@ async def collect_digest_inputs(
     person_waiting = tuple(
         await read_waiting_person_messages(deps.pwnagent, run_id)
     )
+    # The session's past (what earlier runs of this session left on each
+    # line): read ONCE here, so the digest shows it and the turn's refusal
+    # guard judges against the same answer.
+    session_history = await read_session_history(
+        hunt=deps.hunt,
+        pwnagent=deps.pwnagent,
+        finding_reader=deps.list_finding_evidence,
+        run_id=run_id,
+    )
     return DigestInputs(
         run_id=run_id,
         run_status=str(run["status"]),
@@ -869,6 +916,7 @@ async def collect_digest_inputs(
         line_reopens=line_reopens,
         finding_evidence=finding_evidence,
         person_waiting=person_waiting,
+        session_history=session_history,
     )
 
 
@@ -1294,16 +1342,25 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
     reaches that key.
 
     General trimming order (the byte cap holds with every additive section
-    rendered together: ``coverage``, ``session_identities`` and ``lines``):
-    lessons, oldest messages down to the last 5, then the coverage ``gaps``
-    examples (newest dropped first; totals always survive), oldest terminal
-    tasks, task summaries (oldest first), candidates (``proposed`` before
-    ``testing``, oldest first), session identity items (last dropped,
-    counted in ``omitted``; the fence note never goes), closed lines of the
-    ``lines`` section (last dropped, counted in ``omitted``), findings rows
-    (least important first), the remaining messages, open tasks of the
-    lowest priority (largest priority number; ties, the oldest), then half
-    the trigger text.
+    rendered together: ``coverage``, ``session_identities``, ``lines`` and
+    ``past_lines``): lessons, the ``settled`` rows of ``past_lines`` (last
+    dropped, counted in ``omitted``), oldest messages down to the last 5,
+    then the coverage ``gaps`` examples (newest dropped first; totals always
+    survive), oldest terminal tasks, task summaries (oldest first),
+    candidates (``proposed`` before ``testing``, oldest first), session
+    identity items (last dropped, counted in ``omitted``; the fence note
+    never goes), closed lines of the ``lines`` section (last dropped, counted
+    in ``omitted``), the ``partial`` rows of ``past_lines`` (same point,
+    last dropped, counted in ``omitted``), findings rows (least important
+    first), the remaining messages, open tasks of the lowest priority
+    (largest priority number; ties, the oldest), then half the trigger text.
+
+    ``past_lines`` (session history, 1-ene-2027) is rendered only when a line
+    survives the scope filter: ``{"partial": [...], "settled": [...],
+    "omitted": n}`` (``omitted`` only when it is positive), each row a key
+    spelled as the ``lines`` section spells ``line`` plus ``state``,
+    ``finding_id`` when there is one and ``has_report`` only when it is true;
+    the shape is :func:`...session_history.past_lines_digest`.
 
     Args:
         inputs: The raw reads from :func:`collect_digest_inputs`.
@@ -1461,6 +1518,19 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
         lines_row = {"closed": list(lines_row.get("closed") or []), **(
             {"omitted": lines_row["omitted"]} if "omitted" in lines_row else {}
         )}
+    # Session history for the orchestrator (1-ene-2027): what earlier runs of
+    # this session left on each line, read ONCE by
+    # ``collect_digest_inputs``. Rendered only when a line survives, so
+    # hand-built inputs and runs without a past keep their exact keys.
+    past_lines_row: dict[str, Any] | None = past_lines_digest(
+        inputs.session_history, host_allowed=_scope_host_allowed(inputs)
+    )
+    if past_lines_row is not None:
+        past_lines_row = {
+            "partial": list(past_lines_row.get("partial") or []),
+            "settled": list(past_lines_row.get("settled") or []),
+            **({"omitted": past_lines_row["omitted"]} if "omitted" in past_lines_row else {}),
+        }
     omitted_messages = 0
     omitted_tasks = 0
     omitted_candidates = 0
@@ -1563,6 +1633,11 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
             # Rendered only when a line is closed: hand-built inputs and
             # runs without repeated lines keep their exact keys.
             digest["lines"] = lines_row
+        if past_lines_row is not None:
+            # Session history (1-ene-2027): rendered only when a past line
+            # survived the scope filter and the row cap; hand-built inputs
+            # and a session with no earlier runs keep their exact keys.
+            digest["past_lines"] = past_lines_row
         if omitted_messages:
             digest["omitted_messages"] = omitted_messages
         if omitted_tasks:
@@ -1582,6 +1657,16 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
         # the most likely to be long.
         if lesson_rows:
             lesson_rows.pop()
+            continue
+        # Session history, settled group right after the lessons: a closed
+        # line (confirmed, exhausted, false positive) is the least urgent
+        # row (a task on it is refused anyway), so it goes before anything
+        # the run may still act on. Each row dropped counts in ``omitted``.
+        if past_lines_row is not None and past_lines_row.get("settled"):
+            past_lines_row["settled"].pop()
+            past_lines_row["omitted"] = int(past_lines_row.get("omitted") or 0) + 1
+            if not past_lines_row["settled"] and not past_lines_row.get("partial"):
+                past_lines_row = None
             continue
         if len(message_rows) > _DIGEST_PROTECTED_MESSAGES:
             message_rows.pop(0)
@@ -1634,6 +1719,16 @@ def build_digest_with_kept(inputs: DigestInputs) -> tuple[str, tuple[int, ...]]:
             lines_row["omitted"] = int(lines_row.get("omitted") or 0) + 1
             if not lines_row["closed"]:
                 lines_row = None
+            continue
+        # Session history, partial group here (the same point as ``lines``):
+        # an unfinished line is the most useful row, so it outlives the
+        # settled group and the closed lines. Each row dropped counts in
+        # ``omitted``; with both groups empty the key disappears.
+        if past_lines_row is not None and past_lines_row.get("partial"):
+            past_lines_row["partial"].pop()
+            past_lines_row["omitted"] = int(past_lines_row.get("omitted") or 0) + 1
+            if not past_lines_row["partial"] and not past_lines_row.get("settled"):
+                past_lines_row = None
             continue
         # Findings (F8) go after old messages, terminal tasks, task summaries
         # and candidates, and just before the remaining messages: the
@@ -1829,12 +1924,13 @@ class _TurnContext:
     #: some action was rejected for any other reason.
     has_fixable_rejection: bool = False
     #: What the earlier runs of the session left on each line
-    #: (:func:`_session_history`). ``None`` until first read; read ONCE per
-    #: turn and kept here, so every task action of the reply judges against
-    #: the same past.
-    past_lines: list[PastLine] | None = None
+    #: (:func:`_session_history`). The turn reuses the ONE read the digest
+    #: already made (``inputs.session_history``); ``None`` only when the
+    #: context is built without it, and then the first task action reads it
+    #: once through :func:`read_session_history` and keeps it here.
+    past_lines: list[Any] | None = None
     #: The run's ``same_app`` session-history setting (matches every host of
-    #: the same app), read with the history.
+    #: the same app), kept with the history.
     same_app: bool = False
     #: ``(id, body)`` of the person messages the digest this turn was built
     #: from listed as waiting for an answer, oldest first, with the DIGEST's
@@ -2139,37 +2235,26 @@ def _transition_or_reject(current: Any, new_status: TaskStatus) -> None:
         raise _RejectAction("illegal task transition") from None
 
 
-async def _session_history(ctx: _TurnContext) -> list[PastLine]:
+async def _session_history(ctx: _TurnContext) -> list[Any]:
     """What the earlier runs of the session left on each line, read ONCE.
 
-    Read on the first task action of the turn and kept in
-    ``ctx.past_lines``. The run is read through ``hunt.get_run``:
-    ``ignore_history`` makes the past empty, ``same_app`` is kept for
-    :func:`find_past`. A read that fails is logged and counts as no history:
-    the guard never takes the turn down.
+    The turn reuses the ONE read the digest already made: ``ctx.past_lines``
+    and ``ctx.same_app`` are seeded from ``inputs.session_history`` when the
+    turn is built, so a task action of the reply judges against the very past
+    the model read. A context built without it reads lazily, once, through
+    :func:`read_session_history` and keeps the answer here. A read that fails
+    is logged and counts as no history: the guard never takes the turn down.
     """
     if ctx.past_lines is not None:
         return ctx.past_lines
-    try:
-        run = (await ctx.deps.hunt.get_run(ctx.run_id)).item
-        if run.get("ignore_history"):
-            ctx.past_lines = []
-            return ctx.past_lines
-        ctx.same_app = bool(run.get("same_app"))
-
-        async def _no_findings(_limit: int) -> list[dict[str, Any]]:
-            return []
-
-        reader = ctx.deps.list_finding_evidence or _no_findings
-        ctx.past_lines = await load_past_lines(
-            hunt=ctx.deps.hunt,
-            pwnagent=ctx.deps.pwnagent,
-            finding_reader=reader,
-            current_run_id=ctx.run_id,
-        )
-    except Exception:
-        logger.warning("session history read for the line refusal failed", exc_info=True)
-        ctx.past_lines = []
+    history = await read_session_history(
+        hunt=ctx.deps.hunt,
+        pwnagent=ctx.deps.pwnagent,
+        finding_reader=ctx.deps.list_finding_evidence,
+        run_id=ctx.run_id,
+    )
+    ctx.past_lines = list(history.lines)
+    ctx.same_app = history.same_app
     return ctx.past_lines
 
 
@@ -3716,6 +3801,9 @@ async def run_orchestrator_turn(
     # would be wrong for a run whose window is empty (a person message older
     # than the newest progress row).
     digest_last_message_id = int(inputs.messages[-1]["id"]) if inputs.messages else 0
+    # The session history the digest already read (ONE read per turn): the
+    # refusal guard judges against the same past, never a second read.
+    history = inputs.session_history
     ctx = _TurnContext(
         deps=deps,
         run_id=run_id,
@@ -3725,6 +3813,8 @@ async def run_orchestrator_turn(
         candidates=[dict(candidate) for candidate in inputs.candidates],
         digest_last_message_id=digest_last_message_id,
         run_mode=run_mode,
+        past_lines=list(history.lines) if history is not None else None,
+        same_app=history.same_app if history is not None else False,
         person_waiting=[
             (message["id"], _truncate(message.get("body"), _MESSAGE_BODY_MAX_CHARS))
             for message in inputs.person_waiting
