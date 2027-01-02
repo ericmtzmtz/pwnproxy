@@ -13,6 +13,7 @@ import {
   redispatchView,
 } from "./redispatchState";
 import { TaskReview, WaitingForYou } from "./TaskReview";
+import { TaskSteps } from "./TaskSteps";
 import { visibleSummary } from "./summaryPreview";
 import {
   participantCapLabel,
@@ -485,6 +486,10 @@ export function TaskDetail({
             </a>
           </section>
         ) : null}
+        {/* `key={task.id}`: the Steps section (its open state, its read and
+            its timers) belongs to the task on screen - another task starts
+            from zero. */}
+        <TaskSteps key={task.id} taskId={task.id} updatedAt={task.updated_at} status={task.status} />
         <TaskReview task={task} roleNames={roleNames} onOpenTask={onOpenTask} />
         {/* A finished task (done or discarded) is terminal on the server
             (`contracts.py` `_LEGAL_TASK_TRANSITIONS`: both map to the empty

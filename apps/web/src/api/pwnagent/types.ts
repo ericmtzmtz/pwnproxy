@@ -332,6 +332,44 @@ export interface PwnAgentRedispatchResponse {
   task: PwnAgentTask;
 }
 
+/** One tool call a specialist made during a step, as the server publishes it. */
+export interface PwnAgentStepCall {
+  /** Tool name (`replay_flow`, `trigger_scan`...). */
+  tool: string;
+  /** Compact JSON text of the call's arguments, exactly as sent. */
+  arguments: string;
+  /** `ok`, `error` or `pending`; any other text is kept as the server sent it. */
+  status: string;
+  /** Result text, or `null` when the call produced none. */
+  result: string | null;
+  /** True when the server cut `result` short. */
+  result_truncated: boolean;
+}
+
+/**
+ * One step of a task (`GET /pwnagent/board/{task_id}/steps`):
+ * - `seq` orders the list and is the cursor (`after`);
+ * - `attempt` goes up when the task is relaunched;
+ * - `step` is the step number inside the attempt;
+ * - `text` is what the specialist wrote, or `null` when it only used tools.
+ * `arguments`, `result` and `text` are target data: plain text, never HTML.
+ */
+export interface PwnAgentStep {
+  seq: number;
+  attempt: number;
+  step: number;
+  /** ISO timestamp with a zone. */
+  at: string;
+  text: string | null;
+  calls: PwnAgentStepCall[];
+}
+
+/** Answer of `GET /pwnagent/board/{task_id}/steps`: one page, ascending `seq`. */
+export interface PwnAgentStepsResponse {
+  data: PwnAgentStep[];
+  has_more: boolean;
+}
+
 export interface PwnAgentTurnsResponse {
   data: PwnAgentTurn[];
 }
