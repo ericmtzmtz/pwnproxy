@@ -28,9 +28,11 @@ import {
   conversationRows,
   conversationStatusLine,
   cutMessageText,
+  isConversationMessage,
   isLongMessage,
   keepSamePainted,
   replyTargetQuote,
+  turnNotice,
 } from "../src/components/agents/chatConversation.ts";
 import type { PwnAgentMessage, PwnAgentTask } from "../src/api/pwnagent/types.ts";
 
@@ -547,7 +549,154 @@ test("rows: a group names its speaker once; the clock returns after 5 minutes; t
 });
 
 /* ------------------------------------------------------------------------- */
-/* 9. The day label moves with the reader's clock                             */
+/* 9. Turn notices: a failed turn and an unanswered message                   */
+/* ------------------------------------------------------------------------- */
+
+function turnNoticeMessage(notice: string | undefined, extra: Record<string, unknown> = {}): PwnAgentMessage {
+  const payload: Record<string, unknown> = extra;
+  if (notice !== undefined) payload.notice = notice;
+  return message({
+    author_kind: "system",
+    author: "pwnagent-worker",
+    kind: "system",
+    body: "The orchestrator could not finish its turn: timeout.",
+    payload,
+    task_id: null,
+  });
+}
+
+test("turnNotice: only the two server notices, only from the system, with exact tone and title", () => {
+  assert.deepEqual(
+    turnNotice(turnNoticeMessage("turn_failed", { turn_id: 7 })),
+    { tone: "danger", title: "Turn failed", quotedMessageId: null },
+  );
+  assert.deepEqual(
+    turnNotice(
+      turnNoticeMessage("person_not_answered", { turn_id: 7, message_id: 42 }),
+    ),
+    { tone: "warning", title: "No answer to your message", quotedMessageId: 42 },
+  );
+
+  // Any other notice, or no payload at all, stays a plain system notice.
+  assert.equal(turnNotice(turnNoticeMessage("something_else", { turn_id: 7 })), null);
+  assert.equal(turnNotice(turnNoticeMessage("")), null);
+  assert.equal(turnNotice(turnNoticeMessage(undefined)), null);
+  assert.equal(turnNotice(message({ author_kind: "system", author: "system", payload: null })), null);
+
+  // The same payload written by an agent is NOT a turn notice.
+  assert.equal(
+    turnNotice(
+      message({
+        author_kind: "agent",
+        author: "orchestrator",
+        kind: "system",
+        payload: { notice: "turn_failed", turn_id: 7 },
+      }),
+    ),
+    null,
+  );
+  assert.equal(
+    turnNotice(
+      message({
+        author_kind: "agent",
+        author: "orchestrator",
+        kind: "system",
+        payload: { notice: "person_not_answered", turn_id: 7, message_id: 42 },
+      }),
+    ),
+    null,
+  );
+
+  // message_id is quoted only when it is an integer.
+  for (const bad of ["42", 42.5, null, undefined, true, {}]) {
+    assert.deepEqual(
+      turnNotice(turnNoticeMessage("person_not_answered", { turn_id: 7, message_id: bad })),
+      { tone: "warning", title: "No answer to your message", quotedMessageId: null },
+    );
+  }
+});
+
+test("the conversation paints both turn notices; the filter lets them through", () => {
+  const failed = turnNoticeMessage("turn_failed", { turn_id: 7 });
+  const unanswered = turnNoticeMessage("person_not_answered", { turn_id: 7, message_id: 42 });
+  assert.equal(conversationMessages([failed]).length, 1);
+  assert.equal(conversationMessages([unanswered]).length, 1);
+  assert.equal(isConversationMessage(failed), true);
+  assert.equal(isConversationMessage(unanswered), true);
+});
+
+test("rows: a turn notice carries its box and quotes the cited message only when it is painted", () => {
+  const person = message({ id: 42, author_kind: "human", author: "p-1", body: "check the login form" });
+  const unanswered = turnNoticeMessage("person_not_answered", { turn_id: 7, message_id: 42 });
+  const unansweredMessage = { ...unanswered, id: 50 };
+  const failed = turnNoticeMessage("turn_failed", { turn_id: 7 });
+  const failedMessage = { ...failed, id: 51 };
+  const plain = message({ id: 52, author_kind: "system", author: "system", kind: "text", body: "The run started." });
+
+  const present = conversationRows(
+    conversationMessages([person, unansweredMessage, failedMessage, plain]),
+    { "p-1": "Eric" },
+    new Date("2027-01-01T12:00:00+00:00"),
+  );
+  assert.deepEqual(
+    present.map((row) => [
+      row.message.id,
+      row.noticeTone,
+      row.noticeTitle,
+      row.noticeQuoteAuthor,
+      row.noticeQuoteText,
+    ]),
+    [
+      [42, "", "", "", ""],
+      [50, "warning", "No answer to your message", "Eric", "check the login form"],
+      [51, "danger", "Turn failed", "", ""],
+      [52, "", "", "", ""],
+    ],
+  );
+
+  // The cited message is not in the painted list (hidden step, old page): no quote.
+  const absent = conversationRows(
+    conversationMessages([unansweredMessage, failedMessage]),
+    { "p-1": "Eric" },
+    new Date("2027-01-01T12:00:00+00:00"),
+  );
+  assert.deepEqual(
+    absent.map((row) => [
+      row.message.id,
+      row.noticeTone,
+      row.noticeTitle,
+      row.noticeQuoteAuthor,
+      row.noticeQuoteText,
+    ]),
+    [
+      [50, "warning", "No answer to your message", "", ""],
+      [51, "danger", "Turn failed", "", ""],
+    ],
+  );
+});
+
+test("every system author is named System, never the internal id", () => {
+  assert.equal(
+    conversationAuthorLabel(message({ author_kind: "system", author: "pwnagent-worker" })),
+    "System",
+  );
+  assert.equal(
+    conversationAuthorLabel(message({ author_kind: "system", author: "system" })),
+    "System",
+  );
+  assert.equal(
+    conversationAuthorLabel(message({ author_kind: "system", author: "orchestrator-worker" })),
+    "System",
+  );
+  // Agents keep their role in words.
+  assert.equal(
+    conversationAuthorLabel(message({ author_kind: "agent", author: "pwnagent-worker" })),
+    "Pwnagent worker",
+  );
+});
+
+/* ------------------------------------------------------------------------- */
+/* 10. The day label moves with the reader's clock                            */
 /* ------------------------------------------------------------------------- */
 
 test("the same rows read Today before midnight and Yesterday after it, and the new day's first message reads Today", () => {
