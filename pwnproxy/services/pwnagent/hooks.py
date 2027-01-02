@@ -163,6 +163,25 @@ async def _discard_run_tasks_and_turns(session: AsyncSession, run_id: str, *, su
     )
 
 
+async def _discard_created_resources(session: AsyncSession, run_id: str) -> None:
+    """Delete the run's self-cleanup rows (``hunt_created_resources``).
+
+    Runs INSIDE the caller's close/abandon transaction through
+    :meth:`SelfCleanup.discard_run`: a reverted close keeps the rows, and a
+    finished run can never approve a ``DELETE`` again. A missing table (a
+    database this hook never created the pwnagent schema on) reads as nothing
+    to discard: the close itself must never fail over it.
+    """
+    from pwnproxy.services.pwnagent.self_cleanup import SelfCleanup
+
+    try:
+        await SelfCleanup(lambda: None).discard_run(session, run_id)
+    except Exception:
+        logger.warning(
+            "self-cleanup rows of run %s could not be discarded", run_id, exc_info=True
+        )
+
+
 async def pwnagent_on_close(session: Any, run_id: str, status: str) -> None:
     """hunt's ``on_close`` hook (D17) plus the run-closed notification (D10).
 
@@ -175,6 +194,10 @@ async def pwnagent_on_close(session: Any, run_id: str, status: str) -> None:
         status: The terminal status the run closed into.
     """
     await _discard_run_tasks_and_turns(session, run_id, summary=ON_CLOSE_SUMMARY)
+    # Self-cleanup memory: the run is over, so its recorded creations are
+    # never a DELETE approval source again. Deleted in THIS transaction,
+    # like the tasks above (a reverted close keeps them).
+    await _discard_created_resources(session, run_id)
     # Outbound notice (D10): record pending outbox rows in THIS transaction
     # (no network, no second session) -- delivery happens on the next poll or
     # the restart sweep. A failure here is logged and never rolls back the
@@ -197,6 +220,7 @@ async def pwnagent_on_abandon(session: Any, run_id: str) -> None:
         run_id: The run that just got abandoned.
     """
     await _discard_run_tasks_and_turns(session, run_id, summary=ON_ABANDON_SUMMARY)
+    await _discard_created_resources(session, run_id)
 
 
 async def pwnagent_can_abandon(

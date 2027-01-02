@@ -485,6 +485,12 @@ class OrchestratorDeps:
     #: ``publish_hunt_events`` bound to the session's ``hook_bus``. ``None``
     #: (the default, for hand-built deps in tests) publishes nothing.
     publish_hunt_event: Callable[[tuple[dict[str, Any], ...]], None] | None = None
+    #: The run's created-resource memory
+    #: (:class:`~pwnproxy.services.pwnagent.self_cleanup.SelfCleanup`) the
+    #: specialist loops consult before pausing a ``DELETE`` of a resource the
+    #: run itself created. ``None`` (the default, for hand-built deps in
+    #: tests) leaves every approval pausing as before.
+    self_cleanup: Any = None
 
 
 @dataclass(frozen=True)

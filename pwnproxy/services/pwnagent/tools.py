@@ -1179,6 +1179,7 @@ def build_tool_registry(
     search_fn: Any = None,
     search_transport: Any = None,
     host_budget: Any = None,
+    self_cleanup: Any = None,
 ) -> dict[str, ToolDefinition]:
     """Build the specialist tool registry over ``api``.
 
@@ -1198,6 +1199,10 @@ def build_tool_registry(
             (:class:`~pwnproxy.services.pwnagent.host_budget.HostBudget`);
             ``None`` leaves ``replay_flow`` and ``repeater_send`` counting
             nothing, exactly as before.
+        self_cleanup: The run's created-resource memory
+            (:class:`~pwnproxy.services.pwnagent.self_cleanup.SelfCleanup`);
+            ``None`` leaves ``replay_flow`` and ``repeater_send`` recording
+            no creation, so every ``DELETE`` keeps asking for approval.
 
     Returns:
         ``{name: ToolDefinition}`` with the 19 local and 5 request tools of
@@ -1232,6 +1237,39 @@ def build_tool_registry(
 
     def _budget_enabled() -> bool:
         return host_budget is not None
+
+    async def _record_created(
+        ctx: ToolContext,
+        *,
+        tool: str,
+        method: Any,
+        url: Any,
+        status_code: Any,
+        headers: Any,
+        body: Any,
+    ) -> None:
+        """Remember what a run created with a POST (self-cleanup), best effort.
+
+        A failure here is logged and swallowed by ``record``: the response is
+        the answer the caller worked for and is never replaced by it.
+        """
+        if self_cleanup is None or not isinstance(method, str) or not isinstance(url, str):
+            return
+        try:
+            await self_cleanup.record(
+                run_id=ctx.run_id,
+                task_id=ctx.task_id,
+                tool=tool,
+                method=method,
+                url=url,
+                status=status_code,
+                headers=headers,
+                body=body,
+            )
+        except Exception:
+            logger.warning(
+                "self-cleanup record failed for run %s tool %s", ctx.run_id, tool, exc_info=True
+            )
 
     async def _reserve_host(ctx: ToolContext, url: str) -> Any:
         """Reserve one request of *url*'s host for the run of *ctx*.
@@ -2055,6 +2093,19 @@ def build_tool_registry(
         payload["body"] = (
             _truncate_text(response_body, 1200) if isinstance(response_body, str) else response_body
         )
+        # Self-cleanup: a POST that created a resource is remembered so a
+        # later DELETE of exactly that resource needs no approval. Uses the
+        # request that really went out (``method_sent``/``url_sent``) and the
+        # real response (status, headers, untruncated body).
+        await _record_created(
+            ctx,
+            tool="replay_flow",
+            method=data.get("method_sent"),
+            url=data.get("url_sent"),
+            status_code=data.get("status_code"),
+            headers=data.get("headers"),
+            body=response_body,
+        )
         return _ok(payload)
 
     async def repeater_send(ctx: ToolContext, model: BaseModel) -> ToolResult:
@@ -2097,6 +2148,24 @@ def build_tool_registry(
         payload = _pick(data, ("task_id", "status_code", "body_preview", "timing_ms", "dry_run"))
         if isinstance(data.get("headers"), dict):
             payload["headers"] = data["headers"]
+        # Self-cleanup: method and URL come from the raw request as the
+        # Repeater itself parsed it. A ``dry_run`` reply is not a creation.
+        if not data.get("dry_run"):
+            try:
+                parsed_raw = parse_raw_request(args.raw_request)
+                sent_url = resolve_request_url(parsed_raw)
+                sent_method: Any = parsed_raw.get("method")
+            except Exception:
+                sent_url, sent_method = None, None
+            await _record_created(
+                ctx,
+                tool="repeater_send",
+                method=sent_method,
+                url=sent_url,
+                status_code=data.get("status_code"),
+                headers=data.get("headers"),
+                body=data.get("body_preview"),
+            )
         return _ok(payload)
 
     async def run_cartographer(ctx: ToolContext, model: BaseModel) -> ToolResult:

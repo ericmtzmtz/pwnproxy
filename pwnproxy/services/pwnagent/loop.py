@@ -996,6 +996,15 @@ class SpecialistLoop:
             (the role's own mode did not), so the caller can record it in
             ``hunt_events`` (task 3.4). Ids and the decision only; a callback
             failure is logged and swallowed.
+        on_self_cleanup: Called with the audit payload of a ``DELETE`` that
+            :attr:`self_cleanup` allowed without approval, so the caller can
+            record it in ``hunt_events``; a callback failure is logged and
+            swallowed, and the call still runs (the row was already
+            consumed: never leave the model unable to clean up what it
+            created because a log write failed).
+        self_cleanup: The run's created-resource memory
+            (:class:`~pwnproxy.services.pwnagent.self_cleanup.SelfCleanup`);
+            ``None`` leaves every ``ask`` approval pausing as before.
     """
 
     def __init__(
@@ -1012,6 +1021,8 @@ class SpecialistLoop:
         on_scope_refused: Callable[[ScopeRefusal], Awaitable[None]] | None = None,
         get_policies: Callable[[], Awaitable[list[AgentPolicyRecord]]] | None = None,
         on_permission_hardened: Callable[[EffectivePermission], Awaitable[None]] | None = None,
+        on_self_cleanup: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        self_cleanup: Any = None,
         get_cartographer_map: Callable[[str | None], Awaitable[dict[str, Any] | None]] | None = None,
         external_provider: Callable[[], Mapping[str, ToolDefinition]] | None = None,
         llm_settings: Any = None,
@@ -1041,6 +1052,8 @@ class SpecialistLoop:
         self._on_scope_refused = on_scope_refused
         self._get_policies = get_policies
         self._on_permission_hardened = on_permission_hardened
+        self._on_self_cleanup = on_self_cleanup
+        self._self_cleanup = self_cleanup
         self._get_cartographer_map = get_cartographer_map
         # D12/D13: the external surface (web_search + accepted MCP tools) is
         # resolved LIVE on every step when a provider is wired, so an
@@ -1872,6 +1885,42 @@ class SpecialistLoop:
             await self._report_permission_hardened(permission)
         return permission
 
+    async def _consume_self_cleanup(self, run_id: str, url: str) -> Any:
+        """Consume the run's recorded creation a ``DELETE`` of *url* targets.
+
+        Answers the consumed row, or ``None`` when there is no match (or the
+        memory failed, logged): the caller then pauses for approval. Never
+        raises: a broken table must not turn a cleanup into a crash.
+        """
+        self_cleanup = getattr(self, "_self_cleanup", None)
+        if self_cleanup is None:
+            return None
+        try:
+            return await self_cleanup.consume(run_id=run_id, url=url)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "pwnagent self-cleanup consume failed for run %s", run_id, exc_info=True
+            )
+            return None
+
+    async def _report_self_cleanup(self, payload: dict[str, Any]) -> None:
+        """Tell the caller one DELETE was allowed without approval; never raises."""
+        callback = getattr(self, "_on_self_cleanup", None)
+        if callback is None:
+            return
+        try:
+            await callback(payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "pwnagent on_self_cleanup callback failed (tool=%s)",
+                payload.get("tool"),
+                exc_info=True,
+            )
+
     async def _report_permission_hardened(self, permission: EffectivePermission) -> None:
         """Tell the caller one call was hardened; callback errors are logged."""
         if self._on_permission_hardened is None:
@@ -2320,18 +2369,44 @@ class SpecialistLoop:
                 self._append_tool_message(state, call, "error: external call ceiling reached")
                 continue
             if permission.decision == "ask":
-                return _ProcessOutcome(
-                    kind="pause_approval",
-                    executed=tuple(executed),
-                    pause_index=index,
-                    tool_outputs=tuple(tool_outputs),
-                    pending_approval=PendingApproval(
-                        requires_person=permission.requires_person,
-                        reason=permission.reason,
-                        method=permission.method,
-                        url=permission.url,
-                    ),
+                # Self-cleanup (Eric's rule): a DELETE of the EXACT resource
+                # this run created with a POST is cleanup, not a destructive
+                # action a person has to approve; the decision is made here,
+                # by the recorded row, never by the model. Scope, deny and the
+                # budget were already checked above and are untouched: this
+                # only removes the pause of an otherwise-allowed ``ask``.
+                # ``requires_person`` (an ``ask_person`` policy) still wins.
+                created: Any = None
+                if (
+                    self._self_cleanup is not None
+                    and not permission.requires_person
+                    and definition.name in REPEATABLE_REQUEST_TOOLS
+                    and (permission.method or "").upper() == "DELETE"
+                    and permission.url
+                ):
+                    created = await self._consume_self_cleanup(run_id, permission.url)
+                if created is None:
+                    return _ProcessOutcome(
+                        kind="pause_approval",
+                        executed=tuple(executed),
+                        pause_index=index,
+                        tool_outputs=tuple(tool_outputs),
+                        pending_approval=PendingApproval(
+                            requires_person=permission.requires_person,
+                            reason=permission.reason,
+                            method=permission.method,
+                            url=permission.url,
+                        ),
+                    )
+                await self._report_self_cleanup(
+                    {
+                        "reason": "self_cleanup",
+                        "tool": name,
+                        "created_by_task": created.task_id,
+                    }
                 )
+                # Fall through: the call runs the normal way (counted, the
+                # sending mark written, executed).
             if name == ASK_HUMAN_TOOL:
                 return _ProcessOutcome(
                     kind="pause_human",

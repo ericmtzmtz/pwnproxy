@@ -261,6 +261,7 @@ class PwnAgentWorker:
         list_finding_evidence: Callable[[int], Awaitable[list[dict[str, Any]]]] | None = None,
         hook_bus: Any = None,
         launch_map: Callable[..., Awaitable[Any]] | None = None,
+        self_cleanup: Any = None,
     ) -> None:
         self._service = service
         self._hunt = hunt
@@ -274,6 +275,9 @@ class PwnAgentWorker:
         self._task_store = task_store
         self._session_manager = session_manager
         self._hook_bus = hook_bus
+        #: Self-cleanup memory handed to every specialist loop this worker
+        #: turns (``None`` leaves every approval pausing as before).
+        self._self_cleanup = self_cleanup
         #: Optional map bootstrap of a ``kickoff`` turn (see
         #: :mod:`pwnproxy.services.pwnagent.map_bootstrap`). ``None`` (the
         #: default) leaves every kickoff exactly as it was.
@@ -1373,6 +1377,7 @@ class PwnAgentWorker:
             get_cartographer=self._get_cartographer,
             pinned_model_fallback=self._config.pinned_model_fallback,
             publish_hunt_event=self._publish_hunt_event_for(session_name),
+            self_cleanup=self._self_cleanup,
         )
         limits = LoopLimits(
             max_steps=self._config.max_steps,
