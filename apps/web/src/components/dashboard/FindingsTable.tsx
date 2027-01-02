@@ -6,6 +6,7 @@ import { createTab } from "@/api/repeater/calls";
 import { buildScanTargetQuery } from "@/utils/scanTarget";
 import { goTo } from "@/navigation/goTo";
 import type { Finding, ResponseData } from "@/api/findings/types";
+import { findingSource } from "@/components/dashboard/findingSource";
 import { formatDateTimeShort, formatTimestamp } from "@/utils/formatTimestamp";
 import { formatBytes } from "@/utils/formatBytes";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
@@ -35,6 +36,7 @@ const scannerColors: Record<string, string> = {
   lfi: "text-yellow-300",
   xxe: "text-purple-300",
   ssrf: "text-cyan-300",
+  pwnagent: "text-blue-300",
 };
 
 function truncateUrl(url: string, max = 50): string {
@@ -307,6 +309,16 @@ export function FindingsTable({
                             <span class="font-semibold text-neutral-300">Technique:</span> {f.technique}
                           </div>
                         )}
+                        {(() => {
+                          const source = findingSource(f);
+                          if (!source) return null;
+                          return (
+                            <div class="text-xs text-neutral-400">
+                              <span class="font-semibold text-neutral-300">Found by:</span> {source.reportedBy}
+                              {source.reportedScanner && <span class="text-muted-500"> · reported as {source.reportedScanner}</span>}
+                            </div>
+                          );
+                        })()}
                         {f.evidence && (
                           <div class="text-xs text-neutral-400">
                             <span class="font-semibold text-neutral-300">Evidence:</span>{" "}

@@ -37,6 +37,8 @@ export interface Finding {
   last_seen?: string | null;
   request_data?: RequestData | null;
   response_data?: ResponseData | null;
+  /** Free-form extras; PwnAgent findings keep `reported_by` / `reported_scanner` here. */
+  extra?: Record<string, unknown> | null;
   triage_score?: number | null;
   triage_verdict?: TriageVerdict | null;
   triage_method?: TriageMethod | null;
