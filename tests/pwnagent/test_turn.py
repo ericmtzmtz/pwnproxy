@@ -166,6 +166,10 @@ class FakeLoop:
     max_concurrent: int = 0
     #: The ``external_provider`` each loop was constructed with (by identity).
     external_providers: list[object] = field(default_factory=list)
+    #: The ``on_self_cleanup`` callback and ``self_cleanup`` object each loop
+    #: was constructed with, captured verbatim.
+    on_self_cleanups: list[object] = field(default_factory=list)
+    self_cleanups: list[object] = field(default_factory=list)
 
     def __init__(
         self,
@@ -182,6 +186,8 @@ class FakeLoop:
         get_dns_domain=None,
         get_policies=None,
         on_permission_hardened=None,
+        on_self_cleanup=None,
+        self_cleanup=None,
         get_cartographer_map=None,
         external_provider=None,
         llm_settings=None,
@@ -195,6 +201,10 @@ class FakeLoop:
         self._get_dns_domain = get_dns_domain
         self._get_policies = get_policies
         self._on_permission_hardened = on_permission_hardened
+        self._on_self_cleanup = on_self_cleanup
+        type(self).on_self_cleanups.append(on_self_cleanup)
+        self.self_cleanup = self_cleanup
+        type(self).self_cleanups.append(self_cleanup)
         self._get_cartographer_map = get_cartographer_map
         self.external_provider = external_provider
         type(self).external_providers.append(external_provider)
@@ -230,6 +240,8 @@ def _install_fake_loop(monkeypatch) -> type[FakeLoop]:
     FakeLoop.concurrent = 0
     FakeLoop.max_concurrent = 0
     FakeLoop.external_providers = []
+    FakeLoop.on_self_cleanups = []
+    FakeLoop.self_cleanups = []
     monkeypatch.setattr(turn, "SpecialistLoop", FakeLoop)
     return FakeLoop
 
@@ -1065,6 +1077,26 @@ class TestApplyResult:
 
         assert len(FakeLoop.external_providers) == 1
         assert FakeLoop.external_providers[0] is provider
+
+    @pytest.mark.asyncio
+    async def test_self_cleanup_reaches_the_loop_by_identity(self, make_env, monkeypatch):
+        """``run_turn`` hands ``deps.self_cleanup`` and its audit callback to the loop."""
+        _install_fake_loop(monkeypatch)
+        _install_fake_orchestrator(monkeypatch)
+        env = await make_env()
+        task_id = await _task(env)
+        await _in_progress(env, task_id)
+        FakeLoop.behaviors[task_id] = {"result": _done()}
+
+        memory = object()
+        object.__setattr__(env.deps, "self_cleanup", memory)
+
+        await _run(env)
+
+        assert len(FakeLoop.self_cleanups) == 1
+        assert FakeLoop.self_cleanups[0] is memory
+        assert len(FakeLoop.on_self_cleanups) == 1
+        assert FakeLoop.on_self_cleanups[0] is not None
 
 @pytest.mark.asyncio
 async def test_role_snapshot_missing_records_a_hunt_error_event(make_env, monkeypatch):

@@ -224,13 +224,21 @@ async def install_pwnagent_worker_wiring(
         else None
     )
     host_budget = HostBudget(get_hunt_engine) if callable(get_hunt_engine) else None
+    # Self-cleanup memory: the resources a run creates with a POST, so a
+    # DELETE of exactly that resource needs no human approval (the same live
+    # engine resolution as the host budget, so a session switch rebinds it).
+    from pwnproxy.services.pwnagent.self_cleanup import SelfCleanup
+
+    self_cleanup = SelfCleanup(get_hunt_engine) if callable(get_hunt_engine) else None
     registry = build_tool_registry(
         api,
         external=external,
         mcp=mcp_manager,
         scope_provider=scope_provider,
         host_budget=host_budget,
+        self_cleanup=self_cleanup,
     )
+    app.state.pwnagent_self_cleanup = self_cleanup
     # The loop resolves the external surface LIVE per step through this
     # provider instead of the boot-time registry snapshot.
     external_provider = (
@@ -411,6 +419,7 @@ async def install_pwnagent_worker_wiring(
             list_finding_evidence=findings_reader.evidence_rows,
             hook_bus=hook_bus,
             launch_map=_launch_map,
+            self_cleanup=getattr(app.state, "pwnagent_self_cleanup", None),
         )  # the presence roster is NOT handed to the worker (see docstring)
         app.state.pwnagent_worker = worker
         await worker.on_session_activated()

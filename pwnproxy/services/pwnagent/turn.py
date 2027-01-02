@@ -209,6 +209,36 @@ def _make_on_permission_hardened(deps: OrchestratorDeps, run_id: str, role: str)
     return _on_permission_hardened
 
 
+def _make_on_self_cleanup(deps: OrchestratorDeps, run_id: str, role: str):
+    """One ``on_self_cleanup`` callback: one hunt event per approval-free cleanup.
+
+    Same path (and same ``progress`` event type) as
+    :func:`_make_on_permission_hardened`: a ``DELETE`` of a resource this run
+    created with a POST was allowed without a pause, and the payload records
+    ``{"reason": "self_cleanup", "tool", "created_by_task"}`` -- the task that
+    created the resource, never a URL (which may carry credentials). A failure
+    to record is logged and swallowed.
+    """
+
+    async def _on_self_cleanup(payload: dict[str, Any]) -> None:
+        try:
+            await deps.hunt.add_client_event(
+                run_id,
+                role=role_to_hunt_role(role),
+                event_type="progress",
+                payload=dict(payload),
+            )
+        except Exception:
+            logger.warning(
+                "on_self_cleanup failed for run %s (tool=%s)",
+                run_id,
+                payload.get("tool"),
+                exc_info=True,
+            )
+
+    return _on_self_cleanup
+
+
 def _make_on_progress(
     deps: OrchestratorDeps,
     run_id: str,
@@ -926,6 +956,8 @@ async def run_turn(
                 on_scope_refused=_make_on_scope_refused(deps, run_id),
                 get_policies=deps.get_policies,
                 on_permission_hardened=_make_on_permission_hardened(deps, run_id, to_run.role),
+                on_self_cleanup=_make_on_self_cleanup(deps, run_id, to_run.role),
+                self_cleanup=deps.self_cleanup,
                 on_role_snapshot_missing=_make_on_role_snapshot_missing(deps, run_id),
                 pinned_model_fallback=deps.pinned_model_fallback,
                 pause_requested=_pause_requested,
