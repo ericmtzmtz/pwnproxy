@@ -35,6 +35,25 @@ export function formatHuntEventLine(event: HuntEvent): string {
 }
 
 /**
+ * One-line note for a progress event the server emits when it let a DELETE
+ * of a resource this run created go out WITHOUT asking the person
+ * (`payload.reason === "self_cleanup"`, `services/pwnagent/turn.py`). The
+ * event is emitted BEFORE the request is sent (`loop.py`, the
+ * `_report_self_cleanup` call sits before the handler runs), so the note
+ * never claims the delete succeeded. Anything else is null and never throws:
+ * a payload that is null, not an object, another reason or another event
+ * type is an ordinary event with its own label.
+ */
+export function selfCleanupNote(event: HuntEvent): string | null {
+  if (event.event_type !== "progress") return null;
+  const payload: unknown = event.payload;
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const reason = (payload as Record<string, unknown>).reason;
+  if (reason !== "self_cleanup") return null;
+  return "Allowed to delete a resource this run created, without asking";
+}
+
+/**
  * The full payload, pretty-printed for a `<details>` block, or null when
  * the event carries none. Plain text, painted through JSX text only.
  */

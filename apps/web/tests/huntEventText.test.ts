@@ -21,6 +21,7 @@ import {
   hasHuntEventGap,
   isTerminalHuntRunStatus,
   mergeHuntEvents,
+  selfCleanupNote,
   summarizeHuntEventsByRoleAndHost,
 } from "../src/components/agents/huntState.ts";
 import type { HuntEvent } from "../src/api/hunt/types.ts";
@@ -129,6 +130,54 @@ test("terminal run statuses are exactly the four closers", () => {
   }
   for (const status of ["running", "awaiting_approval"]) {
     assert.equal(isTerminalHuntRunStatus(status), false, status);
+  }
+});
+
+test("a progress event with reason self_cleanup carries the cleanup note", () => {
+  // Contract (`services/pwnagent/turn.py`): the server emits `event_type`
+  // "progress" with payload {reason:"self_cleanup", tool, created_by_task}
+  // BEFORE the DELETE is sent, so the note says it was allowed, never that
+  // it succeeded.
+  const line = "Allowed to delete a resource this run created, without asking";
+  assert.equal(
+    selfCleanupNote(
+      event({
+        event_type: "progress",
+        payload: {
+          reason: "self_cleanup",
+          tool: "replay_flow",
+          created_by_task: "9f1e2d3c-4b5a-4678-9012-3456789abcde",
+        },
+      }),
+    ),
+    line,
+  );
+  // The note never carries the task uuid of the payload.
+  assert.equal(
+    selfCleanupNote(
+      event({
+        payload: { reason: "self_cleanup", tool: "replay_flow", created_by_task: "9f1e2d3c-4b5a-4678-9012-3456789abcde" },
+      }),
+    )?.includes("9f1e2d3c") ?? false,
+    false,
+  );
+});
+
+test("selfCleanupNote is null for anything else and never throws", () => {
+  const cases: Array<[string, HuntEvent]> = [
+    ["null payload", event({ payload: null })],
+    ["another reason", event({ payload: { reason: "host_budget", tool: "replay_flow" } })],
+    ["no reason at all", event({ payload: { tool: "replay_flow" } })],
+    ["reason is not a string", event({ payload: { reason: 7 } })],
+    ["empty payload", event({ payload: {} })],
+    ["another event type", event({ event_type: "finding_candidate", payload: { reason: "self_cleanup" } })],
+    ["system event type", event({ event_type: "run_closed", payload: { reason: "self_cleanup" } })],
+    ["payload is an array", event({ payload: ["self_cleanup"] as unknown as Record<string, unknown> })],
+    ["payload is a string", event({ payload: "self_cleanup" as unknown as Record<string, unknown> })],
+    ["payload is a number", event({ payload: 5 as unknown as Record<string, unknown> })],
+  ];
+  for (const [name, subject] of cases) {
+    assert.equal(selfCleanupNote(subject), null, name);
   }
 });
 

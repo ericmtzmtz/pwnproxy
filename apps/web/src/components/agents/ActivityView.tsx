@@ -18,7 +18,11 @@ import {
   runTitle,
 } from "./agentsState";
 import { BTN, LINK_BTN, PANEL_CLS, SELECT_CLS } from "./agentsUi";
-import { formatHuntEventPayload, summarizeHuntEventsByRoleAndHost } from "./huntState";
+import {
+  formatHuntEventPayload,
+  selfCleanupNote,
+  summarizeHuntEventsByRoleAndHost,
+} from "./huntState";
 import { approvalWaitsForYou } from "./asks";
 import { useActivityEvents } from "./useActivityEvents";
 import type { RegisterWsHandler } from "./useWorkspaceRun";
@@ -101,19 +105,29 @@ export function ActivityView({
 
   const workspaceHref = `/agents${buildAgentsQuery({ view: "workspace", run: runId })}`;
 
-  const renderEventLine = (event: HuntEvent) => (
-    <div class="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-      <span class="flex-none text-[11px] text-muted-500">{formatDateTimeShort(event.ts)}</span>
-      <span class="font-medium text-neutral-100">{roleLabel(event.role)}</span>
-      <span class="text-neutral-200">{eventTypeLabel(event.event_type)}</span>
-      {event.target_host && (
-        <span class="break-all text-neutral-300">{event.target_host}</span>
-      )}
-      {event.request_count > 0 && (
-        <span class="text-neutral-400">{requestsLabel(event.request_count)}</span>
-      )}
-    </div>
-  );
+  const renderEventLine = (event: HuntEvent) => {
+    // A cleanup the server let through without asking reads as that, not as
+    // one more «Progress»: the warning note takes the event type's place (the
+    // payload block still shows the raw payload, uuid included).
+    const cleanupNote = selfCleanupNote(event);
+    return (
+      <div class="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+        <span class="flex-none text-[11px] text-muted-500">{formatDateTimeShort(event.ts)}</span>
+        <span class="font-medium text-neutral-100">{roleLabel(event.role)}</span>
+        {cleanupNote !== null ? (
+          <span class="text-warning-200">{cleanupNote}</span>
+        ) : (
+          <span class="text-neutral-200">{eventTypeLabel(event.event_type)}</span>
+        )}
+        {event.target_host && (
+          <span class="break-all text-neutral-300">{event.target_host}</span>
+        )}
+        {event.request_count > 0 && (
+          <span class="text-neutral-400">{requestsLabel(event.request_count)}</span>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div class="flex min-h-0 flex-1 flex-col overflow-hidden">
