@@ -27,6 +27,7 @@ def test_app(api_client):
                 self.port = 8080
                 self.ssl_insecure = False
                 self.upstream = None
+                self.auto_scan_enabled = False
         session_mgr.proxy_config = ProxyConfig()
         session_mgr.has_active_session = False
         session_mgr.mark_unsaved = MagicMock()

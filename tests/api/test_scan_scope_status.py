@@ -122,6 +122,9 @@ class TestWorkersEndpointPublishesTheVerdict:
             "proxy": {"running": False, "port": None, "capture_enabled": False},
             "dropped_flows": {},
             **verdict,
+            "auto_scan_enabled": False,
+            "auto_scan_allowed": False,
+            "auto_scan_blocked_reason": None,
             **crawl_verdict,
         }
 

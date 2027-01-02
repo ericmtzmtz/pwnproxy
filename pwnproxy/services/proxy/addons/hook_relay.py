@@ -2,7 +2,6 @@ import logging
 
 import mitmproxy.http
 
-from pwnproxy.shared.flow_filter import auto_scan_enabled
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.shared.models import Flow
 
@@ -25,12 +24,11 @@ class HookRelayAddon:
     def _active_scan_allowed(self, url: str) -> bool:
         """Whether this flow may be handed to the plugins (auto-scan rule).
 
-        The scope rule lives in ``FlowFilter.allow_active_scan``: nothing is
-        copied here. Behind an unwired filter (legacy/unit wiring) the flow is
-        let through, same as :meth:`_in_scope`.
+        The rule — env brake, per-session switch and scope — lives in
+        ``FlowFilter.allow_active_scan``: nothing is copied here. Behind an
+        unwired filter (legacy/unit wiring) the flow is let through, same as
+        :meth:`_in_scope`.
         """
-        if not auto_scan_enabled():
-            return False
         if self._flow_filter is None:
             return True
         return self._flow_filter.allow_active_scan(url)

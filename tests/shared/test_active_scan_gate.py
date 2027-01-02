@@ -51,9 +51,21 @@ class TestScopeActiveScanVerdict:
 
 
 class TestFlowFilterActiveScan:
+    """The scope sentences of the rule. The per-session switch is turned ON in
+    every filter built here on purpose: this class pins the scope half of the
+    rule, and the switch (off by default) has its own file
+    (``tests/shared/test_auto_scan_switch.py``)."""
+
+    @staticmethod
+    def _switched_on(flow_filter: FlowFilter) -> FlowFilter:
+        flow_filter.set_auto_scan_enabled(True)
+        return flow_filter
+
     def test_scope_off_blocks_active_scan_while_capture_keeps_working(self):
         """The two questions are different: capture yes, active scan no."""
-        flow_filter = FlowFilter(ScopeConfig({"enabled": False, "in_scope": ["*.example.com"]}))
+        flow_filter = self._switched_on(
+            FlowFilter(ScopeConfig({"enabled": False, "in_scope": ["*.example.com"]}))
+        )
 
         assert (
             flow_filter.allow("https://content-autofill.googleapis.com/v1/pages"),
@@ -62,7 +74,7 @@ class TestFlowFilterActiveScan:
         ) == (True, False, SCOPE_OFF)
 
     def test_scope_on_without_rules_blocks_active_scan(self):
-        flow_filter = FlowFilter(ScopeConfig({"enabled": True, "in_scope": []}))
+        flow_filter = self._switched_on(FlowFilter(ScopeConfig({"enabled": True, "in_scope": []})))
 
         assert (
             flow_filter.allow_active_scan("http://localhost:3000/rest/user/login"),
@@ -70,7 +82,9 @@ class TestFlowFilterActiveScan:
         ) == (False, NO_RULES)
 
     def test_scope_on_with_a_matching_rule_allows_active_scan(self):
-        flow_filter = FlowFilter(ScopeConfig({"enabled": True, "in_scope": ["localhost:3000"]}))
+        flow_filter = self._switched_on(
+            FlowFilter(ScopeConfig({"enabled": True, "in_scope": ["localhost:3000"]}))
+        )
 
         assert (
             flow_filter.allow_active_scan("http://localhost:3000/rest/user/login"),
@@ -78,13 +92,15 @@ class TestFlowFilterActiveScan:
         ) == (True, None)
 
     def test_scope_on_but_url_out_of_scope_blocks_active_scan(self):
-        flow_filter = FlowFilter(ScopeConfig({"enabled": True, "in_scope": ["localhost:3000"]}))
+        flow_filter = self._switched_on(
+            FlowFilter(ScopeConfig({"enabled": True, "in_scope": ["localhost:3000"]}))
+        )
 
         assert flow_filter.allow_active_scan("https://content-autofill.googleapis.com/v1/pages") is False
 
     def test_turning_the_scope_on_at_runtime_allows_the_next_flow(self):
         """No restart: the shared filter holds a reference, not a snapshot."""
-        flow_filter = FlowFilter(ScopeConfig({"enabled": False, "in_scope": []}))
+        flow_filter = self._switched_on(FlowFilter(ScopeConfig({"enabled": False, "in_scope": []})))
         assert flow_filter.allow_active_scan("http://localhost:3000/rest/user/login") is False
 
         flow_filter.set_scope(ScopeConfig({"enabled": True, "in_scope": ["localhost:3000"]}))
@@ -107,7 +123,9 @@ class TestFlowFilterActiveScan:
                 return self.scope
 
         owner = Owner()
-        flow_filter = FlowFilter(owner.scope, scope_provider=owner.get_scope)
+        flow_filter = self._switched_on(
+            FlowFilter(owner.scope, scope_provider=owner.get_scope)
+        )
         assert flow_filter.allow_active_scan("http://localhost:3000/rest/user/login") is False
 
         owner.scope = ScopeConfig({"enabled": True, "in_scope": ["localhost:3000"]})
