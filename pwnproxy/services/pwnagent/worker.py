@@ -57,6 +57,7 @@ from pwnproxy.services.pwnagent.limit_guard import PAUSE_BY_LIMIT, LimitReached,
 from pwnproxy.services.pwnagent.loop import LoopLimits
 from pwnproxy.services.pwnagent.metering import MeteredLLM, RunLimitReached, TurnCostCapReached
 from pwnproxy.services.pwnagent.orchestrator import OrchestratorDeps, _open_question_items
+from pwnproxy.services.pwnagent.person_replies import read_waiting_person_messages
 from pwnproxy.services.pwnagent.resume import latest_approval_question
 from pwnproxy.services.pwnagent.run_limits import MODE_ASK_ME, MODE_YOLO
 from pwnproxy.services.pwnagent.run_progress import (
@@ -119,6 +120,56 @@ ORPHANED_APPROVAL_REASON = (
 #: per interval, in seconds (monotonic clock). Without it an idle poll would
 #: read every open run's coverage and board on every iteration.
 SUPERVISOR_POLL_INTERVAL_S = 5.0
+
+#: Page size of the turn-notice walk over a run's chat, and the cap on the
+#: walk itself (a runaway guard only, way past any real run's chat).
+_MESSAGE_WALK_PAGE = 500
+_MESSAGE_WALK_PAGES = 500
+
+#: ``author`` of the system messages this worker posts about its own turns.
+TURN_NOTICE_AUTHOR = "pwnagent-worker"
+
+
+def _is_turn_notice(message: Any) -> bool:
+    """Whether *message* is one of this worker's own turn notices."""
+    if not isinstance(message, dict):
+        return False
+    payload = message.get("payload")
+    if message.get("author_kind") != "system" or not isinstance(payload, Mapping):
+        return False
+    return "notice" in payload
+
+
+def _notice_message_id(message: Any) -> int | None:
+    """The ``message_id`` a turn notice names, or ``None``."""
+    if not isinstance(message, dict):
+        return None
+    if not _is_turn_notice(message):
+        return None
+    payload = message.get("payload")
+    if not isinstance(payload, Mapping):
+        return None
+    value = payload.get("message_id")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _before_turn(message: Mapping[str, Any], started_at: str) -> bool:
+    """Whether *message* was posted BEFORE the turn that started at *started_at*.
+
+    Both timestamps are parsed as instants, never compared as text; a
+    message whose timestamp cannot be read is left out (it cannot be proven
+    to predate the turn).
+    """
+    from pwnproxy.services.pwnagent.run_usage import _parse_instant
+
+    raw_ts = message.get("ts")
+    posted = _parse_instant(raw_ts if isinstance(raw_ts, str) else None)
+    started = _parse_instant(started_at)
+    if posted is None or started is None:
+        return False
+    return posted < started
 
 
 def _db_digest(db_path: str | None) -> str:
@@ -809,6 +860,9 @@ class PwnAgentWorker:
             model=result.model,
             error=result.error,
         )
+        # The chat must say so when the turn failed or ended without answering
+        # the person: at most one system notice per turn.
+        await self._post_turn_notice(turn_id=turn_id, run_id=run_id, result=result)
 
         # The brake is re-checked after EVERY finished turn, failed or not.
         # brake_status reports a crossed limit as due != None with
@@ -841,6 +895,112 @@ class PwnAgentWorker:
         if not brake_active and not result.failed and result.any_task_ended:
             for task_id in result.ended_task_ids:
                 await self._service.enqueue_turn(run_id, trigger="task_result", trigger_ref=task_id)
+
+    # -- turn notices -----------------------------------------------------------
+
+    async def _post_turn_notice(
+        self, *, turn_id: int, run_id: str, result: TurnRunResult
+    ) -> None:
+        """Tell the run's chat that the turn failed or left a person unanswered.
+
+        A finished turn used to leave nothing in the chat: the person saw the
+        turn end and no answer at all. At most ONE system message is posted:
+
+        * ``result.failed``: ``notice="turn_failed"`` with the turn's error.
+          Skipped when the newest notice of the run already carries the same
+          body and no person has written since -- a dead provider must not
+          fill the chat with the same sentence on every retry.
+        * otherwise, a person message still waiting for an answer
+          (:func:`read_waiting_person_messages`) that was posted BEFORE this
+          turn started: ``notice="person_not_answered"`` naming that message.
+          Skipped when a notice for that same message already exists.
+
+        A cut turn (timeout, cost cap, cancel, session change) publishes its
+        own notice elsewhere and never reaches this method. A closed run or
+        any other failure here is logged and never breaks the turn.
+
+        Args:
+            turn_id: The turn that just finished.
+            run_id: The run whose chat is read and written.
+            result: What the turn returned (for the error and the outcome).
+        """
+        from pwnproxy.services.pwnagent.contracts import MessageKind
+
+        try:
+            messages = await self._run_messages(run_id)
+            if result.failed:
+                error = result.error or "unknown error"
+                body = f"The orchestrator could not finish its turn: {error}."
+                newest_notice = next(
+                    (message for message in reversed(messages) if _is_turn_notice(message)),
+                    None,
+                )
+                if newest_notice is not None and newest_notice.get("body") == body:
+                    notice_id = int(newest_notice.get("id") or 0)
+                    person_since = any(
+                        message.get("author_kind") == "human"
+                        and int(message.get("id") or 0) > notice_id
+                        for message in messages
+                    )
+                    if not person_since:
+                        return
+                payload: dict[str, Any] = {"notice": "turn_failed", "turn_id": turn_id}
+            else:
+                raw_started = (await self._service.get_turn(turn_id)).item.get("started_at")
+                if not isinstance(raw_started, str) or not raw_started:
+                    return
+                waiting = await read_waiting_person_messages(self._service, run_id)
+                before = [
+                    message for message in waiting if _before_turn(message, raw_started)
+                ]
+                if not before:
+                    return
+                newest = max(before, key=lambda message: int(message["id"]))
+                message_id = int(newest["id"])
+                if any(_notice_message_id(message) == message_id for message in messages):
+                    return
+                body = "The orchestrator ended its turn without answering your message."
+                payload = {
+                    "notice": "person_not_answered",
+                    "turn_id": turn_id,
+                    "message_id": message_id,
+                }
+            await self._service.post_message(
+                run_id,
+                author_kind="system",
+                author=TURN_NOTICE_AUTHOR,
+                kind=MessageKind.SYSTEM.value,
+                body=body,
+                payload=payload,
+                task_id=None,
+            )
+        except PwnAgentRunTerminal:
+            logger.info("run %s closed; no turn notice posted for turn %s", run_id, turn_id)
+        except Exception:  # noqa: BLE001 - a notice never breaks the turn
+            logger.warning(
+                "could not post the turn notice of turn %s", turn_id, exc_info=True
+            )
+
+    async def _run_messages(self, run_id: str) -> list[dict[str, Any]]:
+        """Every chat message of *run_id*, oldest first (the whole cursor walk)."""
+        collected: list[dict[str, Any]] = []
+        after_id = 0
+        for _ in range(_MESSAGE_WALK_PAGES):
+            rows = (
+                await self._service.list_messages(
+                    run_id=run_id, after_id=after_id, limit=_MESSAGE_WALK_PAGE
+                )
+            ).item["messages"]
+            if not rows:
+                break
+            collected.extend(rows)
+            next_after_id = int(rows[-1]["id"])
+            if next_after_id <= after_id:
+                break
+            after_id = next_after_id
+            if len(rows) < _MESSAGE_WALK_PAGE:
+                break
+        return collected
 
     # -- supervisor -------------------------------------------------------------
 

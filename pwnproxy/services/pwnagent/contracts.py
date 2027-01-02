@@ -209,10 +209,12 @@ ACTION_PRESENT = "present"
 ACTION_UPDATE_CANDIDATE = "update_candidate"
 ACTION_CLOSE_TASK = "close_task"
 ACTION_NOTE = "note"
+ACTION_REPLY = "reply"
 ACTION_SUGGEST_STOP = "suggest_stop"
 ACTION_FINISH_RUN = "finish_run"
 
-#: Membership set for the names above (D5/D19, plus ``finish_run``).
+#: Membership set for the names above (D5/D19, plus ``finish_run`` and
+#: ``reply``, 1-ene-2027: the orchestrator answers the person waiting for it).
 ACTION_NAMES: frozenset[str] = frozenset(
     {
         ACTION_CREATE_TASK,
@@ -223,6 +225,7 @@ ACTION_NAMES: frozenset[str] = frozenset(
         ACTION_UPDATE_CANDIDATE,
         ACTION_CLOSE_TASK,
         ACTION_NOTE,
+        ACTION_REPLY,
         ACTION_SUGGEST_STOP,
         ACTION_FINISH_RUN,
     }
