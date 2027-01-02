@@ -1592,6 +1592,9 @@ export function WorkspaceView({
                       onAddParticipant={onAddParticipant}
                       newParticipantName={newParticipantName}
                       onNewParticipantName={setNewParticipantName}
+                      sessionName={sessionName}
+                      runId={runId}
+                      registerWsHandler={registerWsHandler}
                     />
                   )}
                 </>

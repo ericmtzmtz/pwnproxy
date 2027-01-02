@@ -19,6 +19,12 @@ import {
   triggerLabel,
   turnStateLabel,
 } from "./agentsState";
+import {
+  rejectionActionLabel,
+  rejectionSummary,
+} from "./turnRejections";
+import { useTurnRejections } from "./useTurnRejections";
+import type { RegisterWsHandler } from "./useWorkspaceRun";
 
 export interface TurnDetail {
   turns: import("@/api/pwnagent/types").PwnAgentTurn[];
@@ -38,12 +44,24 @@ export interface ParticipantsTurnsProps {
   onAddParticipant: (name: string) => Promise<string | null>;
   newParticipantName: string;
   onNewParticipantName: (value: string) => void;
+  /**
+   * Session and run the turns belong to. They feed `useTurnRejections`, which
+   * is mounted with this panel only (the panel is mounted only while it is
+   * open, so closing it stops the event read and the live notice).
+   */
+  sessionName: string;
+  runId: string;
+  registerWsHandler: RegisterWsHandler;
 }
 
 /**
  * Participants and turns list (the old «Participants & Turns» side panel
  * content), now shown inside the right panel: the strip's Detail opens it
  * when no task is selected.
+ *
+ * Each turn also shows, inside a closed `<details>` in warning tokens, the
+ * actions the orchestrator refused during it (read from `hunt.event`,
+ * `turnRejections.ts`). A turn without refusals reads exactly as before.
  */
 export function ParticipantsTurns({
   turns,
@@ -53,7 +71,14 @@ export function ParticipantsTurns({
   onAddParticipant,
   newParticipantName,
   onNewParticipantName,
+  sessionName,
+  runId,
+  registerWsHandler,
 }: ParticipantsTurnsProps) {
+  // A stable key of the turns (ids and states, in list order): the hook
+  // re-reads the event history when it changes, never on the array identity.
+  const turnsKey = turns.map((turn) => `${turn.id}:${turn.state}`).join(",");
+  const rejections = useTurnRejections({ sessionName, runId, registerWsHandler, turnsKey });
   const submit = async (event: Event): Promise<void> => {
     event.preventDefault();
     const name = newParticipantName.trim();
@@ -101,23 +126,55 @@ export function ParticipantsTurns({
         </form>
       )}
       <h3 class="mt-4 text-[11px] font-semibold uppercase tracking-wider text-muted-500">Turns</h3>
+      {rejections.failed && (
+        <p class="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-neutral-400" data-turn-rejections-failed="true">
+          <span>Could not load rejected actions.</span>
+          <button type="button" class={BTN} onClick={rejections.retry}>
+            Retry
+          </button>
+        </p>
+      )}
       {turns.length === 0 ? (
         <p class="mt-1 text-xs text-neutral-400">No turns yet.</p>
       ) : (
         <ul class="mt-1 space-y-1.5">
-          {[...turns].reverse().map((turn) => (
-            <li
-              key={turn.id}
-              class="break-words rounded-md border border-neutral-800 px-2.5 py-1.5 text-[11px] text-neutral-300"
-            >
-              <span class="font-medium text-neutral-100">#{turn.id}</span>{" "}
-              {turnStateLabel(turn.state)} · {triggerLabel(turn.trigger)}
-              {turn.cost !== null ? ` · $${turn.cost.toFixed(2)}` : " · No cost data"}
-              {turn.cost_unknown_calls > 0 && ` · ${turn.cost_unknown_calls} unpriced calls`}
-              {turn.model && ` · ${turn.model}`}
-              {turn.error && <span class="mt-0.5 block break-words text-danger-300">{turn.error}</span>}
-            </li>
-          ))}
+          {[...turns].reverse().map((turn) => {
+            const refused = rejections.byTurn.get(turn.id) ?? [];
+            return (
+              <li
+                key={turn.id}
+                class="break-words rounded-md border border-neutral-800 px-2.5 py-1.5 text-[11px] text-neutral-300"
+              >
+                <span class="font-medium text-neutral-100">#{turn.id}</span>{" "}
+                {turnStateLabel(turn.state)} · {triggerLabel(turn.trigger)}
+                {turn.cost !== null ? ` · $${turn.cost.toFixed(2)}` : " · No cost data"}
+                {turn.cost_unknown_calls > 0 && ` · ${turn.cost_unknown_calls} unpriced calls`}
+                {turn.model && ` · ${turn.model}`}
+                {turn.error && <span class="mt-0.5 block break-words text-danger-300">{turn.error}</span>}
+                {/* Uncontrolled `<details>`: the open state belongs to the
+                    person, so a re-read or a new notice never closes it. */}
+                {refused.length > 0 && (
+                  <details class="mt-1" data-turn-rejections={turn.id}>
+                    <summary class="cursor-pointer select-none text-[11px] font-medium text-warning-300">
+                      {rejectionSummary(refused.length)}
+                    </summary>
+                    <ul class="mt-1 space-y-1">
+                      {refused.map((item) => (
+                        <li key={item.id} data-rejection-id={item.id}>
+                          <span class="font-medium text-warning-200">
+                            {rejectionActionLabel(item.action)}
+                          </span>
+                          <span class="block whitespace-pre-wrap break-words text-neutral-300">
+                            {item.reason}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

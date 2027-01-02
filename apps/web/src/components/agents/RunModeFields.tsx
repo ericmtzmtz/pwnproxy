@@ -23,9 +23,11 @@ const YOLO_WARNING = "Actions run without asking you. Limits and scope still app
 
 /**
  * Limits the server stores but does not enforce yet (`limit_guard.py` only
- * compares cost, duration and model calls). The note says so next to them.
+ * compares cost, duration and model calls; `idle_turns` is enforced by the
+ * worker, which pauses the run when the count is reached). The note says so
+ * next to the ones still unenforced.
  */
-const NOT_ENFORCED_KEYS = new Set(["requests_per_host", "idle_turns"]);
+const NOT_ENFORCED_KEYS = new Set(["requests_per_host"]);
 
 export interface RunModeFieldsProps {
   /** The answer of `GET /limits`: the modes offered and every limit. */
