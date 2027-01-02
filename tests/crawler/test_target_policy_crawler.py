@@ -219,6 +219,24 @@ def _published(worker) -> list[tuple[str, dict]]:
     return [(c.args[0], c.args[1]) for c in worker._bridge.publish.call_args_list]
 
 
+async def _wait_until(
+    condition, timeout: float = 5.0, interval: float = 0.01
+) -> None:
+    """Poll ``condition`` (async, returns bool) until true or the deadline.
+
+    On timeout it simply returns: the assertions that follow fail with their
+    own message instead of a generic timeout error.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        if await condition():
+            return
+        if loop.time() >= deadline:
+            return
+        await asyncio.sleep(interval)
+
+
 class TestWorkerRefusesStartsOutsidePolicy:
     @pytest.mark.asyncio
     async def test_crawl_start_with_scope_off_fails_the_job_and_publishes_blocked(self):
@@ -308,7 +326,16 @@ class TestLiveScopeCloseBlocksRunningJob:
                 "scope.updated",
                 {"enabled": False, "in_scope": ["*://target.com/*"], "out_of_scope": []},
             )
-            await asyncio.sleep(0.05)  # the block runs as its own task
+            # The block runs as its own task; wait until everything the test
+            # checks is in place: ``crawl.blocked`` published (after safe_fail
+            # and task.cancel) AND ``blocked`` actually finished — ``cancel()``
+            # only schedules it, so the publish can land first.
+            async def _block_finished() -> bool:
+                return blocked.done() and "crawl.blocked" in [
+                    topic for topic, _ in _published(w)
+                ]
+
+            await _wait_until(_block_finished)
 
             topics = [topic for topic, _ in _published(w)]
             assert topics == ["crawl.blocked"]
