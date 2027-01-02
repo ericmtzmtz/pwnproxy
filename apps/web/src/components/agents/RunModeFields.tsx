@@ -95,7 +95,8 @@ function LimitField({
         class={`${INPUT_CLS} mt-1`}
       />
       {/* The range and «Used so far» share one line (wrapping when it does
-          not fit). */}
+          not fit). The caveat stays inside this paragraph so
+          `aria-describedby` names it too. */}
       <p id={hintId} class="mt-1 text-[11px] text-muted-500">
         {fieldRange(entry)}
         {hasUsed && (
@@ -103,6 +104,18 @@ function LimitField({
             {" · "}
             <span data-used-for={entry.key} class="text-neutral-300">
               {used}
+            </span>
+          </>
+        )}
+        {/* The server's counter only sees `replay_flow` and `repeater_send`
+            (`services/pwnagent/host_budget.py`); scans and plugin actions go
+            out uncounted, so say so instead of letting the number imply more
+            than it covers. */}
+        {entry.key === "requests_per_host" && (
+          <>
+            {" "}
+            <span class="text-warning-200">
+              Scans and plugin actions are not counted yet.
             </span>
           </>
         )}

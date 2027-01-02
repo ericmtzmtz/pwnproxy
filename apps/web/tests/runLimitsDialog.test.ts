@@ -439,7 +439,16 @@ test("the range and «Used so far» share the one hint line, and aria-describedb
   const rphHint = el(root, "#agents-run-limits-requests_per_host-hint");
   assert.equal(
     (rphHint.textContent ?? "").replace(/\s+/g, " ").trim(),
-    "1–100000 requests · Used so far: 7",
+    "1–100000 requests · Used so far: 7 Scans and plugin actions are not counted yet.",
+  );
+  // Only `requests_per_host` carries the caveat: scans and plugin actions are
+  // not counted by the server's per-host budget.
+  assert.equal(
+    Array.from(root.querySelectorAll("p[id$='-hint']"))
+      .filter((e) => (e.textContent ?? "").includes("not counted yet"))
+      .map((e) => e.id)
+      .join(" | "),
+    "agents-run-limits-requests_per_host-hint",
   );
   assert.equal(
     Array.from(root.querySelectorAll("p[id$='-hint']")).some((e) =>

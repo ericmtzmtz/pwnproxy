@@ -872,7 +872,16 @@ test("no limit reads as not enforced; each hint is only its range", async () => 
   preact.render(null, fieldHost as never);
   fieldHost.remove();
   assert.equal(idleHint, "1–50 turns");
-  assert.equal(hostHint, "1–100000 requests");
+  assert.equal(
+    hostHint,
+    "1–100000 requests Scans and plugin actions are not counted yet.",
+  );
+  // Only `requests_per_host` carries the caveat (scans and plugin actions are
+  // not counted by the server's per-host budget).
+  assert.equal(
+    everyHint.filter((hint) => hint.includes("not counted yet")).join(" | "),
+    hostHint,
+  );
   assert.equal(
     everyHint.some((hint) => hint.includes("not enforced")),
     false,
