@@ -113,6 +113,7 @@ async def install_pwnagent_worker_wiring(
     from pwnproxy.services.pwnagent.api_client import InProcessAgentApi
     from pwnproxy.services.pwnagent.checkers import (
         build_flow_id_checker,
+        build_flows_since_reader,
         build_role_checker,
     )
     from pwnproxy.services.pwnagent.config import load_pwnagent_config
@@ -366,6 +367,7 @@ async def install_pwnagent_worker_wiring(
             engine,
             on_change=make_pwnagent_on_change(hook_bus, session_name),
             flow_id_checker=build_flow_id_checker(session_manager),
+            flows_since_reader=build_flows_since_reader(session_manager),
             role_checker=build_role_checker(agents_storage),
         )
 

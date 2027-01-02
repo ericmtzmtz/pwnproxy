@@ -132,6 +132,7 @@ class FakeLoop:
         self_cleanup=None,
         on_self_cleanup=None,
         get_cartographer_map=None,
+        get_past_block=None,
         external_provider=None,
         llm_settings=None,
         model_catalog=None,
@@ -146,6 +147,7 @@ class FakeLoop:
         self._self_cleanup = self_cleanup
         self._on_self_cleanup = on_self_cleanup
         self._get_cartographer_map = get_cartographer_map
+        self._get_past_block = get_past_block
         self.external_provider = external_provider
         type(self).external_providers.append(external_provider)
 
