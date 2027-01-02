@@ -20,10 +20,30 @@ import {
   type MarkdownInline,
 } from "@/utils/markdown/markdownModel";
 
-/** Headings of the document sit one level below the page's own `h1`. */
-function Heading({ level, children }: { level: 2 | 3 | 4 | 5 | 6; children: preact.ComponentChildren }) {
-  const cls =
-    level === 2
+/**
+ * Headings of the document sit one level below the page's own `h1`.
+ *
+ * `compact` is the narrow-panel case (the conversation): the same elements
+ * and the same order, with tighter margins and no heading above 15px, so a
+ * document read inside a slim aside never outweighs the page around it. The
+ * report reader never passes it, so the report's own scale is unchanged.
+ */
+function Heading({
+  level,
+  compact,
+  children,
+}: {
+  level: 2 | 3 | 4 | 5 | 6;
+  compact?: boolean;
+  children: preact.ComponentChildren;
+}) {
+  const cls = compact
+    ? level === 2
+      ? "mt-3 mb-1 text-[15px] font-semibold leading-snug text-neutral-50 first:mt-0"
+      : level === 3
+        ? "mt-2.5 mb-1 text-sm font-semibold text-neutral-50"
+        : "mt-2 mb-1 text-[13px] font-semibold text-neutral-200"
+    : level === 2
       ? "mt-6 mb-2 text-base font-semibold text-neutral-50 first:mt-0"
       : level === 3
         ? "mt-5 mb-1.5 text-sm font-semibold text-neutral-50"
@@ -86,7 +106,13 @@ function Inline({ nodes }: { nodes: MarkdownInline[] }) {
   );
 }
 
-function ListBlock({ block }: { block: Extract<MarkdownBlock, { kind: "list" }> }) {
+function ListBlock({
+  block,
+  compact = false,
+}: {
+  block: Extract<MarkdownBlock, { kind: "list" }>;
+  compact?: boolean;
+}) {
   const items = block.items.map((item, index) => {
     const marker =
       item.task === null ? null : (
@@ -104,7 +130,7 @@ function ListBlock({ block }: { block: Extract<MarkdownBlock, { kind: "list" }> 
           {marker}
           <div class="min-w-0 flex-1">
             {item.children.map((child, childIndex) => (
-              <Block key={childIndex} block={child} nested />
+              <Block key={childIndex} block={child} nested compact={compact} />
             ))}
           </div>
         </div>
@@ -121,10 +147,22 @@ function ListBlock({ block }: { block: Extract<MarkdownBlock, { kind: "list" }> 
   return <ul class="my-2 list-disc space-y-1 pl-5 text-neutral-200">{items}</ul>;
 }
 
-function Block({ block, nested = false }: { block: MarkdownBlock; nested?: boolean }) {
+function Block({
+  block,
+  nested = false,
+  compact = false,
+}: {
+  block: MarkdownBlock;
+  nested?: boolean;
+  compact?: boolean;
+}) {
   switch (block.kind) {
     case "heading":
-      return <Heading level={block.level}><Inline nodes={block.children} /></Heading>;
+      return (
+        <Heading level={block.level} compact={compact}>
+          <Inline nodes={block.children} />
+        </Heading>
+      );
     case "paragraph":
       // Inside a list item the paragraph is the item's own text: no extra margin.
       return nested
@@ -145,12 +183,12 @@ function Block({ block, nested = false }: { block: MarkdownBlock; nested?: boole
       return (
         <blockquote class="my-3 border-l-2 border-neutral-700 pl-3 text-neutral-300">
           {block.children.map((child, index) => (
-            <Block key={index} block={child} nested />
+            <Block key={index} block={child} nested compact={compact} />
           ))}
         </blockquote>
       );
     case "list":
-      return <ListBlock block={block} />;
+      return <ListBlock block={block} compact={compact} />;
     case "table":
       return (
         <div class="my-3 overflow-x-auto rounded-md border border-neutral-800">
@@ -390,13 +428,21 @@ function buildTree(markdown: string): { document: DisplayDocument | null; failed
  *
  * The parse runs once per `markdown` value (memoized), so re-rendering the
  * reader for a version change does not re-parse an unchanged document.
+ *
+ * `compact` is the narrow-panel variant (the conversation): headings never
+ * above 15px and no 75-character measure, because a slim aside already holds
+ * the width. Absent, the report's own scale is untouched.
  */
-export function MarkdownView({ markdown }: { markdown: string }) {
+export function MarkdownView({ markdown, compact = false }: { markdown: string; compact?: boolean }) {
   const { document, failed } = useMemo(() => buildTree(markdown), [markdown]);
   if (failed || document === null) {
     // Safety net: plain text, never a broken page.
     return (
-      <div class="max-w-[75ch] text-neutral-200" data-markdown-report="plain">
+      <div
+        class={compact ? "text-neutral-200" : "max-w-[75ch] text-neutral-200"}
+        data-markdown-report="plain"
+        data-markdown-compact={compact ? "true" : undefined}
+      >
         <pre class="overflow-x-auto rounded-md border border-neutral-800 bg-neutral-950 p-3 font-mono text-[12px] whitespace-pre-wrap break-words text-neutral-100">
           {markdown}
         </pre>
@@ -405,9 +451,13 @@ export function MarkdownView({ markdown }: { markdown: string }) {
   }
   const { shown, rest } = splitForDisplay(document);
   return (
-    <div class="max-w-[75ch] text-neutral-200" data-markdown-report="true">
+    <div
+      class={compact ? "text-neutral-200" : "max-w-[75ch] text-neutral-200"}
+      data-markdown-report="true"
+      data-markdown-compact={compact ? "true" : undefined}
+    >
       {shown.map((block, index) => (
-        <Block key={index} block={block} />
+        <Block key={index} block={block} compact={compact} />
       ))}
       {rest.length > 0 ? (
         <div data-markdown-truncated="true" class="mt-4">
