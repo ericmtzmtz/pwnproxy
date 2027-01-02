@@ -823,7 +823,7 @@ test("the help of each checkbox is linked by aria-describedby", async () => {
   assert.equal(checkbox(root, "same-app").getAttribute("aria-describedby"), "agents-new-run-same-app-help");
   assert.equal(
     el(root, "#agents-new-run-same-app-help").textContent?.trim(),
-    "Also skip work finished at the app's previous addresses. Use it when a CTF instance restarts with a different host.",
+    "Also skip work finished at earlier addresses that differ only in a long ID, like app-a1b2c3d4e5f6.example.com. Use it when a CTF instance restarts. A different domain counts as a new app.",
   );
   assert.equal(
     checkbox(root, "ignore-history").getAttribute("aria-describedby"),

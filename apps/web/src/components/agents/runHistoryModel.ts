@@ -9,9 +9,9 @@
  *
  * - Both flags start `false` on every open: a run honours earlier runs on
  *   the exact host unless the person says otherwise.
- * - `ignore_history` starts from scratch: when it is on, `same_app` has no
- *   effect and does not travel in the kick body (both set is refused by the
- *   server as contradictory, so the body never names both).
+ * - `ignore_history` starts from scratch: the server accepts both flags at
+ *   once, but with `ignore_history` on `same_app` has no effect, so the body
+ *   never names both.
  * - Only `true` fields travel: the server defaults a missing flag to `false`.
  */
 
@@ -28,8 +28,8 @@ export const INITIAL_RUN_HISTORY: RunHistoryState = { sameApp: false, ignoreHist
  * The kick-body fields for *state*: only the flags in `true`.
  *
  * With `ignoreHistory` on, `same_app` is dropped: starting from scratch
- * already ignores every earlier run, and sending both is a contradiction the
- * server refuses.
+ * already ignores every earlier run, and the server gives `same_app` no
+ * effect next to `ignore_history`.
  */
 export function historyBody(state: RunHistoryState): { same_app?: boolean; ignore_history?: boolean } {
   if (state.ignoreHistory) return { ignore_history: true };

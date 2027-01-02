@@ -49,7 +49,7 @@ const HISTORY_LINE =
   "By default, agents skip work that earlier runs of this session already finished on the same host.";
 
 const SAME_APP_HELP =
-  "Also skip work finished at the app's previous addresses. Use it when a CTF instance restarts with a different host.";
+  "Also skip work finished at earlier addresses that differ only in a long ID, like app-a1b2c3d4e5f6.example.com. Use it when a CTF instance restarts. A different domain counts as a new app.";
 
 const IGNORE_HISTORY_HELP =
   "Ignore earlier runs. Agents may repeat work that is already finished.";
@@ -384,13 +384,14 @@ export function NewRunDialog({
               checked={history.sameApp}
               disabled={busy || history.ignoreHistory}
               aria-describedby={history.ignoreHistory ? `${SAME_APP_HELP_ID} ${HISTORY_NOTE_ID}` : SAME_APP_HELP_ID}
-              onInput={(event) =>
-                setHistory((prev) => ({ ...prev, sameApp: event.currentTarget.checked }))
-              }
+              onInput={(event) => {
+                const checked = event.currentTarget.checked;
+                setHistory((prev) => ({ ...prev, sameApp: checked }));
+              }}
               class="mt-0.5 h-3.5 w-3.5 flex-none accent-primary-500 disabled:opacity-50"
             />
             <div class="min-w-0">
-              <label htmlFor={SAME_APP_ID} class={`${FIELD_LABEL_CLS} cursor-pointer`}>
+              <label for={SAME_APP_ID} class={`${FIELD_LABEL_CLS} cursor-pointer`}>
                 Same app at a new address
               </label>
               <p id={SAME_APP_HELP_ID} class="text-xs text-neutral-400">
@@ -410,13 +411,14 @@ export function NewRunDialog({
               checked={history.ignoreHistory}
               disabled={busy}
               aria-describedby={IGNORE_HISTORY_HELP_ID}
-              onInput={(event) =>
-                setHistory((prev) => ({ ...prev, ignoreHistory: event.currentTarget.checked }))
-              }
+              onInput={(event) => {
+                const checked = event.currentTarget.checked;
+                setHistory((prev) => ({ ...prev, ignoreHistory: checked }));
+              }}
               class="mt-0.5 h-3.5 w-3.5 flex-none accent-primary-500 disabled:opacity-50"
             />
             <div class="min-w-0">
-              <label htmlFor={IGNORE_HISTORY_ID} class={`${FIELD_LABEL_CLS} cursor-pointer`}>
+              <label for={IGNORE_HISTORY_ID} class={`${FIELD_LABEL_CLS} cursor-pointer`}>
                 Start from scratch
               </label>
               <p id={IGNORE_HISTORY_HELP_ID} class="text-xs text-neutral-400">
