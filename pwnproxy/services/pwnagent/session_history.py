@@ -69,6 +69,7 @@ __all__ = [
     "host_shape",
     "load_past_lines",
     "past_lines",
+    "past_refusal",
 ]
 
 #: How many earlier runs of the session are read at most.
@@ -510,6 +511,56 @@ def find_past(
     if any_report and not winner.has_report:
         return replace(winner, has_report=True)
     return winner
+
+
+def past_refusal(
+    past: PastLine | None,
+    *,
+    role: str,
+    builds_on_finding_id: int | None,
+    line_used_in_run: bool,
+) -> str | None:
+    """Why this line may not be worked again, or ``None`` when it may (pure).
+
+    *past* is what the earlier runs of the session left on the line
+    (:func:`find_past`), ``role`` the role the task would be assigned to,
+    ``builds_on_finding_id`` the confirmed finding of this line the task
+    says it builds on (``None`` when it cites none) and ``line_used_in_run``
+    whether the run already has a task of that line.
+
+    A line with no history, or only *partial* history, is allowed. A
+    ``false_positive`` line and an *exhausted* one are always refused. A
+    *confirmed* line is refused too, with two ways past it: a
+    ``pentest-report`` task when the session never saved a report on the line
+    (``has_report`` false), and a task the orchestrator marks as building on
+    that very finding (``builds_on_finding_id``) -- once in the run, never
+    twice.
+    """
+    if past is None or past.state == "partial":
+        return None
+    if past.state == "false_positive":
+        return "line already marked as a false positive in this session"
+    if past.state == "exhausted":
+        return "line already exhausted by an earlier run of this session"
+    if past.state != "confirmed":
+        return None
+    if role == "pentest-report" and not past.has_report:
+        return None
+    if role == "pentest-report":
+        return "line already confirmed and reported in an earlier run of this session"
+    if builds_on_finding_id is not None:
+        if past.finding_id is not None and past.finding_id == builds_on_finding_id:
+            if not line_used_in_run:
+                return None
+            return "line already confirmed: it was already used as a step once in this run"
+        return "builds_on_finding_id does not match the confirmed finding of this line"
+    refusal = "line already confirmed by an earlier run of this session"
+    if past.finding_id is not None:
+        refusal += (
+            f" (finding {past.finding_id}); to use it as a step towards another flaw, "
+            "cite builds_on_finding_id"
+        )
+    return refusal
 
 
 # ── async reader ─────────────────────────────────────────────────────────────

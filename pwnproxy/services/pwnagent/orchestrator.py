@@ -64,6 +64,12 @@ from pwnproxy.services.pwnagent.service import (
     PwnAgentService,
     PwnAgentTaskNotFound,
 )
+from pwnproxy.services.pwnagent.session_history import (
+    PastLine,
+    find_past,
+    load_past_lines,
+    past_refusal,
+)
 from pwnproxy.services.pwnagent.session_identity import identities_block
 from pwnproxy.services.pwnagent.task_lines import (
     LineState,
@@ -217,6 +223,7 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
             "candidate_id",
             "reopen_evidence_task_ids",
             "focus_reason",
+            "builds_on_finding_id",
         }
     ),
     "dispatch_task": frozenset({"action", "task_id"}),
@@ -266,9 +273,14 @@ bytes>, "budget": <optional integer 0..1000>, "priority": <optional integer \
 0..100; lower runs first>, "dispatch": <optional true/false>, "review": \
 <optional true/false>, "candidate_id": <optional integer: a chain \
 candidate of this run>, "evidence_task_ids": <optional list of up to 10 \
-earlier task ids of this run>, "focus_reason": <optional, max 500 bytes>} \
+earlier task ids of this run>, "focus_reason": <optional, max 500 bytes>, \
+"builds_on_finding_id": <optional integer: the confirmed finding of this \
+line in an earlier run this task builds on>} \
 -- creates a proposed task; with "dispatch": true the task also starts \
-running in this same turn. "acceptance" is required: the specialist MUST \
+running in this same turn. A line an earlier run already confirmed, exhausted \
+or marked as a false positive is refused: "builds_on_finding_id" is the one \
+way to use a confirmed line as a step towards another flaw, and it counts \
+once per run. "acceptance" is required: the specialist MUST \
 answer every criterion when closing with finish_task (met yes|no|unknown + \
 evidence). Criterion ids are 1 to 40 characters of [A-Za-z0-9_-]. "review": \
 true asks for an independent review when the task closes clean (a candidate \
@@ -1749,6 +1761,14 @@ class _TurnContext:
     #: without it, a call is made only when nothing at all was applied and
     #: some action was rejected for any other reason.
     has_fixable_rejection: bool = False
+    #: What the earlier runs of the session left on each line
+    #: (:func:`_session_history`). ``None`` until first read; read ONCE per
+    #: turn and kept here, so every task action of the reply judges against
+    #: the same past.
+    past_lines: list[PastLine] | None = None
+    #: The run's ``same_app`` session-history setting (matches every host of
+    #: the same app), read with the history.
+    same_app: bool = False
 
     @property
     def yolo(self) -> bool:
@@ -2043,6 +2063,67 @@ def _transition_or_reject(current: Any, new_status: TaskStatus) -> None:
         raise _RejectAction("illegal task transition") from None
 
 
+async def _session_history(ctx: _TurnContext) -> list[PastLine]:
+    """What the earlier runs of the session left on each line, read ONCE.
+
+    Read on the first task action of the turn and kept in
+    ``ctx.past_lines``. The run is read through ``hunt.get_run``:
+    ``ignore_history`` makes the past empty, ``same_app`` is kept for
+    :func:`find_past`. A read that fails is logged and counts as no history:
+    the guard never takes the turn down.
+    """
+    if ctx.past_lines is not None:
+        return ctx.past_lines
+    try:
+        run = (await ctx.deps.hunt.get_run(ctx.run_id)).item
+        if run.get("ignore_history"):
+            ctx.past_lines = []
+            return ctx.past_lines
+        ctx.same_app = bool(run.get("same_app"))
+
+        async def _no_findings(_limit: int) -> list[dict[str, Any]]:
+            return []
+
+        reader = ctx.deps.list_finding_evidence or _no_findings
+        ctx.past_lines = await load_past_lines(
+            hunt=ctx.deps.hunt,
+            pwnagent=ctx.deps.pwnagent,
+            finding_reader=reader,
+            current_run_id=ctx.run_id,
+        )
+    except Exception:
+        logger.warning("session history read for the line refusal failed", exc_info=True)
+        ctx.past_lines = []
+    return ctx.past_lines
+
+
+async def _history_refusal(
+    ctx: _TurnContext,
+    *,
+    key: Any,
+    role: str,
+    builds_on_finding_id: int | None,
+) -> str | None:
+    """The session-history refusal for one line, or ``None`` when allowed.
+
+    ``line_used_in_run`` is true when this run already has a task (never a
+    review row) of the same line: a confirmed line may be used as a step
+    once.
+    """
+    if key is None:
+        return None
+    past = find_past(await _session_history(ctx), key, same_app=ctx.same_app)
+    if past is None:
+        return None
+    line_used = any(
+        str(task.get("kind") or "work") != "review" and line_of(task) == key
+        for task in ctx.tasks
+    )
+    return past_refusal(
+        past, role=role, builds_on_finding_id=builds_on_finding_id, line_used_in_run=line_used
+    )
+
+
 async def _line_findings(
     deps: OrchestratorDeps, *, limit: int = 1000
 ) -> tuple[dict[str, Any], ...]:
@@ -2190,6 +2271,7 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
     dispatch = _optional_bool(item, "dispatch")
     review = _optional_bool(item, "review")
     candidate_id = _optional_int(item, "candidate_id")
+    builds_on_finding_id = _optional_int(item, "builds_on_finding_id")
     acceptance = item.get("acceptance")
     if not isinstance(acceptance, list) or not acceptance:
         raise _RejectFixableAction("acceptance is required: 1 to 6 {id, text} criteria")
@@ -2245,6 +2327,14 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
         request=request_text,
         expected=expected,
     )
+    # Session history: a line an earlier run confirmed, exhausted or marked
+    # false positive is refused before the reopen logic (a reopen is for an
+    # exhausted line of THIS run, never a way past the session's past).
+    history_refusal = await _history_refusal(
+        ctx, key=candidate_key, role=role, builds_on_finding_id=builds_on_finding_id
+    )
+    if history_refusal is not None:
+        raise _RejectAction(history_refusal)
     reopen_ids = _optional_str_list(item, "reopen_evidence_task_ids")
     reopen_key_to_store: str | None = None
     reopen_ids_to_store: list[str] = []
@@ -2417,13 +2507,25 @@ async def _dispatch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) ->
             expected=task.get("expected"),
             exclude_task_id=str(task["id"]),
         )
-        if not allowed:
-            lead = task.get("proposal") is not None
-            hint = (
-                " Discard this lead with close_task status=discarded and a reason instead."
-                if lead
-                else " Discard it with close_task status=discarded and a reason instead."
+        lead = task.get("proposal") is not None
+        hint = (
+            " Discard this lead with close_task status=discarded and a reason instead."
+            if lead
+            else " Discard it with close_task status=discarded and a reason instead."
+        )
+        # Session history, for a specialist's lead (a person's task never
+        # reaches this branch). A task the orchestrator itself created was
+        # already judged when created, with its own builds_on_finding_id, so
+        # judging it again here would refuse an allowed one. Same discard
+        # hint as the D11 cutoff: without it the lead stays open forever and
+        # the run cannot close.
+        if str(task.get("created_by") or "") != "agent:orchestrator":
+            history = await _history_refusal(
+                ctx, key=_key, role=str(task.get("role") or ""), builds_on_finding_id=None
             )
+            if history is not None:
+                raise _RejectAction(f"{history}.{hint}")
+        if not allowed:
             raise _RejectAction(f"{verdict_reason or 'line refused'}.{hint}")
     # Task 2b.3: a lead left by a specialist carries no acceptance criteria
     # (the proposer cannot set them). Dispatching it derives ONE criterion
