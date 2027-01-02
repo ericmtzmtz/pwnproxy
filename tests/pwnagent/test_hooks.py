@@ -35,6 +35,7 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from pwnproxy.services.hunt import hooks as hunt_hooks
+from pwnproxy.services.hunt.contracts import HuntRunOrigin
 from pwnproxy.services.hunt.service import HuntService
 from pwnproxy.services.hunt.storage import HuntEventORM, HuntRunORM, HuntStorage
 from pwnproxy.services.pwnagent import hooks as pwnagent_hooks
@@ -118,6 +119,42 @@ class TestPwnagentCanAbandon:
             run_id = (await hunt.create_run()).item["id"]
             allowed = await pwnagent_hooks.pwnagent_can_abandon(run_id, get_hunt_engine=lambda: engine)
             assert allowed is True
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("origin", "run_mode", "expected"),
+        [
+            (HuntRunOrigin.PWNAGENT, "ask_me", False),
+            (HuntRunOrigin.PWNAGENT, "yolo", False),
+            (HuntRunOrigin.PWNAGENT, "supervised", True),
+            (HuntRunOrigin.PWNAGENT, None, True),
+            (HuntRunOrigin.EXTERNAL, "yolo", True),
+        ],
+        ids=[
+            "pwnagent-ask_me",
+            "pwnagent-yolo",
+            "pwnagent-supervised",
+            "pwnagent-no-mode",
+            "external-yolo",
+        ],
+    )
+    async def test_supervised_autonomous_run_is_never_abandoned(
+        self, tmp_path, origin, run_mode, expected
+    ):
+        """A pwnagent run in a mode the supervisor drives (``ask_me``/``yolo``)
+        is the supervisor's to pause, never hunt's inactivity sweep; supervised
+        / mode-less / external runs keep the pre-existing answer."""
+        _pwnagent, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id = (
+                await hunt.create_run(origin=origin, run_mode=run_mode)
+            ).item["id"]
+            allowed = await pwnagent_hooks.pwnagent_can_abandon(
+                run_id, get_hunt_engine=lambda: engine
+            )
+            assert allowed is expected
         finally:
             await engine.dispose()
 
@@ -392,5 +429,38 @@ class TestRegisteredThroughHunt:
             await _backdate_run_activity(engine, run_id, ANCIENT_ISO)
             change = await hunt.get_run(run_id)  # the lazy sweep is vetoed
             assert change.item["status"] == "running"
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("run_mode", "expected"),
+        [("yolo", "running"), ("supervised", "abandoned")],
+        ids=["yolo-kept-running", "supervised-abandoned"],
+    )
+    async def test_a_stale_autonomous_run_is_not_abandoned_by_the_registered_sweep(
+        self, tmp_path, run_mode, expected
+    ):
+        """A pwnagent run in a supervised mode (``ask_me``/``yolo``) is the
+        supervisor's to pause: hunt's real lazy sweep must leave it ``running``
+        with no ``run_abandoned`` event; a ``supervised`` run is abandoned as
+        before, with ``end_reason == "inactive"``."""
+        pwnagent, hunt, engine = await _make_service(tmp_path)
+        pwnagent_hooks.register_pwnagent_hooks(lambda: engine)
+        try:
+            run_id = (
+                await hunt.create_run(origin=HuntRunOrigin.PWNAGENT, run_mode=run_mode)
+            ).item["id"]
+            await _backdate_run_activity(engine, run_id, ANCIENT_ISO)
+            # Real HuntService.list_runs triggers the lazy sweep (D3.1).
+            listed = (await hunt.list_runs()).item["runs"]
+            run = next(item for item in listed if item["id"] == run_id)
+            events = (await hunt.list_events(run_id=run_id)).item["events"]
+            event_types = [event["event_type"] for event in events]
+            assert (run["status"], run["end_reason"], "run_abandoned" in event_types) == (
+                expected,
+                None if expected == "running" else "inactive",
+                expected != "running",
+            )
         finally:
             await engine.dispose()

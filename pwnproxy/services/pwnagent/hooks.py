@@ -58,7 +58,17 @@ hunt's own design). pwnagent is that registry's one real consumer today
   resolved engine can see, with NO ``run_id`` filter in the query below
   (*run_id* is still part of the hook's call signature -- hunt's own
   ``CanAbandonHook`` shape requires it -- but this implementation
-  deliberately never filters by it). Unlike
+  deliberately never filters by it).
+
+  A second, per-*run_id* veto: an autonomous pwnagent run (``origin ==
+  "pwnagent"``) in a mode the supervisor drives (``ask_me``/``yolo``, the
+  one :func:`~pwnproxy.services.pwnagent.autonomy._supervised_mode` already
+  names) is never abandoned by hunt's inactivity sweep at all -- the
+  supervisor owns that run's lifecycle and pauses it by its own limits
+  (including the idle cap), so a closed app or an idle weekend must not end
+  it. This veto IS scoped to *run_id* (unlike the session-wide one above).
+  Supervised-mode, mode-less/pre-mode and external runs keep the
+  pre-existing behaviour exactly. Unlike
   ``on_close``/``on_abandon`` (passed a live, already-open ``AsyncSession``
   for the enclosing transaction -- confirmed directly at hunt's own call
   sites, :meth:`~pwnproxy.services.hunt.service.HuntService.close_run` and
@@ -100,7 +110,9 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from pwnproxy.services.hunt import hooks as hunt_hooks
-from pwnproxy.services.hunt.storage import utc_now_iso
+from pwnproxy.services.hunt.contracts import HuntRunOrigin
+from pwnproxy.services.hunt.storage import HuntRunORM, utc_now_iso
+from pwnproxy.services.pwnagent.autonomy import _supervised_mode
 from pwnproxy.services.pwnagent.contracts import TaskStatus, TurnState
 from pwnproxy.services.pwnagent.storage import HuntTaskORM, HuntTurnORM
 
@@ -248,12 +260,16 @@ async def pwnagent_can_abandon(
         ``False`` (veto the abandonment) iff at least one task ANYWHERE in
         the active session (not only in *run_id* -- see the module
         docstring's "Veto" section for why) is ``awaiting_human`` with a
-        non-``NULL`` ``agent_state``. ``True`` (never veto) in every other
-        case, INCLUDING when *get_hunt_engine* returns ``None`` (no active
-        session) -- a purely defensive branch: in real operation, a
-        ``running`` hunt run (the only kind the lazy sweep ever considers
-        abandoning) always implies a non-``None`` hunt engine, since both
-        share the one engine the active session points at (D1).
+        non-``NULL`` ``agent_state``, OR *run_id* is a pwnagent run in a
+        mode the supervisor drives (:func:`_supervised_mode`: ``ask_me`` /
+        ``yolo``) -- such a run is the supervisor's to pause, never hunt's
+        inactivity sweep (see the module docstring's "Veto" section).
+        ``True`` (never veto) in every other case, INCLUDING when
+        *get_hunt_engine* returns ``None`` (no active session) -- a purely
+        defensive branch: in real operation, a ``running`` hunt run (the
+        only kind the lazy sweep ever considers abandoning) always implies
+        a non-``None`` hunt engine, since both share the one engine the
+        active session points at (D1).
     """
     engine = get_hunt_engine()
     if engine is None:
@@ -264,6 +280,20 @@ async def pwnagent_can_abandon(
         return True
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory() as session:
+        # An autonomous run the supervisor governs is never abandoned by the
+        # inactivity sweep: the supervisor pauses it by its own limits. Scoped
+        # to *run_id* itself, unlike the session-wide human-question veto below.
+        eligible = (
+            select(HuntRunORM.run_mode)
+            .where(
+                HuntRunORM.id == run_id,
+                HuntRunORM.origin == HuntRunOrigin.PWNAGENT.value,
+            )
+            .limit(1)
+        )
+        run_mode = await session.scalar(eligible)
+        if run_mode is not None and _supervised_mode(run_mode):
+            return False
         # Deliberately NO ``HuntTaskORM.run_id == run_id`` filter here -- see
         # this function's own docstring and the module docstring's "Veto"
         # section: D17 vetoes on a task ``awaiting_human`` in ANY run of the
