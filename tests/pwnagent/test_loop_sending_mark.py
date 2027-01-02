@@ -27,7 +27,8 @@ from pwnproxy.services.pwnagent.tool_contract import (
     ToolDefinition,
     ToolResult,
 )
-from tests.pwnagent.test_loop import (  # noqa: F401  -- fixture used by pytest
+
+from .test_loop import (  # noqa: F401  -- fixture used by pytest
     _call,
     _finish,
     _loop,
@@ -38,7 +39,7 @@ from tests.pwnagent.test_loop import (  # noqa: F401  -- fixture used by pytest
 )
 
 # The ``make_env`` fixture is re-exported so pytest resolves it in this module.
-from tests.pwnagent.test_loop import make_env as make_env  # noqa: F401,PLC0414
+from .test_loop import make_env as make_env  # noqa: F401,PLC0414
 
 POST_URL = "https://example.com/write"
 GET_URL = "https://example.com/read"
