@@ -96,6 +96,7 @@ from pwnproxy.services.pwnagent.contracts import (
     TriggerType,
     TurnState,
 )
+from pwnproxy.services.pwnagent.run_limits import MODE_ASK_ME, MODE_YOLO
 from pwnproxy.services.pwnagent.service import PwnAgentChange, PwnAgentService
 from pwnproxy.services.pwnagent.storage import HuntMessageORM, HuntTaskORM, HuntTurnORM
 
@@ -328,6 +329,42 @@ async def _own_cost_limit_usd(session: AsyncSession, run_id: str) -> float | Non
     return float(value)
 
 
+async def _own_idle_turns_limit(session: AsyncSession, run_id: str) -> int | None:
+    """The run's own ``idle_turns`` limit when the supervisor enforces it, or ``None``.
+
+    ``None`` (the turns brake keeps its old behaviour) unless the run is a
+    run-mode run: ``hunt_runs.run_mode`` is ``ask_me`` or ``yolo`` AND its own
+    ``hunt_runs.run_limits`` carries a numeric ``idle_turns``. Such a run's
+    idle limit is enforced by the supervisor (it pauses the run with
+    ``by="limit"``/``reason="idle_turns"``), so the old "turns without a
+    human" brake is retired -- ``due`` is never ``"turns"``.
+
+    A run with no mode (``None``, older; or a ``supervised`` one) keeps the
+    turns brake exactly as before.
+    """
+    row = (
+        await session.execute(
+            select(HuntRunORM.run_mode, HuntRunORM.run_limits).where(
+                HuntRunORM.id == run_id
+            )
+        )
+    ).first()
+    if row is None:
+        return None
+    mode = str(row.run_mode or "").strip().lower()
+    if mode not in (MODE_ASK_ME, MODE_YOLO):
+        return None
+    decoded = _decoded_run_limits(row.run_limits)
+    if decoded is None:
+        return None
+    value = decoded.get("idle_turns")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if float(value) != int(value):
+        return None
+    return int(value)
+
+
 async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig) -> BrakeStatus:
     """Compute *run_id*'s brake state against *config* (read-only).
 
@@ -349,6 +386,7 @@ async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory() as session:
         own_cost_limit_usd = await _own_cost_limit_usd(session, run_id)
+        own_idle_limit = await _own_idle_turns_limit(session, run_id)
         spent_raw = await session.scalar(
             select(func.coalesce(func.sum(HuntTurnORM.cost), 0.0)).where(
                 HuntTurnORM.run_id == run_id
@@ -423,7 +461,9 @@ async def brake_status(engine: AsyncEngine, run_id: str, config: PwnAgentConfig)
     due: BrakeKind | None = None
     if own_cost_limit_usd is None and spent_usd >= cost_limit_usd:
         due = "cost"
-    elif turns_without_human >= config.max_turns_without_human:
+    elif own_idle_limit is None and turns_without_human >= config.max_turns_without_human:
+        # A run-mode run with its own ``idle_turns`` retires this brake: the
+        # supervisor pauses it with ``by="limit"``/``reason="idle_turns"``.
         due = "turns"
     return BrakeStatus(
         engaged=False,

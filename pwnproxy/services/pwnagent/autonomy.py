@@ -7,12 +7,15 @@ lives here; the hunt service owns the status transition itself
 (``HuntService.pause_run`` / ``resume_run``), and this module is the pwnagent
 orchestration around it:
 
-- the ``autonomy`` object of the run (contract ``autonomy-api.md`` section 1,
-  part A fields only; ``mode``/``limits``/``usage``/``next_attempt`` are
-  ``null`` until part B fills them),
-- :func:`pause_run`: a reusable internal pause with a reason code, UNWIRED for
-  non-person reasons today (part B / the supervisor will call it),
-- :func:`resume_run`: the reverse, idempotent when already active,
+- the ``autonomy`` object of the run (contract ``autonomy-api.md`` section 1:
+  ``mode``/``limits``/``usage`` come from the run row and
+  :func:`read_run_usage`, ``next_attempt`` and ``usage.idle_turns`` from the
+  run supervisor state -- :mod:`pwnproxy.services.pwnagent.supervisor`),
+- :func:`pause_run`: a reusable internal pause with a reason code (the person
+  route passes ``by="person"``; a limit or the supervisor passes its own
+  codes),
+- :func:`resume_run`: the reverse, idempotent when already active; a real
+  resume resets the supervisor state of the run (:func:`reset_state`),
 - the background-job registry (which ``TaskStore`` tasks a run launched, so a
   pause cancels exactly those) and :func:`cancel_run_background_jobs`,
 - :func:`is_run_paused`: the cheap pause check the specialist loop consults at
@@ -54,8 +57,18 @@ from pwnproxy.services.pwnagent.limit_guard import (
     PAUSE_BY_LIMIT,
     reached_limit,
 )
+from pwnproxy.services.pwnagent.run_limits import MODE_ASK_ME, MODE_YOLO
 from pwnproxy.services.pwnagent.run_usage import RunUsage, read_run_usage
 from pwnproxy.services.pwnagent.storage import HuntTurnORM, pwnagent_background_jobs
+from pwnproxy.services.pwnagent.supervisor import (
+    REASON_CONFIGURATION_ERROR,
+    REASON_IDLE_TURNS,
+    REASON_PROVIDER_ERROR,
+    SupervisorState,
+    next_attempt_object,
+    read_state,
+    reset_state,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,12 +97,18 @@ _STATE_LABELS: dict[str, str] = {
 }
 
 #: Server-side text of each ``pause.reason`` code known to this module: the
-#: person reason and the three enforced limit keys (``pause.by == "limit"``).
+#: person reason, the three enforced limit keys (``pause.by == "limit"``) and
+#: the three reasons the supervisor pauses for (``pause.by == "error"`` or
+#: ``"limit"``; the codes are those of
+#: :mod:`pwnproxy.services.pwnagent.supervisor`).
 _PAUSE_TEXTS: dict[str, str] = {
     PAUSE_REASON_REQUESTED: "Paused by a person",
     "cost_usd": "Cost limit reached",
     "duration_s": "Duration limit reached",
     "llm_calls": "Model call limit reached",
+    REASON_IDLE_TURNS: "No progress limit reached",
+    REASON_PROVIDER_ERROR: "The model provider keeps failing",
+    REASON_CONFIGURATION_ERROR: "The model configuration is not valid",
 }
 
 #: Active run statuses (a paused run is NOT active: it neither blocks a kick
@@ -292,7 +311,15 @@ async def has_running_turn(session: AsyncSession | AsyncConnection, run_id: str)
 
 
 def derive_state(status: str, *, running_turn: bool) -> str:
-    """The ``autonomy.state`` of a run from its status and running turn."""
+    """The ``autonomy.state`` of a run from its status and running turn.
+
+    A ``running`` run with a turn still ``queued`` or ``running`` is work in
+    flight; one with NO turn and the supervisor's ``waiting`` flag set is
+    ``waiting`` for a person (:func:`derive_state_for`, the read path that
+    consults both facts). This two-argument form is the status-only answer
+    (``waiting`` only for ``awaiting_approval``): the caller that already
+    knows the turn facts uses :func:`derive_state_for`.
+    """
     if status in TERMINAL_STATES:
         return STATE_CLOSED
     if status == HuntStatus.PAUSED.value:
@@ -300,6 +327,48 @@ def derive_state(status: str, *, running_turn: bool) -> str:
     if status == HuntStatus.AWAITING_APPROVAL.value:
         return STATE_WAITING
     return STATE_RUNNING
+
+
+def derive_state_for(status: str, *, running_turn: bool, has_active_turn: bool, waiting: bool) -> str:
+    """``autonomy.state`` of a run including the supervisor's waiting flag.
+
+    Same ladder as :func:`derive_state`, plus the one case the status alone
+    cannot show: a ``running`` run whose supervisor reports ``waiting`` (only
+    a person can advance it) and has no turn queued or running is
+    ``waiting``.
+    """
+    state = derive_state(status, running_turn=running_turn)
+    if state == STATE_RUNNING and waiting and not has_active_turn:
+        return STATE_WAITING
+    return state
+
+
+async def has_active_turn(session: AsyncSession | AsyncConnection, run_id: str) -> bool:
+    """Whether *run_id* has a turn ``queued`` or ``running`` (work in flight)."""
+    found = await session.scalar(
+        select(HuntTurnORM.id)
+        .where(
+            HuntTurnORM.run_id == run_id,
+            HuntTurnORM.state.in_(("queued", "running")),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def _read_supervisor_or_log(engine: AsyncEngine, run_id: str) -> SupervisorState | None:
+    """The run's supervisor state, or ``None`` when it cannot be read.
+
+    Read-only (:func:`pwnproxy.services.pwnagent.supervisor.read_state` never
+    writes): a missing table or a read failure answers ``None`` -- the caller
+    publishes no ``next_attempt`` and a ``null`` ``usage.idle_turns`` instead
+    of an invented zero.
+    """
+    try:
+        return await read_state(engine, run_id)
+    except Exception:  # pragma: no cover - a read failure publishes nothing
+        logger.warning("could not read supervisor state of run %s", run_id, exc_info=True)
+        return None
 
 
 async def is_run_paused(engine: AsyncEngine, run_id: str) -> bool:
@@ -324,14 +393,21 @@ async def is_run_paused(engine: AsyncEngine, run_id: str) -> bool:
     return status == HuntStatus.PAUSED.value
 
 
+def _supervised_mode(mode: Any) -> bool:
+    """Whether *mode* is one the supervisor drives (``ask_me``/``yolo``)."""
+    return str(mode or "").strip().lower() in (MODE_ASK_ME, MODE_YOLO)
+
+
 def build_autonomy(
     run_item: dict[str, Any],
     *,
     state: str,
     resume_blocked_reason: str | None = None,
     usage: RunUsage | None = None,
+    supervisor: SupervisorState | None = None,
+    has_active_turn: bool = False,
 ) -> dict[str, Any]:
-    """The ``autonomy`` object of one run (contract section 1, part A).
+    """The ``autonomy`` object of one run (contract section 1).
 
     ``run_item`` is the hunt run dict (``status``, ``origin``, ``pause_by``,
     ``pause_reason``, ``pause_since``, ``end_reason``, ``run_mode``,
@@ -344,6 +420,15 @@ def build_autonomy(
     created before those columns existed. ``usage`` is the run's measured
     consumption (:func:`read_run_usage`) published as a plain object, or
     ``None`` when the caller could not measure it.
+
+    ``supervisor`` is the run's supervisor state
+    (:mod:`pwnproxy.services.pwnagent.supervisor`) when the caller could read
+    it, ``None`` otherwise. ``next_attempt`` is published ONLY while the run
+    is ``running`` with no turn queued or running and a mode the supervisor
+    drives (``ask_me``/``yolo``): in ``waiting``, ``pausing``, ``paused`` and
+    ``closed`` it is always ``None``. ``usage.idle_turns`` is the supervisor's
+    ``idle_turns`` for those modes and ``None`` without a supervisor state;
+    ``usage.requests`` stays ``None`` (not measured).
 
     ``resume_blocked_reason`` is the blocking reason the caller already knows
     (``other_run_active``) or the one of an enforced limit the run still
@@ -380,9 +465,23 @@ def build_autonomy(
         if status in TERMINAL_STATES
         else None
     )
+    mode = run_item.get("run_mode")
+    next_attempt: dict[str, Any] | None = None
+    if (
+        supervisor is not None
+        and state == STATE_RUNNING
+        and not has_active_turn
+        and _supervised_mode(mode)
+    ):
+        next_attempt = next_attempt_object(supervisor)
     usage_object: dict[str, Any] | None = None
     if usage is not None:
-        usage_object = {**usage.as_dict(), "idle_turns": None, "requests": None}
+        idle_turns = (
+            int(supervisor.idle_turns)
+            if supervisor is not None and _supervised_mode(mode)
+            else None
+        )
+        usage_object = {**usage.as_dict(), "idle_turns": idle_turns, "requests": None}
     return {
         "state": state,
         "state_label": label,
@@ -391,8 +490,8 @@ def build_autonomy(
         "resume_blocked_reason": effective_block if is_paused_state else None,
         "pause": pause,
         "end_reason": end_reason,
-        "mode": run_item.get("run_mode"),
-        "next_attempt": None,
+        "mode": mode,
+        "next_attempt": next_attempt,
         "limits": run_item.get("run_limits"),
         "usage": usage_object,
     }
@@ -429,20 +528,39 @@ async def autonomy_for_run(
     if str(run_item.get("origin") or "") != "pwnagent":
         return None
     status = str(run_item.get("status") or "")
+    run_id = str(run_item["id"])
     running = False
+    active_turn = False
     if status == HuntStatus.PAUSED.value:
         try:
             async with engine.connect() as conn:
-                running = await has_running_turn(conn, str(run_item["id"]))
+                running = await has_running_turn(conn, run_id)
         except Exception:  # pragma: no cover - a read failure answers paused
             logger.debug("could not read running turn for run %s", run_item.get("id"), exc_info=True)
-    state = derive_state(status, running_turn=running)
+    if status == HuntStatus.RUNNING.value:
+        try:
+            async with engine.connect() as conn:
+                active_turn = await has_active_turn(conn, run_id)
+        except Exception:  # pragma: no cover - a read failure answers running
+            logger.debug("could not read active turns for run %s", run_item.get("id"), exc_info=True)
+    supervisor = await _read_supervisor_or_log(engine, run_id)
+    state = derive_state_for(
+        status,
+        running_turn=running,
+        has_active_turn=active_turn,
+        waiting=bool(supervisor is not None and supervisor.waiting),
+    )
     blocked: str | None = None
     if state in (STATE_PAUSED, STATE_PAUSING) and active_other_run:
         blocked = "Another run is active; finish or pause it first"
-    usage = await _read_usage_or_log(engine, str(run_item["id"]))
+    usage = await _read_usage_or_log(engine, run_id)
     return build_autonomy(
-        run_item, state=state, resume_blocked_reason=blocked, usage=usage
+        run_item,
+        state=state,
+        resume_blocked_reason=blocked,
+        usage=usage,
+        supervisor=supervisor,
+        has_active_turn=active_turn,
     )
 
 
@@ -503,10 +621,10 @@ async def pause_run(
     """Pause one pwnagent run for a reason code, cutting the current step.
 
     Reusable internal pause: part A's route passes ``by="person"``,
-    ``reason="requested"``; part B (limits/supervisor) calls the very same
+    ``reason="requested"``; a limit or the supervisor calls the very same
     function with its own codes -- which is the only case that also emits the
     ``run_paused`` event (contract section 9: a person pause does not
-    announce). Currently UNWIRED for non-person reasons.
+    announce).
 
     Steps, in order:
 
@@ -633,6 +751,16 @@ async def resume_run(
         ) from None
     events: list[dict[str, Any]] = list(run_change.events)
     events.extend(resume_change.events)
+    if was_paused:
+        # A real resume clears the supervisor's counters of the pause (idle
+        # turns, retries, next step, waiting flag; the cursor only moves
+        # forward). A resume that did nothing because the run was already
+        # active never reaches this branch. Best effort: a reset that fails
+        # is logged and the resume goes on.
+        try:
+            await reset_state(engine, run_id)
+        except Exception:  # pragma: no cover - the resume goes on without a reset
+            logger.warning("could not reset supervisor state of run %s", run_id, exc_info=True)
     if was_paused and service is not None:
         # Undo the pause's cancel flag if the cut had not landed yet (resume
         # during ``pausing`` cancels the pause): the turn keeps running.
@@ -693,8 +821,10 @@ __all__ = [
     "cancel_launched_task_while_paused",
     "cancel_run_background_jobs",
     "derive_state",
+    "derive_state_for",
     "end_reason_object",
     "ensure_background_jobs_table",
+    "has_active_turn",
     "has_running_turn",
     "install_background_job_recorder",
     "is_run_paused",

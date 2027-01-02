@@ -626,6 +626,17 @@ async def _message_text(deps: OrchestratorDeps, run_id: str, ref: str) -> str | 
     return None
 
 
+#: Fixed server sentence the digest carries as the trigger text of a
+#: ``supervisor`` turn (the run supervisor woke the orchestrator: no work was
+#: queued). Server text, never a model's: the model reads it as what to do
+#: next. It has no ``trigger_ref``, so it is returned before that check.
+SUPERVISOR_TRIGGER_TEXT = (
+    "No work is queued. Review the board, blocked tasks, unreviewed results and "
+    "coverage gaps, then create the next tasks or finish the run. Do not repeat "
+    "finished work."
+)
+
+
 async def _resolve_trigger_text(
     deps: OrchestratorDeps,
     *,
@@ -642,7 +653,12 @@ async def _resolve_trigger_text(
     ``approval_decided`` -> approval request. An unknown trigger type falls
     back message -> task -> approval. Anything unresolvable yields ``None``
     and the digest still carries the raw ref.
+
+    A ``supervisor`` turn carries no ref at all: its text is the fixed server
+    sentence :data:`SUPERVISOR_TRIGGER_TEXT`, checked before the ``None`` ref.
     """
+    if trigger == "supervisor":
+        return SUPERVISOR_TRIGGER_TEXT
     if trigger_ref is None:
         return None
     if trigger == "human_message":
