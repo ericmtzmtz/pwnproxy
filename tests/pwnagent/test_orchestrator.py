@@ -164,6 +164,7 @@ class TestDigestCollection:
                     "findings",
                     "messages",
                     "pending_approvals",
+                    "person_waiting",
                     "run",
                     "scope",
                     "tasks",
@@ -330,6 +331,7 @@ class TestDigestCollection:
                     "findings",
                     "messages",
                     "pending_approvals",
+                    "person_waiting",
                     "run",
                     "scope",
                     "tasks",
@@ -1208,7 +1210,7 @@ class TestInvalidItemsAndLogging:
             messages = await _db_messages(env, run_id)
             expected_names = (
                 "ask_human, close_task, create_task, dispatch_task, finish_run, note, present, "
-                "relaunch_task, suggest_stop, update_candidate"
+                "relaunch_task, reply, suggest_stop, update_candidate"
             )
             assert result == _expected_result(
                 reply,
