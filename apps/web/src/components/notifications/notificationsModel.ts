@@ -65,6 +65,10 @@ export const EVENT_LABELS: Record<EventName, { label: string; hint: string }> = 
     label: "Run closed",
     hint: "The run finished, for whatever reason.",
   },
+  finding_created: {
+    label: "New finding",
+    hint: "PwnAgent saved a new finding.",
+  },
 };
 
 /** The label of the channel switch itself (`channels.<name>.enabled`). */

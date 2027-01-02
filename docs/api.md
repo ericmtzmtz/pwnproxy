@@ -3063,7 +3063,8 @@ The settings payload is exactly:
   "include_details": false,
   "events": {
     "approval_pending": true, "question": true, "brake": true,
-    "candidate_upheld": true, "turn_failed": true, "run_closed": true
+    "candidate_upheld": true, "turn_failed": true, "run_closed": true,
+    "finding_created": true
   },
   "channels": {
     "telegram": { "enabled": false, "ready": false, "reason": "Bot token is not set", "bot_token": { "set": false }, "chat_id": null },
@@ -3097,13 +3098,39 @@ The settings payload is exactly:
   `channel` it works even when the channel is switched off; an unknown `channel` is `422` with
   `field: "channel"` and `reason: "unknown_channel"`. It needs **no active session** (the
   configuration is global) and answers `403` for an `agent` token, `429` with `Retry-After` when
-  called again too fast. The body it sends says it is a test (`[pwnagent] Test notification
-  (this is a test, not a real alert)`) so it cannot be mistaken for a real `run_closed`.
-- **What leaves for the external channel**: always the event type, a short id and a local link
-  (`127.0.0.1`, opens only on this machine); with `include_details` also a title of up to 120
-  characters, mentions and links stripped, and only for `candidate_upheld` (the candidate's),
-  `approval_pending` and `question` (the task's) — `brake`, `turn_failed` and `run_closed` add
-  nothing. Never evidence, requests, responses, headers, the question text or secrets. A title is
+  called again too fast. The body it sends says it is a test (`✅ Test notification`, hint
+  `This is a test, not a real alert.`, footer `PwnAgent` with no id) so it cannot be mistaken for
+  a real `run_closed`.
+- **The seven events** (default on, each switched off with `events.<name>: false`):
+  `approval_pending`, `question`, `brake`, `candidate_upheld`, `turn_failed`, `run_closed` and
+  `finding_created` (a new finding saved by PwnAgent through `POST /api/v1/findings`). A stored
+  settings row from before `finding_created` existed already has it on.
+- **Message format.** Plain text (Discord, Slack, webhook `text`) is the event's heading and hint
+  on the first line, the detail, a footer and the link, separated by blank lines:
+
+  ```
+  🐞 New finding
+
+  High · shop.example.test · BOLA on order detail
+
+  PwnAgent · #6
+  http://127.0.0.1:17172/
+  ```
+
+  The raw event name and `[pwnagent]` no longer appear in the text; the webhook payload keeps
+  its `event` field. Telegram carries the same content as HTML (`parse_mode: "HTML"`): heading in
+  `<b>`, detail in `<blockquote>`, footer in `<i>`, link as plain text, every dynamic value
+  HTML-escaped; no inline buttons (Telegram refuses localhost button URLs). One heading/hint per
+  event (`🐞 New finding` for `finding_created`, `🏁 Run closed` for `run_closed`, ...). The link
+  points to `/pwnagent` for the six original events and to `/` (the Dashboard, where the Web UI
+  lists findings) for `finding_created`.
+- **What leaves for the external channel**: always the heading and hint, a short id and a local
+  link (`127.0.0.1`, opens only on this machine); with `include_details` the detail is a title
+  of up to 120 characters instead of the hint, mentions and links stripped, and only for
+  `candidate_upheld` (the candidate's), `approval_pending` and `question` (the task's) and
+  `finding_created` (`<Severity> · <host> · <technique>`, host only) - `brake`, `turn_failed` and
+  `run_closed` add nothing. Never evidence, requests, responses, headers, the question text or
+  secrets. A title is
   written by a model and may name the host, a path or the vulnerability; hidden/bidi characters,
   mentions and URLs are stripped in a loop until the text stops changing. Discord payloads carry
   `"allowed_mentions": {"parse": []}` (no mention can ping anyone).

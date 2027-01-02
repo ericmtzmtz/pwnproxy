@@ -58,6 +58,7 @@ function settings(over: Partial<NotificationSettings> = {}): NotificationSetting
       candidate_upheld: true,
       turn_failed: true,
       run_closed: true,
+      finding_created: true,
     },
     channels: {
       telegram: {
@@ -100,10 +101,18 @@ function draftOn(
 
 // ── contract surface ────────────────────────────────────────────────────────
 
-test("the six events are the contract's, in order, each with wording", () => {
+test("the seven events are the contract's, in order, each with wording", () => {
   assert.deepEqual(
     [...EVENT_NAMES],
-    ["approval_pending", "question", "brake", "candidate_upheld", "turn_failed", "run_closed"],
+    [
+      "approval_pending",
+      "question",
+      "brake",
+      "candidate_upheld",
+      "turn_failed",
+      "run_closed",
+      "finding_created",
+    ],
   );
   for (const name of EVENT_NAMES) {
     assert.ok(EVENT_LABELS[name].label.length > 0, `${name} needs a label`);
@@ -113,6 +122,8 @@ test("the six events are the contract's, in order, each with wording", () => {
   assert.equal(EVENT_LABELS.approval_pending.label, "Approval needed");
   // The event is the reviewer's `upheld` verdict, not a confirmed finding.
   assert.equal(EVENT_LABELS.candidate_upheld.label, "Candidate upheld by review");
+  assert.equal(EVENT_LABELS.finding_created.label, "New finding");
+  assert.equal(EVENT_LABELS.finding_created.hint, "PwnAgent saved a new finding.");
 });
 
 test("each channel has its own secret field, never cross-wired", () => {

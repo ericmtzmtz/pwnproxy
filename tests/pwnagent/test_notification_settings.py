@@ -411,6 +411,7 @@ class TestPayload:
                 "candidate_upheld": True,
                 "turn_failed": True,
                 "run_closed": True,
+                "finding_created": True,
             },
             "channels": {
                 "telegram": {

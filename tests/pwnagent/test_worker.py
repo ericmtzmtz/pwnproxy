@@ -930,7 +930,14 @@ class TestNotificationDelivery:
             await _wait_until(_sent_one)
             assert len(sent) == 1
             payload = json.loads(sent[0].content or b"{}")
-            assert "run_closed" in payload["text"]
+            assert payload["text"] == (
+                "🏁 Run closed\n"
+                "\n"
+                "The run has ended.\n"
+                "\n"
+                f"PwnAgent · #{env.run_id[:8]}\n"
+                "http://127.0.0.1:17172/pwnagent"
+            )
         finally:
             await worker.stop()
             _NotifSetup.reset()

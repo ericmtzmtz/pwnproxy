@@ -623,9 +623,17 @@ class TestTestRouteContract:
         import json as _json
 
         payload = _json.loads(simulated_transport.requests[0].content)
-        assert "Test notification" in payload["text"]
-        assert "not a real alert" in payload["text"]
+        assert payload["text"] == (
+            "✅ Test notification\n"
+            "\n"
+            "This is a test, not a real alert.\n"
+            "\n"
+            "PwnAgent\n"
+            "http://127.0.0.1:17172/pwnagent"
+        )
         assert "Run closed" not in payload["text"]
+        # The probe carries no short id: no ``· #`` footer.
+        assert "· #" not in payload["text"]
 
     def test_an_ascii_invalid_token_is_422(self, notif_app):
         """A unicode digit/letter is refused before it becomes a quoted URL (point 8)."""
