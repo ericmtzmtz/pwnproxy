@@ -29,6 +29,7 @@ from typing import Any
 from mitmproxy.options import Options
 from mitmproxy.tools.dump import DumpMaster
 
+from pwnproxy.services.proxy.addons.session_headers import SessionHeadersAddon
 from pwnproxy.services.proxy.addons.storage import StorageAddon
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.bus.transports.tcp_bridge import TcpBridgeServer
@@ -36,6 +37,7 @@ from pwnproxy.shared.flow_filter import FlowFilter
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.parent_channel import ParentChannel
 from pwnproxy.shared.ports import DEFAULT_PROXY_PORT
+from pwnproxy.shared.session_headers import set_session_headers_provider
 
 logger = logging.getLogger("proxy_worker")
 
@@ -193,6 +195,13 @@ class ProxyWorker:
 
         flow_filter = self._flow_filter
         assert flow_filter is not None
+        # Identification headers must be on the request BEFORE the relay and
+        # the storage capture it, so the stored flow shows what was sent.
+        # The provider reads the live ``_scope_config``: a later
+        # ``scope.updated`` replaces ``_scope_config`` and the next request
+        # picks the new headers without touching the addon list.
+        set_session_headers_provider(lambda: self._scope_config)
+        self._master.addons.add(SessionHeadersAddon())
         self._master.addons.add(BridgeRelay(self._bridge, flow_filter))
 
         db_path = getattr(self._args, "db_path", None)

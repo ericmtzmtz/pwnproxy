@@ -208,7 +208,12 @@ class TestScopeAPI:
         app.state.session_manager.save.assert_awaited_once()
         crawler.send_to_worker.assert_called_once_with(
             "scope.updated",
-            {"in_scope": ["https://burp.example/*"], "out_of_scope": [], "enabled": True},
+            {
+                "in_scope": ["https://burp.example/*"],
+                "out_of_scope": [],
+                "enabled": True,
+                "request_headers": {},
+            },
         )
 
     def test_import_burp_unconvertible_exclude_returns_422_and_keeps_scope(self, scope_client):

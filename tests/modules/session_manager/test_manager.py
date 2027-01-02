@@ -44,6 +44,7 @@ class TestScopeConfig:
             "enabled": True,
             "in_scope": ["*.target.com"],
             "out_of_scope": ["https://ads.target.com"],
+            "request_headers": {"X-Bugcrowd-Username": "me@bugcrowdninja.com"},
         }
         scope = ScopeConfig(data)
         assert scope.to_dict() == data
@@ -60,6 +61,12 @@ class TestScopeConfig:
         result = scope.to_dict()
         assert "include_subdomains" not in result
         assert "ports" not in result
+        assert result == {
+            "enabled": True,
+            "in_scope": ["*.target.com"],
+            "out_of_scope": [],
+            "request_headers": {},
+        }
 
 
 class TestScopePatternCandidates:
@@ -164,3 +171,60 @@ class TestUpdateScopeOwnerAPI:
         m._on_scope_change = AsyncMock(side_effect=RuntimeError("boom"))
         result = await m.update_scope({"enabled": False})
         assert result["enabled"] is False
+
+    @pytest.mark.asyncio
+    async def test_update_scope_without_request_headers_keeps_them(self, monkeypatch, tmp_path):
+        headers = {"X-Bugcrowd-Username": "me@bugcrowdninja.com"}
+        m = self._manager(monkeypatch, tmp_path)
+        m.scope = ScopeConfig({"enabled": True, "in_scope": ["https://x.com/*"], "request_headers": headers})
+
+        result = await m.update_scope({"in_scope": ["https://y.com/*"], "enabled": True})
+        assert (result["in_scope"], result["request_headers"]) == (["https://y.com/*"], headers)
+        assert m.scope.request_headers == headers
+
+        # An explicit {} clears them, and they stay cleared after an omission.
+        result = await m.update_scope({"request_headers": {}})
+        assert result["request_headers"] == {}
+        result = await m.update_scope({"enabled": True})
+        assert result["request_headers"] == {}
+
+    @pytest.mark.asyncio
+    async def test_update_scope_null_request_headers_keeps_them(self, monkeypatch, tmp_path):
+        headers = {"X-Bugcrowd-Username": "me@bugcrowdninja.com"}
+        m = self._manager(monkeypatch, tmp_path)
+        m.scope = ScopeConfig({"enabled": True, "in_scope": ["https://x.com/*"], "request_headers": headers})
+
+        result = await m.update_scope({"in_scope": ["https://y.com/*"], "request_headers": None})
+        assert result["request_headers"] == headers
+        assert m.scope.request_headers == headers
+
+    def test_scope_file_round_trip_and_second_session_does_not_inherit_headers(self, tmp_path):
+        """scope.json keeps its headers on save; a second session reads its own."""
+        import json
+
+        headers_a = {"X-Bugcrowd-Username": "me@bugcrowdninja.com"}
+        headers_b = {"X-Other-Program": "b@bugcrowdninja.com"}
+        for name, data in (("a", headers_a), ("b", headers_b)):
+            folder = tmp_path / name
+            folder.mkdir(parents=True)
+            (folder / "scope.json").write_text(
+                json.dumps(
+                    {
+                        "enabled": True,
+                        "in_scope": ["https://app.example.test/*"],
+                        "out_of_scope": [],
+                        "request_headers": data,
+                    }
+                )
+            )
+
+        # Reading each folder's scope.json (what SessionManager.load does).
+        scope_a = ScopeConfig(json.loads((tmp_path / "a" / "scope.json").read_text()))
+        assert scope_a.request_headers == headers_a
+        scope_b = ScopeConfig(json.loads((tmp_path / "b" / "scope.json").read_text()))
+        assert scope_b.request_headers == headers_b
+
+        # Saving session a writes back the same key, and its dict is a copy.
+        written = scope_a.to_dict()
+        written["request_headers"]["Injected"] = "x"
+        assert scope_a.request_headers == headers_a
