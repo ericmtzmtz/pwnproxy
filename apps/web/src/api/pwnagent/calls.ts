@@ -148,8 +148,11 @@ async function sendRunControl(
   return res.json() as Promise<PwnAgentRunResponse>;
 }
 
-/** One failed pause/resume/redispatch answer as `PwnAgentRunControlError`. */
-async function runControlError(res: Response): Promise<PwnAgentRunControlError> {
+/**
+ * One failed pause/resume/redispatch/limits answer as
+ * `PwnAgentRunControlError` (`409 {code, text}`, plain-text `404`/`403`).
+ */
+export async function runControlError(res: Response): Promise<PwnAgentRunControlError> {
   const err = (await res.json().catch(() => null)) as { detail?: unknown } | null;
   const parts = errorParts(err?.detail);
   return new PwnAgentRunControlError({

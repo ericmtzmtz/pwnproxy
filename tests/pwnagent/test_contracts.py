@@ -175,6 +175,7 @@ class TestActionVocabulary:
                 {
                     "create_task",
                     "dispatch_task",
+                    "relaunch_task",
                     "ask_human",
                     "present",
                     "update_candidate",

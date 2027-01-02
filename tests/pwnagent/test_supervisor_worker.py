@@ -408,9 +408,12 @@ class TestSupervisorLeavesTaskResultToTheWorker:
         await worker.start()
         try:
             await _wait_until(lambda: _turn_state(env, kick, "done"))
-            await _wait_until(
-                lambda: _has_turn(env, "task_result", str(task_id))
-            )
+            # The worker's poll claims the queued ``task_result`` turn right
+            # away, so wait for it to END (``done``) instead of catching it
+            # mid-flight (it may already be ``running``): a settled turn
+            # proves the worker ran it and the supervisor queued no
+            # ``supervisor`` turn next to it.
+            await _wait_until(lambda: _has_done_turn(env, "task_result", task_id))
         finally:
             await _stop_worker(worker, env)
 
@@ -419,13 +422,15 @@ class TestSupervisorLeavesTaskResultToTheWorker:
             (t["trigger"], t["trigger_ref"], t["state"]) for t in turns
         ] == [
             ("kickoff", None, "done"),
-            ("task_result", task_id, "queued"),
+            ("task_result", task_id, "done"),
         ]
 
 
-async def _has_turn(env: _Env, trigger: str, trigger_ref: str) -> bool:
+async def _has_done_turn(env: _Env, trigger: str, trigger_ref: str) -> bool:
     return any(
-        t["trigger"] == trigger and t["trigger_ref"] == trigger_ref
+        t["trigger"] == trigger
+        and t["trigger_ref"] == trigger_ref
+        and t["state"] == "done"
         for t in await _turns(env)
     )
 

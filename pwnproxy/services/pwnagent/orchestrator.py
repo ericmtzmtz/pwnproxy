@@ -45,6 +45,7 @@ from pwnproxy.services.hunt.service import (
     HuntService,
 )
 from pwnproxy.services.hunt.storage import utc_now_iso
+from pwnproxy.services.pwnagent.autonomy import _supervised_mode
 from pwnproxy.services.pwnagent.brake import record_suggest_stop
 from pwnproxy.services.pwnagent.contracts import (
     ACTION_NAMES,
@@ -54,6 +55,7 @@ from pwnproxy.services.pwnagent.contracts import (
 )
 from pwnproxy.services.pwnagent.evidence_handover import MAX_EVIDENCE_TASKS
 from pwnproxy.services.pwnagent.memory import DIGEST_LIMIT, DIGEST_TEXT_CHARS
+from pwnproxy.services.pwnagent.redispatch import NOT_BLOCKED_CODE, RedispatchRefused
 from pwnproxy.services.pwnagent.run_finish import finish_blockers, finish_refusal_text
 from pwnproxy.services.pwnagent.run_limits import MODE_YOLO
 from pwnproxy.services.pwnagent.service import (
@@ -72,7 +74,7 @@ from pwnproxy.services.pwnagent.task_lines import (
     reopen_verdict,
 )
 from pwnproxy.services.pwnagent.task_lines import digest_section as lines_digest_section
-from pwnproxy.services.pwnagent.task_variety import task_variety
+from pwnproxy.services.pwnagent.task_variety import class_cap_refusal, task_variety
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM
 from pwnproxy.services.pwnagent.verification import (
     REVIEWER_ROLE,
@@ -170,8 +172,26 @@ YOLO_NO_DECISION_BODY = "The orchestrator did not decide; the run continues with
 #: Literal rejection reason for a second ``ask_human`` in a YOLO follow-up:
 #: the follow-up exists to decide, never to ask again.
 YOLO_ASK_HUMAN_REJECTED = "no person is available in yolo mode"
+#: Literal rejection reason for any ``suggest_stop`` of a run in a mode the
+#: supervisor drives (``ask_me``/``yolo``): nobody will answer that brake
+#: question, so it is refused before anything is posted.
+SUGGEST_STOP_NO_PERSON_REJECTED = (
+    "nobody will answer; close with `finish_run` if nothing is pending, "
+    "otherwise create, relaunch or close tasks"
+)
 #: Author label of the server's own answer in the chat history.
 YOLO_ANSWER_AUTHOR = "orchestrator-mode"
+
+#: How many times the orchestrator may relaunch the SAME task over the run
+#: (``relaunch_task``). Each relaunch is recorded as one ``hunt_events`` row
+#: through :meth:`PwnAgentService.log_rejected_action` with the detail
+#: :data:`RELAUNCH_MARKER` below, so the count is read back from data already
+#: stored (no new column, no new table). A person's relaunch (the board
+#: route) writes no such row and never counts against this cap.
+_MAX_RELAUNCHES_PER_TASK = 2
+#: Detail prefix of the event that records one orchestrator relaunch; the
+#: stored form is ``orchestrator_relaunched: <task_id>: <reason>``.
+RELAUNCH_MARKER = "orchestrator_relaunched: "
 
 #: Closed field vocabulary per action (D5 table): it records which fields each
 #: action reads. Amendment of 31-dic-2026: a field outside its action's set is
@@ -196,9 +216,11 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
             "review",
             "candidate_id",
             "reopen_evidence_task_ids",
+            "focus_reason",
         }
     ),
     "dispatch_task": frozenset({"action", "task_id"}),
+    "relaunch_task": frozenset({"action", "task_id", "reason"}),
     "ask_human": frozenset({"action", "question", "task_id"}),
     "present": frozenset(
         {"action", "type", "title", "body", "candidate_id", "finding_id", "evidence_flow_ids", "next"}
@@ -223,6 +245,7 @@ _TEXT_CAPS: dict[str, int] = {
     "summary": 8 * 1024,
     "body": 8 * 1024,
     "reason": 2 * 1024,
+    "focus_reason": 500,
 }
 
 _ACTIONS_GUIDANCE = """\
@@ -243,7 +266,7 @@ bytes>, "budget": <optional integer 0..1000>, "priority": <optional integer \
 0..100; lower runs first>, "dispatch": <optional true/false>, "review": \
 <optional true/false>, "candidate_id": <optional integer: a chain \
 candidate of this run>, "evidence_task_ids": <optional list of up to 10 \
-earlier task ids of this run>} \
+earlier task ids of this run>, "focus_reason": <optional, max 500 bytes>} \
 -- creates a proposed task; with "dispatch": true the task also starts \
 running in this same turn. "acceptance" is required: the specialist MUST \
 answer every criterion when closing with finish_task (met yes|no|unknown + \
@@ -252,6 +275,11 @@ true asks for an independent review when the task closes clean (a candidate \
 always gets one). "candidate_id" binds the task to a hunt chain candidate \
 already proposed in this run (an unknown id is rejected). The "reviewer" \
 role is not assignable here: reviews are created and dispatched by code. \
+A class cap refuses a task once one failure class takes more than 40 % of \
+the run's counted tasks (from 10 tasks): give a non-empty "focus_reason" \
+to create it anyway (a person asked for that class, or the untested \
+classes do not apply) and the reason is posted as a chat note; when it was \
+not needed it is ignored silently. \
 List in "evidence_task_ids" the earlier tasks whose stored results this \
 task builds on (validation, reporting): the specialist's first prompt shows \
 their title, role, status and stored summary. Use it whenever a task \
@@ -259,6 +287,13 @@ depends on work another task already did instead of repeating that work; \
 ids must be tasks of this run that exist right now.
 - {"action": "dispatch_task", "task_id": <required>} -- starts a proposed \
 task (full id or the 8-character prefix shown in the digest).
+- {"action": "relaunch_task", "task_id": <required>, "reason": <required, \
+max 2048 bytes>} -- returns a BLOCKED task to proposed keeping its saved \
+progress and dispatches it again in this same turn (full id or the \
+8-character prefix shown in the digest). Relaunch only when the cause of the \
+block is gone or was temporary, and say in "reason" what changed. At most 2 \
+orchestrator relaunches per task: at the cap, close the task with close_task \
+or create a different one instead.
 - {"action": "ask_human", "question": <required>, "task_id": <optional>} -- \
 posts a question to the human; with "task_id" that task starts waiting.
 - {"action": "present", "type": <required: "candidate"|"finding"|"summary">, \
@@ -283,7 +318,10 @@ message from you to the chat.
 - {"action": "suggest_stop", "reason": <required, max 2048 bytes>} -- tells \
 the run you believe it is no longer making progress. One suggestion alone \
 changes nothing: only a SECOND consecutive suggest_stop (no other action of \
-yours in between) asks a human to decide whether the run continues.
+yours in between) asks a human to decide whether the run continues. In a run \
+nobody answers (yolo/ask_me) every suggest_stop is refused: close the \
+run with finish_run if nothing is pending, otherwise create, relaunch or \
+close tasks.
 - {"action": "finish_run", "summary": <required, max 8192 bytes>} -- closes \
 the run as completed when the work is done: the summary is the run's final \
 report. Use it when the work is complete. It is refused while tasks, \
@@ -330,11 +368,15 @@ the classes with zero tasks. Look at it before creating tasks. When one \
 class concentrates the recent tasks and some untested classes apply to this \
 target, make the next task cover another class. Confirming a finding is not \
 a reason to keep going with the same class. Do not create a task for a \
-class that does not apply to the target just to fill the list. A person's \
-instruction (for example, focusing on one class) or a restriction in \
-`run.goal` comes before this rule. `untested` is a rough guide: it is \
-computed from task titles and text, so it is not a claim that the target \
-was or was not tested for that class.
+class that does not apply to the target just to fill the list. Code \
+holds this line: once the run has 10 counted tasks, a task that would push \
+its class past 40 % is refused unless it carries a non-empty \
+`focus_reason` (max 500 bytes); that reason is posted as a chat note, and \
+when it was not needed it is ignored silently. A person's instruction \
+(for example, focusing on one class) or a restriction in `run.goal` comes \
+before this rule. `untested` is a rough guide: it is computed from task \
+titles and text, so it is not a claim that the target was or was not \
+tested for that class.
 - `session_identities` lists the captured sessions per in-scope origin, as \
 labels decoded from tokens the target issued: `label`, how many flows carry \
 it and `latest_flow_id`, a flow that carries that session and can be used as \
@@ -1668,6 +1710,9 @@ class _TurnContext:
     role_by_key: dict[str, AgentRecord]
     tasks: list[dict[str, Any]]
     candidates: list[dict[str, Any]]
+    #: The claimed turn executing this reply, when the caller has it; carried
+    #: into every rejected-action event so the log names its turn.
+    turn_id: int | None = None
     applied: list[AppliedAction] = field(default_factory=list)
     rejected: list[RejectedAction] = field(default_factory=list)
     dispatched: list[str] = field(default_factory=list)
@@ -1717,7 +1762,7 @@ async def _record_rejection(ctx: _TurnContext, index: int, action: str, reason: 
     """Append one rejection and mirror it into ``hunt_events`` (D5)."""
     ctx.rejected.append(RejectedAction(index=index, action=action, reason=reason))
     await ctx.deps.pwnagent.log_rejected_action(
-        ctx.run_id, detail=f"orchestrator_rejected: {action}: {reason}"
+        ctx.run_id, detail=f"orchestrator_rejected: {action}: {reason}", turn_id=ctx.turn_id
     )
 
 
@@ -1734,6 +1779,7 @@ async def _record_ignored_fields(ctx: _TurnContext, action: str, keys: Sequence[
     await ctx.deps.pwnagent.log_rejected_action(
         ctx.run_id,
         detail=f"orchestrator_ignored_field: {action}: {shown}{more} unknown field(s) ignored",
+        turn_id=ctx.turn_id,
     )
 
 
@@ -1767,6 +1813,24 @@ def _optional_string(item: dict[str, Any], name: str) -> str | None:
     if not isinstance(value, str):
         raise _RejectAction(f"invalid action: {name} must be a string")
     return value.strip() or None
+
+
+def _optional_focus_reason(item: dict[str, Any]) -> str | None:
+    """Optional ``focus_reason``: absent when missing/null, never blank.
+
+    Unlike :func:`_optional_string`, a present-but-blank value is rejected
+    (the contract says a non-empty text is what lifts the class cap), so an
+    empty string cannot silently fall through to the cap check.
+    """
+    if "focus_reason" not in item or item["focus_reason"] is None:
+        return None
+    value = item["focus_reason"]
+    if not isinstance(value, str):
+        raise _RejectAction("invalid action: focus_reason must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise _RejectAction("invalid action: focus_reason must not be empty")
+    return stripped
 
 
 def _required_enum(item: dict[str, Any], name: str, allowed: Sequence[str]) -> str:
@@ -2115,6 +2179,7 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
     hypothesis = _optional_string(item, "hypothesis")
     request_text = _optional_string(item, "request")
     expected = _optional_string(item, "expected")
+    focus_reason = _optional_focus_reason(item)
     priority = _priority_value(item)
     dispatch = _optional_bool(item, "dispatch")
     review = _optional_bool(item, "review")
@@ -2148,6 +2213,7 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
         ("hypothesis", hypothesis),
         ("request", request_text),
         ("expected", expected),
+        ("focus_reason", focus_reason),
     ):
         _check_text_size(field_name, value)
     evidence_ids = _evidence_task_ids(ctx, item)
@@ -2227,6 +2293,26 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
             reopen_ids_to_store = list(reopen_ids)
     if not allowed:
         raise _RejectAction(verdict_reason or "line refused")
+    # F11 class cap: code holds the spread the prompt's ``variety`` rule asks
+    # for. Checked after field validation and the repeat cutoff, before any
+    # write; ``ctx.tasks`` already holds this turn's earlier creations, so a
+    # second task of the same class in one reply sees the first. A task
+    # bound to a candidate is exempt: validating a candidate is not
+    # exploring. ``focus_reason`` (already size-checked above) is the
+    # documented way past the cap and leaves a chat note saying it was used.
+    focus_cap_note: str | None = None
+    if candidate_id is None:
+        cap_refusal = class_cap_refusal(
+            ctx.tasks,
+            role=role,
+            title=title,
+            hypothesis=hypothesis,
+            request=request_text,
+        )
+        if cap_refusal is not None:
+            if focus_reason is None:
+                raise _RejectAction(cap_refusal)
+            focus_cap_note = f"class cap override: {focus_reason}"
     try:
         change = await ctx.deps.pwnagent.create_task(
             ctx.run_id,
@@ -2262,6 +2348,21 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
     ctx.tasks.append(task)
     task_id = str(task["id"])
     ctx.applied.append(AppliedAction(index=index, action="create_task", ref=task_id))
+    if focus_cap_note is not None:
+        # Same mechanism as the ``note`` action: a chat message from the
+        # orchestrator, not a separate applied action.
+        try:
+            await ctx.deps.pwnagent.post_message(
+                ctx.run_id,
+                author_kind="agent",
+                author="orchestrator",
+                kind="text",
+                body=focus_cap_note,
+            )
+        except FieldTooLarge:
+            pass
+        except (PwnAgentRunTerminal, HuntRunTerminal):
+            raise _RunClosed() from None
     if dispatch:
         try:
             await ctx.deps.pwnagent.patch_task(task_id, status="in_progress")
@@ -2347,6 +2448,114 @@ async def _dispatch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) ->
         task["acceptance"] = derived_acceptance
     ctx.applied.append(AppliedAction(index=index, action="dispatch_task", ref=full_id))
     ctx.dispatched.append(full_id)
+
+
+async def _orchestrator_relaunches(ctx: _TurnContext) -> dict[str, int]:
+    """How many times the orchestrator already relaunched each task of the run.
+
+    Read from the ``hunt_events`` log the relaunch itself writes (see
+    :data:`RELAUNCH_MARKER`): one ``progress`` event per relaunch, detail
+    ``orchestrator_relaunched: <task_id>: <reason>``. The count is keyed by
+    the FULL task id, which is what the event stores.
+
+    A failed read raises :class:`_RejectAction` instead of returning a partial
+    count: a partial count would let an exhausted task be relaunched again.
+    The caller never writes anything on that rejection.
+    """
+    marker = RELAUNCH_MARKER.strip()
+    counts: dict[str, int] = {}
+    after_id = 0
+    try:
+        while True:
+            page = (
+                await ctx.deps.hunt.list_events(
+                    run_id=ctx.run_id, after_id=after_id, limit=_MESSAGE_WALK_PAGE
+                )
+            ).item["events"]
+            if not page:
+                return counts
+            for event in page:
+                payload = event.get("payload")
+                detail = (
+                    payload.get("detail")
+                    if isinstance(payload, dict) and isinstance(payload.get("detail"), str)
+                    else None
+                )
+                if not detail or not detail.startswith(marker):
+                    continue
+                task_ref = detail[len(marker) :].split(": ", 1)[0].strip()
+                if task_ref:
+                    counts[task_ref] = counts.get(task_ref, 0) + 1
+            next_after_id = int(page[-1]["id"])
+            if next_after_id <= after_id:
+                return counts
+            after_id = next_after_id
+    except Exception:
+        logger.warning(
+            "could not read the run %s event log to count relaunches",
+            ctx.run_id,
+            exc_info=True,
+        )
+        raise _RejectAction("could not check the relaunch limit; try again later") from None
+
+
+async def _relaunch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    """Return a blocked task to proposed and dispatch it again (one action).
+
+    The ``blocked -> proposed`` move is the board's own rule: it goes through
+    :meth:`PwnAgentService.redispatch_task`, which keeps ``agent_state`` (the
+    specialist resumes from its checkpoint) and refuses with
+    :class:`~pwnproxy.services.pwnagent.redispatch.RedispatchRefused` when the
+    task is not blocked or the run is closed. The dispatch half is the same
+    helper ``dispatch_task`` uses, so the scope verdict, the repeat cutoff and
+    the acceptance derivation for a lead apply identically.
+
+    The relaunch is recorded as one event right after ``redispatch_task``
+    (before the dispatch half): once the task is back to ``proposed`` the
+    attempt already counts, even if the dispatch is then refused (scope, line
+    exhausted). :func:`_orchestrator_relaunches` reads those events to cap the
+    orchestrator at ``_MAX_RELAUNCHES_PER_TASK`` per task.
+    """
+    task_id = _required_string(item, "task_id")
+    reason = _required_string(item, "reason")
+    _check_text_size("reason", reason)
+    task = _resolve_task(ctx.tasks, task_id)
+    if task is None:
+        raise _RejectAction("unknown task")
+    # Only a blocked task can be relaunched (the person-facing rule, read from
+    # the same helper as the board route). The task pool holds this run's
+    # tasks only, so another run's task is "unknown task" above.
+    if str(task.get("status")) != TaskStatus.BLOCKED.value:
+        raise _RejectAction("task is not blocked")
+    full_id = str(task["id"])
+    already = (await _orchestrator_relaunches(ctx)).get(full_id, 0)
+    if already >= _MAX_RELAUNCHES_PER_TASK:
+        raise _RejectAction(
+            f"relaunch limit reached ({_MAX_RELAUNCHES_PER_TASK} per task): "
+            "close this task with close_task or create a different one instead"
+        )
+    try:
+        await ctx.deps.pwnagent.redispatch_task(full_id)
+    except PwnAgentTaskNotFound:
+        raise _RejectAction("unknown task") from None
+    except RedispatchRefused as refused:
+        if refused.code == NOT_BLOCKED_CODE:
+            raise _RejectAction("task is not blocked") from None
+        raise _RunClosed() from None
+    except (PwnAgentRunTerminal, HuntRunTerminal):
+        raise _RunClosed() from None
+    task["status"] = TaskStatus.PROPOSED.value
+    # Recorded right after the blocked -> proposed move, BEFORE the dispatch:
+    # the task is already back to proposed, so the attempt counts even when
+    # the dispatch half is refused below.
+    await ctx.deps.pwnagent.log_rejected_action(
+        ctx.run_id, detail=f"{RELAUNCH_MARKER}{full_id}: {reason}"
+    )
+    await _dispatch_task(ctx, index, {"action": "dispatch_task", "task_id": full_id})
+    # The dispatch helper records its own AppliedAction (the dispatch half is
+    # the same code path); the action the model emitted is this one, so the
+    # last applied record is relabelled.
+    ctx.applied[-1] = AppliedAction(index=index, action="relaunch_task", ref=full_id)
 
 
 async def _ask_human(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
@@ -2571,9 +2780,23 @@ async def _suggest_stop(ctx: _TurnContext, index: int, item: dict[str, Any]) -> 
     run's coverage gaps in the question a person reads before deciding. The
     gaps come from the same server-computed coverage as the digest; when the
     session has no map, nothing is added (``"no data"``, never ``0 %``).
+
+    A run in a mode the supervisor drives (``ask_me``/``yolo``) has nobody to
+    answer that brake: every ``suggest_stop`` (the first too, whose marker
+    already promises a person) is refused before anything is written -- no
+    marker, no question, no brake. ``supervised`` and a run without a mode
+    keep the behaviour above exactly. The mode verdict is
+    :func:`...autonomy._supervised_mode`, the one the autonomy object uses.
+    A question already open before the run had this mode is not touched.
     """
     reason = _required_string(item, "reason")
     _check_text_size("reason", reason)
+    if _supervised_mode(ctx.run_mode):
+        # In ``ask_me``/``yolo`` nobody will answer the brake this suggestion
+        # leads to (the first one already promises a person, the second posts
+        # the question): refused before anything is written -- no marker, no
+        # question, no brake.
+        raise _RejectAction(SUGGEST_STOP_NO_PERSON_REJECTED)
     gaps: list[dict[str, str]] | None = None
     if ctx.deps.get_cartographer is not None:
         coverage = await _collect_coverage(
@@ -2732,6 +2955,8 @@ async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
         await _create_task(ctx, index, item)
     elif name == "dispatch_task":
         await _dispatch_task(ctx, index, item)
+    elif name == "relaunch_task":
+        await _relaunch_task(ctx, index, item)
     elif name == "ask_human":
         await _ask_human(ctx, index, item)
     elif name == "present":
@@ -3022,6 +3247,7 @@ async def run_orchestrator_turn(
     trigger: str,
     trigger_ref: str | None,
     max_parallel_tasks: int,
+    turn_id: int | None = None,
 ) -> OrchestratorTurnResult:
     """Run one orchestrator turn: digest, one LLM call, validated actions.
 
@@ -3092,6 +3318,8 @@ async def run_orchestrator_turn(
         trigger_ref: Id of the message/task/approval that triggered it.
         max_parallel_tasks: Configured ceiling on concurrently running
             specialist loops, reported in the digest ``capacity`` section.
+        turn_id: The claimed turn's id, when the caller has it; published on
+            every rejected-action event of this turn.
 
     Returns:
         Applied/rejected actions, dispatched task ids, every paid
@@ -3195,6 +3423,7 @@ async def run_orchestrator_turn(
     ctx = _TurnContext(
         deps=deps,
         run_id=run_id,
+        turn_id=turn_id,
         role_by_key={agent.key: agent for agent in catalog},
         tasks=[dict(task) for task in inputs.tasks],
         candidates=[dict(candidate) for candidate in inputs.candidates],

@@ -105,6 +105,10 @@ from pwnproxy.services.pwnagent.step_budget import (
     steps_available_text,
     steps_remaining_message,
 )
+from pwnproxy.services.pwnagent.task_steps import (
+    next_attempt_number,
+    record_task_steps,
+)
 from pwnproxy.services.pwnagent.tool_contract import (
     AskHumanArgs,
     FinishReviewArgs,
@@ -453,6 +457,13 @@ class _LoopState:
     #: per-task cap) was already offered. Persisted with the checkpoint so a
     #: restart mid-task never grants a second one.
     cost_last_call_spent: bool = False
+    #: Which attempt of the task this conversation belongs to (see
+    #: :mod:`pwnproxy.services.pwnagent.task_steps`): assigned when the
+    #: conversation is created and carried by the checkpoint, so a resumed
+    #: task keeps its own and a relaunched one (fresh ``agent_state``) gets
+    #: the next number. ``None`` only on a checkpoint saved before this
+    #: existed; ``run`` assigns one then.
+    attempt: int | None = None
 
 
 @dataclass
@@ -851,6 +862,7 @@ def _serialize_state(state: _LoopState) -> dict[str, Any]:
         "bad_streak": state.bad_streak,
         "invalid_closes": state.invalid_closes,
         "cost_last_call_spent": state.cost_last_call_spent,
+        "attempt": state.attempt,
         "model": state.model,
         "pending": _pending_to_dict(state.pending) if state.pending is not None else None,
     }
@@ -888,6 +900,11 @@ def _load_state(raw: Any) -> _LoopState:
         bad_streak=int(raw.get("bad_streak", 0)),
         invalid_closes=int(raw.get("invalid_closes", 0)),
         cost_last_call_spent=bool(raw.get("cost_last_call_spent", False)),
+        attempt=(
+            int(raw["attempt"])
+            if isinstance(raw.get("attempt"), int) and not isinstance(raw.get("attempt"), bool)
+            else None
+        ),
         model=raw.get("model"),
         pending=_pending_from_dict(pending_raw) if pending_raw is not None else None,
     )
@@ -1004,6 +1021,9 @@ class SpecialistLoop:
         # lazily (D1: the same resolution the published ``model_route`` uses).
         self._llm_settings = llm_settings
         self._model_catalog = model_catalog
+        # task_id -> run_id, filled by run() so the step record never needs an
+        # extra board read on the checkpoint path.
+        self._task_run_ids: dict[str, str] = {}
 
     # -- prompt ----------------------------------------------------------------
 
@@ -1603,13 +1623,74 @@ class SpecialistLoop:
         await self._service.patch_task(task_id, agent_state=sanitized)
 
     async def _try_save(self, state: _LoopState, task_id: str, ctx: _RunContext) -> LoopResult | None:
-        """Save, or return the BLOCKED result a too-large checkpoint produces."""
+        """Save, or return the BLOCKED result a too-large checkpoint produces.
+
+        The step record (:func:`_record_steps`) is appended AFTER the
+        checkpoint attempt -- saved, too large or failed alike -- so it covers
+        every exit the checkpoint covers: close, pause, block and cancel.
+        """
         try:
             await self._save_state(state, task_id)
         except _StateTooLarge:
             logger.warning("agent_state too large for task %s; refusing to write it", task_id)
+            await self._record_steps(state, task_id)
             return self._make_result(state, ctx, LoopOutcome.BLOCKED, reason="agent_state too large")
+        await self._record_steps(state, task_id)
         return None
+
+    async def _record_steps(self, state: _LoopState, task_id: str) -> None:
+        """Append what the specialist did to ``pwnagent_task_steps``.
+
+        Best effort by design: a recording failure is a warning, never a task
+        outcome -- the task ends exactly as it would have without it.
+        """
+        attempt = state.attempt
+        if attempt is None:  # pragma: no cover - run() assigns one before saving
+            return
+        try:
+            run_id = await self._task_run_id(task_id)
+            if run_id is None:
+                return
+            await record_task_steps(
+                self._service.engine,
+                run_id=run_id,
+                task_id=task_id,
+                attempt=attempt,
+                history=state.history,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "could not record pwnagent task steps (task=%s attempt=%s)",
+                task_id,
+                attempt,
+                exc_info=True,
+            )
+
+    async def _task_run_id(self, task_id: str) -> str | None:
+        """The run id of *task_id*, from the cache ``run()`` fills first."""
+        cache = getattr(self, "_task_run_ids", None)
+        if cache is None:
+            cache = {}
+            self._task_run_ids = cache
+        cached = cache.get(task_id)
+        if cached is not None:
+            return cached
+        task = await self._run_task_getter(task_id)
+        if task is None:
+            return None
+        run_id = str(task.get("run_id") or "")
+        cache[task_id] = run_id
+        return run_id
+
+    async def _run_task_getter(self, task_id: str) -> dict[str, Any] | None:
+        """The task row, for the step record's ``run_id`` when the cache is cold."""
+        try:
+            return (await self._service.get_task(task_id)).item
+        except Exception:  # pragma: no cover - one extra read, best effort
+            logger.debug("could not read the run id of task %s", task_id, exc_info=True)
+            return None
 
     async def _emit_scope_refused(self, refusal: ScopeRefusal) -> None:
         """Notify the caller of one refused call; callback errors are logged."""
@@ -2285,6 +2366,9 @@ class SpecialistLoop:
         )
 
     def _pause_result(self, state: _LoopState, ctx: _RunContext, pending: _PendingState) -> LoopResult:
+        # NB: callers that re-report an unchanged wait call ``_record_steps``
+        # right before this (the steps of the pause were already saved by the
+        # checkpoint that set it).
         if pending.kind == "approval":
             # The stored values survive the checkpoint: a re-report of the
             # same wait returns the same object (a checkpoint saved before
@@ -2822,6 +2906,26 @@ class SpecialistLoop:
             except Exception:
                 logger.warning("invalid agent_state for task %s; refusing to guess", task_id, exc_info=True)
                 return LoopResult(outcome=LoopOutcome.BLOCKED, reason="invalid agent_state")
+        # Which attempt of this task the conversation is: an attempt carried
+        # by the checkpoint keeps its own (a resumed task continues it), and
+        # a fresh conversation -- or a checkpoint saved before the field
+        # existed -- asks for a new number.
+        self._task_run_ids[task_id] = run_id
+        if state.attempt is None:
+            try:
+                state.attempt = await next_attempt_number(self._service.engine, task_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # No attempt number, no steps -- but the task itself goes on:
+                # recording is a side record, never a reason to fail it.
+                logger.warning(
+                    "could not determine the attempt number of task %s; "
+                    "its steps will not be recorded",
+                    task_id,
+                    exc_info=True,
+                )
+                state.attempt = None
 
         # Pending first: with no resume the loop simply reports the wait
         # again (a task that found the approval queue busy is parked this
@@ -2832,6 +2936,9 @@ class SpecialistLoop:
         pending = state.pending
         if pending is not None and not pending.started:
             if resume is None:
+                # Unchanged wait re-reported: record what is already known for
+                # this attempt (a no-op after the save that parked it).
+                await self._record_steps(state, task_id)
                 return self._pause_result(state, ctx, pending)
             matches = (pending.kind == "approval" and resume.kind in ("approved", "rejected")) or (
                 pending.kind == "human" and resume.kind == "answer"
@@ -2845,6 +2952,7 @@ class SpecialistLoop:
 
         agent = await self._agents.get_agent(role)
         if agent is None or not agent.enabled:
+            await self._record_steps(state, task_id)
             return self._make_result(
                 state, ctx, LoopOutcome.BLOCKED, reason="role is missing or disabled"
             )
@@ -2885,6 +2993,7 @@ class SpecialistLoop:
                 state.history.insert(0, fresh[0])
         resolved = await self._resolve_loop_model(role, model_llm, model_legacy)
         if not resolved.usable and not self._pinned_model_fallback:
+            await self._record_steps(state, task_id)
             return self._make_result(
                 state,
                 ctx,
@@ -2989,6 +3098,7 @@ class SpecialistLoop:
                 # closing call's ceiling. The task blocks on the cap (a granted
                 # last call that did not close was already closed
                 # ``partial``/``inconclusive`` in the branch above).
+                await self._record_steps(state, task_id)
                 return self._make_result(
                     state, ctx, LoopOutcome.BLOCKED, reason="task cost cap"
                 )
@@ -3405,6 +3515,7 @@ class SpecialistLoop:
                     else "steps"
                 ),
             )
+        await self._record_steps(state, task_id)
         return self._make_result(state, ctx, LoopOutcome.BLOCKED, reason="max steps reached")
 
     async def _close_forced_partial(

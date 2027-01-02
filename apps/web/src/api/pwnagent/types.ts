@@ -39,6 +39,55 @@ export interface RunAutonomyEndReason {
   text: string;
 }
 
+/**
+ * The run's own limits (`docs/api.md` "Pause and resume"): the five keys,
+ * each a number or `null` when that limit is not set. Read off `run.autonomy`
+ * as the server publishes it: a missing key reads as `null`.
+ */
+export interface RunAutonomyLimits {
+  cost_usd?: number | null;
+  duration_s?: number | null;
+  llm_calls?: number | null;
+  requests_per_host?: number | null;
+  idle_turns?: number | null;
+}
+
+/**
+ * One host's sent requests (`usage.requests[]`). `exhausted` is the server's
+ * verdict for that host, never derived here.
+ */
+export interface RunAutonomyUsageHost {
+  host: string;
+  sent: number | null;
+  exhausted: boolean;
+}
+
+/**
+ * What the run has consumed so far (`docs/api.md` "Pause and resume"). Every
+ * figure is `null` until measured (never zero); `duration_s` is working time.
+ */
+export interface RunAutonomyUsage {
+  cost_usd?: number | null;
+  cost_unknown_calls?: number | null;
+  duration_s?: number | null;
+  llm_calls?: number | null;
+  idle_turns?: number | null;
+  requests?: RunAutonomyUsageHost[] | null;
+}
+
+/**
+ * The scheduled next attempt of a run (a resume or a retry). `at` is an
+ * ISO 8601 instant with a zone; `kind` is the server's vocabulary
+ * (`continue` | `retry`) and an unknown value is kept as text.
+ */
+export interface RunAutonomyNextAttempt {
+  at?: string | null;
+  attempt?: number | null;
+  max_attempts?: number | null;
+  kind?: string | null;
+  reason?: string | null;
+}
+
 export interface RunAutonomy {
   /** `running | waiting | pausing | paused | closed` (unknown values read as-is). */
   state: string;
@@ -55,10 +104,11 @@ export interface RunAutonomy {
    * external agent closed its own run. Absent on older servers reads as null.
    */
   end_reason?: RunAutonomyEndReason | null;
-  mode: unknown;
-  next_attempt: unknown;
-  limits: unknown;
-  usage: unknown;
+  /** `ask_me` | `yolo` | `supervised`; `null` on older runs, unknown values read as-is. */
+  mode?: string | null;
+  next_attempt?: RunAutonomyNextAttempt | null;
+  limits?: RunAutonomyLimits | null;
+  usage?: RunAutonomyUsage | null;
 }
 
 export interface PwnAgentRunItem {
