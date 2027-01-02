@@ -212,11 +212,24 @@ async def install_pwnagent_worker_wiring(
     if mcp_manager is not None:
         app.state.acceptance_store = mcp_manager._acceptances
     scope_provider = session_manager.get_scope if session_manager is not None else None
+    # The run's per-host request limit (``requests_per_host``) is enforced by
+    # the request tools against the counter in the active session's
+    # ``hunt.db``: resolved LIVE on every reserve (a session switch rebinds
+    # the engine), the same way the worker resolves it.
+    from pwnproxy.services.pwnagent.host_budget import HostBudget
+
+    get_hunt_engine = (
+        getattr(session_manager, "get_hunt_engine", None)
+        if session_manager is not None
+        else None
+    )
+    host_budget = HostBudget(get_hunt_engine) if callable(get_hunt_engine) else None
     registry = build_tool_registry(
         api,
         external=external,
         mcp=mcp_manager,
         scope_provider=scope_provider,
+        host_budget=host_budget,
     )
     # The loop resolves the external surface LIVE per step through this
     # provider instead of the boot-time registry snapshot.
