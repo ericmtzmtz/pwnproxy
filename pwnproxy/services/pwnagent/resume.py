@@ -207,7 +207,9 @@ async def scan_tasks_to_run(
             resume: ResumeInput | None = None
             if kind == "human":
                 resume = await _human_resume(service, task)
-            elif kind is not None:
+            elif kind not in (None, "sending"):
+                # ``sending`` is a normal request mark (no approval, no
+                # answer): the loop continues it on a bare run().
                 logger.warning("task %s has unknown pending kind %r; plain continuation", task_id, kind)
             to_run.append(TaskToRun(task_id, task["role"], task["host"], resume))
         elif status == "awaiting_human":

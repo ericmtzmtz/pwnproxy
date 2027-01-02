@@ -170,6 +170,22 @@ class TestScanInProgress:
 
         assert [(t.task_id, t.resume) for t in runs] == [(task_id, None)]
 
+    @pytest.mark.asyncio
+    async def test_in_progress_sending_mark_is_a_normal_continuation_without_warning(
+        self, make_env, caplog
+    ):
+        """A ``sending`` pending is a normal request mark, not a bug: plain
+        continuation and no 'unknown pending kind' warning."""
+        env = await make_env()
+        task_id = await _task(env)
+        await _in_progress(env, task_id, pending_kind="sending")
+
+        with caplog.at_level("WARNING"):
+            runs = await scan_tasks_to_run(env.service, env.hunt, run_id=env.run_id)
+
+        assert [(t.task_id, t.resume) for t in runs] == [(task_id, None)]
+        assert "unknown pending kind" not in caplog.text
+
 
 class TestScanApprovalResume:
     @pytest.mark.asyncio

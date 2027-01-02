@@ -397,6 +397,33 @@ class TestF2AskHumanGuard:
         assert await _messages(env) == before
 
     @pytest.mark.asyncio
+    async def test_ask_human_on_task_with_a_sending_mark_is_applied(self, make_env):
+        """A ``sending`` pending is a request mark, not a wait on a person: the
+        orchestrator's ask_human is applied instead of rejected."""
+        env = await make_env()
+        task_id = await _task(env)
+        await _in_progress(
+            env,
+            task_id,
+            pending={
+                "kind": "sending",
+                "sending": True,
+                "call": {"id": "c1", "name": "repeater_send", "arguments": {}},
+            },
+        )
+        llm = FakeLLMClient(
+            [_fenced_response([{"action": "ask_human", "question": "which user?", "task_id": task_id}])]
+        )
+
+        result = await run_orchestrator_turn(
+            env.deps, llm, run_id=env.run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+        )
+
+        assert (result.rejected, [a.action for a in result.applied]) == ((), ["ask_human"])
+        task = (await env.pwnagent.get_task(task_id)).item
+        assert task["status"] == "awaiting_human"
+
+    @pytest.mark.asyncio
     async def test_later_question_without_approval_id_does_not_hide_the_link(self, make_env):
         """The approval link must survive a newer question on the same task."""
         env = await make_env()

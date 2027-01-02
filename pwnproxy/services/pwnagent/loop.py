@@ -87,7 +87,10 @@ from pwnproxy.services.pwnagent.first_prompt_context import compact_map_block
 from pwnproxy.services.pwnagent.permissions import (
     AgentPolicyRecord,
     EffectivePermission,
+    _flow_reader_for,
+    _resolve_call_view,
     calculate_effective_permission,
+    call_method,
 )
 from pwnproxy.services.pwnagent.proposals import (
     EXPLORER_TOOLS,
@@ -189,6 +192,15 @@ INTERRUPTED_CALL_ERROR = (
     "error: this call was interrupted while it was running; it may or may not have "
     "reached the target. Check the current state before asking for it again"
 )
+#: Methods a call of class ``request`` may repeat when it was interrupted while
+#: being sent: they read, they do not change the target. Anything else -- or a
+#: method that cannot be proven -- is answered with INTERRUPTED_CALL_ERROR.
+READ_ONLY_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
+#: The only tools a sending mark may repeat: they send ONE request whose method
+#: the permission fold resolves (``repeater_send`` its raw line, ``replay_flow``
+#: its stored flow). A scan or an intruder run sends many requests and creates a
+#: new job with a GET too: never repeated by the mark.
+REPEATABLE_REQUEST_TOOLS: frozenset[str] = frozenset({"replay_flow", "repeater_send"})
 #: F10: answer given when a resumed call's saved arguments were redacted (a
 #: credential never lands in ``agent_state``), so the call is not executed
 #: again: it says what to do -- repeat the tool call without credentials, and
@@ -416,9 +428,15 @@ class _PendingState:
     before an approved call executes, so a crash or cancellation inside the
     handler can never cause a second execution after a restart: the call
     was approved exactly once.
+
+    ``sending`` is the same mark for a NORMAL call of class ``request``
+    (``kind == "sending"``, no approval involved): a checkpointed step whose
+    call was in the air when the app died. Such a call is repeated once when
+    ``read_only`` was proven (its method was a read), and is answered with
+    INTERRUPTED_CALL_ERROR otherwise.
     """
 
-    kind: Literal["approval", "human"]
+    kind: Literal["approval", "human", "sending"]
     call: LLMToolCall
     args_sha256: str
     remaining: tuple[_PendingCall, ...]
@@ -426,6 +444,11 @@ class _PendingState:
     offered: tuple[str, ...]
     step: int
     started: bool = False
+    #: The sending mark: the call was in flight when the checkpoint was saved;
+    #: on resume it is repeated (``read_only``) or answered as interrupted.
+    sending: bool = False
+    #: The call's method was proven to be a read (GET/HEAD/OPTIONS).
+    read_only: bool = False
     #: What the approver needs to answer an ``approval`` pause (``None`` for
     #: a ``human`` pause and for an approval checkpoint saved before this
     #: existed; :func:`_pending_approval_from_dict` reads that as "a person
@@ -506,7 +529,9 @@ class _WorkItem:
 class _ProcessOutcome:
     """How processing one step's calls ended."""
 
-    kind: Literal["completed", "done", "blocked", "pause_approval", "pause_human", "paused"]
+    kind: Literal[
+        "completed", "done", "blocked", "pause_approval", "pause_human", "paused", "cancelled"
+    ]
     executed: tuple[str, ...] = ()
     finish_args: FinishTaskArgs | None = None
     review_args: FinishReviewArgs | None = None
@@ -516,6 +541,9 @@ class _ProcessOutcome:
     tool_outputs: tuple[tuple[str, str], ...] = ()
     #: Set on ``pause_approval``: what the approver needs to answer the ask.
     pending_approval: PendingApproval | None = None
+    #: Set on ``cancelled``: the checkpoint save of the sending mark refused
+    #: the step (``agent_state`` too large), so the run ends already answered.
+    blocked: LoopResult | None = None
 
 
 #: The tool names whose raw content the caller reads back for the request
@@ -758,6 +786,8 @@ def _pending_to_dict(pending: _PendingState) -> dict[str, Any]:
         "offered": list(pending.offered),
         "step": pending.step,
         "started": pending.started,
+        "sending": pending.sending,
+        "read_only": pending.read_only,
         "pending_approval": (
             {
                 "requires_person": approval.requires_person,
@@ -814,7 +844,7 @@ def _pending_from_dict(raw: Any) -> _PendingState:
     if not isinstance(raw, dict):
         raise _InvalidLoopState("pending is not an object")
     kind = raw.get("kind")
-    if kind not in ("approval", "human"):
+    if kind not in ("approval", "human", "sending"):
         raise _InvalidLoopState(f"unknown pending kind {kind!r}")
     remaining_raw = raw.get("remaining")
     if not isinstance(remaining_raw, list):
@@ -837,6 +867,11 @@ def _pending_from_dict(raw: Any) -> _PendingState:
         offered=tuple(str(tool) for tool in raw.get("offered", [])),
         step=int(raw["step"]),
         started=bool(raw.get("started", False)),
+        # Absent on a checkpoint saved before the mark existed: False, so an
+        # old checkpoint loads exactly as it did (``sending`` False and a
+        # ``started`` approval untouched).
+        sending=kind == "sending" or bool(raw.get("sending", False)),
+        read_only=bool(raw.get("read_only", False)),
         pending_approval=stored,
     )
 
@@ -2088,18 +2123,21 @@ class SpecialistLoop:
         initial_outputs: tuple[tuple[str, str], ...] = (),
         last_step: bool = False,
         last_step_cause: str = "steps",
+        repeat_call_id: str | None = None,
+        repeat_read_only: bool = True,
+        ctx: _RunContext,
     ) -> _ProcessOutcome:
         """Answer one step's calls in order, applying the per-call table.
 
-        Check order per call: resumed-args fingerprint, offered/deny,
-        argument validation, ``finish_task``, scope gate (``request`` tools,
-        Capa 1 of design D0), effective permission (``deny`` refuses, and its
-        ``ask`` verdict -- role mode x policy x hook x the tool's own
-        ``max_mode`` ceiling -- is the single approval gate), request budget,
-        external ceiling (D12/D13), ``ask_human``, execution. Every call gets
-        exactly one ``tool`` message except the ones at and after a pause
-        point, which stay unanswered in the stored ``pending`` until a resume
-        answers them.
+        Check order per call: the interrupted-answer for the marked call,
+        resumed-args fingerprint, offered/deny, argument validation,
+        ``finish_task``, scope gate (``request`` tools, Capa 1 of design D0),
+        effective permission (``deny`` refuses, and its ``ask`` verdict -- role
+        mode x policy x hook x the tool's own ``max_mode`` ceiling -- is the
+        single approval gate), request budget, external ceiling (D12/D13),
+        ``ask_human``, execution. Every call gets exactly one ``tool`` message
+        except the ones at and after a pause point, which stay unanswered in
+        the stored ``pending`` until a resume answers them.
 
         The scope gate runs BEFORE the budget and the ``ask`` permission: an
         out-of-scope call is refused even with the budget spent (it gets the
@@ -2107,6 +2145,18 @@ class SpecialistLoop:
         approval. A refusal does not count as a request call, does not mark
         ``budget_warned_step``, does not execute and does not enter
         ``executed``; the other calls of the step keep their course.
+
+        A call of class ``request`` is checkpointed with a ``sending`` mark
+        (its budget already counted) BEFORE its handler runs -- on every path
+        that executes one (a fresh step and a resumed one alike, *ctx* is
+        required): a crash inside the handler then leaves a mark that a resume
+        repeats once when the call was proven a read, and answers as
+        interrupted otherwise. The call named by *repeat_call_id* is the one
+        the sending mark belonged to: it is not counted a second time (its
+        budget was spent before the crash), and when *repeat_read_only* is
+        False it is answered as interrupted BEFORE the fingerprint, permission,
+        scope and budget gates -- never re-asked for approval, never reported
+        as a budget refusal: the model must know it may have gone out.
         """
         executed: list[str] = list(initial_executed)
         tool_outputs: list[tuple[str, str]] = list(initial_outputs)
@@ -2117,6 +2167,14 @@ class SpecialistLoop:
         for index, work in enumerate(works):
             call = work.call
             name = call.name
+            repeating = repeat_call_id is not None and call.id == repeat_call_id
+            if repeating and not repeat_read_only:
+                # The interrupted call was not proven a read: it may have
+                # reached the target, so it is never sent again and the model
+                # is told so -- before ANY gate could re-ask for an approval or
+                # answer a budget error (the call already spent its budget).
+                self._append_tool_message(state, call, INTERRUPTED_CALL_ERROR)
+                continue
             if (
                 work.resumed
                 and work.args_sha256 is not None
@@ -2233,7 +2291,15 @@ class SpecialistLoop:
                 self._append_tool_message(state, call, self._permission_message(permission, name))
                 await self._emit_post_tool(task_id=task_id, run_id=run_id, role=role, tool=name, ok=False)
                 continue
-            if definition.tool_class == "request" and budget is not None and state.request_calls >= budget:
+            if (
+                definition.tool_class == "request"
+                and budget is not None
+                and state.request_calls >= budget
+                and not repeating
+            ):
+                # A read being REPEATED from a sending mark already spent its
+                # share before the crash (it is not counted again): the budget
+                # check does not refuse it a second time.
                 if self._budget_blocked(state, step_number, budget):
                     self._append_tool_message(state, call, "error: request budget exhausted")
                     for later in works[index + 1 :]:
@@ -2291,12 +2357,35 @@ class SpecialistLoop:
                 )
             if definition.tool_class == "request":
                 # Counted before executing: a failed request still reached
-                # the target side of the handler.
-                state.request_calls += 1
+                # the target side of the handler. A read being REPEATED from
+                # a sending mark was already counted before the crash.
+                if not repeating:
+                    state.request_calls += 1
             elif definition.tool_class == "external":
                 # Counted the same way: a failed external call still left the
                 # process toward the third party.
                 state.external_calls += 1
+            if definition.tool_class == "request":
+                # Checkpoint BEFORE executing: the call was in the air when a
+                # crash may hit. The mark (its budget already counted) makes a
+                # resume repeat a proven read once and answer anything else
+                # as interrupted, instead of sending it a second time blind.
+                state.pending = self._build_pending(
+                    kind="sending",
+                    works=works,
+                    pause_index=index,
+                    executed=tuple(executed),
+                    offered=offered,
+                    step=step_number,
+                )
+                state.pending = replace(
+                    state.pending,
+                    sending=True,
+                    read_only=await self._sending_read_only(definition, validated),
+                )
+                blocked_save = await self._try_save(state, task_id, ctx)
+                if blocked_save is not None:
+                    return _ProcessOutcome(kind="cancelled", blocked=blocked_save)
             content, ok, raw = await self._run_tool(definition, validated, task_id, run_id, role)
             self._append_tool_message(state, call, content)
             executed.append(name)
@@ -2305,6 +2394,12 @@ class SpecialistLoop:
             await self._emit_post_tool(
                 task_id=task_id, run_id=run_id, role=role, tool=name, ok=ok
             )
+            if definition.tool_class == "request":
+                # The call finished: its sending mark is done and its result is
+                # in the history (unanswered no more). A pause that lands just
+                # after this must not leave the mark for a resume to read as an
+                # interrupted call.
+                state.pending = None
             if await self._is_paused():
                 # The pause landed while this call ran (or the call was the
                 # one the grace let finish): its result is already in the
@@ -2342,7 +2437,7 @@ class SpecialistLoop:
     def _build_pending(
         self,
         *,
-        kind: Literal["approval", "human"],
+        kind: Literal["approval", "human", "sending"],
         works: list[_WorkItem],
         pause_index: int,
         executed: tuple[str, ...],
@@ -2762,17 +2857,35 @@ class SpecialistLoop:
         pending: _PendingState,
         executed: tuple[str, ...],
         initial_outputs: tuple[tuple[str, str], ...] = (),
+        repeat_read_only: bool = True,
     ) -> LoopResult | None:
         """Process the calls that remained after a pending one.
 
         Shared by a normal resume and by the interrupted-call path: returns
         a result when the step ends the run (done/blocked/paused again), or
         ``None`` when the step completed and the main loop continues.
+
+        A ``sending`` pending repeats the call the mark belonged to as the
+        first work item (``repeat_call_id``), unless *repeat_read_only* is
+        False: then that call is answered as interrupted and the rest of the
+        step follows its normal course.
+
+        *ctx* travels into :meth:`_process_calls`: a request that sends from
+        a resumed step saves its own sending mark exactly like a fresh one.
         """
         remaining_works = [
             _WorkItem(call=item.call, args_sha256=item.args_sha256, resumed=True)
             for item in pending.remaining
         ]
+        if pending.sending:
+            # The marked call is the first work item again: it is the one the
+            # mark belonged to (repeated once when read-only, answered as
+            # interrupted otherwise), and its fingerprint is checked like any
+            # resumed call.
+            remaining_works.insert(
+                0,
+                _WorkItem(call=pending.call, args_sha256=pending.args_sha256, resumed=True),
+            )
         outcome = await self._process_calls(
             state=state,
             task=task,
@@ -2786,7 +2899,13 @@ class SpecialistLoop:
             step_number=pending.step,
             initial_executed=executed,
             initial_outputs=initial_outputs,
+            repeat_call_id=pending.call.id if pending.sending else None,
+            repeat_read_only=repeat_read_only,
+            ctx=ctx,
         )
+        if outcome.kind == "cancelled":
+            assert outcome.blocked is not None
+            return outcome.blocked
         if outcome.kind in ("done", "blocked"):
             state.pending = None
             return await self._finish_after_process(
@@ -2864,6 +2983,79 @@ class SpecialistLoop:
             executed=pending.executed_tools,
         )
 
+    async def _resume_sending(
+        self,
+        *,
+        state: _LoopState,
+        ctx: _RunContext,
+        task: dict[str, Any],
+        task_id: str,
+        run_id: str,
+        role: str,
+        budget: int | None,
+        definitions: Mapping[str, ToolDefinition],
+    ) -> LoopResult | None:
+        """Continue a step whose normal request was in the air at a crash.
+
+        A ``sending`` mark answers nothing: the call it named was counted and
+        may or may not have reached the target. A proven read (GET/HEAD/
+        OPTIONS) is repeated exactly once, through the same scope, permission
+        and budget gates as any call and without counting it again; anything
+        else -- or a method that could not be proven -- is answered with
+        INTERRUPTED_CALL_ERROR. The rest of the step follows its normal course.
+        """
+        pending = state.pending
+        assert pending is not None and pending.sending
+        # The mark is consumed here: the history still has an unanswered call
+        # (no tool message for it yet), so nothing is persisted mid-step -- a
+        # crash between this line and the call's own answer is harmless (the
+        # mark just repeats a read or re-answers as interrupted).
+        state.pending = None
+        return await self._complete_pending_step(
+            state=state,
+            ctx=ctx,
+            task=task,
+            task_id=task_id,
+            run_id=run_id,
+            role=role,
+            budget=budget,
+            definitions=definitions,
+            pending=pending,
+            executed=pending.executed_tools,
+            repeat_read_only=pending.read_only,
+        )
+
+    async def _sending_read_only(self, definition: ToolDefinition, validated: BaseModel) -> bool:
+        """Whether the call is ONE request whose method was proven a read.
+
+        Only :data:`REPEATABLE_REQUEST_TOOLS` (``replay_flow`` and
+        ``repeater_send``) send a single request whose method the fold resolves:
+        a scan or an intruder run sends many requests and creates a new job even
+        with a GET, so it is never repeated by the mark. The method is resolved
+        with the same ``_resolve_call_view`` the permission fold uses (the
+        arguments' own ``method``, the raw request line, the stored flow through
+        the definition's own reader) and EVERY resolved target -- plus the
+        view's own method when it names one -- must be in READ_ONLY_METHODS: one
+        write target is enough to refuse the repeat. An unknown, ambiguous or
+        blind method is NOT a read: the call is never repeated blind.
+        """
+        if definition.name not in REPEATABLE_REQUEST_TOOLS:
+            return False
+        view = await _resolve_call_view(
+            definition, validated, _flow_reader_for(definition)
+        )
+        if view.blindness == "blind":
+            return False
+        methods = [t.method for t in view.targets if t.method is not None]
+        if view.method is not None:
+            methods.append(view.method)
+        if not methods:
+            method = call_method(validated)
+            methods = [method] if method is not None else []
+        if not methods:
+            return False
+        return all(method in READ_ONLY_METHODS for method in methods)
+
     # -- main entry ------------------------------------------------------------
 
     async def run(self, task_id: str, *, resume: ResumeInput | None = None) -> LoopResult:
@@ -2934,7 +3126,7 @@ class SpecialistLoop:
         # with the interrupted-call error and the loop continues, whatever
         # resume arrived (including None) -- no re-ask, no ValueError.
         pending = state.pending
-        if pending is not None and not pending.started:
+        if pending is not None and not pending.started and not pending.sending:
             if resume is None:
                 # Unchanged wait re-reported: record what is already known for
                 # this attempt (a no-op after the save that parked it).
@@ -3024,6 +3216,17 @@ class SpecialistLoop:
         if state.pending is not None:
             if state.pending.started:
                 resumed_result = await self._resume_started(
+                    state=state,
+                    ctx=ctx,
+                    task=task,
+                    task_id=task_id,
+                    run_id=run_id,
+                    role=role,
+                    budget=budget,
+                    definitions=definitions,
+                )
+            elif state.pending.sending:
+                resumed_result = await self._resume_sending(
                     state=state,
                     ctx=ctx,
                     task=task,
@@ -3437,6 +3640,7 @@ class SpecialistLoop:
                 step_number=step_number,
                 last_step=last_step or cost_last_call,
                 last_step_cause="steps" if last_step else ("cost" if cost_last_call else "steps"),
+                ctx=ctx,
             )
             if outcome.kind in ("pause_approval", "pause_human"):
                 assert outcome.pause_index is not None
@@ -3462,6 +3666,11 @@ class SpecialistLoop:
                     outcome=outcome,
                     step_number=step_number,
                 )
+            if outcome.kind == "cancelled":
+                # The sending-mark checkpoint refused the step: the run is
+                # already answered and no plain checkpoint may overwrite it.
+                assert outcome.blocked is not None
+                return outcome.blocked
             if outcome.kind == "paused":
                 # The pause was accepted while the response's calls ran: the
                 # history is complete (results + "not executed" answers) and
