@@ -54,6 +54,14 @@ interface ChatMessageRowProps {
   quoteAuthor: string;
   /** Replied-to text, one line, or "" for none. */
   quoteText: string;
+  /** Box tone of a turn notice ("danger" | "warning"), or "" for a plain row. */
+  noticeTone: string;
+  /** Title of the turn notice box, or "" for a plain row. */
+  noticeTitle: string;
+  /** Cited person's message of a turn notice: author, or "" for none. */
+  noticeQuoteAuthor: string;
+  /** Cited person's message of a turn notice: one line of text, or "". */
+  noticeQuoteText: string;
   canCompose: boolean;
   onReply: (id: number) => void;
 }
@@ -128,6 +136,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
   dayLabel,
   quoteAuthor,
   quoteText,
+  noticeTone,
+  noticeTitle,
+  noticeQuoteAuthor,
+  noticeQuoteText,
   canCompose,
   onReply,
 }: ChatMessageRowProps) {
@@ -142,6 +154,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const isSystemNotice =
     !isHuman && message.author_kind === "system" && kind !== "question" && kind !== "card" && !brake;
   const hasQuote = quoteAuthor !== "" && quoteText !== "";
+  // A turn notice only draws a box for the two notices the server emits
+  // (`turnNotice`); anything else stays the small, dim, centred line.
+  const notice =
+    noticeTitle !== "" && (noticeTone === "danger" || noticeTone === "warning")
+      ? { tone: noticeTone, title: noticeTitle }
+      : null;
+  const noticeQuote = noticeQuoteAuthor !== "" && noticeQuoteText !== "";
   const hasHeader = authorLabel !== null || clockLabel !== "";
 
   // A person's row is pushed to the right edge with `items-end` on a
@@ -164,6 +183,42 @@ const ChatMessageRow = memo(function ChatMessageRow({
     : `group relative flex min-w-0 flex-col ${groupStart ? "mt-3" : "mt-1.5"}`;
 
   const separator = dayLabel === "" ? null : <DayDivider label={dayLabel} />;
+
+  // The two turn notices the server writes (a turn that could not finish, a
+  // turn that ended without answering the person): a box like the Brake one,
+  // red for a failure, yellow for a missing answer. The title is plain text,
+  // so the state never rests on the colour alone; no `role="alert"` and no
+  // Reply control: nothing here can be answered. The turn id is never shown.
+  if (isSystemNotice && notice !== null) {
+    const fails = notice.tone === "danger";
+    const box = fails
+      ? "mt-1 w-full rounded-lg border border-danger-700 bg-danger-900/20 px-3 py-2"
+      : "mt-1 w-full rounded-lg border border-warning-700 bg-warning-900/20 px-3 py-2";
+    const heading = fails
+      ? "text-[11px] font-semibold uppercase tracking-wider text-danger-300"
+      : "text-[11px] font-semibold uppercase tracking-wider text-warning-300";
+    return (
+      <>
+        {separator}
+        <article data-message-id={message.id} class="flex min-w-0 flex-col">
+          <div class={box} data-turn-notice={notice.tone}>
+            <div class="flex items-baseline gap-2">
+              <p class={heading}>{notice.title}</p>
+              {clockLabel !== "" && <Clock ts={message.ts} label={clockLabel} />}
+            </div>
+            {/* plain JSX text only: message text is data, never markup */}
+            {shownText !== "" && (
+              <p class="mt-1 whitespace-pre-wrap break-words text-sm text-neutral-100">
+                {shownText}
+              </p>
+            )}
+            {long && <ExpandToggle expanded={expanded} onToggle={() => setExpanded((v) => !v)} />}
+            {noticeQuote && <Quote author={noticeQuoteAuthor} text={noticeQuoteText} />}
+          </div>
+        </article>
+      </>
+    );
+  }
 
   if (isSystemNotice) {
     return (
@@ -622,6 +677,10 @@ export function ChatPanel({
                   dayLabel={row.dayLabel}
                   quoteAuthor={row.quoteAuthor}
                   quoteText={row.quoteText}
+                  noticeTone={row.noticeTone}
+                  noticeTitle={row.noticeTitle}
+                  noticeQuoteAuthor={row.noticeQuoteAuthor}
+                  noticeQuoteText={row.noticeQuoteText}
                   canCompose={canCompose}
                   onReply={toggleReply}
                 />
