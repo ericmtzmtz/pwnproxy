@@ -9,6 +9,7 @@ import httpx
 from pwnproxy.services.repeater.parser import resolve_request_url
 from pwnproxy.services.repeater.raw_transport import pair_evidence, single_evidence
 from pwnproxy.shared.multipart import normalize_multipart_body
+from pwnproxy.shared.session_headers import add_session_headers
 from pwnproxy.shared.tested_routes import record_tested
 from pwnproxy.shared.wire import (
     RawHttp1Client,
@@ -28,7 +29,11 @@ class RepeaterEngine:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(verify=False, timeout=30.0)
+            self._client = httpx.AsyncClient(
+                verify=False,
+                timeout=30.0,
+                event_hooks={"request": [add_session_headers]},
+            )
         return self._client
 
     async def send(self, parsed: dict, *, keep_content_length: bool = False) -> httpx.Response:

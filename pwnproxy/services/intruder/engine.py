@@ -8,6 +8,7 @@ import httpx
 
 from pwnproxy.services.intruder.parser import describe_marked_request
 from pwnproxy.shared.multipart import multipart_boundary, normalize_multipart_request
+from pwnproxy.shared.session_headers import add_session_headers
 from pwnproxy.shared.tested_routes import record_tested
 
 
@@ -38,7 +39,11 @@ class IntruderEngine:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(verify=False, timeout=30.0)
+            self._client = httpx.AsyncClient(
+                verify=False,
+                timeout=30.0,
+                event_hooks={"request": [add_session_headers]},
+            )
         return self._client
 
     async def execute(

@@ -15,6 +15,7 @@ from pwnproxy.shared.scan.params import (
     _set_header,
 )
 from pwnproxy.shared.send_gate import on_request
+from pwnproxy.shared.session_headers import add_session_headers
 from pwnproxy.shared.tested_routes import record_tested
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ class RequestReplayer:
             verify=False,
             follow_redirects=False,
             timeout=httpx.Timeout(30.0),
-            event_hooks={"request": [on_request]},
+            event_hooks={"request": [on_request, add_session_headers]},
         )
         self._global_semaphore = asyncio.Semaphore(5)
         self._host_semaphores: dict[str, asyncio.Semaphore] = {}

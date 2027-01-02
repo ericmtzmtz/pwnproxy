@@ -388,6 +388,7 @@ class TestAutoScanStatusThroughTheRest:
                 "out_of_scope": [],
                 "enabled": True,
                 "active_scan_allowed": True,
+                "request_headers": {},
                 "active_scan_blocked_reason": None,
             },
         )
