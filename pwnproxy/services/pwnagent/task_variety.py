@@ -37,6 +37,12 @@ Rules (F11):
 The orchestrator renders the result as the ``variety`` section of the
 digest (``{"tested": {class: count}, "untested": [classes]}``); the prompt
 rule that acts on it lives in the orchestrator's ``_RULES_GUIDANCE``.
+
+Code, not just the prompt, enforces the spread: :func:`class_cap_refusal`
+refuses a new task that would push one class past :data:`CLASS_CAP_SHARE`
+of the run's counted tasks once the run has :data:`CLASS_CAP_MIN_TASKS` of
+them (``create_task`` calls it; the action's ``focus_reason`` field is the
+documented way past it).
 """
 
 from __future__ import annotations
@@ -47,8 +53,11 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 __all__ = [
+    "CLASS_CAP_MIN_TASKS",
+    "CLASS_CAP_SHARE",
     "NON_TESTING_ROLES",
     "VARIETY_CLASSES",
+    "class_cap_refusal",
     "classify_task",
     "classify_text",
     "task_variety",
@@ -267,6 +276,16 @@ _VOCABULARY: dict[str, tuple[str, ...]] = {
 #: there for why the order is load-bearing).
 VARIETY_CLASSES: tuple[str, ...] = tuple(_VOCABULARY)
 
+#: Share of a run's counted tasks one class may take before the next task
+#: of that class is refused (exactly :data:`CLASS_CAP_SHARE` is allowed: the
+#: comparison is strictly greater). The ``focus_reason`` field of
+#: ``create_task`` is the documented way past it.
+CLASS_CAP_SHARE = 0.40
+
+#: Fewest counted tasks a run must have for :func:`class_cap_refusal` to
+#: apply at all: a small board cannot be skewed yet, so it never gets stuck.
+CLASS_CAP_MIN_TASKS = 10
+
 
 def _fold(text: str) -> str:
     """Lowercase, accent-folded text for whole-word matching.
@@ -365,3 +384,60 @@ def task_variety(tasks: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "tested": counts,
         "untested": [name for name in VARIETY_CLASSES if name not in counts],
     }
+
+
+def class_cap_refusal(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    role: str,
+    title: str,
+    hypothesis: str | None = None,
+    request: str | None = None,
+) -> str | None:
+    """Refusal text when one more task would skew the run past the class cap.
+
+    The orchestrator narrowed down to one class once (defect F11), so code
+    holds the line the ``variety`` rule of the prompt describes. *tasks* is
+    the run's tasks, in any status (``ctx.tasks`` in the executor: it already
+    holds the ones created earlier in the same turn). Tasks of
+    :data:`NON_TESTING_ROLES` are skipped, exactly as in :func:`task_variety`.
+
+    Returns ``None`` (the new task is allowed) unless ALL hold:
+
+    * the run has at least :data:`CLASS_CAP_MIN_TASKS` counted tasks;
+    * the new task names a class (``"other"`` never fills a basket);
+    * the new task's *role* is not in :data:`NON_TESTING_ROLES`;
+    * some class of :data:`VARIETY_CLASSES` has zero counted tasks;
+    * ``(class tasks + 1) / (counted tasks + 1) > CLASS_CAP_SHARE``.
+
+    The text is English, names the class, how many of how many tasks already
+    carry it and the untested classes, and says how to go on.
+    """
+    total = 0
+    counts: dict[str, int] = {}
+    for task in tasks:
+        task_role = task.get("role")
+        if isinstance(task_role, str) and task_role in NON_TESTING_ROLES:
+            continue
+        name = classify_task(task)
+        counts[name] = counts.get(name, 0) + 1
+        total += 1
+    if total < CLASS_CAP_MIN_TASKS:
+        return None
+    if role in NON_TESTING_ROLES:
+        return None
+    candidate = classify_task({"title": title, "hypothesis": hypothesis, "request": request})
+    if candidate == "other":
+        return None
+    untested = [name for name in VARIETY_CLASSES if name not in counts]
+    if not untested:
+        return None
+    class_tasks = counts.get(candidate, 0)
+    if (class_tasks + 1) / (total + 1) <= CLASS_CAP_SHARE:
+        return None
+    return (
+        f"class cap: {class_tasks} of {total} tasks already test {candidate} "
+        f"(adding one more would pass {int(CLASS_CAP_SHARE * 100)} %). "
+        f"Create a task of another class first (untested: {', '.join(untested)}), "
+        "or pass a non-empty focus_reason to create this task anyway."
+    )
