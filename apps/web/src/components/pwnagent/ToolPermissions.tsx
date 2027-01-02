@@ -38,6 +38,31 @@ import type { CatalogToolRow, ToolPermissionsView } from "./toolPermissionsModel
 /** How long a save confirmation stays on the bar before it clears itself. */
 const NOTICE_MS = 4000;
 
+/**
+ * The Tools tab's actions, handed to whoever owns the footer (the role dialog
+ * places them in its pinned footer, together with the other tabs' buttons).
+ * The component keeps the draft and runs the save itself: this is only the
+ * doorway so the buttons can live outside the scrolling body.
+ */
+export interface ToolPermissionsCommands {
+  /** Save the changed grants; a no-op while not dirty or busy. */
+  save: () => void;
+  /** Back to the server's grants (drops the draft). */
+  discard: () => void;
+}
+
+/** What the footer needs to draw the Tools tab's actions and messages. */
+export interface ToolPermissionsStatus {
+  dirty: boolean;
+  /** How many grants differ from the server. */
+  changed: number;
+  saving: boolean;
+  /** What a save failed with, when it failed. */
+  saveError: string | null;
+  /** The save's confirmation ("1 tool saved."), when it is on screen. */
+  notice: string | null;
+}
+
 interface ToolPermissionsProps {
   /** Role key whose grants are edited; used for the save route and the race guard. */
   roleKey: string;
@@ -58,6 +83,20 @@ interface ToolPermissionsProps {
    * warn that a version restore would discard them.
    */
   onDirtyChange?: (dirty: boolean) => void;
+  /**
+   * Reports how many grants differ from the server, whether a save is in flight
+   * and the save's own message, so the footer draws the buttons, the count and
+   * the message (they no longer live inside this component).
+   */
+  onChange?: (info: ToolPermissionsStatus) => void;
+  /** The footer's buttons call into the component through this handle. */
+  onCommands?: (commands: ToolPermissionsCommands) => void;
+  /**
+   * Whether this tab is the one on screen. Its save confirmation ("1 tool
+   * saved.") belongs to the tab, so it clears as soon as the person moves to
+   * another one instead of waiting for its timer.
+   */
+  onScreen?: boolean;
 }
 
 /**
@@ -178,6 +217,9 @@ export function ToolPermissions({
   disabled = false,
   onSavingChange,
   onDirtyChange,
+  onChange,
+  onCommands,
+  onScreen = true,
 }: ToolPermissionsProps) {
   const [catalog, setCatalog] = useState<PwnToolsCatalog | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -313,9 +355,11 @@ export function ToolPermissions({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the callback
     // identity is the caller's (often an inline arrow); only `dirty` matters.
   }, [dirty, roleKey]);
-  const barRef = useRef<HTMLDivElement>(null);
-  /** Measured height of the pinned bar; the spacer matches it so the last row is never covered. */
-  const [barHeight, setBarHeight] = useState(56);
+  // The footer draws the buttons, the count and the save's message from this.
+  useEffect(() => {
+    onChange?.({ dirty, changed: changed.length, saving, saveError, notice });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- identity is the caller's
+  }, [dirty, changed.length, saving, saveError, notice, roleKey]);
 
   /**
    * The confirmation ("1 tool saved.") is cleared 4 s after it appears, by the
@@ -329,23 +373,13 @@ export function ToolPermissions({
   }, [notice]);
 
   /**
-   * Keep the spacer as tall as the pinned bar. An error message wraps and the
-   * bar grows; without this the last row would end up under it. Re-measured
-   * whenever the bar's content can change (pinned state, messages, buttons).
+   * Leaving the tab drops the confirmation as well: the message belongs to the
+   * Tools tab and must not still be on screen after the person moves away and
+   * comes back.
    */
   useEffect(() => {
-    const bar = barRef.current;
-    if (!pinned || bar === null) return;
-    const measure = (): void => {
-      const next = Math.ceil(bar.getBoundingClientRect().height);
-      setBarHeight((prev) => (prev === next ? prev : next));
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(bar);
-    return () => observer.disconnect();
-  }, [pinned, saveError, notice, dirty, saving]);
+    if (!onScreen) setNotice(null);
+  }, [onScreen]);
 
   /**
    * Group layout: computed ONCE from the saved grants when the role loads
@@ -434,6 +468,13 @@ export function ToolPermissions({
       }
     }
   };
+
+  // Hand the footer (the role dialog's pinned footer) the two actions; it
+  // draws them with the other tabs' buttons, inside the modal. The handle is
+  // replaced every render, so a click always runs against the current draft.
+  useEffect(() => {
+    onCommands?.({ save: () => void onSave(), discard: onDiscard });
+  });
 
   if (loadingCatalog && catalog === null) {
     return (
@@ -635,73 +676,12 @@ export function ToolPermissions({
       )}
 
       {/*
-        Save bar: pinned to the bottom of the viewport while there is something
-        to save, a save is in flight, a save failed, or a confirmation is on
-        screen, so none of it ever leaves sight on a long list. The save error
-        and the confirmation live INSIDE the bar, above the buttons: painted at
-        the end of the list they sat below the fold, hidden behind the bar.
-        It is `fixed` (not `sticky` inside the scrolling panel: a sticky box in
-        an overflow container hung screenshot capture in headless Chrome). It
-        spans the side panel (480px, same right edge); the spacer below takes
-        the bar's real height (an error wraps and the bar grows) so the last
-        row stays reachable above it.
+        No bar of its own: the caller owns the footer. The Save/Discard
+        buttons and any message the save produces are drawn by the role
+        dialog's pinned footer (inside the modal, with the other tabs'
+        buttons): a `fixed` bar here once escaped the dialog and floated at
+        the window's corner.
       */}
-      {pinned && <div aria-hidden="true" style={{ height: `${barHeight}px` }} />}
-      <div
-        ref={barRef}
-        class={`${
-          pinned
-            ? "fixed bottom-0 right-0 w-[480px] max-w-[calc(100%-2rem)] border-t border-neutral-800 bg-neutral-900 px-5 py-3"
-            : "mt-3 border-t border-neutral-800 pt-3"
-        }`}
-      >
-        {(saveError !== null || notice !== null) && (
-          <div class="mb-2 space-y-1.5">
-            {saveError !== null && (
-              <p
-                role="alert"
-                class="rounded-md border border-danger-800 bg-danger-900/20 px-3 py-2 text-xs break-words text-danger-300"
-              >
-                {saveError}
-              </p>
-            )}
-            {notice !== null && (
-              <p
-                role="status"
-                class="rounded-md border border-neutral-800 bg-neutral-950 px-3 py-2 text-xs text-neutral-300"
-              >
-                {notice}
-              </p>
-            )}
-          </div>
-        )}
-        <div class="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={disabled || saving || !dirty}
-            onClick={() => void onSave()}
-            class="rounded-md bg-solid px-3 py-1.5 text-xs font-medium text-white hover:bg-solid-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 disabled:opacity-50"
-          >
-            {saving ? "Saving…" : "Save tools"}
-          </button>
-          <button
-            type="button"
-            disabled={disabled || saving || !dirty}
-            onClick={onDiscard}
-            class="rounded-md border border-neutral-700 px-3 py-1.5 text-xs font-medium text-neutral-200 hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 disabled:opacity-50"
-          >
-            Discard changes
-          </button>
-          {dirty && !saving && (
-            <span class="text-[11px] text-warning-300">
-              {changed.length === 1 ? "1 unsaved change" : `${changed.length} unsaved changes`}
-            </span>
-          )}
-          {!dirty && !saving && (
-            <span class="text-[11px] text-muted-500">No unsaved changes</span>
-          )}
-        </div>
-      </div>
     </section>
   );
 }

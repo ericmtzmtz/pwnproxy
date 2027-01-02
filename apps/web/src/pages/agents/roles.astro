@@ -3,6 +3,8 @@ import Base from "@/layouts/Base.astro";
 import { RolesPage } from "@/components/pwnagent/RolesPage";
 ---
 
-<Base title="Agent roles" page="/agents">
+<!-- fullBleed: the Roles map fills the rest of the window; the list view
+     scrolls in its own box. -->
+<Base title="Agent roles" page="/agents" fullBleed>
   <RolesPage client:load />
 </Base>
