@@ -31,6 +31,15 @@ export interface WorkersResponse {
   active_scan_allowed: boolean;
   active_scan_blocked_reason: string | null;
   /**
+   * The auto-scan switch as the server keeps it: `false` means captured
+   * flows are kept, not scanned, and `auto_scan_allowed` /
+   * `auto_scan_blocked_reason` publish whether the scope would let a scan
+   * run right now. Older servers send none of these three fields.
+   */
+  auto_scan_enabled?: boolean;
+  auto_scan_allowed?: boolean;
+  auto_scan_blocked_reason?: string | null;
+  /**
    * Target policy for crawl/bruteforce starts: `false` disables the «Start»
    * buttons on those pages and `crawl_blocked_reason` carries the server's
    * sentence (verbatim). Per-URL verdicts still arrive per-request as a

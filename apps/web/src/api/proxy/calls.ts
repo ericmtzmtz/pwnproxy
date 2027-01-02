@@ -1,6 +1,6 @@
 import { API_BASE } from "@/core";
 import { apiFetch } from "@/api/client";
-import type { ProxyStatus } from "./types";
+import type { AutoScanResult, ProxyStatus } from "./types";
 
 /**
  * Failure of a proxy action, carrying the server's reply code so the
@@ -51,4 +51,19 @@ export async function startProxy(): Promise<ProxyStatus> {
 export async function stopProxy(): Promise<void> {
   const res = await apiFetch(`${API_BASE}/proxy/stop`, { method: "POST" });
   if (!res.ok) throw await failedCall(res, "Failed to stop proxy");
+}
+
+/**
+ * Ask the server to turn the auto-scan on or off. The answer carries the
+ * state it kept plus the server's own sentence for why it is allowed or
+ * paused: the switch paints what comes back, never what was asked for.
+ */
+export async function setAutoScan(enabled: boolean): Promise<AutoScanResult> {
+  const res = await apiFetch(`${API_BASE}/proxy/auto-scan`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled }),
+  });
+  if (!res.ok) throw await failedCall(res, "Failed to change auto-scan");
+  return res.json();
 }

@@ -1,5 +1,6 @@
 /** @jsxImportSource preact */
 import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { AutoScanSwitch } from "./AutoScanSwitch";
 import { FlowTable } from "./FlowTable";
 import { FlowDetail } from "./FlowDetail";
 import { ActionMenu, type MenuItem } from "./Menu";
@@ -8,12 +9,16 @@ import { API_HOST } from "@/core";
 import { wsUrl } from "@/api/client";
 import { useWebSocket } from "@/hooks/useWebSocket";
 import { getFlow, listFlowPage } from "@/api/traffic/calls";
-import { getProxyStatus, ProxyActionError, startProxy, stopProxy } from "@/api/proxy/calls";
+import { getProxyStatus, ProxyActionError, setAutoScan, startProxy, stopProxy } from "@/api/proxy/calls";
 import { ApiRequestError } from "@/api/requestError";
 import type { FlowSummary } from "@/api/traffic/types";
 import type { Finding } from "@/api/findings/types";
 import {
   applyStatus,
+  autoScanFailed,
+  autoScanRequested,
+  autoScanSucceeded,
+  autoScanView,
   initialProxyUiState,
   proxyView,
   startFailed,
@@ -557,6 +562,21 @@ export function ProxyPage() {
     await refreshStatus();
   };
 
+  /** Turn the server's auto-scan on or off. Nothing is flipped optimistically:
+   *  the answer carries the state the server kept, and it is numbered when it
+   *  arrives so a status read issued before it cannot paint over it. */
+  const handleAutoScan = async (next: boolean) => {
+    setProxyUi((prev) => autoScanRequested(prev));
+    try {
+      const result = await setAutoScan(next);
+      const seq = ++statusSeqRef.current;
+      setProxyUi((prev) => autoScanSucceeded(prev, result, seq));
+      void refreshStatus();
+    } catch (err) {
+      setProxyUi((prev) => autoScanFailed(prev, actionFailure(err, "Failed to change auto-scan")));
+    }
+  };
+
   const onAtTopChange = (atTop: boolean) => {
     atTopRef.current = atTop;
     if (atTop && pendingNewRef.current > 0) {
@@ -582,7 +602,7 @@ export function ProxyPage() {
 
   return (
     <div class="flex h-[calc(100vh-7rem)] flex-col">
-      <div class="mb-3 flex items-center justify-between gap-4">
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 class="text-xl font-bold text-neutral-50">Proxy Traffic</h1>
           <p class="mt-0.5 flex items-center gap-1.5 text-xs text-neutral-400">
@@ -590,7 +610,7 @@ export function ProxyPage() {
             {connected ? "Live" : "Polling"} · API {API_HOST}
           </p>
         </div>
-        <div class="flex items-center gap-4">
+        <div class="flex flex-wrap items-center gap-4">
           <div class="flex items-center gap-2 text-sm">
             <span class={`inline-flex h-2.5 w-2.5 rounded-full ${view.phase === "running" ? "bg-success-500" : view.phase === "stopped" ? "bg-danger-500" : "bg-warning-500"}`} />
             <span class="text-neutral-200">
@@ -600,23 +620,26 @@ export function ProxyPage() {
               )}
             </span>
           </div>
-          {view.showStop && (
-            <button
-              onClick={() => void handleStop()}
-              disabled={view.stopDisabled}
-              class="cursor-pointer rounded-md border border-danger-700 bg-danger-900/30 px-3 py-1 text-xs font-medium text-danger-200 transition-colors hover:bg-danger-900/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              Stop
-            </button>
-          )}
-          {view.showStart && (
-            <button
-              onClick={() => void handleStart()}
-              class="cursor-pointer rounded-md border border-success-700 bg-success-900/30 px-3 py-1 text-xs font-medium text-success-200 transition-colors hover:bg-success-900/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
-            >
-              Start
-            </button>
-          )}
+          <AutoScanSwitch view={autoScanView(proxyUi)} onToggle={(next) => void handleAutoScan(next)} />
+          <div class="flex items-center gap-4">
+            {view.showStop && (
+              <button
+                onClick={() => void handleStop()}
+                disabled={view.stopDisabled}
+                class="cursor-pointer rounded-md border border-danger-700 bg-danger-900/30 px-3 py-1 text-xs font-medium text-danger-200 transition-colors hover:bg-danger-900/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Stop
+              </button>
+            )}
+            {view.showStart && (
+              <button
+                onClick={() => void handleStart()}
+                class="cursor-pointer rounded-md border border-success-700 bg-success-900/30 px-3 py-1 text-xs font-medium text-success-200 transition-colors hover:bg-success-900/50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-400"
+              >
+                Start
+              </button>
+            )}
+          </div>
         </div>
       </div>
       {view.message !== null && (

@@ -15,6 +15,10 @@ import assert from "node:assert/strict";
 
 import {
   applyStatus,
+  autoScanFailed,
+  autoScanRequested,
+  autoScanSucceeded,
+  autoScanView,
   initialProxyUiState,
   proxyView,
   startFailed,
@@ -342,5 +346,303 @@ test("transitions never mutate the state they receive", () => {
   stopRequested(state);
   stopFailed(state, { status: 503, message: "Could not stop the proxy." });
   applyStatus(state, status({ running: true }), 2);
+  autoScanRequested(state);
+  autoScanFailed(state, { status: 503, message: "Could not change the auto-scan." });
+  autoScanSucceeded(
+    state,
+    { enabled: true, allowed: true, blocked_reason: null },
+    2,
+  );
+  autoScanView(state);
   assert.deepEqual(state, snapshot);
+});
+
+/* ---------- the auto-scan switch ---------- */
+
+const SCOPE_BLOCKED =
+  "Turn the session scope on and add at least one include rule.";
+
+/** A status answer from a server that carries the auto-scan switch. */
+function autoScanStatus(overrides: Partial<ProxyStatus> = {}): ProxyStatus {
+  return status({
+    auto_scan_enabled: false,
+    auto_scan_allowed: false,
+    auto_scan_blocked_reason: SCOPE_BLOCKED,
+    ...overrides,
+  });
+}
+
+test("before any status answer the auto-scan switch only checks and cannot be moved", () => {
+  assert.deepEqual(autoScanView(initialProxyUiState), {
+    checked: null,
+    disabled: true,
+    busy: false,
+    tone: "neutral",
+    label: "Checking...",
+    reason: null,
+    error: null,
+  });
+});
+
+test("an older server without the switch fields reads Unavailable, never off", () => {
+  // Those servers have no switch and keep scanning their flows, so
+  // absent must not paint as off.
+  const state = applyStatus(initialProxyUiState, legacyStatus(), 1);
+  assert.deepEqual(autoScanView(state), {
+    checked: null,
+    disabled: true,
+    busy: false,
+    tone: "warning",
+    label: "Unavailable",
+    reason: "Restart the server to use this switch.",
+    error: null,
+  });
+});
+
+test("the switch off reads Off and never shows the server's pause reason", () => {
+  // The server keeps sending its scope sentence while the scan is off;
+  // it describes the scope, not this switch, so it is not painted.
+  const state = applyStatus(
+    initialProxyUiState,
+    autoScanStatus({
+      auto_scan_enabled: false,
+      auto_scan_allowed: false,
+      auto_scan_blocked_reason: SCOPE_BLOCKED,
+    }),
+    1,
+  );
+  assert.deepEqual(autoScanView(state), {
+    checked: false,
+    disabled: false,
+    busy: false,
+    tone: "neutral",
+    label: "Off - captured flows are kept, not scanned",
+    reason: null,
+    error: null,
+  });
+});
+
+test("the switch on and allowed reads On, with no reason", () => {
+  const state = applyStatus(
+    initialProxyUiState,
+    autoScanStatus({
+      auto_scan_enabled: true,
+      auto_scan_allowed: true,
+      auto_scan_blocked_reason: null,
+    }),
+    1,
+  );
+  assert.deepEqual(autoScanView(state), {
+    checked: true,
+    disabled: false,
+    busy: false,
+    tone: "success",
+    label: "On",
+    reason: null,
+    error: null,
+  });
+});
+
+test("the switch on but paused shows the server's sentence verbatim and stays usable", () => {
+  const state = applyStatus(
+    initialProxyUiState,
+    autoScanStatus({
+      auto_scan_enabled: true,
+      auto_scan_allowed: false,
+      auto_scan_blocked_reason: SCOPE_BLOCKED,
+    }),
+    1,
+  );
+  assert.deepEqual(autoScanView(state), {
+    checked: true,
+    disabled: false,
+    busy: false,
+    tone: "warning",
+    label: "On, but paused",
+    reason: SCOPE_BLOCKED,
+    error: null,
+  });
+});
+
+test("the switch on but paused with no sentence arrives reads with no reason", () => {
+  const state = applyStatus(
+    initialProxyUiState,
+    autoScanStatus({
+      auto_scan_enabled: true,
+      auto_scan_allowed: false,
+      auto_scan_blocked_reason: null,
+    }),
+    1,
+  );
+  assert.deepEqual(autoScanView(state), {
+    checked: true,
+    disabled: false,
+    busy: false,
+    tone: "warning",
+    label: "On, but paused",
+    reason: null,
+    error: null,
+  });
+});
+
+test("while the change is in flight the switch is locked and keeps its words", () => {
+  let state = applyStatus(
+    initialProxyUiState,
+    autoScanStatus({
+      auto_scan_enabled: false,
+      auto_scan_allowed: false,
+      auto_scan_blocked_reason: SCOPE_BLOCKED,
+    }),
+    1,
+  );
+  state = autoScanRequested(state);
+  assert.deepEqual(autoScanView(state), {
+    checked: false,
+    disabled: true,
+    busy: true,
+    tone: "neutral",
+    label: "Off - captured flows are kept, not scanned",
+    reason: null,
+    error: null,
+  });
+});
+
+test("a failed change keeps its sentence and leaves the switch as the server said", () => {
+  let state = applyStatus(
+    initialProxyUiState,
+    autoScanStatus({
+      auto_scan_enabled: false,
+      auto_scan_allowed: false,
+      auto_scan_blocked_reason: SCOPE_BLOCKED,
+    }),
+    1,
+  );
+  state = autoScanRequested(state);
+  state = autoScanFailed(state, {
+    status: 403,
+    message: "This token cannot change the auto-scan.",
+  });
+  assert.deepEqual(autoScanView(state), {
+    checked: false,
+    disabled: false,
+    busy: false,
+    tone: "neutral",
+    label: "Off - captured flows are kept, not scanned",
+    reason: null,
+    error: "This token cannot change the auto-scan.",
+  });
+});
+
+test("a good change paints the server's answer and clears its sentence", () => {
+  let state = applyStatus(initialProxyUiState, autoScanStatus(), 1);
+  state = autoScanRequested(state);
+  state = autoScanFailed(state, {
+    status: 503,
+    message: "Could not change the auto-scan.",
+  });
+  state = autoScanRequested(state);
+  assert.equal(autoScanView(state).error, null);
+  state = autoScanSucceeded(
+    state,
+    { enabled: true, allowed: false, blocked_reason: SCOPE_BLOCKED },
+    2,
+  );
+  assert.equal(state.status?.auto_scan_enabled, true);
+  assert.equal(state.status?.auto_scan_allowed, false);
+  assert.equal(state.status?.auto_scan_blocked_reason, SCOPE_BLOCKED);
+  assert.equal(state.appliedStatusSeq, 2);
+  assert.deepEqual(autoScanView(state), {
+    checked: true,
+    disabled: false,
+    busy: false,
+    tone: "warning",
+    label: "On, but paused",
+    reason: SCOPE_BLOCKED,
+    error: null,
+  });
+});
+
+test("a status read asked for before the change does not overwrite the change when it arrives late", () => {
+  // Read number 2 was asked for before the switch was changed; the
+  // change's answer (number 3) lands first; the old read arrives after
+  // and must be dropped whole, so the switch keeps the value it changed to.
+  let state = applyStatus(
+    initialProxyUiState,
+    autoScanStatus({
+      auto_scan_enabled: false,
+      auto_scan_allowed: false,
+      auto_scan_blocked_reason: SCOPE_BLOCKED,
+    }),
+    2,
+  );
+  state = autoScanSucceeded(
+    state,
+    { enabled: true, allowed: true, blocked_reason: null },
+    3,
+  );
+  const before = state;
+  assert.equal(before.status?.auto_scan_enabled, true);
+  state = applyStatus(state, autoScanStatus(), 2);
+  assert.equal(state, before);
+  assert.deepEqual(autoScanView(state), {
+    checked: true,
+    disabled: false,
+    busy: false,
+    tone: "success",
+    label: "On",
+    reason: null,
+    error: null,
+  });
+});
+
+test("a change already overtaken by a newer read does not paint over it", () => {
+  // The answer to the change arrives with a number that is not newer
+  // than the status already applied: the status stays as it is and the
+  // switch is released from its pending state.
+  let state = applyStatus(
+    initialProxyUiState,
+    autoScanStatus({
+      auto_scan_enabled: true,
+      auto_scan_allowed: true,
+      auto_scan_blocked_reason: null,
+    }),
+    5,
+  );
+  state = autoScanRequested(state);
+  state = autoScanSucceeded(
+    state,
+    { enabled: false, allowed: false, blocked_reason: SCOPE_BLOCKED },
+    5,
+  );
+  assert.equal(state.status?.auto_scan_enabled, true);
+  assert.equal(state.status?.auto_scan_allowed, true);
+  assert.equal(state.appliedStatusSeq, 5);
+  assert.deepEqual(autoScanView(state), {
+    checked: true,
+    disabled: false,
+    busy: false,
+    tone: "success",
+    label: "On",
+    reason: null,
+    error: null,
+  });
+});
+
+test("a good change with no status yet only releases the switch", () => {
+  let state = autoScanRequested(initialProxyUiState);
+  state = autoScanSucceeded(
+    state,
+    { enabled: true, allowed: true, blocked_reason: null },
+    1,
+  );
+  assert.equal(state.status, null);
+  assert.deepEqual(autoScanView(state), {
+    checked: null,
+    disabled: true,
+    busy: false,
+    tone: "neutral",
+    label: "Checking...",
+    reason: null,
+    error: null,
+  });
 });
