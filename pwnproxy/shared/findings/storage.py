@@ -529,22 +529,24 @@ class FindingStorage:
     async def evidence_rows(self, limit: int = 1000) -> list[dict]:
         """Rows the repeat cutoff (D11) needs to date evidence, additive.
 
-        Same seven digest columns plus ``timestamp`` and ``last_seen`` (the
-        columns that let a finding be placed inside a task's window), capped
-        at *limit*. The NEWEST *limit* rows are read (``id DESC`` in SQL) and
-        then returned in ascending id order -- with more rows than the cap,
-        the earliest ones are the ones dropped, never the newest, so recent
-        evidence still confirms a line. Still never a body, header, payload,
-        evidence or request/response data.
+        Same seven digest columns plus ``timestamp``, ``last_seen`` and
+        ``technique`` (the columns that let a finding be placed inside a task's
+        window and give its failure class; a pwnagent finding's ``scanner`` is
+        just ``"pwnagent"``, so the class has to come from ``technique``),
+        capped at *limit*. The NEWEST *limit* rows are read (``id DESC`` in
+        SQL) and then returned in ascending id order -- with more rows than the
+        cap, the earliest ones are the ones dropped, never the newest, so
+        recent evidence still confirms a line. Still never a body, header,
+        payload, evidence or request/response data.
         """
         from sqlalchemy import select
 
-        columns = [getattr(FindingORM, name) for name in (*DIGEST_COLUMNS, "timestamp", "last_seen")]
+        names = (*DIGEST_COLUMNS, "timestamp", "last_seen", "technique")
+        columns = [getattr(FindingORM, name) for name in names]
         ordered = select(*columns).order_by(FindingORM.id.desc()).limit(limit)
         session = cast(AsyncSession, self._factory())
         async with session:
             rows = list((await session.execute(ordered)).all())
-        names = (*DIGEST_COLUMNS, "timestamp", "last_seen")
         rows.reverse()
         return [dict(zip(names, row, strict=True)) for row in rows]
 

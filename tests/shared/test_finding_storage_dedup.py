@@ -436,8 +436,8 @@ class TestEvidenceRows:
 
     With 5 findings and ``limit = 2`` it must return ids 4 and 5 (the newest
     two), in ascending id order, with the exact key set (seven digest columns
-    plus ``timestamp`` and ``last_seen``). An ``ORDER BY id ASC LIMIT 2``
-    query would return ids 1 and 2 instead and fail this test.
+    plus ``timestamp``, ``last_seen`` and ``technique``). An ``ORDER BY id ASC
+    LIMIT 2`` query would return ids 1 and 2 instead and fail this test.
     """
 
     def test_limit_returns_the_newest_rows_in_ascending_order(self, engine, saved):
@@ -456,7 +456,10 @@ class TestEvidenceRows:
         rows = asyncio.run(run())
 
         assert [row["id"] for row in rows] == [4, 5]
-        assert all(set(row) == set((*DIGEST_COLUMNS, "timestamp", "last_seen")) for row in rows)
+        assert all(
+            set(row) == set((*DIGEST_COLUMNS, "timestamp", "last_seen", "technique"))
+            for row in rows
+        )
         assert [row["url"] for row in rows] == [
             "http://target.local/item/4",
             "http://target.local/item/5",

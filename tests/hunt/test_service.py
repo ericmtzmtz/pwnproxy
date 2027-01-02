@@ -139,6 +139,8 @@ class TestCreateRun:
                     "end_reason": None,
                     "run_mode": None,
                     "run_limits": None,
+                    "same_app": False,
+                    "ignore_history": False,
                 },
                 (),
             )
