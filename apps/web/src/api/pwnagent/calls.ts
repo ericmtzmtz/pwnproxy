@@ -9,6 +9,7 @@ import type {
   PwnAgentRedispatchResponse,
   PwnAgentRunResponse,
   PwnAgentState,
+  PwnAgentStepsResponse,
   PwnAgentTask,
   PwnAgentTaskResponse,
   PwnAgentTaskStatus,
@@ -256,6 +257,25 @@ export async function getPwnAgentTask(taskId: string): Promise<PwnAgentTask> {
     `/pwnagent/board/${encodeURIComponent(taskId)}`,
   );
   return res.data;
+}
+
+/**
+ * `GET /pwnagent/board/{task_id}/steps?after=&limit=`: one page of the steps
+ * the specialist took on the task, ascending by `seq` (`after` = the last
+ * `seq` already read; `limit` 1..200). `has_more` says another page follows.
+ * `404` (`PwnAgentRequestError` with `status: 404`) also comes from an older
+ * server without the route; `409` when there is no active session.
+ */
+export async function listPwnAgentTaskSteps(
+  taskId: string,
+  params: { after?: number; limit?: number } = {},
+): Promise<PwnAgentStepsResponse> {
+  return getJson<PwnAgentStepsResponse>(
+    withParams(`/pwnagent/board/${encodeURIComponent(taskId)}/steps`, {
+      after: params.after,
+      limit: params.limit,
+    }),
+  );
 }
 
 export async function createPwnAgentTask(

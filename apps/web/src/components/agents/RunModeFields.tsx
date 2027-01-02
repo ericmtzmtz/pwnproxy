@@ -21,12 +21,6 @@ const MODE_NOTES: Record<string, string> = {
 /** What choosing YOLO means, in warning tokens (blocked states are yellow). */
 const YOLO_WARNING = "Actions run without asking you. Limits and scope still apply.";
 
-/**
- * Limits the server stores but does not enforce yet (`limit_guard.py` only
- * compares cost, duration and model calls). The note says so next to them.
- */
-const NOT_ENFORCED_KEYS = new Set(["requests_per_host", "idle_turns"]);
-
 export interface RunModeFieldsProps {
   /** The answer of `GET /limits`: the modes offered and every limit. */
   data: RunLimitsResponse;
@@ -101,8 +95,8 @@ function LimitField({
         class={`${INPUT_CLS} mt-1`}
       />
       {/* The range and «Used so far» share one line (wrapping when it does
-          not fit); the not-enforced note follows in warning tokens and may
-          wrap to the next line on its own. */}
+          not fit). The caveat stays inside this paragraph so
+          `aria-describedby` names it too. */}
       <p id={hintId} class="mt-1 text-[11px] text-muted-500">
         {fieldRange(entry)}
         {hasUsed && (
@@ -113,10 +107,16 @@ function LimitField({
             </span>
           </>
         )}
-        {NOT_ENFORCED_KEYS.has(entry.key) && (
+        {/* The server's counter only sees `replay_flow` and `repeater_send`
+            (`services/pwnagent/host_budget.py`); scans and plugin actions go
+            out uncounted, so say so instead of letting the number imply more
+            than it covers. */}
+        {entry.key === "requests_per_host" && (
           <>
             {" "}
-            <span class="text-warning-200">Saved, not enforced yet.</span>
+            <span class="text-warning-200">
+              Scans and plugin actions are not counted yet.
+            </span>
           </>
         )}
       </p>

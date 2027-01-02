@@ -434,13 +434,28 @@ test("the range and «Used so far» share the one hint line, and aria-describedb
   // The field is described by the hint (which carries range AND used); no
   // error yet, so the error id does not travel.
   assert.equal(cost.getAttribute("aria-describedby"), "agents-run-limits-cost_usd-hint");
-  // The not-enforced note stays in the hint, in its own warning span.
+  // `requests_per_host` is enforced: its hint is the range plus the used
+  // sentence, and no limit reads as «not enforced».
   const rphHint = el(root, "#agents-run-limits-requests_per_host-hint");
-  const warn = rphHint.querySelector("span.text-warning-200");
-  assert.equal(warn?.textContent, "Saved, not enforced yet.");
   assert.equal(
     (rphHint.textContent ?? "").replace(/\s+/g, " ").trim(),
-    "1–100000 requests · Used so far: 7 Saved, not enforced yet.",
+    "1–100000 requests · Used so far: 7 Scans and plugin actions are not counted yet.",
+  );
+  // Only `requests_per_host` carries the caveat: scans and plugin actions are
+  // not counted by the server's per-host budget.
+  assert.equal(
+    Array.from(root.querySelectorAll("p[id$='-hint']"))
+      .filter((e) => (e.textContent ?? "").includes("not counted yet"))
+      .map((e) => e.id)
+      .join(" | "),
+    "agents-run-limits-requests_per_host-hint",
+  );
+  assert.equal(
+    Array.from(root.querySelectorAll("p[id$='-hint']")).some((e) =>
+      (e.textContent ?? "").includes("not enforced"),
+    ),
+    false,
+    "no limit carries the not-enforced note",
   );
 });
 
