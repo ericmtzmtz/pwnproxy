@@ -107,16 +107,16 @@ function LimitField({
             </span>
           </>
         )}
-        {/* The server's counter only sees `replay_flow` and `repeater_send`
-            (`services/pwnagent/host_budget.py`); scans and plugin actions go
-            out uncounted, so say so instead of letting the number imply more
-            than it covers. */}
+        {/* The server counts every request an agent sends — `replay_flow` and
+            `repeater_send`, plus the scans, plugin actions and Cartographer
+            runs an agent starts — and never counts what a person launches by
+            hand from the Web or the CLI. It is a fact, not a warning, so it
+            reads in the hint's own colour and after a « · » like «Used so
+            far», never glued to the unit («requests Requests»). */}
         {entry.key === "requests_per_host" && (
           <>
-            {" "}
-            <span class="text-warning-200">
-              Scans and plugin actions are not counted yet.
-            </span>
+            {" · "}
+            <span>Requests you send by hand are not counted.</span>
           </>
         )}
       </p>
