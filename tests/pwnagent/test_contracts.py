@@ -181,6 +181,7 @@ class TestActionVocabulary:
                     "update_candidate",
                     "close_task",
                     "note",
+                    "reply",
                     "suggest_stop",
                     "finish_run",
                 }
