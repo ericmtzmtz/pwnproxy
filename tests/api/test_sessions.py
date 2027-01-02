@@ -208,7 +208,12 @@ class TestScopeAPI:
         app.state.session_manager.save.assert_awaited_once()
         crawler.send_to_worker.assert_called_once_with(
             "scope.updated",
-            {"in_scope": ["https://burp.example/*"], "out_of_scope": [], "enabled": True},
+            {
+                "in_scope": ["https://burp.example/*"],
+                "out_of_scope": [],
+                "enabled": True,
+                "request_headers": {},
+            },
         )
 
     def test_update_scope_rewires_interceptor_with_a_real_flow_filter(self, scope_client):

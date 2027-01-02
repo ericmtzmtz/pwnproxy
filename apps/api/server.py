@@ -585,6 +585,13 @@ async def start_api_server(
     app.state.intruder_engine = intruder_engine
     app.state.session_manager = session_manager
     if session_manager is not None:
+        # Identification headers (bug bounty programs): every in-process
+        # request to an in-scope host reads the live scope here, so session
+        # switches and scope edits apply at once.
+        from pwnproxy.shared.session_headers import set_session_headers_provider
+
+        set_session_headers_provider(lambda: session_manager.scope)
+    if session_manager is not None:
         # pwnagent's own D17 lifecycle hooks into hunt's run close/abandonment
         # (task 2.5): registered once, here, at process-startup scope -- the
         # one place a live SessionManager (whose bound ``get_hunt_engine``

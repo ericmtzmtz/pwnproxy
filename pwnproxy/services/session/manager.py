@@ -161,12 +161,22 @@ class ScopeConfig:
             self.enabled = enabled
         if self.enabled and not self.in_scope:
             logger.warning("ScopeConfig enabled with empty in_scope list")
+        #: Fixed identification headers a bug bounty program requires on every
+        #: request sent to an in-scope host (see ``shared.session_headers``).
+        #: Old scope files without the key load as ``{}``.
+        raw_headers = d.get("request_headers") or {}
+        self.request_headers: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_headers.items()}
+            if isinstance(raw_headers, dict)
+            else {}
+        )
 
     def to_dict(self) -> dict:
         return {
             "in_scope": self.in_scope,
             "out_of_scope": self.out_of_scope,
             "enabled": self.enabled,
+            "request_headers": dict(self.request_headers),
         }
 
     def is_out_of_scope(self, url: str) -> bool:
@@ -397,7 +407,14 @@ class SessionManager:
         ``manager.scope`` directly — component fan-out (proxy/crawler) stays
         in the transport because it needs app-level component handles.
         """
-        self.scope = ScopeConfig(data)
+        merged = dict(data or {})
+        if merged.get("request_headers") is None:
+            # Absent (or null) keeps the current headers: a caller saving
+            # scope rules must not silently erase the identification headers.
+            # An explicit ``{}`` clears them.
+            merged.pop("request_headers", None)
+            merged["request_headers"] = dict(self.scope.request_headers)
+        self.scope = ScopeConfig(merged)
         await self.save()
         if self._on_scope_change:
             try:

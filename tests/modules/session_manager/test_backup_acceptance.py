@@ -102,6 +102,7 @@ async def test_capture_then_copy_while_writing_then_wipe_the_working_folder_and_
         "in_scope": ["http://app.test/*"],
         "out_of_scope": ["http://app.test/logout"],
         "enabled": True,
+        "request_headers": {},
     }
     await mgr.update_scope(scope)
 

@@ -91,6 +91,7 @@ async def test_default_session_reads_saved_scope_and_proxy_config(home, tmp_path
             "enabled": True,
             "in_scope": ["*.example.com"],
             "out_of_scope": [],
+            "request_headers": {},
         }
         # Saved proxy config is honoured, CLI host/port survive the reset.
         assert (
@@ -115,6 +116,7 @@ async def test_default_session_without_files_starts_with_empty_scope(home, tmp_p
             "enabled": False,
             "in_scope": [],
             "out_of_scope": [],
+            "request_headers": {},
         }
         assert mgr.proxy_config.upstream is None
         assert mgr.proxy_config.capture_enabled is True

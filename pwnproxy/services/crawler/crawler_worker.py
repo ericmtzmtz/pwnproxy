@@ -47,6 +47,7 @@ from pwnproxy.services.session.target_policy import (
 )
 from pwnproxy.shared.bus.transports.tcp_bridge import TcpBridgeClient, TcpBridgeServer
 from pwnproxy.shared.parent_channel import ParentChannel
+from pwnproxy.shared.session_headers import set_session_headers_provider
 
 # Backward-compatible re-exports for tests that import from this module.
 BruteforceConfig = BruteforceStartConfig
@@ -107,6 +108,9 @@ class CrawlerWorker:
             return
         _topic, data = first  # always "scope.updated"
         self._scope = ScopeConfig(data)
+        # Identification headers: the httpx hook reads the live scope on
+        # every request (see pwnproxy.shared.session_headers).
+        set_session_headers_provider(lambda: self._scope)
 
         engine = create_async_engine(f"sqlite+aiosqlite:///{self._db_path}", echo=False)
         self._storage = DiscoveredURLStorage(engine)
@@ -166,6 +170,7 @@ class CrawlerWorker:
                 self._scope.in_scope = new_scope.in_scope
                 self._scope.out_of_scope = new_scope.out_of_scope
                 self._scope.enabled = new_scope.enabled
+                self._scope.request_headers = new_scope.request_headers
             else:
                 self._scope = new_scope
             logger.info("Scope updated live: in=%d out=%d enabled=%s",

@@ -15,6 +15,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from pwnproxy.shared.session_headers import add_session_headers
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 15.0
@@ -52,6 +54,7 @@ class Fetcher:
             verify=self._verify,
             follow_redirects=False,
             timeout=_DEFAULT_TIMEOUT,
+            event_hooks={"request": [add_session_headers]},
         )
 
     async def stop(self) -> None:
@@ -142,7 +145,11 @@ async def fetch_robots(url: str, verify: bool = False) -> str | None:
     try:
         parsed = urlparse(url)
         robots_url = f"{parsed.scheme}://{parsed.netloc}/robots.txt"
-        async with httpx.AsyncClient(verify=verify, timeout=5.0) as client:
+        async with httpx.AsyncClient(
+            verify=verify,
+            timeout=5.0,
+            event_hooks={"request": [add_session_headers]},
+        ) as client:
             resp = await client.get(robots_url)
             if resp.status_code == 200:
                 return resp.text
