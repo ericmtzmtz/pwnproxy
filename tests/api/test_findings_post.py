@@ -273,6 +273,33 @@ def test_an_unknown_scanner_is_422_with_the_name(api):
     )
 
 
+def test_the_reserved_pwnagent_source_is_accepted_and_not_a_plugin(api):
+    """A PwnAgent specialist is not a plugin of the catalog: ``pwnagent`` is a
+    reserved source name the route accepts (the model's own scanner name rides
+    in ``extra``). It does not add anything to the plugin catalog, and any
+    other unknown name is still a 422."""
+    client, engine, _, loader = api
+    body = {
+        **VALID_BODY,
+        "scanner": "pwnagent",
+        "extra": {"reported_by": "exploit-validator", "reported_scanner": "idor"},
+    }
+
+    response = client.post("/api/v1/findings", json=body)
+
+    assert (
+        response.status_code,
+        response.json(),
+        [(row["id"], row["scanner"], row["extra"]) for row in _rows(engine)],
+        "pwnagent" in {record.name for record in loader.catalog()},
+    ) == (
+        201,
+        {"id": 1, "scanner": "pwnagent", "session_id": "session-7"},
+        [(1, "pwnagent", {"reported_by": "exploit-validator", "reported_scanner": "idor"})],
+        False,
+    )
+
+
 def test_without_a_session_it_is_409_and_writes_nothing(api):
     client, engine, _, _ = api
     app.state.session_manager.active_name = None
