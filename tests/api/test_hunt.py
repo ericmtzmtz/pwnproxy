@@ -330,6 +330,8 @@ class TestRuns:
                 "end_reason": None,
                 "run_mode": None,
                 "run_limits": None,
+                "same_app": False,
+                "ignore_history": False,
             },
             {"runs": [created], "total": 1},
             created,
