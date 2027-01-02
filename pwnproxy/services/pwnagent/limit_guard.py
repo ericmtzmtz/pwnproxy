@@ -9,7 +9,9 @@ Three of the five catalogue limits are enforced against the measured usage:
 cost, working duration and model calls, checked in that order (the first one
 reached is the one reported). The other two (``requests_per_host``,
 ``idle_turns``) have no measured figure in :class:`RunUsage`, so they cannot
-trip here.
+trip here: ``requests_per_host`` is enforced per request by
+:mod:`pwnproxy.services.pwnagent.host_budget` (refused before sending), and
+``idle_turns`` by the supervisor.
 
 A run from before the ``run_limits`` column existed carries ``None``: no limit
 is known, so nothing ever trips.

@@ -279,6 +279,16 @@ def _final_url(flow_url: Any, override_url: Any, override_path: Any) -> str | No
     return None
 
 
+def replay_flow_url_from_flow(flow_url: Any, override_path: Any) -> str | None:
+    """Destination URL of a replay without a full ``url`` override.
+
+    The full override is the caller's business (it names the host directly);
+    without it the destination is the ``path`` override over the stored flow's
+    origin, or the stored flow's own URL. ``None`` when neither names a URL.
+    """
+    return _final_url(flow_url, None, override_path)
+
+
 def _patched_body(original: Any, patch: Mapping[str, Any]) -> Any:
     """Best-effort ``json_patch`` application (only to see the resulting keys)."""
     text_value = original.decode("utf-8", errors="replace") if isinstance(original, bytes) else original
