@@ -43,4 +43,6 @@ export interface BurpImportResponse {
   imported: number;
   include_count: number;
   exclude_count: number;
+  /** Include rules that could not be converted exactly; absent when none were. */
+  skipped?: string[];
 }
