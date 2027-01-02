@@ -3868,3 +3868,311 @@ class TestSuggestStopRefusedWhenNobodyAnswers:
             assert (status.engaged, status.question_id) == (True, questions[0]["id"])
         finally:
             await env.close()
+
+
+# ── F11 class cap in create_task ─────────────────────────────────────────────
+
+#: Titles that classify as ``access_control`` (IDOR) and ``injection`` (SQLi).
+_CAP_IDOR_TITLE = "IDOR on /api/orders/{i} of another user"
+_CAP_SQLI_TITLE = "SQL injection in /api/search?q={i}"
+
+
+async def _seed_cap_tasks(env: _Env, run_id: str, *, idor: int, sqli: int) -> None:
+    """Seed closed tasks whose titles classify as IDOR and SQLi."""
+    index = 0
+    for title, count in ((_CAP_IDOR_TITLE, idor), (_CAP_SQLI_TITLE, sqli)):
+        for _ in range(count):
+            created = await env.pwnagent.create_task(
+                run_id,
+                title=title.format(i=index),
+                role="api-audit",
+                created_by="agent:orchestrator",
+                host="api.example.com",
+            )
+            await env.pwnagent.patch_task(created.item["id"], status="in_progress")
+            await env.pwnagent.patch_task(created.item["id"], status="done")
+            index += 1
+
+
+def _cap_refusal_text(*, tasks: int, class_tasks: int, untested: list[str]) -> str:
+    return (
+        f"class cap: {class_tasks} of {tasks} tasks already test access_control "
+        "(adding one more would pass 40 %). "
+        f"Create a task of another class first (untested: {', '.join(untested)}), "
+        "or pass a non-empty focus_reason to create this task anyway."
+    )
+
+
+class TestClassCapCreateTask:
+    @pytest.mark.asyncio
+    async def test_refused_past_the_cap_with_the_exact_text(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            # 10 IDOR + 14 SQLi = 24 counted tasks; one more IDOR would be
+            # 11/25 = 0.44 > 0.40.
+            await _seed_cap_tasks(env, run_id, idor=10, sqli=14)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "web-vulns",
+                        "title": "IDOR on /api/orders/99 of another user",
+                        "host": "api.example.com",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(
+                        0,
+                        "create_task",
+                        _cap_refusal_text(
+                            tasks=24,
+                            class_tasks=10,
+                            untested=[
+                                "misconfiguration",
+                                "xss",
+                                "authentication",
+                                "ssrf",
+                                "file_handling",
+                                "business_logic",
+                                "information_disclosure",
+                            ],
+                        ),
+                    ),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert len(await _db_tasks(env, run_id)) == 24
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_at_40_percent_the_task_is_created(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            # 9 IDOR + 15 SQLi = 24; one more IDOR is 10/25 = 0.40 exactly.
+            await _seed_cap_tasks(env, run_id, idor=9, sqli=15)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "web-vulns",
+                        "title": "IDOR on /api/orders/99 of another user",
+                        "host": "api.example.com",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "create_task", tasks[-1]["id"]),)
+            )
+            assert (len(tasks), tasks[-1]["title"]) == (
+                25,
+                "IDOR on /api/orders/99 of another user",
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_focus_reason_accepts_the_task_and_posts_the_exact_note(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            await _seed_cap_tasks(env, run_id, idor=10, sqli=14)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "web-vulns",
+                        "title": "IDOR on /api/orders/99 of another user",
+                        "host": "api.example.com",
+                        "focus_reason": "the person asked to focus on IDOR",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            messages = await _db_messages(env, run_id)
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "create_task", tasks[-1]["id"]),)
+            )
+            assert (len(tasks), tasks[-1]["status"]) == (25, "proposed")
+            assert [(m["author"], m["author_kind"], m["kind"], m["body"]) for m in messages] == [
+                (
+                    "orchestrator",
+                    "agent",
+                    "text",
+                    "class cap override: the person asked to focus on IDOR",
+                )
+            ]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_empty_or_too_long_focus_reason_is_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            await _seed_cap_tasks(env, run_id, idor=10, sqli=14)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "web-vulns",
+                        "title": "IDOR on /api/orders/98 of another user",
+                        "host": "api.example.com",
+                        "focus_reason": "   ",
+                    },
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "web-vulns",
+                        "title": "IDOR on /api/orders/99 of another user",
+                        "host": "api.example.com",
+                        "focus_reason": "r" * 501,
+                    },
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(
+                        0,
+                        "create_task",
+                        "invalid action: focus_reason must not be empty",
+                    ),
+                    RejectedAction(1, "create_task", "field too large: focus_reason"),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert len(await _db_tasks(env, run_id)) == 24
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_second_task_in_the_same_turn_sees_the_first(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            # 9 IDOR + 15 SQLi = 24; the first create (IDOR) makes 10/25 and
+            # applies; the second IDOR would be 11/26 = 0.423 > 0.40.
+            await _seed_cap_tasks(env, run_id, idor=9, sqli=15)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "web-vulns",
+                        "title": "IDOR on /api/orders/98 of another user",
+                        "host": "api.example.com",
+                    },
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "api-audit",
+                        "title": "IDOR on /api/orders/99 of another user",
+                        "host": "api.example.com",
+                    },
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(0, "create_task", tasks[-1]["id"]),),
+                rejected=(
+                    RejectedAction(
+                        1,
+                        "create_task",
+                        _cap_refusal_text(
+                            tasks=25,
+                            class_tasks=10,
+                            untested=[
+                                "misconfiguration",
+                                "xss",
+                                "authentication",
+                                "ssrf",
+                                "file_handling",
+                                "business_logic",
+                                "information_disclosure",
+                            ],
+                        ),
+                    ),
+                ),
+            )
+            assert (len(tasks), tasks[-1]["title"]) == (
+                25,
+                "IDOR on /api/orders/98 of another user",
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_candidate_bound_task_is_exempt(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            await _seed_cap_tasks(env, run_id, idor=10, sqli=14)
+            candidate = await _seed_candidate(env, run_id)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "web-vulns",
+                        "title": "IDOR on /api/orders/99 of another user",
+                        "host": "api.example.com",
+                        "candidate_id": candidate["id"],
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "create_task", tasks[-1]["id"]),)
+            )
+            assert (len(tasks), tasks[-1]["candidate_id"]) == (25, str(candidate["id"]))
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_non_testing_role_passes_past_the_cap(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            await env.agents_store.create_agent(
+                "pentest-report", name="Report", description="reports", enabled=True, version=1
+            )
+            run_id = await env.make_run()
+            await _seed_cap_tasks(env, run_id, idor=10, sqli=14)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "create_task",
+                        "acceptance": _ACC,
+                        "role": "pentest-report",
+                        "title": "IDOR report of another user",
+                        "host": "api.example.com",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            tasks = await _db_tasks(env, run_id)
+            assert result == _expected_result(
+                reply, applied=(AppliedAction(0, "create_task", tasks[-1]["id"]),)
+            )
+            assert (len(tasks), tasks[-1]["role"]) == (25, "pentest-report")
+        finally:
+            await env.close()

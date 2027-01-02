@@ -74,7 +74,7 @@ from pwnproxy.services.pwnagent.task_lines import (
     reopen_verdict,
 )
 from pwnproxy.services.pwnagent.task_lines import digest_section as lines_digest_section
-from pwnproxy.services.pwnagent.task_variety import task_variety
+from pwnproxy.services.pwnagent.task_variety import class_cap_refusal, task_variety
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM
 from pwnproxy.services.pwnagent.verification import (
     REVIEWER_ROLE,
@@ -216,6 +216,7 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
             "review",
             "candidate_id",
             "reopen_evidence_task_ids",
+            "focus_reason",
         }
     ),
     "dispatch_task": frozenset({"action", "task_id"}),
@@ -244,6 +245,7 @@ _TEXT_CAPS: dict[str, int] = {
     "summary": 8 * 1024,
     "body": 8 * 1024,
     "reason": 2 * 1024,
+    "focus_reason": 500,
 }
 
 _ACTIONS_GUIDANCE = """\
@@ -264,7 +266,7 @@ bytes>, "budget": <optional integer 0..1000>, "priority": <optional integer \
 0..100; lower runs first>, "dispatch": <optional true/false>, "review": \
 <optional true/false>, "candidate_id": <optional integer: a chain \
 candidate of this run>, "evidence_task_ids": <optional list of up to 10 \
-earlier task ids of this run>} \
+earlier task ids of this run>, "focus_reason": <optional, max 500 bytes>} \
 -- creates a proposed task; with "dispatch": true the task also starts \
 running in this same turn. "acceptance" is required: the specialist MUST \
 answer every criterion when closing with finish_task (met yes|no|unknown + \
@@ -273,6 +275,11 @@ true asks for an independent review when the task closes clean (a candidate \
 always gets one). "candidate_id" binds the task to a hunt chain candidate \
 already proposed in this run (an unknown id is rejected). The "reviewer" \
 role is not assignable here: reviews are created and dispatched by code. \
+A class cap refuses a task once one failure class takes more than 40 % of \
+the run's counted tasks (from 10 tasks): give a non-empty "focus_reason" \
+to create it anyway (a person asked for that class, or the untested \
+classes do not apply) and the reason is posted as a chat note; when it was \
+not needed it is ignored silently. \
 List in "evidence_task_ids" the earlier tasks whose stored results this \
 task builds on (validation, reporting): the specialist's first prompt shows \
 their title, role, status and stored summary. Use it whenever a task \
@@ -361,11 +368,15 @@ the classes with zero tasks. Look at it before creating tasks. When one \
 class concentrates the recent tasks and some untested classes apply to this \
 target, make the next task cover another class. Confirming a finding is not \
 a reason to keep going with the same class. Do not create a task for a \
-class that does not apply to the target just to fill the list. A person's \
-instruction (for example, focusing on one class) or a restriction in \
-`run.goal` comes before this rule. `untested` is a rough guide: it is \
-computed from task titles and text, so it is not a claim that the target \
-was or was not tested for that class.
+class that does not apply to the target just to fill the list. Code \
+holds this line: once the run has 10 counted tasks, a task that would push \
+its class past 40 % is refused unless it carries a non-empty \
+`focus_reason` (max 500 bytes); that reason is posted as a chat note, and \
+when it was not needed it is ignored silently. A person's instruction \
+(for example, focusing on one class) or a restriction in `run.goal` comes \
+before this rule. `untested` is a rough guide: it is computed from task \
+titles and text, so it is not a claim that the target was or was not \
+tested for that class.
 - `session_identities` lists the captured sessions per in-scope origin, as \
 labels decoded from tokens the target issued: `label`, how many flows carry \
 it and `latest_flow_id`, a flow that carries that session and can be used as \
@@ -1804,6 +1815,24 @@ def _optional_string(item: dict[str, Any], name: str) -> str | None:
     return value.strip() or None
 
 
+def _optional_focus_reason(item: dict[str, Any]) -> str | None:
+    """Optional ``focus_reason``: absent when missing/null, never blank.
+
+    Unlike :func:`_optional_string`, a present-but-blank value is rejected
+    (the contract says a non-empty text is what lifts the class cap), so an
+    empty string cannot silently fall through to the cap check.
+    """
+    if "focus_reason" not in item or item["focus_reason"] is None:
+        return None
+    value = item["focus_reason"]
+    if not isinstance(value, str):
+        raise _RejectAction("invalid action: focus_reason must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise _RejectAction("invalid action: focus_reason must not be empty")
+    return stripped
+
+
 def _required_enum(item: dict[str, Any], name: str, allowed: Sequence[str]) -> str:
     if name not in item or item[name] is None:
         raise _RejectAction(f"invalid action: {name} is required")
@@ -2150,6 +2179,7 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
     hypothesis = _optional_string(item, "hypothesis")
     request_text = _optional_string(item, "request")
     expected = _optional_string(item, "expected")
+    focus_reason = _optional_focus_reason(item)
     priority = _priority_value(item)
     dispatch = _optional_bool(item, "dispatch")
     review = _optional_bool(item, "review")
@@ -2183,6 +2213,7 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
         ("hypothesis", hypothesis),
         ("request", request_text),
         ("expected", expected),
+        ("focus_reason", focus_reason),
     ):
         _check_text_size(field_name, value)
     evidence_ids = _evidence_task_ids(ctx, item)
@@ -2262,6 +2293,26 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
             reopen_ids_to_store = list(reopen_ids)
     if not allowed:
         raise _RejectAction(verdict_reason or "line refused")
+    # F11 class cap: code holds the spread the prompt's ``variety`` rule asks
+    # for. Checked after field validation and the repeat cutoff, before any
+    # write; ``ctx.tasks`` already holds this turn's earlier creations, so a
+    # second task of the same class in one reply sees the first. A task
+    # bound to a candidate is exempt: validating a candidate is not
+    # exploring. ``focus_reason`` (already size-checked above) is the
+    # documented way past the cap and leaves a chat note saying it was used.
+    focus_cap_note: str | None = None
+    if candidate_id is None:
+        cap_refusal = class_cap_refusal(
+            ctx.tasks,
+            role=role,
+            title=title,
+            hypothesis=hypothesis,
+            request=request_text,
+        )
+        if cap_refusal is not None:
+            if focus_reason is None:
+                raise _RejectAction(cap_refusal)
+            focus_cap_note = f"class cap override: {focus_reason}"
     try:
         change = await ctx.deps.pwnagent.create_task(
             ctx.run_id,
@@ -2297,6 +2348,21 @@ async def _create_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> N
     ctx.tasks.append(task)
     task_id = str(task["id"])
     ctx.applied.append(AppliedAction(index=index, action="create_task", ref=task_id))
+    if focus_cap_note is not None:
+        # Same mechanism as the ``note`` action: a chat message from the
+        # orchestrator, not a separate applied action.
+        try:
+            await ctx.deps.pwnagent.post_message(
+                ctx.run_id,
+                author_kind="agent",
+                author="orchestrator",
+                kind="text",
+                body=focus_cap_note,
+            )
+        except FieldTooLarge:
+            pass
+        except (PwnAgentRunTerminal, HuntRunTerminal):
+            raise _RunClosed() from None
     if dispatch:
         try:
             await ctx.deps.pwnagent.patch_task(task_id, status="in_progress")
