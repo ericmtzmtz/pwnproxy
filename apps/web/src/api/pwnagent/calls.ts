@@ -193,6 +193,10 @@ export async function kickPwnAgent(body: {
   title?: string;
   mode?: string;
   limits?: Record<string, number>;
+  /** Widen the earlier-run refusal to the same app at another address. */
+  same_app?: boolean;
+  /** Start from scratch: earlier runs refuse nothing. */
+  ignore_history?: boolean;
 }): Promise<PwnAgentKickResponse> {
   return sendJson<PwnAgentKickResponse>("/pwnagent/kick", {
     method: "POST",

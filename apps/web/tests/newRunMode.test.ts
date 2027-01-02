@@ -5,7 +5,11 @@
  * Covers what the pure model cannot see:
  *
  * - the YOLO radio chosen reaches the kick body as `mode: "yolo"`;
- * - a run with nothing touched sends no `mode` and no `limits`;
+ * - a run with nothing touched sends no `mode`, no `limits`, and neither
+ *   `same_app` nor `ignore_history` (the "Earlier runs" checkboxes);
+ * - checking one of the two "Earlier runs" boxes sends only that flag in
+ *   true; "Start from scratch" disables "Same app" and keeps what was chosen;
+ * - reopening the dialog starts with both boxes unchecked;
  * - an out-of-range limit blocks the kick and shows its error next to it;
  * - a `422 {detail: {field, message}}` opens Limits and puts the server's
  *   message on its field, keeping what was typed;
@@ -745,6 +749,121 @@ test("reopening the dialog starts from the server defaults: YOLO is not kept", a
   );
   assert.equal(radio(root, "agents-new-run-mode-ask_me").checked, true);
   assert.equal(radio(root, "agents-new-run-mode-yolo").checked, false);
+});
+
+/* ------------------------------------------------------------------------- */
+/* Earlier runs                                                              */
+/* ------------------------------------------------------------------------- */
+
+function checkbox(root: HTMLElement, name: "same-app" | "ignore-history"): HTMLInputElement {
+  return el(root, `input[type="checkbox"][id="agents-new-run-${name}"]`) as unknown as HTMLInputElement;
+}
+
+async function check(root: HTMLElement, name: "same-app" | "ignore-history", want = true): Promise<void> {
+  const input = checkbox(root, name);
+  assert.equal(input.disabled, false, `${name} must be enabled to be clicked`);
+  if (input.checked !== want) input.click();
+  await waitFor(`the ${name} checkbox to be checked=${want}`, () => checkbox(root, name).checked === want);
+  await flushRender();
+}
+
+test("nothing checked sends neither history field", async () => {
+  stubReadiness();
+  stubLimits();
+  stubKick();
+  const root = mount(props());
+  await ready(root);
+  assert.equal(checkbox(root, "same-app").checked, false);
+  assert.equal(checkbox(root, "ignore-history").checked, false);
+  await submit(root, kickSent);
+  assert.deepEqual(kickCall().body, { mode: "ask_me" });
+});
+
+test("same app alone sends same_app true only", async () => {
+  stubReadiness();
+  stubLimits();
+  stubKick();
+  const root = mount(props());
+  await ready(root);
+  await check(root, "same-app");
+  await submit(root, kickSent);
+  assert.deepEqual(kickCall().body, { mode: "ask_me", same_app: true });
+});
+
+test("start from scratch alone sends ignore_history true only", async () => {
+  stubReadiness();
+  stubLimits();
+  stubKick();
+  const root = mount(props());
+  await ready(root);
+  await check(root, "ignore-history");
+  await submit(root, kickSent);
+  assert.deepEqual(kickCall().body, { mode: "ask_me", ignore_history: true });
+});
+
+test("start from scratch disables same app and keeps what was chosen", async () => {
+  stubReadiness();
+  stubLimits();
+  const root = mount(props());
+  await ready(root);
+  await check(root, "same-app");
+  await check(root, "ignore-history");
+  await waitFor("same app to be disabled", () => checkbox(root, "same-app").disabled === true);
+  assert.equal(checkbox(root, "same-app").checked, true);
+  await check(root, "ignore-history", false);
+  await waitFor("same app to be enabled again", () => checkbox(root, "same-app").disabled === false);
+  assert.equal(checkbox(root, "same-app").checked, true, "what was chosen is kept");
+});
+
+test("the help of each checkbox is linked by aria-describedby", async () => {
+  stubReadiness();
+  stubLimits();
+  const root = mount(props());
+  await ready(root);
+  assert.equal(checkbox(root, "same-app").getAttribute("aria-describedby"), "agents-new-run-same-app-help");
+  assert.equal(
+    el(root, "#agents-new-run-same-app-help").textContent?.trim(),
+    "Also skip work finished at the app's previous addresses. Use it when a CTF instance restarts with a different host.",
+  );
+  assert.equal(
+    checkbox(root, "ignore-history").getAttribute("aria-describedby"),
+    "agents-new-run-ignore-history-help",
+  );
+  assert.equal(
+    el(root, "#agents-new-run-ignore-history-help").textContent?.trim(),
+    "Ignore earlier runs. Agents may repeat work that is already finished.",
+  );
+});
+
+test("a 422 naming ignore_history is the dialog's own error", async () => {
+  stubReadiness();
+  stubLimits();
+  stubKick({ detail: { field: "ignore_history", message: "'ignore_history' must be a boolean" } }, 422);
+  const root = mount(props());
+  await ready(root);
+  await check(root, "ignore-history");
+  await submit(root, textShown(root, "'ignore_history' must be a boolean"));
+  assert.deepEqual(kickCall().body, { mode: "ask_me", ignore_history: true });
+});
+
+test("reopening the dialog starts from scratch: neither box is kept", async () => {
+  stubReadiness();
+  stubLimits();
+  const root = mount(props({ open: true }));
+  await ready(root);
+  await check(root, "same-app");
+  await waitFor("same app checked", () => checkbox(root, "same-app").checked === true);
+  preact.render(preact.h(NewRunDialog as never, props({ open: false }) as never), host as never);
+  await dialogOpenState(root, false);
+  stubLimits();
+  const answersBefore = transport.delivered;
+  preact.render(preact.h(NewRunDialog as never, props({ open: true }) as never), host as never);
+  await ready(root, answersBefore);
+  await waitFor("the reopened dialog to drop both boxes", () => {
+    return (
+      checkbox(root, "same-app").checked === false && checkbox(root, "ignore-history").checked === false
+    );
+  });
 });
 
 test("the Servers' 409 conflict still shows the plain notice", async () => {
