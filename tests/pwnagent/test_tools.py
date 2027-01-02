@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
@@ -47,6 +48,7 @@ from pwnproxy.services.session.store import TaskStore
 from pwnproxy.shared.api_token import SCOPE_AGENT, write_token
 from pwnproxy.shared.db import Base as CoreBase
 from pwnproxy.shared.db import FlowRecord
+from pwnproxy.shared.findings.storage import FindingStorage
 from pwnproxy.shared.hooks import HookBus
 from pwnproxy.shared.task_model import create_task_engine, init_task_db
 from pwnproxy.transport.rest.app import app
@@ -599,10 +601,14 @@ class TestLocalToolsFakeApi:
 
     @pytest.mark.asyncio
     async def test_add_finding_body_and_reply_projection(self):
+        """The row is stored under the reserved source and the model's own
+        scanner name rides in ``extra["reported_scanner"]`` (a specialist is
+        not a plugin of the catalog, so its name is not a scanner the route
+        accepts); the role that reported it is ``extra["reported_by"]``."""
         api = FakeApi().queue(
             "POST",
             "/api/v1/findings",
-            ApiReply(201, {"id": 9, "scanner": "xss", "session_id": "demo"}),
+            ApiReply(201, {"id": 9, "scanner": "pwnagent", "session_id": "demo"}),
         )
         result = await _run(
             _registry(api),
@@ -620,10 +626,18 @@ class TestLocalToolsFakeApi:
         )
         assert result.ok is True
         body = api.calls[0][3]
-        assert body["scanner"] == "xss"
-        assert "timestamp" not in body
-        assert "request_data" not in body
-        assert _json(result.content) == {"id": 9, "scanner": "xss"}
+        assert (
+            body["scanner"],
+            body["extra"],
+            "timestamp" in body,
+            "request_data" in body,
+        ) == (
+            "pwnagent",
+            {"reported_by": "surface-cleaner", "reported_scanner": "xss"},
+            False,
+            False,
+        )
+        assert _json(result.content) == {"id": 9}
 
 
 class TestEvidenceGateTools:
@@ -1282,6 +1296,13 @@ def real_scene(tmp_path, monkeypatch):
     session_mgr.scope = ScopeConfig({"enabled": True, "in_scope": ["allowed.example"]})
     session_mgr.get_traffic_engine.return_value = traffic_engine
     session_mgr.get_cartographer_engine.return_value = carto_engine
+    # The session's findings (scanner) engine: where POST /api/v1/findings
+    # stores ``add_finding`` (a real table over a temporary database).
+    scanner_engine = create_async_engine(
+        f"sqlite+aiosqlite:///{(tmp_path / 'scanner_results.db').as_posix()}", poolclass=NullPool
+    )
+    asyncio.run(FindingStorage(scanner_engine).create_table())
+    session_mgr.get_scanner_engine.return_value = scanner_engine
 
     previous = SimpleNamespace(
         **{name: getattr(app.state, name, None) for name in ("session_manager", "hook_bus")}
@@ -1290,7 +1311,10 @@ def real_scene(tmp_path, monkeypatch):
     app.state.hook_bus = HookBus()
     api = InProcessAgentApi(app)  # default token reader: the agent file above
     scene = SimpleNamespace(
-        api=api, registry=build_tool_registry(api, sleep=_no_sleep), task_store=task_store
+        api=api,
+        registry=build_tool_registry(api, sleep=_no_sleep),
+        task_store=task_store,
+        findings_engine=scanner_engine,
     )
     yield scene
     asyncio.run(api.aclose())
@@ -1302,6 +1326,7 @@ def real_scene(tmp_path, monkeypatch):
     asyncio.run(traffic_engine.dispose())
     asyncio.run(carto_engine.dispose())
     asyncio.run(task_engine.dispose())
+    asyncio.run(scanner_engine.dispose())
 
 
 class TestRealApp:
@@ -1374,3 +1399,156 @@ class TestRealApp:
         assert payload["status"] == 503
         assert "pwnproxy api token --scope agent" in payload["detail"]
         assert AGENT_TOKEN not in result.content
+
+
+# ── add_finding against the real API: the reserved PwnAgent source ───────────
+
+
+async def _finding_rows(engine) -> list[dict]:
+    """The session's ``findings`` table read through the ORM (typed columns)."""
+    from pwnproxy.shared.findings.storage import FindingORM
+
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as session:
+        result = await session.execute(select(FindingORM).order_by(FindingORM.id))
+        return [
+            {column.name: getattr(row, column.name) for column in FindingORM.__table__.columns}
+            for row in result.scalars().all()
+        ]
+
+
+#: A tentative finding: tentative never reaches the anonymous-control gate.
+FINDING_ARGS = dict(
+    url="http://allowed.example/api/item?id=1",
+    method="GET",
+    param_name="id",
+    param_location="query",
+    technique="IDOR / BOLA",
+    severity="high",
+    confidence="tentative",
+    payload="",
+    evidence="user 2's item came back with user 1's session",
+)
+
+
+class TestAddFindingRealApi:
+    """``add_finding`` stores through the real ``POST /api/v1/findings``.
+
+    A specialist is not a plugin of the catalog: its own scanner name (e.g.
+    ``exploit-validator``, ``access_control``, ``idor``, ``bola``) used to be a
+    ``422`` and the confirmed finding was lost. The row is stored under the
+    reserved source now and the model's name rides in ``extra``.
+    """
+
+    @pytest.mark.asyncio
+    async def test_agent_scanner_name_is_stored_under_the_reserved_source(self, real_scene):
+        result = await _run(
+            real_scene.registry,
+            "add_finding",
+            scanner="exploit-validator",
+            **FINDING_ARGS,
+        )
+
+        rows = await _finding_rows(real_scene.findings_engine)
+        assert result.ok is True, result.content
+        assert _json(result.content) == {"id": 1}
+        assert [
+            (
+                row["id"],
+                row["scanner"],
+                row["technique"],
+                row["severity"],
+                row["confidence"],
+                row["extra"],
+            )
+            for row in rows
+        ] == [
+            (
+                1,
+                "pwnagent",
+                "IDOR / BOLA",
+                "high",
+                "tentative",
+                {"reported_by": "surface-cleaner", "reported_scanner": "exploit-validator"},
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_without_a_scanner_the_finding_is_still_stored(self, real_scene):
+        result = await _run(real_scene.registry, "add_finding", **FINDING_ARGS)
+
+        rows = await _finding_rows(real_scene.findings_engine)
+        assert result.ok is True, result.content
+        assert [(row["scanner"], row["extra"]) for row in rows] == [
+            ("pwnagent", {"reported_by": "surface-cleaner"})
+        ]
+
+    @pytest.mark.asyncio
+    async def test_two_reports_with_a_different_scanner_leave_one_row(self, real_scene):
+        first = await _run(
+            real_scene.registry, "add_finding", scanner="idor", **FINDING_ARGS
+        )
+        second = await _run(
+            real_scene.registry, "add_finding", scanner="bola", **FINDING_ARGS
+        )
+
+        rows = await _finding_rows(real_scene.findings_engine)
+        second_reply = _json(second.content)
+        assert (first.ok, second.ok) == (True, True)
+        assert [
+            (row["id"], row["scanner"], row["occurrences"], row["extra"]["reported_scanner"])
+            for row in rows
+        ] == [(1, "pwnagent", 2, "idor")]
+        assert (
+            second_reply["id"],
+            second_reply["scanner"],
+            second_reply["duplicate"],
+        ) == (1, "pwnagent", True)
+
+    @pytest.mark.asyncio
+    async def test_the_model_cannot_forge_reported_by_in_extra(self, real_scene):
+        result = await _run(
+            real_scene.registry,
+            "add_finding",
+            scanner="access_control",
+            extra={"reported_by": "pentest-report", "reported_scanner": "jwt", "note": "kept"},
+            **FINDING_ARGS,
+        )
+
+        rows = await _finding_rows(real_scene.findings_engine)
+        assert result.ok is True, result.content
+        assert [row["extra"] for row in rows] == [
+            {
+                "reported_by": "surface-cleaner",
+                "reported_scanner": "access_control",
+                "note": "kept",
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_confirmed_access_control_finding_without_control_is_refused(
+        self, real_scene
+    ):
+        """The gate still reads the ORIGINAL scanner the model named: a
+        confirmed access-control finding on GET with no anonymous control is
+        refused with the same text and nothing is stored."""
+        result = await _run(
+            real_scene.registry,
+            "add_finding",
+            scanner="access_control",
+            **{**FINDING_ARGS, "confidence": "confirmed"},
+        )
+
+        assert (result.ok, _json(result.content)) == (
+            False,
+            {
+                "error": (
+                    "a confirmed access-control finding on GET/HEAD needs an anonymous "
+                    "control: replay the request twice with replay_flow (same flow, same "
+                    "method), once as is (access_task_id) and once with the without_session "
+                    "flag (anonymous_task_id), then cite both task ids in access_task_id "
+                    "and anonymous_task_id. The control proves the data is not public."
+                )
+            },
+        )
+        assert await _finding_rows(real_scene.findings_engine) == []
