@@ -25,6 +25,10 @@ export interface HuntRunItem {
   host_request_budget: number | null;
   summary: string | null;
   last_event_id: number | null;
+  /** Absent on older servers: the run compared hosts exactly. */
+  same_app?: boolean;
+  /** Absent on older servers: the run honoured earlier runs. */
+  ignore_history?: boolean;
 }
 
 export interface HuntRunsResponse {

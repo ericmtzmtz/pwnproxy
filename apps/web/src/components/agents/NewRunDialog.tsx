@@ -16,6 +16,7 @@ import {
   type RunLimitsDraft,
 } from "./runLimitsModel";
 import { RunModeFields } from "./RunModeFields";
+import { historyBody, INITIAL_RUN_HISTORY, type RunHistoryState } from "./runHistoryModel";
 import { useModalDialog } from "./useModalDialog";
 import { BTN, BTN_PRIMARY, DIALOG_CLS, FIELD_LABEL_CLS, INPUT_CLS, LINK_BTN } from "./agentsUi";
 
@@ -35,6 +36,26 @@ type LimitsState =
 
 /** Element ids of the mode and limits fields inside this dialog. */
 const FIELDS_ID_PREFIX = "agents-new-run";
+
+/** Ids of the "Earlier runs" checkboxes and their help text. */
+const SAME_APP_ID = `${FIELDS_ID_PREFIX}-same-app`;
+const SAME_APP_HELP_ID = `${SAME_APP_ID}-help`;
+const IGNORE_HISTORY_ID = `${FIELDS_ID_PREFIX}-ignore-history`;
+const IGNORE_HISTORY_HELP_ID = `${IGNORE_HISTORY_ID}-help`;
+const HISTORY_NOTE_ID = `${FIELDS_ID_PREFIX}-history-note`;
+
+/** What the "Earlier runs" fieldset says under its legend. */
+const HISTORY_LINE =
+  "By default, agents skip work that earlier runs of this session already finished on the same host.";
+
+const SAME_APP_HELP =
+  "Also skip work finished at earlier addresses that differ only in a long ID, like app-a1b2c3d4e5f6.example.com. Use it when a CTF instance restarts. A different domain counts as a new app.";
+
+const IGNORE_HISTORY_HELP =
+  "Ignore earlier runs. Agents may repeat work that is already finished.";
+
+/** Why "Same app" is disabled while "Start from scratch" is checked. */
+const SAME_APP_DISABLED_NOTE = "Not used: this run starts from scratch.";
 
 export interface NewRunDialogProps {
   open: boolean;
@@ -77,6 +98,9 @@ export function NewRunDialog({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [limitsSeq, setLimitsSeq] = useState(0);
+  // Both flags of "Earlier runs". Every open starts them false; nothing is
+  // remembered across opens, like the chosen mode.
+  const [history, setHistory] = useState<RunHistoryState>(INITIAL_RUN_HISTORY);
   // The field the next focus goes to, once the layout it needs exists (a
   // `<details>` opened first, no `disabled` from an in-flight kick, the error
   // rendered). Focusing before that render would be lost in a real browser.
@@ -101,6 +125,9 @@ export function NewRunDialog({
     setFieldErrors({});
     setLimitsOpen(false);
     setFocusKey(null);
+    // A fresh open starts with the default treatment of earlier runs: neither
+    // checkbox is carried over from the last one.
+    setHistory(INITIAL_RUN_HISTORY);
     let active = true;
     getRunLimits().then(
       (body) => {
@@ -187,6 +214,9 @@ export function NewRunDialog({
         ...(goal.trim() ? { goal: goal.trim() } : {}),
         ...(mode !== undefined ? { mode } : {}),
         ...(limitOverrides !== undefined ? { limits: limitOverrides } : {}),
+        // Only the flags in true travel: the server defaults a missing one to
+        // false, and `ignore_history` drops `same_app` (see historyBody).
+        ...historyBody(history),
       });
       setTitle("");
       setGoal("");
@@ -342,6 +372,61 @@ export function NewRunDialog({
             class={`${INPUT_CLS} mt-1`}
           />
         </label>
+        <fieldset class="min-w-0 space-y-2 rounded-md border border-neutral-800 px-3 py-2">
+          <legend class="px-1 text-xs font-medium text-neutral-300">Earlier runs</legend>
+          <p class="text-xs text-neutral-400" data-history-line="true">
+            {HISTORY_LINE}
+          </p>
+          <div class="flex items-start gap-2">
+            <input
+              id={SAME_APP_ID}
+              type="checkbox"
+              checked={history.sameApp}
+              disabled={busy || history.ignoreHistory}
+              aria-describedby={history.ignoreHistory ? `${SAME_APP_HELP_ID} ${HISTORY_NOTE_ID}` : SAME_APP_HELP_ID}
+              onInput={(event) => {
+                const checked = event.currentTarget.checked;
+                setHistory((prev) => ({ ...prev, sameApp: checked }));
+              }}
+              class="mt-0.5 h-3.5 w-3.5 flex-none accent-primary-500 disabled:opacity-50"
+            />
+            <div class="min-w-0">
+              <label for={SAME_APP_ID} class={`${FIELD_LABEL_CLS} cursor-pointer`}>
+                Same app at a new address
+              </label>
+              <p id={SAME_APP_HELP_ID} class="text-xs text-neutral-400">
+                {SAME_APP_HELP}
+              </p>
+              {history.ignoreHistory && (
+                <p id={HISTORY_NOTE_ID} data-same-app-disabled="true" class="text-xs text-warning-200">
+                  {SAME_APP_DISABLED_NOTE}
+                </p>
+              )}
+            </div>
+          </div>
+          <div class="flex items-start gap-2">
+            <input
+              id={IGNORE_HISTORY_ID}
+              type="checkbox"
+              checked={history.ignoreHistory}
+              disabled={busy}
+              aria-describedby={IGNORE_HISTORY_HELP_ID}
+              onInput={(event) => {
+                const checked = event.currentTarget.checked;
+                setHistory((prev) => ({ ...prev, ignoreHistory: checked }));
+              }}
+              class="mt-0.5 h-3.5 w-3.5 flex-none accent-primary-500 disabled:opacity-50"
+            />
+            <div class="min-w-0">
+              <label for={IGNORE_HISTORY_ID} class={`${FIELD_LABEL_CLS} cursor-pointer`}>
+                Start from scratch
+              </label>
+              <p id={IGNORE_HISTORY_HELP_ID} class="text-xs text-neutral-400">
+                {IGNORE_HISTORY_HELP}
+              </p>
+            </div>
+          </div>
+        </fieldset>
         {limitsReady && (
           <>
             <RunModeFields
