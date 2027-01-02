@@ -216,6 +216,50 @@ class TestScopeAPI:
             },
         )
 
+    def test_import_burp_unconvertible_exclude_returns_422_and_keeps_scope(self, scope_client):
+        """An exclude that cannot be converted refuses the import (422) and
+        leaves the session scope exactly as it was: importing without the
+        exclusion would allow forbidden hosts."""
+        burp_config = json.dumps(
+            {
+                "target": {
+                    "scope": {
+                        "include": [{"enabled": True, "protocol": "any", "host": r"^ok\.example\.com$"}],
+                        "exclude": [{"enabled": True, "protocol": "any", "host": r"^(bad|worse)\.example\.com$"}],
+                    }
+                }
+            }
+        )
+        resp = scope_client.post("/api/v1/import/burp", json={"config": burp_config})
+        assert resp.status_code == 422
+        assert "(bad|worse)" in resp.json()["detail"]
+        scope = app.state.session_manager.scope
+        assert (scope.in_scope, scope.out_of_scope, scope.enabled) == ([], [], False)
+        app.state.session_manager.save.assert_not_awaited()
+
+    def test_import_burp_reports_skipped_includes(self, scope_client):
+        """An unreadable include is skipped and reported, not dropped silently."""
+        burp_config = json.dumps(
+            {
+                "target": {
+                    "scope": {
+                        "include": [
+                            {"enabled": True, "protocol": "any", "host": r"^(a|b)\.example\.com$"},
+                            {"enabled": True, "protocol": "https", "host": r"^api\.example\.com$"},
+                        ],
+                        "exclude": [],
+                    }
+                }
+            }
+        )
+        resp = scope_client.post("/api/v1/import/burp", json={"config": burp_config})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert (body["include_count"], body["exclude_count"], len(body["skipped"])) == (1, 0, 1)
+        assert "(a|b)" in body["skipped"][0]
+        assert "(a|b)" in body["detail"]
+        assert app.state.session_manager.scope.in_scope == ["https://api.example.com/*"]
+
     def test_update_scope_rewires_interceptor_with_a_real_flow_filter(self, scope_client):
         """Item 7: push_scope must hand the addon a FlowFilter (.allow),
         never a lambda — the addon calls ``self._flow_filter.allow(url)``."""
