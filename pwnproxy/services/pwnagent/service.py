@@ -319,7 +319,11 @@ _AUTHOR_KINDS: frozenset[str] = frozenset({"human", "agent", "system", "external
 #: (``task_result``/``approval_decided``/...) keeps its existing coalescing
 #: behaviour unchanged.
 _CONVERTIBLE_AUTOMATIC_TRIGGERS: frozenset[str] = frozenset(
-    {TriggerType.SCHEDULED.value, TriggerType.EXTERNAL_MESSAGE.value}
+    {
+        TriggerType.SCHEDULED.value,
+        TriggerType.EXTERNAL_MESSAGE.value,
+        TriggerType.SUPERVISOR.value,
+    }
 )
 
 

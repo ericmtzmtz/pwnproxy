@@ -73,6 +73,16 @@ async def _set_run_limits(engine, run_id: str, run_limits: dict | None) -> None:
         await session.commit()
 
 
+async def _set_run_mode(engine, run_id: str, run_mode: str | None) -> None:
+    """Write ``hunt_runs.run_mode`` directly, as the launch does."""
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with factory() as session:
+        row = await session.get(HuntRunORM, run_id)
+        assert row is not None
+        row.run_mode = run_mode
+        await session.commit()
+
+
 async def _run_one_turn(
     service: PwnAgentService,
     run_id: str,
@@ -1022,6 +1032,109 @@ class TestRunWithOwnLimits:
                 None,
                 2.5,
             )
+        finally:
+            await engine.dispose()
+
+
+# ── a run-mode run with its own idle_turns retires the turns brake ───────────
+
+
+class TestRunModeRetiresTurnsBrake:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["ask_me", "yolo"])
+    async def test_a_run_mode_run_with_idle_turns_never_trips_the_turns_brake(
+        self, tmp_path, frozen_clock, mode
+    ):
+        """Three automatic turns (the config limit) are NOT due "turns": the
+        supervisor pauses the run with ``by="limit"``/``reason="idle_turns"``."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await _set_run_mode(engine, run_id, mode)
+            await _set_run_limits(
+                engine,
+                run_id,
+                {
+                    "cost_usd": 0.5,
+                    "duration_s": 14400,
+                    "llm_calls": 1000,
+                    "requests_per_host": 1000,
+                    "idle_turns": 5,
+                },
+            )
+            for _ in range(3):
+                await _run_one_turn(service, run_id, trigger="task_result", cost=0.25)
+            status = await brake_status(engine, run_id, _config())
+            assert (status.due, status.turns_without_human, status.spent_usd) == (
+                None,
+                3,
+                0.75,
+            )
+            assert status.cost_limit_usd == 0.5
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_run_without_a_mode_keeps_the_turns_brake(self, tmp_path, frozen_clock):
+        """``run_mode`` NULL (older run): the turns brake is unchanged."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await _set_run_mode(engine, run_id, None)
+            await _set_run_limits(
+                engine,
+                run_id,
+                {
+                    "cost_usd": 0.5,
+                    "duration_s": 14400,
+                    "llm_calls": 1000,
+                    "requests_per_host": 1000,
+                    "idle_turns": 5,
+                },
+            )
+            for _ in range(3):
+                await _run_one_turn(service, run_id, trigger="task_result", cost=0.25)
+            status = await brake_status(engine, run_id, _config())
+            assert (status.due, status.turns_without_human) == ("turns", 3)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_supervised_run_keeps_the_turns_brake(self, tmp_path, frozen_clock):
+        """``run_mode = "supervised"``: same as today, the turns brake still trips."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await _set_run_mode(engine, run_id, "supervised")
+            await _set_run_limits(
+                engine,
+                run_id,
+                {
+                    "cost_usd": 0.5,
+                    "duration_s": 14400,
+                    "llm_calls": 1000,
+                    "requests_per_host": 1000,
+                    "idle_turns": 5,
+                },
+            )
+            for _ in range(3):
+                await _run_one_turn(service, run_id, trigger="task_result", cost=0.25)
+            status = await brake_status(engine, run_id, _config())
+            assert (status.due, status.turns_without_human) == ("turns", 3)
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_a_run_mode_run_without_idle_turns_still_trips_the_turns_brake(
+        self, tmp_path, frozen_clock
+    ):
+        """``run_mode = "yolo"`` but no own ``idle_turns`` (a pre-limit row):
+        the turns brake is the only limit there is, so it still trips."""
+        service, hunt, engine, run_id = await _make(tmp_path)
+        try:
+            await _set_run_mode(engine, run_id, "yolo")
+            await _set_run_limits(engine, run_id, {"cost_usd": 0.5})
+            for _ in range(3):
+                await _run_one_turn(service, run_id, trigger="task_result", cost=0.25)
+            status = await brake_status(engine, run_id, _config())
+            assert (status.due, status.turns_without_human) == ("turns", 3)
         finally:
             await engine.dispose()
 
