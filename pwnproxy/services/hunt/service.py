@@ -264,6 +264,8 @@ def _run_item(row: HuntRunORM, last_event_id: int | None) -> dict[str, Any]:
         "end_reason": row.end_reason,
         "run_mode": row.run_mode,
         "run_limits": _decoded_run_limits(row.run_limits),
+        "same_app": bool(row.same_app),
+        "ignore_history": bool(row.ignore_history),
     }
 
 
@@ -611,6 +613,8 @@ class HuntService:
         origin: HuntRunOrigin = HuntRunOrigin.EXTERNAL,
         run_mode: str | None = None,
         run_limits: dict[str, Any] | None = None,
+        same_app: bool = False,
+        ignore_history: bool = False,
     ) -> HuntChange:
         """Open a new run, ``status: running`` (D7 ``POST /runs``).
 
@@ -623,6 +627,11 @@ class HuntService:
         the five limits, taken when it is launched (resolved by the caller
         with :func:`~pwnproxy.services.pwnagent.run_settings.resolve_run_settings`);
         both optional and stored as given (``None`` = not kept).
+
+        ``same_app`` and ``ignore_history`` are the run's session-history
+        settings (``pwnproxy.services.pwnagent.session_history``): read
+        earlier runs of the session matching every host of the same app, and
+        read no earlier run at all. Stored as given (``False`` by default).
         """
         policy = model_policy if model_policy is not None else {}
         sanitized_policy = sanitize_value(policy)
@@ -637,6 +646,8 @@ class HuntService:
             summary=None,
             run_mode=run_mode,
             run_limits=None if run_limits is None else _dumps(run_limits),
+            same_app=bool(same_app),
+            ignore_history=bool(ignore_history),
         )
         async with self._factory() as session:
             if origin is HuntRunOrigin.PWNAGENT:
