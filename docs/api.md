@@ -2481,7 +2481,9 @@ and published for now.
 
 - `mode` is `ask_me` (factory default) or `yolo`; `modes` lists both as `{id, label}`. In `yolo` the
   orchestrator's own questions are answered by the server ("no person available") and it decides
-  in the same turn. Approvals of sensitive calls still go to a person in both modes.
+  in the same turn. Approvals of sensitive calls: in `yolo` the orchestrator decides every
+  approval; in `ask_me` the orchestrator decides except for policies marked as requiring a
+  person, which go to a person; a `supervised` run or one without a mode always asks a person.
 - `limits` is a list in display order. Each entry carries its effective value, its factory value,
   its bounds and the modes that require it:
 

@@ -26,6 +26,14 @@ import {
 } from "./boardModel.ts";
 import { runStatusLabel } from "./agentsState.ts";
 import { runControlView } from "./runControl.ts";
+import {
+  nextAttemptView,
+  runModeLabel,
+  unknownCostNote,
+  usageRows,
+  type RunNextAttemptView,
+  type RunUsageRow,
+} from "./runUsageModel.ts";
 
 export type RunStateTone = "active" | "waiting" | "success" | "danger" | "neutral";
 
@@ -198,6 +206,27 @@ export interface RunStateView {
    * leaf alone and never the workspace, the board or the chat.
    */
   time: RunTimeData;
+  /** The run's own mode in words ("Ask me", "YOLO", "Supervised"), or null when unknown. */
+  modeLabel: string | null;
+  /**
+   * What the usage panel prints (`runUsageModel`, straight from
+   * `run.autonomy`), or `null` when there is nothing to show: an external run,
+   * no autonomy at all, or an older run that sent neither limits nor usage
+   * (both `null`). Data only — no clock.
+   */
+  usage: RunUsageData | null;
+  /**
+   * The next attempt as text (`runUsageModel.nextAttemptView`), or `null`
+   * when the run has none (or is paused/pausing/closed). `at` is the data
+   * half: the leaf that prints the countdown reads the clock itself.
+   */
+  nextAttempt: RunNextAttemptView | null;
+}
+
+/** What the usage panel shows: the five rows and the unknown-cost note, if any. */
+export interface RunUsageData {
+  rows: RunUsageRow[];
+  unknownCostNote: string | null;
 }
 
 /**
@@ -205,8 +234,8 @@ export interface RunStateView {
  * clock. `paused` freezes the readout: a paused run is not working, so its
  * elapsed text does not grow with the clock (`runTimeView` answers
  * `ticks: false`). `frozenElapsedSeconds` is the figure to print while
- * paused — the server's `autonomy.usage.elapsed_seconds` when it sends one,
- * else the figure computed once at the pause (`autonomy.pause.since`) — and
+ * paused — the server's `autonomy.usage.duration_s` when it sends one, else
+ * the figure computed once at the pause (`autonomy.pause.since`) — and
  * `null` when there is none ("No data", never a counting clock).
  */
 export interface RunTimeData {
@@ -309,6 +338,20 @@ export function runStateView(input: RunStateInput): RunStateView {
   const failureText = failedRunText(banner);
   const costText = input.pwnagent ? costLabel(input.turns) : "No data";
   const requestsText = requestsBandLabel(input.totalRequests);
+  // Usage and next attempt come from the server's `autonomy` alone (never from
+  // the tasks or turns), and only for our own run: an external run or an older
+  // server without the object shows no panel at all. A run with neither limits
+  // nor usage (both null) also has nothing to tell: no panel, never zeros.
+  const autonomy = input.pwnagent ? input.autonomy ?? null : null;
+  const hasUsageFigure =
+    autonomy !== null &&
+    ((autonomy.usage !== null && typeof autonomy.usage === "object") ||
+      (autonomy.limits !== null && typeof autonomy.limits === "object"));
+  const usage: RunUsageData | null = hasUsageFigure
+    ? { rows: usageRows(autonomy), unknownCostNote: unknownCostNote(autonomy) }
+    : null;
+  const nextAttempt = nextAttemptView(autonomy);
+  const modeLabel = runModeLabel(autonomy?.mode ?? null);
   return {
     banner,
     label,
@@ -332,22 +375,24 @@ export function runStateView(input: RunStateInput): RunStateView {
       paused: control.paused,
       frozenElapsedSeconds: frozenElapsed(input.run, control.paused ? input.autonomy ?? null : null),
     },
+    modeLabel,
+    usage,
+    nextAttempt,
   };
 }
 
 /**
  * The elapsed figure a paused run prints, without a clock: the server's
- * `autonomy.usage.elapsed_seconds` when it is a real number, else the figure
- * from the pause's own `since` stamp (which needs no clock either), else
- * `null` ("No data"). Never a count-up: a paused run is not working.
+ * `autonomy.usage.duration_s` (working time, `docs/api.md` "Pause and
+ * resume") when it is a real number, else the figure from the pause's own
+ * `since` stamp (which needs no clock either), else `null` ("No data").
+ * Never a count-up: a paused run is not working.
  */
 function frozenElapsed(run: HuntRunItem, autonomy: RunAutonomy | null): number | null {
   if (!autonomy) return null;
   const usage = autonomy.usage;
-  if (usage && typeof usage === "object" && "elapsed_seconds" in usage) {
-    const value = (usage as { elapsed_seconds?: unknown }).elapsed_seconds;
-    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.trunc(value);
-  }
+  const value = usage && typeof usage === "object" ? usage.duration_s : null;
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.trunc(value);
   const since = autonomy.pause?.since ?? null;
   if (!since) return null;
   return elapsedSeconds(run.started_at, since, 0);

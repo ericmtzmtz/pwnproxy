@@ -73,6 +73,41 @@ async def _make_run(hunt_service: HuntService) -> str:
     return (await hunt_service.create_run()).item["id"]
 
 
+# ── Rejected actions (D5) ────────────────────────────────────────────────────
+
+
+class TestLogRejectedAction:
+    @pytest.mark.asyncio
+    async def test_rejection_without_a_turn_publishes_null_turn_id(self, tmp_path, frozen_clock):
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id = await _make_run(hunt)
+            detail = "orchestrator_rejected: note: invalid action: text is required"
+            change = await service.log_rejected_action(run_id, detail=detail)
+            assert [event["payload"] for event in change.events] == [
+                {"detail": detail, "turn_id": None}
+            ]
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_rejection_during_a_running_turn_publishes_its_exact_id(
+        self, tmp_path, frozen_clock
+    ):
+        service, hunt, engine = await _make_service(tmp_path)
+        try:
+            run_id = await _make_run(hunt)
+            await service.enqueue_turn(run_id, trigger="kickoff")
+            turn_id = (await service.claim_turn()).item["id"]
+            detail = "orchestrator_rejected: note: invalid action: text is required"
+            change = await service.log_rejected_action(run_id, detail=detail)
+            assert [event["payload"] for event in change.events] == [
+                {"detail": detail, "turn_id": turn_id}
+            ]
+        finally:
+            await engine.dispose()
+
+
 # ── Turns (D4) ───────────────────────────────────────────────────────────────
 
 
