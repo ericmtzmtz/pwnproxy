@@ -50,7 +50,7 @@ from pwnproxy.shared.config_dir import config_dir as shared_config_dir
 
 logger = logging.getLogger(__name__)
 
-#: The six events, in the contract's order and spelling.
+#: The seven events, in the contract's order and spelling.
 EVENT_NAMES: tuple[str, ...] = (
     "approval_pending",
     "question",
@@ -58,6 +58,7 @@ EVENT_NAMES: tuple[str, ...] = (
     "candidate_upheld",
     "turn_failed",
     "run_closed",
+    "finding_created",
 )
 
 #: The four channels, in the contract's order.

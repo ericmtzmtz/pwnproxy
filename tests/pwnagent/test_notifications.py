@@ -136,7 +136,7 @@ async def _enqueue(engine, settings: NotificationSettings, function: str, **kwar
     """
     event_type = _EVENT_OF[function]
     event_id = _event_id_of(function, kwargs)
-    title = kwargs.get("title")
+    title = _title_of(function, kwargs)
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory() as session:
         count = await n.enqueue_in_session(
@@ -158,11 +158,23 @@ _EVENT_OF = {
     "notify_candidate_upheld": "candidate_upheld",
     "notify_turn_failed": "turn_failed",
     "notify_run_closed": "run_closed",
+    "notify_finding_created": "finding_created",
 }
+
+
+def _title_of(function: str, kwargs: dict) -> str | None:
+    """The title each entry point builds (``finding_created`` derives its own)."""
+    if function == "notify_finding_created":
+        host = kwargs["host"]
+        bare = host[4:] if host[:4].lower() == "www." else host
+        return f"{kwargs['severity'].capitalize()} · {bare} · {kwargs['technique']}"
+    return kwargs.get("title")
 
 
 def _event_id_of(function: str, kwargs: dict) -> str:
     """The event id each entry point builds from its ids."""
+    if function == "notify_finding_created":
+        return str(kwargs["finding_id"])
     run_id = kwargs["run_id"]
     if function == "notify_approval_pending":
         return f"{run_id}:{kwargs['approval_id']}"
@@ -190,14 +202,20 @@ class TestBody:
             event_id="run-1234567890abc",
             title="SQL injection on shop.example.test /admin",
         )
-        text = body.text(settings)
-        assert "shop.example.test" not in text
-        assert "SQL injection" not in text
-        assert "candidate_upheld" in text
-        assert "run-1234" in text
-        assert "http://127.0.0.1:17172/pwnagent" in text
+        assert body.text(settings) == (
+            "🔗 Candidate upheld by review\n"
+            "\n"
+            "The reviewer upheld a candidate.\n"
+            "\n"
+            "PwnAgent · #run-1234\n"
+            "http://127.0.0.1:17172/pwnagent"
+        )
+        assert "shop.example.test" not in body.text(settings)
+        assert "SQL injection" not in body.text(settings)
+        assert "candidate_upheld" not in body.text(settings)
+        assert "[pwnagent]" not in body.text(settings)
 
-    def test_include_details_adds_the_sanitized_title_only(self):
+    def test_include_details_replaces_the_hint_with_the_sanitized_title(self):
         settings = NotificationSettings(
             enabled=True,
             include_details=True,
@@ -215,9 +233,18 @@ class TestBody:
         assert "evil.test" not in text
         assert "<@12345>" not in text
         assert "**" not in text
-        assert "title: Chain: everyone see click 12345 bad" in text
+        # The title replaces the hint: never both.
+        assert "The reviewer upheld a candidate." not in text
+        assert text == (
+            "🔗 Candidate upheld by review\n"
+            "\n"
+            "Chain: everyone see click 12345 bad\n"
+            "\n"
+            "PwnAgent · #candidat\n"
+            "http://127.0.0.1:17172/pwnagent"
+        )
 
-    def test_only_the_three_events_keep_a_title_with_include_details(self):
+    def test_only_the_four_events_keep_a_title_with_include_details(self):
         """Contract 4: brake, turn_failed and run_closed add nothing."""
         settings = NotificationSettings(
             enabled=True,
@@ -229,6 +256,7 @@ class TestBody:
             "approval_pending",
             "question",
             "candidate_upheld",
+            "finding_created",
         }
         for event_type in n.EVENT_TYPES:
             body = build_body(
@@ -240,11 +268,20 @@ class TestBody:
             text = body.text(settings)
             if event_type in with_title:
                 assert body.title == "Candidate on shop.example.test"
-                assert "title: Candidate on shop.example.test" in text
+                assert "\nCandidate on shop.example.test\n" in text
             else:
                 assert body.title is None
-                assert "title:" not in text
+                assert "Candidate on shop.example.test" not in text
                 assert "shop.example.test" not in text
+            # The heading and hint replace the raw event name in every event.
+            assert f"({event_type})" not in text
+            assert "[pwnagent]" not in text
+            emoji, heading, hint = n._EVENT_LABELS[event_type]
+            assert text.splitlines()[0] == f"{emoji} {heading}"
+            if event_type in with_title:
+                assert body.detail(settings) == "Candidate on shop.example.test"
+            else:
+                assert body.detail(settings) == hint
         assert frozenset(with_title) == n.TITLE_EVENTS
 
     def test_the_three_events_have_no_title_parameter(self):
@@ -269,7 +306,7 @@ class TestBody:
             == "candidate_upheld"
         )
 
-    def test_the_six_contract_events_are_the_only_ones(self):
+    def test_the_seven_contract_events_are_the_only_ones(self):
         assert n.EVENT_TYPES == (
             "approval_pending",
             "question",
@@ -277,7 +314,132 @@ class TestBody:
             "candidate_upheld",
             "turn_failed",
             "run_closed",
+            "finding_created",
         )
+
+    def test_test_probe_has_no_id_and_its_own_heading(self):
+        """The probe says it is a test and carries no ``· #id`` footer."""
+        settings = full_settings()
+        body = replace(build_body(settings, event_type="run_closed", event_id="test"), is_test=True)
+        assert body.text(settings) == (
+            "✅ Test notification\n"
+            "\n"
+            "This is a test, not a real alert.\n"
+            "\n"
+            "PwnAgent\n"
+            "http://127.0.0.1:17172/pwnagent"
+        )
+
+    def test_finding_created_plain_text_is_exact(self):
+        settings = NotificationSettings(
+            enabled=True,
+            include_details=True,
+            events={name: True for name in ns.EVENT_NAMES},
+            channels=full_settings().channels,
+        )
+        body = build_body(
+            settings,
+            event_type="finding_created",
+            event_id="6",
+            title="High · shop.example.test · BOLA on order detail",
+        )
+        assert body.text(settings) == (
+            "🐞 New finding\n"
+            "\n"
+            "High · shop.example.test · BOLA on order detail\n"
+            "\n"
+            "PwnAgent · #6\n"
+            "http://127.0.0.1:17172/"
+        )
+
+    def test_finding_created_telegram_payload_is_exact_html(self):
+        settings = NotificationSettings(
+            enabled=True,
+            include_details=True,
+            events={name: True for name in ns.EVENT_NAMES},
+            channels=full_settings().channels,
+        )
+        body = build_body(
+            settings,
+            event_type="finding_created",
+            event_id="6",
+            title="High · shop.example.test · BOLA on order detail",
+        )
+        _method, url, payload = n._request_for(
+            settings.channels["telegram"], body, settings
+        )
+        assert url == f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        assert payload == {
+            "chat_id": "4242",
+            "text": (
+                "🐞 <b>New finding</b>\n"
+                "\n"
+                "<blockquote>High · shop.example.test · BOLA on order detail</blockquote>\n"
+                "\n"
+                "<i>PwnAgent · #6</i>\n"
+                "http://127.0.0.1:17172/"
+            ),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+
+    def test_telegram_escapes_a_hostile_title(self):
+        """``<b>&`` in a title never becomes markup in the Telegram payload."""
+        settings = NotificationSettings(
+            enabled=True,
+            include_details=True,
+            events={name: True for name in ns.EVENT_NAMES},
+            channels=full_settings().channels,
+        )
+        # sanitize_title strips the angle brackets; the ``&`` survives and is escaped.
+        body = build_body(
+            settings,
+            event_type="candidate_upheld",
+            event_id="c-1",
+            title="A <b>bold</b> & co",
+        )
+        assert body.title == "A bbold/b & co"
+        _method, _url, payload = n._request_for(settings.channels["telegram"], body, settings)
+        assert payload["text"] == (
+            "🔗 <b>Candidate upheld by review</b>\n"
+            "\n"
+            "<blockquote>A bbold/b &amp; co</blockquote>\n"
+            "\n"
+            "<i>PwnAgent · #c-1</i>\n"
+            "http://127.0.0.1:17172/pwnagent"
+        )
+        assert "<b>bold</b>" not in payload["text"]
+
+    def test_finding_created_without_details_sends_the_hint_and_no_host(self):
+        settings = full_settings()  # include_details=False
+        body = build_body(
+            settings,
+            event_type="finding_created",
+            event_id="6",
+            title="High · shop.example.test · BOLA on order detail",
+        )
+        assert body.text(settings) == (
+            "🐞 New finding\n"
+            "\n"
+            "PwnAgent saved a new finding.\n"
+            "\n"
+            "PwnAgent · #6\n"
+            "http://127.0.0.1:17172/"
+        )
+        assert "shop.example.test" not in body.text(settings)
+        assert "BOLA" not in body.text(settings)
+
+    def test_every_event_links_where_it_should(self):
+        settings = full_settings()
+        for event_type in n.EVENT_TYPES:
+            body = build_body(settings, event_type=event_type, event_id="x")
+            expected = (
+                "http://127.0.0.1:17172/"
+                if event_type == "finding_created"
+                else "http://127.0.0.1:17172/pwnagent"
+            )
+            assert body.link == expected, event_type
+            assert body.text(settings).splitlines()[-1] == expected
 
     def test_short_id_is_stable_and_bounded(self):
         assert n.short_id("abcdefgh12345678") == "abcdefgh"
@@ -1095,6 +1257,16 @@ class TestEventEntryPoints:
             ),
             ("notify_turn_failed", {"run_id": "r-1", "turn_id": "t-1"}, "turn_failed"),
             ("notify_run_closed", {"run_id": "r-1", "status": "completed"}, "run_closed"),
+            (
+                "notify_finding_created",
+                {
+                    "finding_id": 6,
+                    "severity": "high",
+                    "host": "www.shop.example.test",
+                    "technique": "BOLA on order detail",
+                },
+                "finding_created",
+            ),
         ],
     )
     async def test_every_event_function_enqueues_and_delivers(
@@ -1117,10 +1289,17 @@ class TestEventEntryPoints:
                 "webhook",
             ]
             assert all(s["status"] == "sent" for s in summaries)
+            # The raw event name no longer appears; the webhook keeps its
+            # ``event`` field, the other channels carry the heading.
             texts = [
                 payload.get("text", payload.get("content", "")) for payload in recording.payloads
             ]
-            assert all(expected_type in text for text in texts)
+            assert all(f"({expected_type})" not in text for text in texts)
+            assert all("[pwnagent]" not in text for text in texts)
+            emoji, heading, _hint = n._EVENT_LABELS[expected_type]
+            assert all(f"{emoji} " in text and heading in text for text in texts)
+            webhook = [p for p in recording.payloads if "event" in p]
+            assert [p["event"] for p in webhook] == [expected_type]
         finally:
             await notifier.aclose()
             await engine.dispose()
@@ -1134,6 +1313,7 @@ class TestEventEntryPoints:
             "notify_candidate_upheld",
             "notify_turn_failed",
             "notify_run_closed",
+            "notify_finding_created",
         ):
             params = set(inspect.signature(getattr(n, name)).parameters)
             assert params <= {
@@ -1146,7 +1326,16 @@ class TestEventEntryPoints:
                 "turn_id",
                 "status",
                 "title",
+                "finding_id",
+                "severity",
+                "host",
+                "technique",
             }
+        # finding_created takes the three fields of its title, never evidence.
+        assert (
+            list(inspect.signature(n.notify_finding_created).parameters)
+            == ["session", "finding_id", "severity", "host", "technique"]
+        )
 
     @pytest.mark.asyncio
     async def test_the_title_is_stored_sanitized_and_survives_a_restart(self, tmp_path):
@@ -1223,7 +1412,49 @@ class TestEventEntryPoints:
                 p.get("text", p.get("content", "")) for p in recording.payloads
             )
             assert "A Task Title" not in texts
+            # The hint goes out instead of the title.
+            assert "Reply in the chat." in texts
             assert "title:" not in texts
+        finally:
+            await notifier.aclose()
+            await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_finding_created_drops_www_and_never_sends_the_full_url(self, tmp_path):
+        """``notify_finding_created`` builds the title from severity, host and technique.
+
+        ``sanitize_title`` strips a bare ``www.`` as a URL prefix, so the helper
+        drops it from the host first; only the host goes out (never a path, a
+        payload or evidence).
+        """
+        recording = Recording()
+        engine = await _mount(tmp_path)
+        notifier, _ = _notifier(recording)
+        try:
+            settings = NotificationSettings(
+                enabled=True,
+                include_details=True,
+                events={name: True for name in ns.EVENT_NAMES},
+                channels=full_settings().channels,
+            )
+            service = NotificationService(engine, settings, notifier)
+            await _enqueue(
+                engine, settings, "notify_finding_created",
+                finding_id=6, severity="high",
+                host="www.shop.example.test", technique="BOLA on order detail",
+            )
+            await service.deliver_pending()
+            plains = [
+                p.get("text", p.get("content", "")) for p in recording.payloads
+            ]
+            assert len(plains) == 4
+            for plain in plains:
+                assert "High · shop.example.test · BOLA on order detail" in plain
+                assert "www.shop.example.test" not in plain
+                assert "/orders/" not in plain
+                assert "http://127.0.0.1:17172/" in plain
+            stored = await service.list_rows()
+            assert sorted(r["status"] for r in stored) == ["sent"] * 4
         finally:
             await notifier.aclose()
             await engine.dispose()
@@ -1249,9 +1480,124 @@ class TestEventEntryPoints:
             )
             assert "shop.example.test" not in all_text
             assert "Shared key" not in all_text
-            assert "candidate_upheld" in all_text
+            assert "Candidate upheld by review" in all_text
+            assert "The reviewer upheld a candidate." in all_text
+            assert "candidate_upheld" not in all_text
         finally:
             await notifier.aclose()
+            await engine.dispose()
+
+
+# ── finding_created through the REAL settings store ─────────────────────────
+
+
+class TestFindingCreatedEntryPoint:
+    """The public ``notify_finding_created`` reading the global settings itself."""
+
+    @pytest.fixture
+    def configured(self, monkeypatch, tmp_path):
+        """Point the global settings at a fresh ``notifications.db`` with all on."""
+        folder = tmp_path / "config"
+        folder.mkdir()
+        monkeypatch.setenv("PWNPROXY_CONFIG_DIR", str(folder))
+        ns._ENGINE = None  # noqa: SLF001 - test reset
+        ns._ENGINE_PATH = ""  # noqa: SLF001 - test reset
+        yield folder
+        ns._ENGINE = None  # noqa: SLF001 - test reset
+        ns._ENGINE_PATH = ""  # noqa: SLF001 - test reset
+
+    @pytest.mark.asyncio
+    async def test_notify_finding_created_builds_the_title_and_drops_www(
+        self, configured, tmp_path
+    ):
+        saved = await ns.save_patch(
+            {
+                "enabled": True,
+                "include_details": True,
+                "channels": {
+                    "telegram": {"enabled": True, "bot_token": TELEGRAM_TOKEN, "chat_id": "4242"},
+                    "discord": {"enabled": True, "webhook_url": DISCORD_URL},
+                    "slack": {"enabled": True, "webhook_url": SLACK_URL},
+                    "webhook": {"enabled": True, "url": WEBHOOK_URL},
+                },
+            }
+        )
+        assert (saved.enabled, saved.include_details) == (True, True)
+        assert set(saved.events) == set(ns.EVENT_NAMES)
+        engine = await _mount(tmp_path)
+        try:
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            async with factory() as session:
+                added = await n.notify_finding_created(
+                    session,
+                    finding_id=6,
+                    severity="high",
+                    host="www.shop.example.test",
+                    technique="BOLA on order detail",
+                )
+                await session.commit()
+            assert added == 4
+            async with factory() as session:
+                rows = (
+                    await session.execute(
+                        select(HuntNotificationORM).order_by(HuntNotificationORM.id)
+                    )
+                ).scalars().all()
+            assert [
+                (r.event_key, r.event_type, r.short_id, r.title, r.channel) for r in rows
+            ] == [
+                (
+                    "finding_created:6",
+                    "finding_created",
+                    "6",
+                    "High · shop.example.test · BOLA on order detail",
+                    channel,
+                )
+                for channel in ("telegram", "discord", "slack", "webhook")
+            ]
+            recording = Recording()
+            notifier, _ = _notifier(recording)
+            try:
+                service = NotificationService(engine, saved, notifier)
+                summaries = await service.deliver_pending()
+                assert all(s["status"] == "sent" for s in summaries)
+                telegram = next(
+                    p for p, r in zip(recording.payloads, recording.requests, strict=False)
+                    if r.url.host == "api.telegram.org"
+                )
+                assert telegram == {
+                    "chat_id": "4242",
+                    "text": (
+                        "🐞 <b>New finding</b>\n"
+                        "\n"
+                        "<blockquote>High · shop.example.test · BOLA on order detail</blockquote>\n"
+                        "\n"
+                        "<i>PwnAgent · #6</i>\n"
+                        "http://127.0.0.1:17172/"
+                    ),
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                }
+                webhook = next(p for p in recording.payloads if "event" in p)
+                assert webhook == {
+                    "event": "finding_created",
+                    "text": (
+                        "🐞 New finding\n"
+                        "\n"
+                        "High · shop.example.test · BOLA on order detail\n"
+                        "\n"
+                        "PwnAgent · #6\n"
+                        "http://127.0.0.1:17172/"
+                    ),
+                }
+                discord = next(
+                    p for p, r in zip(recording.payloads, recording.requests, strict=False)
+                    if r.url.host == "discord.com"
+                )
+                assert discord["content"] == webhook["text"]
+            finally:
+                await notifier.aclose()
+        finally:
             await engine.dispose()
 
 

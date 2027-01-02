@@ -1,8 +1,8 @@
 """Outbound notifications (D10, tasks 5.1-5.4).
 
-Alerts for six pwnagent events -- a pending approval, a question, a brake, an
-upheld candidate, a failed turn and a closed run -- sent through Telegram, Discord,
-Slack or a generic ``https`` webhook. The configuration lives in its own global
+Alerts for seven pwnagent events -- a pending approval, a question, a brake, an
+upheld candidate, a failed turn, a closed run and a new finding -- sent through
+Telegram, Discord, Slack or a generic ``https`` webhook. The configuration lives in its own global
 database (``notifications.db``, see
 :mod:`pwnproxy.services.pwnagent.notification_settings`) and is edited from Settings
 with the ``full`` token; nothing here reads ``config.toml`` or the environment.
@@ -19,9 +19,9 @@ Security posture, all of it enforced here and not by convention:
   webhook must be ``https``.
 * **No redirects, short timeouts.** The HTTP client is built with
   ``follow_redirects=False`` and a 5 s timeout.
-* **Minimum of data.** The default body carries the event type, a short id and a
-  local link. ``include_details = true`` adds the sanitized title; evidence, HTTP
-  bodies and headers are never part of a notification. The title is neutralized so
+* **Minimum of data.** The default body carries the event's heading and hint, a
+  short id and a local link. ``include_details = true`` replaces the hint with the
+  sanitized title; evidence, HTTP bodies and headers are never part of a notification. The title is neutralized so
   it cannot mention anyone or hide a link (``@everyone``, ``@channel``, ``<@id>``,
   markdown link syntax, bare URLs).
 * **Delivery never touches the run.** Notifications live in a persistent outbox
@@ -36,6 +36,7 @@ are injected so the suite proves every branch with zero real network.
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import re
 import threading
@@ -69,7 +70,8 @@ logger = logging.getLogger(__name__)
 
 # ── Vocabulary ───────────────────────────────────────────────────────────────
 
-#: The six events D10 names, and only these (the contract's spelling).
+#: The seven events: the six D10 names plus ``finding_created``, a new finding
+#: saved by PwnAgent (the contract's spelling).
 NotificationEvent = Literal[
     "approval_pending",
     "question",
@@ -77,15 +79,19 @@ NotificationEvent = Literal[
     "candidate_upheld",
     "turn_failed",
     "run_closed",
+    "finding_created",
 ]
 
-#: The same six names as a tuple (re-exported from the settings module).
+#: The same seven names as a tuple (re-exported from the settings module).
 EVENT_TYPES: tuple[str, ...] = EVENT_NAMES
 
 #: The only events that may carry a title with ``include_details`` (contract 4):
 #: the candidate's in ``candidate_upheld``, the task's in ``approval_pending`` and
-#: ``question``. ``brake``, ``turn_failed`` and ``run_closed`` add nothing.
-TITLE_EVENTS: frozenset[str] = frozenset({"approval_pending", "question", "candidate_upheld"})
+#: ``question``, and the finding's in ``finding_created``. ``brake``,
+#: ``turn_failed`` and ``run_closed`` add nothing.
+TITLE_EVENTS: frozenset[str] = frozenset(
+    {"approval_pending", "question", "candidate_upheld", "finding_created"}
+)
 
 #: The four outbound channels D10 names.
 ChannelName = Literal["telegram", "discord", "slack", "webhook"]
@@ -117,6 +123,13 @@ EXPIRE_AFTER_S = 24 * 60 * 60.0
 #: The local link base. The Web UI answers on 17172 by default.
 DEFAULT_LOCAL_BASE = "http://127.0.0.1:17172"
 LOCAL_ENDPOINT = "/pwnagent"
+
+#: Where the Web UI lists findings (the Dashboard carries the Findings table).
+#: ``finding_created`` links here; the other events keep :data:`LOCAL_ENDPOINT`.
+FINDINGS_ENDPOINT = "/"
+
+#: The endpoint each event links to (built by :func:`event_link` only).
+_EVENT_ENDPOINTS: dict[str, str] = {"finding_created": FINDINGS_ENDPOINT}
 
 #: Text cap for the sanitized title.
 MAX_TITLE_CHARS = 120
@@ -237,15 +250,25 @@ def _redacting_logs(secrets: tuple[str, ...]) -> Iterator[None]:
 
 # ── Bodies ───────────────────────────────────────────────────────────────────
 
-#: Short, stable labels for the six events, in the client's language.
-_EVENT_LABELS: dict[str, str] = {
-    "approval_pending": "Approval pending",
-    "question": "Question awaiting an answer",
-    "brake": "Brake engaged",
-    "candidate_upheld": "Candidate upheld",
-    "turn_failed": "Turn failed",
-    "run_closed": "Run closed",
+#: One rendering per event: emoji, heading and the hint shown when there is no
+#: title (or ``include_details`` is off). The heading replaces the raw event
+#: name, which no longer appears in the message text.
+_EVENT_LABELS: dict[str, tuple[str, str, str]] = {
+    "approval_pending": ("✋", "Approval needed", "PwnAgent is waiting for you to approve or deny an action."),
+    "question": ("❓", "PwnAgent has a question", "Reply in the chat."),
+    "brake": ("⛔", "Limit reached", "A spend or turn limit stopped the run."),
+    "candidate_upheld": ("🔗", "Candidate upheld by review", "The reviewer upheld a candidate."),
+    "turn_failed": ("⚠️", "Turn failed", "A turn ended with an error."),
+    "run_closed": ("🏁", "Run closed", "The run has ended."),
+    "finding_created": ("🐞", "New finding", "PwnAgent saved a new finding."),
 }
+
+#: The labels of the ``POST /test`` probe (never a real event).
+_TEST_LABEL: tuple[str, str, str] = (
+    "✅",
+    "Test notification",
+    "This is a test, not a real alert.",
+)
 
 
 def sanitize_title(title: str) -> str:
@@ -284,9 +307,19 @@ def short_id(value: str) -> str:
     return value[:8]
 
 
+def event_link(link_base: str, event_type: str) -> str:
+    """The local link one event's notification carries (the ONE place it is built).
+
+    Every event links to the PwnAgent page except ``finding_created``, which
+    links to the Web UI's findings page.
+    """
+    endpoint = _EVENT_ENDPOINTS.get(event_type, LOCAL_ENDPOINT)
+    return f"{link_base.rstrip('/')}{endpoint}"
+
+
 @dataclass(frozen=True)
 class NotificationBody:
-    """The rendered message: one text (channels differ only in absorbers)."""
+    """The rendered message: one content for every channel."""
 
     event_type: str
     short_id: str
@@ -296,19 +329,52 @@ class NotificationBody:
     #: so nobody mistakes it for a real alert.
     is_test: bool = False
 
-    def text(self, settings: NotificationSettings) -> str:
-        """The exact text of the notification (D10 minimum of data)."""
-        if self.is_test:
-            lines = ["[pwnagent] Test notification (this is a test, not a real alert)"]
-            lines.append(self.link)
-            return "\n".join(lines)
-        lines = [
-            f"[pwnagent] {_EVENT_LABELS[self.event_type]} ({self.event_type}) id={self.short_id}"
-        ]
+    def label(self) -> tuple[str, str, str]:
+        """``(emoji, heading, hint)`` of this body (the probe has its own)."""
+        return _TEST_LABEL if self.is_test else _EVENT_LABELS[self.event_type]
+
+    def detail(self, settings: NotificationSettings) -> str:
+        """The title when ``include_details`` is on and there is one; else the hint.
+
+        Never both: a title replaces the hint.
+        """
         if settings.include_details and self.title:
-            lines.append(f"title: {self.title}")
-        lines.append(self.link)
-        return "\n".join(lines)
+            return self.title
+        return self.label()[2]
+
+    def footer(self) -> str:
+        """``PwnAgent · #<short id>``, or ``PwnAgent`` alone for the probe."""
+        if self.is_test:
+            return "PwnAgent"
+        return f"PwnAgent · #{self.short_id}"
+
+    def text(self, settings: NotificationSettings) -> str:
+        """The exact plain text of the notification (Discord, Slack, webhook)."""
+        emoji, heading, _hint = self.label()
+        return "\n".join(
+            [
+                f"{emoji} {heading}",
+                "",
+                self.detail(settings),
+                "",
+                self.footer(),
+                self.link,
+            ]
+        )
+
+    def html_text(self, settings: NotificationSettings) -> str:
+        """The Telegram rendering: HTML, every dynamic value escaped."""
+        emoji, heading, _hint = self.label()
+        return "\n".join(
+            [
+                f"{emoji} <b>{html.escape(heading)}</b>",
+                "",
+                f"<blockquote>{html.escape(self.detail(settings))}</blockquote>",
+                "",
+                f"<i>{html.escape(self.footer())}</i>",
+                html.escape(self.link),
+            ]
+        )
 
 
 def build_body(
@@ -321,14 +387,14 @@ def build_body(
 ) -> NotificationBody:
     """Render one event's notification for *settings* (task 5.4).
 
-    The default body carries the event type, a short id and a local link; the title
-    is only included -- sanitized -- when ``include_details`` is on.
+    The body carries the event's heading and hint, a short id and a local link;
+    the title is only included -- sanitized -- when ``include_details`` is on.
     """
     if event_type not in EVENT_TYPES:
         raise ValueError(f"unknown notification event {event_type!r}")
-    link = f"{link_base.rstrip('/')}{LOCAL_ENDPOINT}"
+    link = event_link(link_base, event_type)
     short = short_id(event_id)
-    # Only these three events can carry a title at all; brake, turn_failed and
+    # Only the TITLE_EVENTS can carry a title at all; brake, turn_failed and
     # run_closed add nothing with include_details (contract section 4).
     safe_title = sanitize_title(title) if title and event_type in TITLE_EVENTS else None
     return NotificationBody(event_type=event_type, short_id=short, link=link, title=safe_title)
@@ -377,7 +443,14 @@ def _request_for(
     if channel.name == "telegram":
         token = channel.bot_token
         url = f"https://{TELEGRAM_API_HOST}/bot{quote(token, safe=':')}/sendMessage"
-        payload = {"chat_id": channel.chat_id, "text": value, "disable_web_page_preview": True}
+        # Same content as the plain text, formatted: no inline buttons (Telegram
+        # refuses localhost URLs as button targets).
+        payload = {
+            "chat_id": channel.chat_id,
+            "text": body.html_text(settings),
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
         return "POST", url, payload
     if channel.name == "discord":
         # Never let the text ping a role/user/channel: allowed_mentions has none.
@@ -787,7 +860,7 @@ class NotificationService:
                 body = NotificationBody(
                     event_type=row.event_type,
                     short_id=row.short_id,
-                    link=f"{self._link_base.rstrip('/')}{LOCAL_ENDPOINT}",
+                    link=event_link(self._link_base, row.event_type),
                     # Only sent when include_details is on at delivery time: a row
                     # that waited for a restart still honours the current switch.
                     title=row.title if self._settings.include_details else None,
@@ -1004,6 +1077,30 @@ async def notify_run_closed(
     )
 
 
+async def notify_finding_created(
+    session: Any,
+    *,
+    finding_id: object,
+    severity: str,
+    host: str,
+    technique: str,
+) -> int:
+    """New finding saved by PwnAgent.
+
+    The title is ``"<Severity> · <host> · <technique>"``; only the host goes out
+    (never the full URL, payload or evidence). A leading ``www.`` is dropped
+    first because ``sanitize_title`` strips ``www.`` as a bare URL prefix.
+    """
+    bare_host = host[4:] if host[:4].lower() == "www." else host
+    title = f"{severity.capitalize()} · {bare_host} · {technique}"
+    return await _enqueue_event(
+        session,
+        event_type="finding_created",
+        event_id=str(finding_id),
+        title=title,
+    )
+
+
 async def ensure_notifications_table(engine: AsyncEngine) -> None:
     """Create ``hunt_notifications`` (idempotent) on session activation.
 
@@ -1111,9 +1208,11 @@ __all__ = [
     "deliver_pending_notifications",
     "enqueue_in_session",
     "ensure_notifications_table",
+    "event_link",
     "notify_approval_pending",
     "notify_brake",
     "notify_candidate_upheld",
+    "notify_finding_created",
     "notify_question",
     "notify_run_closed",
     "notify_turn_failed",

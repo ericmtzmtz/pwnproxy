@@ -11,7 +11,7 @@
 export const CHANNEL_NAMES = ["telegram", "discord", "slack", "webhook"] as const;
 export type ChannelName = (typeof CHANNEL_NAMES)[number];
 
-/** The six events, in the contract's order and spelling. */
+/** The seven events, in the contract's order and spelling. */
 export const EVENT_NAMES = [
   "approval_pending",
   "question",
@@ -19,6 +19,7 @@ export const EVENT_NAMES = [
   "candidate_upheld",
   "turn_failed",
   "run_closed",
+  "finding_created",
 ] as const;
 export type EventName = (typeof EVENT_NAMES)[number];
 

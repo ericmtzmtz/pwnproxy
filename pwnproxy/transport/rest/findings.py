@@ -3,12 +3,13 @@ import logging
 import re
 from datetime import UTC, datetime
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import sessionmaker
 
 from pwnproxy.shared.findings.events import PWNAGENT_FINDING_SOURCE, publish_stored_finding
@@ -229,6 +230,12 @@ async def create_finding(payload: FindingCreate, request: Request):
     no owner); a storage failure is a ``500`` with a fixed message (the
     exception goes to the log only) and publishes nothing.
 
+    A finding saved for the first time (``outcome == "created"``) by
+    :data:`PWNAGENT_FINDING_SOURCE` also records one ``finding_created``
+    notification row in the session's ``hunt.db`` outbox (severity, host and
+    technique only; never the URL, payload or evidence); the worker's delivery
+    sweep sends it. A notice failure is logged and never breaks the answer.
+
     Security: the whole API has no authentication. It binds to ``127.0.0.1`` by
     default; exposing it outside the machine turns this endpoint into a way to
     inject findings. Body and catalog validation reduce garbage, they are not
@@ -309,7 +316,50 @@ async def create_finding(payload: FindingCreate, request: Request):
             status_code=200,
             content=await _duplicate_body(storage, result.id, payload.scanner, session_id, outcome=result.outcome),
         )
+
+    if payload.scanner == PWNAGENT_FINDING_SOURCE and result.outcome == "created":
+        await _notice_new_finding(
+            request,
+            finding_id=result.id,
+            severity=payload.severity,
+            url=finding.url,
+            technique=payload.technique,
+        )
+
     return {"id": result.id, "scanner": payload.scanner, "session_id": session_id}
+
+
+async def _notice_new_finding(
+    request: Request, *, finding_id: int, severity: str, url: str, technique: str
+) -> None:
+    """Record one ``finding_created`` outbox row in the session's ``hunt.db``.
+
+    The outbox lives in ``hunt.db`` (not ``scanner_results.db``): the row is
+    inserted in a session of the hunt engine and committed here, and the
+    worker's delivery sweep sends it later. Only the host goes out (never the
+    full URL). Best effort: any failure is logged and never breaks the 201.
+    """
+    from pwnproxy.services.pwnagent.notifications import notify_finding_created
+
+    try:
+        session_manager = getattr(request.app.state, "session_manager", None)
+        get_engine = getattr(session_manager, "get_hunt_engine", None) if session_manager is not None else None
+        engine: Any = get_engine() if callable(get_engine) else getattr(request.app.state, "hunt_engine", None)
+        if not isinstance(engine, AsyncEngine):
+            return
+        host = urlsplit(url).hostname or ""
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            await notify_finding_created(
+                session,
+                finding_id=finding_id,
+                severity=severity,
+                host=host,
+                technique=technique,
+            )
+            await session.commit()
+    except Exception as exc:  # a notice must never break a persisted finding
+        logger.warning("could not record the finding_created notification: %s", exc)
 
 
 async def _duplicate_body(storage, finding_id: int, scanner: str, session_id: str, outcome: str = "merged") -> dict:
