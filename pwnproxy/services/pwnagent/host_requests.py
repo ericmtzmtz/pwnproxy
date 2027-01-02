@@ -13,9 +13,10 @@ under that lock, and a second engine that arrives meanwhile gets
 ``database is locked`` (retried) instead of reading a row that is about to
 change. The cap arithmetic never crosses two transactions.
 
-The module is self-contained and has no caller yet: it is the measurement
-layer tool execution is wired to later. Every function takes the async engine
-of the session's ``hunt.db`` and returns plain values.
+The module is the measurement layer; :mod:`pwnproxy.services.pwnagent.host_budget`
+is the caller that turns it into a gate for the request tools
+(``replay_flow``/``repeater_send``). Every function takes the async engine of
+the session's ``hunt.db`` and returns plain values.
 
 What is counted is the number of requests that go out, never the number a
 caller hoped for: :func:`settle` takes the real count, which may be 0 (nothing
