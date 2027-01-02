@@ -39,6 +39,7 @@ import httpx
 
 from pwnproxy.plugins.core.base import Finding
 from pwnproxy.shared.models import Flow
+from pwnproxy.shared.send_gate import on_request
 
 logger = logging.getLogger(__name__)
 
@@ -214,7 +215,9 @@ async def scan_target(
     body_bytes = body.encode() if body else None
     scoped = target_blocked is not None
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(timeout), follow_redirects=not scoped
+        timeout=httpx.Timeout(timeout),
+        follow_redirects=not scoped,
+        event_hooks={"request": [on_request]},
     ) as client:
         if target_blocked is not None:
             resp = await _send_scoped(

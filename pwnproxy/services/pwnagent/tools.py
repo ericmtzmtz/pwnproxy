@@ -31,6 +31,7 @@ Contracts kept here:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import Awaitable, Callable, Mapping
@@ -59,6 +60,7 @@ from pwnproxy.services.pwnagent.tool_contract import (
     ToolResult,
 )
 from pwnproxy.services.repeater.parser import parse_raw_request, resolve_request_url
+from pwnproxy.shared.send_gate import use_send_gate
 
 logger = logging.getLogger(__name__)
 
@@ -1238,6 +1240,22 @@ def build_tool_registry(
     def _budget_enabled() -> bool:
         return host_budget is not None
 
+    def _budget_scope(ctx: ToolContext) -> Any:
+        """Context manager installing this run's send gate when the budget is on.
+
+        The background tools (a scan, a cartographer run, a plugin action)
+        send from inside the API process, so the tool cannot reserve their
+        requests one by one. Wrapping ONLY the call that launches the work
+        puts the run's gate on the context: the API's ``asyncio.create_task``
+        copies it, so every send the job makes to the target -- redirect hops
+        included -- is counted and capped. The polling GETs stay outside (they
+        reach our own API, never the target), and with no budget configured
+        the block is a no-op.
+        """
+        if not _budget_enabled():
+            return contextlib.nullcontext()
+        return use_send_gate(host_budget.gate(ctx.run_id))
+
     async def _record_created(
         ctx: ToolContext,
         *,
@@ -1962,7 +1980,8 @@ def build_tool_registry(
             params["cookies"] = args.cookies
         if args.headers:
             params["headers"] = json.dumps(args.headers)
-        reply = await _call("POST", "/api/v1/scan", params=params)
+        with _budget_scope(ctx):
+            reply = await _call("POST", "/api/v1/scan", params=params)
         if _is_error(reply.status):
             return _error(reply)
         launched = reply.data if isinstance(reply.data, dict) else {}
@@ -2177,7 +2196,8 @@ def build_tool_registry(
             "max_llm_slices": args.max_llm_slices,
             "max_static_requests": args.max_static_requests,
         }
-        reply = await _call("POST", "/api/v1/cartographer/run", json_body=body)
+        with _budget_scope(ctx):
+            reply = await _call("POST", "/api/v1/cartographer/run", json_body=body)
         if _is_error(reply.status):
             return _error(reply)
         launched = reply.data if isinstance(reply.data, dict) else {}
@@ -2207,11 +2227,12 @@ def build_tool_registry(
 
     async def plugin_action(ctx: ToolContext, model: BaseModel) -> ToolResult:
         args = PluginActionArgs.model_validate(model)
-        reply = await _call(
-            "POST",
-            f"/api/v1/plugins/{args.name}/actions/{args.action}",
-            json_body={"parameters": args.parameters},
-        )
+        with _budget_scope(ctx):
+            reply = await _call(
+                "POST",
+                f"/api/v1/plugins/{args.name}/actions/{args.action}",
+                json_body={"parameters": args.parameters},
+            )
         if _is_error(reply.status):
             return _error(reply)
         data = reply.data if isinstance(reply.data, dict) else {}

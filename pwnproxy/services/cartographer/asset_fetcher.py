@@ -61,6 +61,7 @@ from pwnproxy.services.session.target_policy import (
     TARGET_SCOPE_OFF,
     build_target_blocked_message,
 )
+from pwnproxy.shared.send_gate import on_request
 
 ALLOWED_EXTENSIONS = (".js", ".mjs", ".js.map")
 
@@ -212,7 +213,10 @@ class StaticAssetFetcher:
         self._referenced = normalize_url_set(referenced_urls)
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
-            headers=dict(CLEAN_HEADERS), follow_redirects=False, timeout=30.0
+            headers=dict(CLEAN_HEADERS),
+            follow_redirects=False,
+            timeout=30.0,
+            event_hooks={"request": [on_request]},
         )
         self._clock = clock
         self._sleep = sleep
