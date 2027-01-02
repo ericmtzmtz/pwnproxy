@@ -13,9 +13,9 @@
  * Also here: how a group of messages is named (the name only opens a group of
  * messages by the same author, so the speaker is not repeated row after row),
  * the short clock and the day separator, the one-line quote of a reply, the
- * text cut of a long message, and the one status line between the list and the
- * composer. No DOM and no React in here: `chatConversation.test.ts` checks the
- * rules.
+ * two turn notices the server writes (`turnNotice`), the text cut of a long
+ * message, and the one status line between the list and the composer. No DOM
+ * and no React in here: `chatConversation.test.ts` checks the rules.
  */
 import type { PwnAgentMessage, PwnAgentTask } from "../../api/pwnagent/types.ts";
 import { isTerminalRunStatus } from "./agentsState.ts";
@@ -97,6 +97,53 @@ export interface ConversationRow {
   quoteAuthor: string;
   /** Replied-to text, cut to one line, or "" when there is no quote. */
   quoteText: string;
+  /** Box tone of a turn notice ("danger" | "warning"), or "" for a plain row. */
+  noticeTone: string;
+  /** Title of the turn notice box, or "" for a plain row. */
+  noticeTitle: string;
+  /** The person's message a turn notice cites: author, or "" when no quote. */
+  noticeQuoteAuthor: string;
+  /** The person's message a turn notice cites: one line of text, or "". */
+  noticeQuoteText: string;
+}
+
+export interface TurnNotice {
+  tone: "danger" | "warning";
+  title: string;
+  /** The person's message the notice cites, or null when it cites none. */
+  quotedMessageId: number | null;
+}
+
+/** Words of a system author id: `pwnagent-worker` -> "Pwnagent worker". */
+function wordsOfAuthor(raw: string): string {
+  const words = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim().split(" ");
+  const [first, ...rest] = words;
+  return [first.charAt(0).toUpperCase() + first.slice(1).toLowerCase(), ...rest].join(" ");
+}
+
+/**
+ * The two turn notices the server writes into the conversation (author_kind
+ * "system", kind "system", no task_id), or null for anything else:
+ *
+ * - `turn_failed`: the orchestrator could not finish its turn (danger);
+ * - `person_not_answered`: it ended the turn without answering the person's
+ *   message, citing that message (warning).
+ *
+ * Any other `payload.notice`, a missing one, or a message that is not from
+ * the system stays a plain system notice. Never carries the turn id.
+ */
+export function turnNotice(message: PwnAgentMessage): TurnNotice | null {
+  if (message.author_kind !== "system") return null;
+  const notice = message.payload?.notice;
+  if (notice === "turn_failed") {
+    return { tone: "danger", title: "Turn failed", quotedMessageId: null };
+  }
+  if (notice === "person_not_answered") {
+    const id = message.payload?.message_id;
+    const quotedMessageId = typeof id === "number" && Number.isInteger(id) ? id : null;
+    return { tone: "warning", title: "No answer to your message", quotedMessageId };
+  }
+  return null;
 }
 
 function authorKey(message: PwnAgentMessage): string {
@@ -123,11 +170,11 @@ export function conversationAuthorLabel(
   }
   const raw = (message.author ?? "").trim();
   if (!raw) return message.author_kind === "system" ? "System" : "Unknown author";
-  if (raw.toLowerCase() === "system" && message.author_kind === "system") return "System";
-  const words = raw.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim().split(" ");
-  const [first, ...rest] = words;
-  const head = first.charAt(0).toUpperCase() + first.slice(1).toLowerCase();
-  return [head, ...rest.map((word) => word.toLowerCase())].join(" ");
+  // Every system author is "System": the internal id the server writes
+  // (`system`, `pwnagent-worker`) is never shown to the person.
+  if (message.author_kind === "system") return "System";
+  if (raw.toLowerCase() === "system") return "System";
+  return wordsOfAuthor(raw);
 }
 
 /**
@@ -177,7 +224,9 @@ function stampMs(ts: string | null | undefined): number | null {
  * - the one-line quote of a reply, with the replied-to author named through
  *   the same rule (a message in the middle of its own group is still named
  *   properly), and NEVER when the replied-to message is the row right above
- *   (a quote of the previous message would just repeat it).
+ *   (a quote of the previous message would just repeat it);
+ * - the box of a turn notice (`turnNotice`), plus the one-line quote of the
+ *   person's message it cites when that message is painted.
  */
 export function conversationRows(
   messages: ReadonlyArray<PwnAgentMessage>,
@@ -221,6 +270,25 @@ export function conversationRows(
       }
     }
 
+    // A turn notice is the run's own box, not a reply: the same quote slot
+    // carries the person's message it cites, when that message is painted.
+    let noticeTone = "";
+    let noticeTitle = "";
+    let noticeQuoteAuthor = "";
+    let noticeQuoteText = "";
+    const notice = turnNotice(message);
+    if (notice !== null) {
+      noticeTone = notice.tone;
+      noticeTitle = notice.title;
+      if (notice.quotedMessageId !== null) {
+        const cited = byId.get(notice.quotedMessageId);
+        if (cited !== undefined) {
+          noticeQuoteAuthor = conversationAuthorLabel(cited, participantNames);
+          noticeQuoteText = replyTargetQuote(cited);
+        }
+      }
+    }
+
     out.push({
       message,
       authorLabel: item.authorLabel,
@@ -229,6 +297,10 @@ export function conversationRows(
       dayLabel,
       quoteAuthor,
       quoteText,
+      noticeTone,
+      noticeTitle,
+      noticeQuoteAuthor,
+      noticeQuoteText,
     });
     previousMs = ms;
   }

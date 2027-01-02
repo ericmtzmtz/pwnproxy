@@ -138,6 +138,13 @@ export interface PwnAgentMessagePayload {
   next?: string;
   /** Brake notice (`"cost" | "turns"`) carried on a plain text message. */
   brake?: string;
+  /**
+   * Which turn event a plain `kind: "system"` notice from the server is
+   * (`"turn_failed"` with `turn_id`, `"person_not_answered"` with `turn_id`
+   * and `message_id`). Absent on every other message, and unknown values read
+   * as a plain system notice.
+   */
+  notice?: string;
   [key: string]: unknown;
 }
 
