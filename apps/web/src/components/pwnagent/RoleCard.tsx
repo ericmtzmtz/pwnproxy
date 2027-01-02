@@ -2,6 +2,7 @@
 import type { AgentSummary } from "@/api/agents/types";
 import { cardRouteLine } from "./llmFieldsModel";
 import { categoryOf, roleInitials } from "./rolesCategory";
+import { roleCardFooter } from "./rolesPageModel";
 
 /**
  * One role in the catalog grid: a real `<button>` so it is reachable and
@@ -75,7 +76,7 @@ export function RoleCard({ agent, onSelect }: RoleCardProps) {
       </span>
 
       <span class="block border-t border-neutral-800 pt-3 text-xs text-neutral-400">
-        v{agent.version} · {agent.tools_count} tools · {enabledLabel}
+        {roleCardFooter(agent)}
       </span>
     </button>
   );
