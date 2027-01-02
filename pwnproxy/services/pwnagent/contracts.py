@@ -152,6 +152,10 @@ class TriggerType(str, enum.Enum):
     #: A machine client posted through ``POST /pwnagent/external/messages``
     #: (D11, lot 6): AUTOMATIC too, and its message is untrusted data.
     EXTERNAL_MESSAGE = "external_message"
+    #: The run supervisor woke the orchestrator: a turn ended without leaving
+    #: work in the queue and the next check is due. AUTOMATIC: it is not a
+    #: human signal.
+    SUPERVISOR = "supervisor"
 
 
 #: Triggers that count as AUTOMATIC for the brake (D9/D11): they are not a
@@ -166,6 +170,7 @@ AUTOMATIC_TRIGGERS: frozenset[str] = frozenset(
         TriggerType.APPROVAL_DECIDED.value,
         TriggerType.SCHEDULED.value,
         TriggerType.EXTERNAL_MESSAGE.value,
+        TriggerType.SUPERVISOR.value,
     }
 )
 

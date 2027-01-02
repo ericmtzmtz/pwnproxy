@@ -26,6 +26,8 @@ row; pwnagent never gets its own database file):
   ``create_table`` always creates it).
 - ``hunt_host_requests`` -- requests measured per run and host, with a cap
   (``host_requests.py``): ``sent`` plus ``reserved`` against the run's budget.
+- ``pwnagent_supervisor`` -- one row per run: the supervisor's idle/retry
+  counters and the next action it scheduled (``supervisor.py``).
 
 Patterns follow :mod:`pwnproxy.services.hunt.storage` exactly: dedicated
 metadata (:class:`PwnAgentBase`, never shares the app's own ``Base.metadata``
@@ -344,6 +346,28 @@ pwnagent_background_jobs = Table(
     Column("run_id", String(36), nullable=False, default=""),
     Column("task_id", String(64), nullable=False, default=""),
     Index("uq_pwnagent_background_jobs_run_task", "run_id", "task_id", unique=True),
+)
+
+
+# ── Run supervisor ───────────────────────────────────────────────────────────
+#: One row per run: the supervisor's counters (idle turns, retries), the next
+#: action it scheduled and where it stopped reading the run's progress. A
+#: plain Core table on the pwnagent metadata so
+#: ``PwnAgentStorage.create_table`` creates it; old databases get it from
+#: :func:`pwnproxy.services.pwnagent.supervisor.ensure_supervisor_table`
+#: (called before every read/write).
+pwnagent_supervisor = Table(
+    "pwnagent_supervisor",
+    PwnAgentBase.metadata,
+    Column("run_id", String(36), primary_key=True),
+    Column("evaluated_turn_id", Integer, nullable=False, default=0),
+    Column("idle_turns", Integer, nullable=False, default=0),
+    Column("retries", Integer, nullable=False, default=0),
+    Column("next_kind", String(16), nullable=True),
+    Column("next_at", String(40), nullable=True),
+    Column("next_reason", Text, nullable=True),
+    Column("waiting", Boolean, nullable=False, default=False),
+    Column("progress_mark", Text, nullable=True),
 )
 
 
