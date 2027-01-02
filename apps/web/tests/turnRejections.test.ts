@@ -18,8 +18,8 @@
  * - a failed read marks the list, keeps the turns, and Retry re-reads;
  * - HTML inside the reason is rendered as text, never as markup;
  * - a `<details>` a person opened stays open when another refusal arrives;
- * - `idle_turns` drops its «Saved, not enforced yet.» note while
- *   `requests_per_host` keeps it.
+ * - no limit reads as «Saved, not enforced yet.»: `requests_per_host` hints
+ *   only its range.
  *
  * Invented data only: the network is stubbed at `apiFetch`.
  */
@@ -826,7 +826,7 @@ test("a turn change re-reads from the cursor and never overlaps two reads", asyn
 });
 
 /* ------------------------------------------------------------------------- */
-/* idle_turns is enforced                                                    */
+/* every limit is enforced                                                    */
 /* ------------------------------------------------------------------------- */
 
 const LIMITS = {
@@ -842,7 +842,7 @@ const LIMITS = {
   ],
 };
 
-test("idle_turns no longer reads as not enforced; requests_per_host still does", async () => {
+test("no limit reads as not enforced; each hint is only its range", async () => {
   const fieldHost = win.document.createElement("div") as unknown as HTMLElement;
   win.document.body.appendChild(fieldHost as never);
   preact.render(
@@ -866,8 +866,16 @@ test("idle_turns no longer reads as not enforced; requests_per_host still does",
   };
   const idleHint = hintOf(fieldHost, "idle_turns");
   const hostHint = hintOf(fieldHost, "requests_per_host");
+  const everyHint = Array.from(fieldHost.querySelectorAll("p[id$='-hint']")).map((hint) =>
+    (hint.textContent ?? "").trim(),
+  );
   preact.render(null, fieldHost as never);
   fieldHost.remove();
   assert.equal(idleHint, "1–50 turns");
-  assert.equal(hostHint, "1–100000 requests Saved, not enforced yet.");
+  assert.equal(hostHint, "1–100000 requests");
+  assert.equal(
+    everyHint.some((hint) => hint.includes("not enforced")),
+    false,
+    `no limit hint carries the not-enforced note: ${JSON.stringify(everyHint)}`,
+  );
 });

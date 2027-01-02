@@ -64,10 +64,26 @@ function StepCall({ call }: { call: PwnAgentStepCall }) {
   const view = callStatusView(call.status);
   const result = callResultView(call);
   const note = truncatedNote(call);
+  // The chevron is an svg with no text, so the accessible name of the summary
+  // stays its name plus its status word (the mark carries none).
   return (
     <li class="rounded-md border border-neutral-800 bg-neutral-900 px-2 py-1.5" data-step-call="true">
-      <details>
+      {/* `group/call` is named: a bare `group` would also follow the section's
+          own <details>. The chevron turns 90° when this call opens. */}
+      <details class="group/call">
         <summary class="flex cursor-pointer select-none flex-wrap items-baseline gap-x-2 gap-y-0.5">
+          {/* A flex summary hides the native triangle, so the open state needs
+              its own mark (decorative: the name and status already say what
+              the block is). */}
+          <svg
+            class="h-3 w-3 flex-none self-center text-muted-500 transition-transform duration-150 group-open/call:rotate-90 motion-reduce:transition-none"
+            viewBox="0 0 16 16"
+            fill="currentColor"
+            aria-hidden="true"
+            data-call-chevron="true"
+          >
+            <path d="M6 3.5 10.5 8 6 12.5z" />
+          </svg>
           <span class="min-w-0 break-words font-mono text-[11px] text-neutral-100">{call.tool}</span>
           <span class={`inline-flex flex-none items-center gap-1 text-[11px] ${STATUS_TEXT[view.tone]}`} data-call-status={view.tone}>
             <span class={`inline-block h-1.5 w-1.5 flex-none rounded-full ${STATUS_DOT[view.tone]}`} aria-hidden="true" />

@@ -21,14 +21,6 @@ const MODE_NOTES: Record<string, string> = {
 /** What choosing YOLO means, in warning tokens (blocked states are yellow). */
 const YOLO_WARNING = "Actions run without asking you. Limits and scope still apply.";
 
-/**
- * Limits the server stores but does not enforce yet (`limit_guard.py` only
- * compares cost, duration and model calls; `idle_turns` is enforced by the
- * worker, which pauses the run when the count is reached). The note says so
- * next to the ones still unenforced.
- */
-const NOT_ENFORCED_KEYS = new Set(["requests_per_host"]);
-
 export interface RunModeFieldsProps {
   /** The answer of `GET /limits`: the modes offered and every limit. */
   data: RunLimitsResponse;
@@ -103,8 +95,7 @@ function LimitField({
         class={`${INPUT_CLS} mt-1`}
       />
       {/* The range and «Used so far» share one line (wrapping when it does
-          not fit); the not-enforced note follows in warning tokens and may
-          wrap to the next line on its own. */}
+          not fit). */}
       <p id={hintId} class="mt-1 text-[11px] text-muted-500">
         {fieldRange(entry)}
         {hasUsed && (
@@ -113,12 +104,6 @@ function LimitField({
             <span data-used-for={entry.key} class="text-neutral-300">
               {used}
             </span>
-          </>
-        )}
-        {NOT_ENFORCED_KEYS.has(entry.key) && (
-          <>
-            {" "}
-            <span class="text-warning-200">Saved, not enforced yet.</span>
           </>
         )}
       </p>

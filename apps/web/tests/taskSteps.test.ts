@@ -719,6 +719,93 @@ test("a re-read does not close a call block the person opened", async () => {
 });
 
 /* ------------------------------------------------------------------------- */
+/* 6b. A call summary shows its own chevron and keeps its words               */
+/* ------------------------------------------------------------------------- */
+
+test("every call summary carries a decorative chevron and reads the same words as before", async () => {
+  reset();
+  const path = "board/t-1/steps";
+  answer(path, {
+    data: [
+      step({
+        seq: 1,
+        calls: [
+          call({ tool: "replay_flow", status: "ok" }),
+          call({ tool: "get_scope", status: "error", result: null }),
+        ],
+      }),
+    ],
+    has_more: false,
+  });
+  const host = mount({ taskId: "t-1", updatedAt: "u1", status: "in_progress" });
+  await waitFor("the two calls", () => host.querySelectorAll("[data-step-call] summary").length === 2);
+
+  const summaries = Array.from(host.querySelectorAll("[data-step-call] summary"));
+  // Exactly one chevron per call summary, and it is hidden from assistive tech
+  // so the accessible name stays the tool name plus its status word.
+  assert.deepEqual(
+    summaries.map((summary) => {
+      const chevrons = Array.from(summary.querySelectorAll("svg[data-call-chevron]"));
+      return [
+        chevrons.length,
+        chevrons.map((chevron) => chevron.getAttribute("aria-hidden")).join(","),
+        chevrons.length === 0 ? 0 : Array.from(chevrons[0].querySelectorAll("path")).length,
+      ];
+    }),
+    [
+      [1, "true", 1],
+      [1, "true", 1],
+    ],
+  );
+  // No other svg lives in a call summary: the mark adds no words.
+  assert.deepEqual(
+    summaries.map((summary) => summary.querySelectorAll("svg").length),
+    [1, 1],
+  );
+  // The words of the summary are the tool name and the status word, in order:
+  // the chevron contributes nothing to `textContent` (flex gaps are layout,
+  // not text).
+  assert.deepEqual(
+    summaries.map((summary) => (summary.textContent ?? "").replace(/\s+/g, " ").trim()),
+    ["replay_flow✓Done", "get_scope✕Failed"],
+  );
+  // The section's own summary keeps its native triangle: no chevron there.
+  assert.equal(host.querySelector("section > details > summary svg") === null, true);
+});
+
+test("a call summary turns its chevron on its own named group, not the section's", async () => {
+  reset();
+  const path = "board/t-1/steps";
+  answer(path, {
+    data: [step({ seq: 1, calls: [call({ status: "ok" })] })],
+    has_more: false,
+  });
+  const host = mount({ taskId: "t-1", updatedAt: "u1", status: "in_progress" });
+  await waitFor("the call", () => host.querySelector("[data-step-call] summary") !== null);
+  const callDetails = host.querySelector("[data-step-call] details") as HTMLDetailsElement;
+  const chevron = callDetails.querySelector("summary svg[data-call-chevron]") as SVGElement | null;
+  const classes = chevron === null ? [] : [...chevron.classList];
+  // A named group is what keeps the turn tied to THIS details: the section's
+  // parent <details> carries no `group/call`, so opening it turns nothing.
+  assert.equal(callDetails.classList.contains("group/call"), true);
+  assert.equal(
+    (host.querySelector("section > details") as HTMLElement).classList.contains("group/call"),
+    false,
+  );
+  assert.deepEqual(classes, [
+    "h-3",
+    "w-3",
+    "flex-none",
+    "self-center",
+    "text-muted-500",
+    "transition-transform",
+    "duration-150",
+    "group-open/call:rotate-90",
+    "motion-reduce:transition-none",
+  ]);
+});
+
+/* ------------------------------------------------------------------------- */
 /* 7. Timers: 5 s only while in_progress, cleared on unmount and at the end */
 /* ------------------------------------------------------------------------- */
 
