@@ -9,6 +9,12 @@
  * over the bound is treated as absent. A finding of any other scanner gives
  * `null`, even when its `extra` happens to hold those keys.
  *
+ * The role key goes through `humanizeToken` (`chain_builder` -> "Chain builder",
+ * `web-vulns` -> "Web vulns"): the PwnAgent catalog has specialist keys that
+ * `agentsState.roleLabel` does not know (it answers "Unknown role"), and a
+ * plain key lookup on an object would also answer inherited properties (e.g.
+ * `constructor`) with a function instead of text.
+ *
  * Pure module: no DOM, no network. The component renders every returned
  * string as JSX text.
  */
@@ -21,35 +27,12 @@ export const PWNAGENT_SCANNER = "pwnagent";
 /** Longest value shown for a model-written name; the rest is dropped. */
 const MAX_NAME_CHARS = 80;
 
-/**
- * Role keys whose readable wording `roleLabel` already knows — the same map
- * `agentsState.roleLabel` uses. The PwnAgent catalog also has specialist
- * keys (e.g. `web-vulns`) that `roleLabel` does not know: it answers
- * "Unknown role" for them, which is never shown, so those go through
- * `humanizeToken` instead.
- */
-const KNOWN_ROLE_LABELS: Record<string, string> = {
-  orchestrator: "Orchestrator",
-  discovery: "Discovery",
-  checker: "Checker",
-  scorer: "Scorer",
-  chain_builder: "Chain builder",
-  impact: "Impact",
-  reporter: "Reporter",
-  system: "System",
-};
-
 /** A model-written name: a non-empty trimmed string, at most 80 chars; else null. */
 function modelName(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!trimmed) return null;
   return trimmed.length > MAX_NAME_CHARS ? trimmed.slice(0, MAX_NAME_CHARS) : trimmed;
-}
-
-/** Readable wording for a role key; a known role label first, else humanized. */
-function agentLabel(roleKey: string): string {
-  return KNOWN_ROLE_LABELS[roleKey] ?? humanizeToken(roleKey);
 }
 
 export interface FindingSource {
@@ -70,7 +53,7 @@ export function findingSource(finding: Finding): FindingSource | null {
   const roleKey = modelName((extra as Record<string, unknown>).reported_by);
   if (!roleKey) return null;
   return {
-    reportedBy: agentLabel(roleKey),
+    reportedBy: humanizeToken(roleKey),
     reportedScanner: modelName((extra as Record<string, unknown>).reported_scanner),
   };
 }

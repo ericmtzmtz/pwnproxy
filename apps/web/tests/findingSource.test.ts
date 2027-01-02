@@ -50,11 +50,18 @@ test("reported_by alone keeps reportedScanner null", () => {
   });
 });
 
-test("a role key roleLabel knows uses its readable label", () => {
+test("a snake_case role key is humanized", () => {
   assert.deepEqual(
     findingSource(finding({ extra: { reported_by: "chain_builder", reported_scanner: "c" } })),
     { reportedBy: "Chain builder", reportedScanner: "c" },
   );
+});
+
+test("a key that names an inherited object property is humanized as text, never a function", () => {
+  assert.deepEqual(findingSource(finding({ extra: { reported_by: "constructor" } })), {
+    reportedBy: "Constructor",
+    reportedScanner: null,
+  });
 });
 
 test("no extra, null extra or empty extra gives null", () => {
@@ -102,7 +109,7 @@ test("values are trimmed and bounded to 80 characters", () => {
   );
 });
 
-test("a role key the label map does not know is humanized, never 'Unknown role'", () => {
+test("a role key with a dash is humanized, never 'Unknown role'", () => {
   assert.deepEqual(findingSource(finding({ extra: { reported_by: "api-audit" } })), {
     reportedBy: "Api audit",
     reportedScanner: null,
