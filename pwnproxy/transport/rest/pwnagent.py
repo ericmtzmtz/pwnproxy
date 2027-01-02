@@ -86,6 +86,7 @@ from pwnproxy.services.pwnagent.service import (
     PwnAgentService,
     PwnAgentTaskNotFound,
 )
+from pwnproxy.services.pwnagent.task_steps import list_task_steps
 from pwnproxy.services.pwnagent.tool_catalog import build_tool_catalog
 from pwnproxy.services.pwnagent.tools import build_tool_registry
 from pwnproxy.services.pwnagent.verification import (
@@ -1044,6 +1045,41 @@ async def read_board_task(request: Request, task_id: str):
     except PwnAgentTaskNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"data": board_task_payload(change.item)}
+
+
+#: Bounds of the steps route's paging: ``after`` is the last ``seq`` already
+#: read (0 starts at the beginning) and ``limit`` is how many rows to answer.
+_STEPS_LIMIT_MIN = 1
+_STEPS_LIMIT_MAX = 200
+
+
+@router.get("/board/{task_id}/steps")
+async def read_board_task_steps(
+    request: Request,
+    task_id: str,
+    after: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=_STEPS_LIMIT_MIN, le=_STEPS_LIMIT_MAX),
+):
+    """What the specialist did on one task: ``{data: [step], has_more}``.
+
+    Same guards as ``GET /board/{task_id}``: ``404`` when the task does not
+    exist in the active session's database (a task of another session never
+    leaks), ``409`` without an active session, ``503`` without the engine,
+    either token accepted. ``after`` (>= 0) is the last ``seq`` already read
+    and ``limit`` (1..200) how many rows to answer; ``has_more`` says a further
+    read with the last ``seq`` as ``after`` has more. A task from before the
+    steps table existed answers ``{"data": [], "has_more": false}``.
+    """
+    context = _resolve_pwnagent_context(request)
+    try:
+        await context.service.get_task(task_id)
+    except PwnAgentTaskNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    rows = await list_task_steps(
+        context.service.engine, task_id, after=after, limit=limit + 1
+    )
+    has_more = len(rows) > limit
+    return {"data": rows[:limit], "has_more": has_more}
 
 
 @router.post("/board", status_code=201)

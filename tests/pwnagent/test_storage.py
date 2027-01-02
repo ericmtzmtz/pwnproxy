@@ -40,6 +40,8 @@ EXPECTED_TABLES = {
     "hunt_created_resources",
     # Requests measured per run and host, with a cap.
     "hunt_host_requests",
+    # What a specialist task did, one row per assistant message of an attempt.
+    "pwnagent_task_steps",
     # The run supervisor's per-run state (idle/retry counters, next action).
     "pwnagent_supervisor",
 }
