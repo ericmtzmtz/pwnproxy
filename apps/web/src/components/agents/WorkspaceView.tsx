@@ -1547,6 +1547,9 @@ export function WorkspaceView({
                   >
                     <ChatPanel
                       messages={ws.messages}
+                      tasks={ws.tasks}
+                      runStatus={effectiveStatus}
+                      paused={control.paused}
                       composer={chatComposerState(run.origin, effectiveStatus)}
                       posting={postingChat}
                       onSend={onPostChat}
