@@ -804,25 +804,43 @@ class PwnAgentService:
                 normalized.append(full)
         return normalized or None
 
-    async def log_rejected_action(self, run_id: str, *, detail: str) -> PwnAgentChange:
+    async def log_rejected_action(
+        self, run_id: str, *, detail: str, turn_id: int | None = None
+    ) -> PwnAgentChange:
         """Record one rejected orchestrator action in the hunt event log (D5).
 
         Emits a ``progress`` client event (role ``orchestrator``) whose
-        payload is ``{"detail": detail}`` -- the orchestrator passes the
-        literal ``orchestrator_rejected: <action>: <reason>`` line. The
-        mirror is best-effort like every :meth:`_emit_hunt_event` call: on
-        an already terminal run hunt accepts no client event, so nothing is
-        recorded and the returned ``events`` is empty instead of raising.
+        payload is ``{"detail": detail, "turn_id": turn_id}`` -- the
+        orchestrator passes the literal
+        ``orchestrator_rejected: <action>: <reason>`` line as ``detail``.
+        When ``turn_id`` is not given, the run's ``running`` turn (if any)
+        is resolved with one query in this service's own session factory;
+        ``None`` is published when no turn is running. The mirror is
+        best-effort like every :meth:`_emit_hunt_event` call: on an already
+        terminal run hunt accepts no client event, so nothing is recorded
+        and the returned ``events`` is empty instead of raising.
 
         Args:
             run_id: The run whose event log receives the rejection.
             detail: The exact detail line to store.
+            turn_id: The turn that produced the rejection, when known.
 
         Returns:
             The detail line plus whatever event (if any) was mirrored.
         """
+        if turn_id is None:
+            async with self._factory() as session:
+                turn_id = await session.scalar(
+                    select(HuntTurnORM.id).where(
+                        HuntTurnORM.run_id == run_id,
+                        HuntTurnORM.state == TurnState.RUNNING.value,
+                    )
+                )
         events = await self._emit_hunt_event(
-            run_id, role="orchestrator", event_type="progress", payload={"detail": detail}
+            run_id,
+            role="orchestrator",
+            event_type="progress",
+            payload={"detail": detail, "turn_id": turn_id},
         )
         return PwnAgentChange(item={"run_id": run_id, "detail": detail}, events=events)
 

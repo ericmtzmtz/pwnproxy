@@ -341,13 +341,47 @@ async def install_pwnagent_worker_wiring(
         from pwnproxy.shared.findings.storage import FindingStorage
 
         findings_reader = FindingStorage(session_manager.get_scanner_engine())
+        pwnagent_service = PwnAgentService(
+            engine,
+            on_change=make_pwnagent_on_change(hook_bus, session_name),
+            flow_id_checker=build_flow_id_checker(session_manager),
+            role_checker=build_role_checker(agents_storage),
+        )
+
+        # Map bootstrap: a kickoff turn launches (and waits for) a Cartographer
+        # pass when the session has no completed map yet. This worker and its
+        # ``engine`` belong to ONE session (``session_name`` of this closure):
+        # every name here is that one, never ``active_name`` (a switch just
+        # before the call would launch the pass in the NEW session with the
+        # OLD session's engine). Once the session switched, the bootstrap is
+        # not even called: ``MapOutcome(stopped=True)`` tells the worker to
+        # close the turn instead of running it against another session.
+        from pwnproxy.services.cartographer.storage import CartographerStorage
+        from pwnproxy.services.pwnagent import map_bootstrap
+
+        async def _launch_map(*, run_id: str) -> Any:
+            if session_manager.active_name != session_name:
+                return map_bootstrap.MapOutcome(stopped=True, task_id=None, notice=None)
+            cartographer_engine = session_manager.get_cartographer_engine()
+            storage = (
+                CartographerStorage(cartographer_engine)
+                if cartographer_engine is not None
+                else None
+            )
+            return await map_bootstrap.ensure_map_before_turn(
+                engine=engine,
+                service=pwnagent_service,
+                run_id=run_id,
+                store=task_store,
+                storage=storage,
+                session_changed=lambda: session_manager.active_name != session_name,
+                scope=session_manager.get_scope(),
+                app=app,
+                session_name=session_name,
+            )
+
         worker = PwnAgentWorker(
-            service=PwnAgentService(
-                engine,
-                on_change=make_pwnagent_on_change(hook_bus, session_name),
-                flow_id_checker=build_flow_id_checker(session_manager),
-                role_checker=build_role_checker(agents_storage),
-            ),
+            service=pwnagent_service,
             hunt=hunt,
             agents=agents_storage,
             get_scope=session_manager.get_scope,
@@ -363,6 +397,7 @@ async def install_pwnagent_worker_wiring(
             external_provider=external_provider,
             list_finding_evidence=findings_reader.evidence_rows,
             hook_bus=hook_bus,
+            launch_map=_launch_map,
         )  # the presence roster is NOT handed to the worker (see docstring)
         app.state.pwnagent_worker = worker
         await worker.on_session_activated()

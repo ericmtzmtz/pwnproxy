@@ -726,16 +726,22 @@ class TestCuts:
         _install_fake_orchestrator(monkeypatch)
         env = await make_env()
         task_id = await _task(env)
+        run_closed = asyncio.Event()
 
         async def close_run():
             await env.hunt.close_run(env.run_id, status="completed", summary="done by human")
+            run_closed.set()
 
         FakeLoop.behaviors[task_id] = {"result": _done(), "sleep": 30.0, "during": close_run}
-        worker = _make_worker(env, turn_timeout_s=0.3)
+        # Generous timeout: the cut must land after close_run has closed the
+        # run (the event below proves it), never before it on a loaded box.
+        worker = _make_worker(env, turn_timeout_s=3.0)
         turn_id = await _enqueue(env, "kickoff")
 
         await worker.start()
         try:
+            await asyncio.wait_for(run_closed.wait(), timeout=10.0)
+            assert (await env.hunt.get_run(env.run_id)).item["status"] == "completed"
             await _wait_until(lambda: _turn_state(env, turn_id, "failed"))
         finally:
             await worker.stop()

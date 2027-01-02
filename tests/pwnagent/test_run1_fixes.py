@@ -2095,3 +2095,119 @@ class TestF11VarietyInDigest:
         assert "`run.goal` comes before this rule" in flat
         assert "`untested` is a rough guide" in flat
         assert "not a claim that the target was or was not tested" in flat
+
+    def test_the_rules_guidance_states_the_class_cap_and_focus_reason(self):
+        from pwnproxy.services.pwnagent.orchestrator import _RULES_GUIDANCE
+
+        flat = " ".join(_RULES_GUIDANCE.split())
+        assert "once the run has 10 counted tasks" in flat
+        assert "past 40 % is refused unless it carries a non-empty `focus_reason`" in flat
+        assert "max 500 bytes" in flat
+
+
+# ── F11: the class cap (code enforces the spread) ────────────────────────────
+
+
+def _cap_tasks(counts: dict[str, int], *, role: str = "api-audit") -> list[dict]:
+    """One task per class count, titled so ``classify_task`` sees the class."""
+    titles = {
+        "access_control": "IDOR on /api/orders/{i} of another user",
+        "injection": "SQL injection in /api/search?q={i}",
+        "xss": "Reflected XSS in the search box {i}",
+        "authentication": "JWT signature not verified {i}",
+        "ssrf": "SSRF through the URL parameter {i}",
+        "file_handling": "Path traversal in /files/{i}",
+        "business_logic": "Price manipulation on the coupon {i}",
+        "information_disclosure": "Verbose error leaks a stack trace {i}",
+        "misconfiguration": "CORS misconfiguration on /api/{i}",
+    }
+    tasks: list[dict] = []
+    index = 0
+    for name, count in counts.items():
+        for _ in range(count):
+            tasks.append(
+                _variety_task(index, title=titles[name].format(i=index), role=role)
+            )
+            index += 1
+    return tasks
+
+
+class TestF11ClassCap:
+    def test_nine_tasks_never_apply_the_cap(self):
+        from pwnproxy.services.pwnagent.task_variety import class_cap_refusal
+
+        tasks = _cap_tasks({"access_control": 9})
+
+        assert class_cap_refusal(
+            tasks,
+            role="api-audit",
+            title="IDOR on /api/orders/10 of another user",
+        ) is None
+
+    def test_exactly_40_percent_after_the_new_task_passes_and_above_is_refused(self):
+        """9 of 24 -> 10 of 25 = 0.40 exactly (allowed); 10 of 24 -> 11 of 25 is refused."""
+        from pwnproxy.services.pwnagent.task_variety import class_cap_refusal
+
+        at = _cap_tasks({"access_control": 9, "injection": 15})
+        assert class_cap_refusal(
+            at, role="api-audit", title="IDOR on /api/orders/99 of another user"
+        ) is None
+
+        over = _cap_tasks({"access_control": 10, "injection": 14})
+        assert class_cap_refusal(
+            over, role="api-audit", title="IDOR on /api/orders/99 of another user"
+        ) == (
+            "class cap: 10 of 24 tasks already test access_control "
+            "(adding one more would pass 40 %). "
+            "Create a task of another class first (untested: misconfiguration, "
+            "xss, authentication, ssrf, file_handling, business_logic, "
+            "information_disclosure), or pass a non-empty focus_reason to create "
+            "this task anyway."
+        )
+
+    def test_no_untested_class_left_lets_the_task_pass(self):
+        from pwnproxy.services.pwnagent.task_variety import class_cap_refusal
+
+        tasks = _cap_tasks(
+            {
+                "access_control": 10,
+                "misconfiguration": 1,
+                "injection": 1,
+                "xss": 1,
+                "authentication": 1,
+                "ssrf": 1,
+                "file_handling": 1,
+                "business_logic": 1,
+                "information_disclosure": 1,
+            }
+        )
+        assert class_cap_refusal(
+            tasks, role="api-audit", title="IDOR on /api/orders/99 of another user"
+        ) is None
+
+    def test_non_testing_role_and_other_class_pass(self):
+        from pwnproxy.services.pwnagent.task_variety import class_cap_refusal
+
+        tasks = _cap_tasks({"access_control": 6, "injection": 4})
+        assert class_cap_refusal(
+            tasks,
+            role="pentest-report",
+            title="IDOR report of another user",
+        ) is None
+        assert class_cap_refusal(
+            tasks,
+            role="api-audit",
+            title="Explore /api/orders/99",
+            hypothesis="h",
+            request="r",
+        ) is None
+
+    def test_tasks_of_non_testing_roles_do_not_count(self):
+        from pwnproxy.services.pwnagent.task_variety import class_cap_refusal
+
+        # 10 paperwork tasks count zero; 3 access_control tasks are the total.
+        tasks = _cap_tasks({"access_control": 3})
+        tasks += _cap_tasks({"access_control": 10}, role="pentest-report")
+        assert class_cap_refusal(
+            tasks, role="api-audit", title="IDOR on /api/orders/99 of another user"
+        ) is None
