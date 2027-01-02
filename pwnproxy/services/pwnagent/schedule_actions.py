@@ -326,7 +326,11 @@ async def start_scheduled_cartographer(
     task_id = await store.create("cartographer", config, session_name=session_name)
     request = _ScheduledRequest(app)
     store.track(task_id, launch("cartographer", config, task_id, store, request))
-    return ExecutionResult(acted=True, detail=f"started cartographer task {task_id}")
+    # The task id travels as its own field so a caller that must wait for the
+    # run never has to parse ``detail``.
+    return ExecutionResult(
+        acted=True, detail=f"started cartographer task {task_id}", task_id=str(task_id)
+    )
 
 
 __all__ = [

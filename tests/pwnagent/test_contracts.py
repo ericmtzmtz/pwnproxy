@@ -143,6 +143,8 @@ class TestTurnAndMessageVocabularies:
             # D9/D11 (lot 6): automatic triggers, never human signals.
             "scheduled",
             "external_message",
+            # The run supervisor woke the orchestrator: automatic too.
+            "supervisor",
         }
 
     def test_automatic_triggers_is_the_brake_list(self):
@@ -150,7 +152,7 @@ class TestTurnAndMessageVocabularies:
         from pwnproxy.services.pwnagent.contracts import AUTOMATIC_TRIGGERS
 
         assert frozenset(
-            {"task_result", "approval_decided", "scheduled", "external_message"}
+            {"task_result", "approval_decided", "scheduled", "external_message", "supervisor"}
         ) == AUTOMATIC_TRIGGERS
         # No human signal is automatic.
         assert AUTOMATIC_TRIGGERS.isdisjoint({"kickoff", "manual", "human_message"})
@@ -173,6 +175,7 @@ class TestActionVocabulary:
                 {
                     "create_task",
                     "dispatch_task",
+                    "relaunch_task",
                     "ask_human",
                     "present",
                     "update_candidate",

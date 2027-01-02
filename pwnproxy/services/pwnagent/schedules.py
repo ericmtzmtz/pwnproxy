@@ -79,10 +79,15 @@ class ExecutionResult:
         acted: Whether something was actually started/enqueued.
         detail: One short sentence stored in ``last_result`` (the reason when
             ``acted`` is false).
+        task_id: The ``TaskStore`` task the action started, when the action
+            starts one (the ``cartographer`` one does). ``None`` otherwise --
+            callers that must wait for the task read it here, never out of
+            ``detail``.
     """
 
     acted: bool
     detail: str
+    task_id: str | None = None
 
 
 #: The per-action executor: receives the claimed schedule, returns the result.

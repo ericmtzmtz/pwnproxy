@@ -152,6 +152,10 @@ class TriggerType(str, enum.Enum):
     #: A machine client posted through ``POST /pwnagent/external/messages``
     #: (D11, lot 6): AUTOMATIC too, and its message is untrusted data.
     EXTERNAL_MESSAGE = "external_message"
+    #: The run supervisor woke the orchestrator: a turn ended without leaving
+    #: work in the queue and the next check is due. AUTOMATIC: it is not a
+    #: human signal.
+    SUPERVISOR = "supervisor"
 
 
 #: Triggers that count as AUTOMATIC for the brake (D9/D11): they are not a
@@ -166,6 +170,7 @@ AUTOMATIC_TRIGGERS: frozenset[str] = frozenset(
         TriggerType.APPROVAL_DECIDED.value,
         TriggerType.SCHEDULED.value,
         TriggerType.EXTERNAL_MESSAGE.value,
+        TriggerType.SUPERVISOR.value,
     }
 )
 
@@ -190,14 +195,15 @@ class MessageKind(str, enum.Enum):
 
 # ── Orchestrator action vocabulary (D5; names only, no parsing logic here) ──
 
-#: The eight actions one orchestrator turn may emit (D5, plus
-#: ``suggest_stop`` from D19). Parsing an LLM's
+#: The actions one orchestrator turn may emit (D5, plus ``suggest_stop`` from
+#: D19 and ``relaunch_task``). Parsing an LLM's
 #: tool call into one of these, and running its effects, belongs to the
 #: orchestrator/turn-loop lot (``tasks.md`` sections 3-4) -- out of scope
 #: here. Named individually (not only as a frozenset) so that later code can
 #: reference ``ACTION_CREATE_TASK`` instead of retyping the literal string.
 ACTION_CREATE_TASK = "create_task"
 ACTION_DISPATCH_TASK = "dispatch_task"
+ACTION_RELAUNCH_TASK = "relaunch_task"
 ACTION_ASK_HUMAN = "ask_human"
 ACTION_PRESENT = "present"
 ACTION_UPDATE_CANDIDATE = "update_candidate"
@@ -211,6 +217,7 @@ ACTION_NAMES: frozenset[str] = frozenset(
     {
         ACTION_CREATE_TASK,
         ACTION_DISPATCH_TASK,
+        ACTION_RELAUNCH_TASK,
         ACTION_ASK_HUMAN,
         ACTION_PRESENT,
         ACTION_UPDATE_CANDIDATE,

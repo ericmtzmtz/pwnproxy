@@ -29,6 +29,8 @@ row; pwnagent never gets its own database file):
 - ``pwnagent_task_steps`` -- what a specialist task did, one row per assistant
   message of an attempt (``task_steps.py``): kept after the conversation in
   ``hunt_tasks.agent_state`` is dropped. Unique ``(task_id, attempt, step)``.
+- ``pwnagent_supervisor`` -- one row per run: the supervisor's idle/retry
+  counters and the next action it scheduled (``supervisor.py``).
 
 Patterns follow :mod:`pwnproxy.services.hunt.storage` exactly: dedicated
 metadata (:class:`PwnAgentBase`, never shares the app's own ``Base.metadata``
@@ -375,6 +377,28 @@ pwnagent_task_steps = Table(
     Column("calls", Text, nullable=False, default="[]"),
     Index("uq_pwnagent_task_steps_task_attempt_step", "task_id", "attempt", "step", unique=True),
     Index("ix_pwnagent_task_steps_task_id_seq", "task_id", "seq"),
+)
+
+
+# ── Run supervisor ───────────────────────────────────────────────────────────
+#: One row per run: the supervisor's counters (idle turns, retries), the next
+#: action it scheduled and where it stopped reading the run's progress. A
+#: plain Core table on the pwnagent metadata so
+#: ``PwnAgentStorage.create_table`` creates it; old databases get it from
+#: :func:`pwnproxy.services.pwnagent.supervisor.ensure_supervisor_table`
+#: (called before every read/write).
+pwnagent_supervisor = Table(
+    "pwnagent_supervisor",
+    PwnAgentBase.metadata,
+    Column("run_id", String(36), primary_key=True),
+    Column("evaluated_turn_id", Integer, nullable=False, default=0),
+    Column("idle_turns", Integer, nullable=False, default=0),
+    Column("retries", Integer, nullable=False, default=0),
+    Column("next_kind", String(16), nullable=True),
+    Column("next_at", String(40), nullable=True),
+    Column("next_reason", Text, nullable=True),
+    Column("waiting", Boolean, nullable=False, default=False),
+    Column("progress_mark", Text, nullable=True),
 )
 
 

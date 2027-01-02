@@ -42,6 +42,8 @@ EXPECTED_TABLES = {
     "hunt_host_requests",
     # What a specialist task did, one row per assistant message of an attempt.
     "pwnagent_task_steps",
+    # The run supervisor's per-run state (idle/retry counters, next action).
+    "pwnagent_supervisor",
 }
 
 #: Hunt's own four tables -- D1's additive pass must coexist with these in

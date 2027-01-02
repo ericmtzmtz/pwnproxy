@@ -1275,6 +1275,20 @@ class CartographerStorage:
                 return None
             return _row_to_summary(rows[0])
 
+    async def has_completed_run(self) -> bool:
+        """Whether ANY run of this session reached ``completed``.
+
+        One read-only existence check (never the latest row only): a session
+        whose last pass ``failed`` still has the map an earlier ``completed``
+        pass produced, so the caller can tell "no map at all" from "the map
+        is the previous one".
+        """
+        async with self._factory() as session:
+            found = await session.scalar(
+                select(RunORM.run_id).where(RunORM.status == "completed").limit(1)
+            )
+        return found is not None
+
     async def read_session_endpoints(
         self, *, session_id: str | None = None
     ) -> list[SessionEndpointRow]:
