@@ -169,6 +169,13 @@ class CrawlRelayHarness:
 
 
 def _harness(engine, scope: dict) -> CrawlRelayHarness:
+    """Build a harness whose gate allows the scan.
+
+    ``scan_while_crawl`` is an explicitly requested scan, so the delivery goes
+    through ``FlowFilter.allow_scan_gate`` (env brake + scope) and never
+    depends on the per-session auto-scan switch. The switch is left at its
+    default (off) here on purpose: it must not matter.
+    """
     return CrawlRelayHarness(engine, ScopeConfig(scope))
 
 

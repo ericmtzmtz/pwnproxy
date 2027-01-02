@@ -89,6 +89,16 @@ async def _wait_for(predicate, timeout: float = 2.0) -> None:
         await asyncio.sleep(0.01)
 
 
+def _switched_on(flow_filter: FlowFilter) -> FlowFilter:
+    """Turn the per-session auto-scan switch on, explicitly.
+
+    It is off by default (see ``tests/shared/test_auto_scan_switch.py``); the
+    harnesses here exercise the scope half of the rule, so they opt in.
+    """
+    flow_filter.set_auto_scan_enabled(True)
+    return flow_filter
+
+
 class RelayHarness:
     """PluginLoader on a real bus, fed by ``relay_worker_event``."""
 
@@ -98,7 +108,7 @@ class RelayHarness:
         self.loader = PluginLoader(hook_bus=self.hook_bus, bus=self.bus)
         self.flow_scanner = CountingFlowScanner()
         self.done_scanner = CountingDoneScanner()
-        self.flow_filter = FlowFilter(scope)
+        self.flow_filter = _switched_on(FlowFilter(scope))
 
     async def start(self) -> None:
         await self.loader.load(self.flow_scanner)
@@ -330,6 +340,103 @@ class TestEnvAutoScanOff:
             await harness.stop()
 
 
+class TestSessionSwitchOffByDefault:
+    """The per-session switch: OFF unless the session config turns it on.
+
+    Counting consumers on both scan channels: with the switch off the flow and
+    done channels must carry nothing, while storage, ``flow_stored`` and
+    ``response`` keep working exactly as before.
+    """
+
+    @pytest.mark.asyncio
+    async def test_switch_off_delivers_no_scan_but_stores_and_publishes_response(
+        self, monkeypatch
+    ):
+        monkeypatch.delenv("PWNPROXY_AUTO_SCAN", raising=False)
+        harness = RelayHarness(ScopeConfig(SCOPE_ON))
+        harness.flow_filter.set_auto_scan_enabled(False)
+        stored = harness.hook_bus.register("flow_stored")
+        response_queue = harness.hook_bus.register("response")
+        await harness.start()
+        try:
+            harness.deliver(IN_SCOPE_URL)
+            harness.deliver(IN_SCOPE_URL, topic="proxy.done")
+            harness.deliver_stored(IN_SCOPE_URL)
+            await asyncio.sleep(0.3)
+
+            assert (
+                harness.flow_scanner.seen,
+                harness.done_scanner.seen,
+                stored.get_nowait()["url"],
+                response_queue.get_nowait().url,
+            ) == ([], [], IN_SCOPE_URL, IN_SCOPE_URL)
+        finally:
+            await harness.stop()
+
+    @pytest.mark.asyncio
+    async def test_switch_on_with_open_scope_delivers_once(self, monkeypatch):
+        monkeypatch.delenv("PWNPROXY_AUTO_SCAN", raising=False)
+        harness = RelayHarness(ScopeConfig(SCOPE_ON))
+        done_queue = harness.hook_bus.register("done")
+        await harness.start()
+        try:
+            harness.deliver(IN_SCOPE_URL)
+            harness.deliver(IN_SCOPE_URL, topic="proxy.done")
+            await _wait_for(lambda: len(harness.flow_scanner.seen) == 1)
+            await asyncio.sleep(0.2)
+
+            assert (
+                harness.flow_scanner.seen,
+                done_queue.qsize,
+            ) == ([IN_SCOPE_URL], 1)
+        finally:
+            await harness.stop()
+
+    @pytest.mark.asyncio
+    async def test_switch_on_but_env_brake_still_delivers_nothing(self, monkeypatch):
+        monkeypatch.setenv("PWNPROXY_AUTO_SCAN", "false")
+        harness = RelayHarness(ScopeConfig(SCOPE_ON))
+        await harness.start()
+        try:
+            harness.deliver(IN_SCOPE_URL)
+            harness.deliver(IN_SCOPE_URL, topic="proxy.done")
+            await asyncio.sleep(0.3)
+
+            assert (
+                harness.flow_scanner.seen,
+                harness.done_scanner.seen,
+            ) == ([], [])
+        finally:
+            await harness.stop()
+
+    @pytest.mark.asyncio
+    async def test_storage_addon_switch_off_stores_without_done(self, monkeypatch):
+        monkeypatch.delenv("PWNPROXY_AUTO_SCAN", raising=False)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            engine = create_async_engine(f"sqlite+aiosqlite:///{Path(tmp) / 'traffic.db'}")
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+            addon = StorageAddon(
+                engine,
+                hook_bus=RecordingHookBus(),
+                flow_filter=FlowFilter(ScopeConfig(SCOPE_ON)),
+            )
+            try:
+                addon.response(_mitm_flow(IN_SCOPE_URL))
+                await addon.wait_until_idle()
+
+                factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+                async with factory() as session:
+                    rows = (await session.execute(select(FlowRecord))).scalars().all()
+
+                assert ([row.url for row in rows], addon.hook_bus.channels()) == (
+                    [IN_SCOPE_URL],
+                    ["flow_stored"],
+                )
+            finally:
+                await engine.dispose()
+
+
 # ── Embedded proxy addons (HookRelayAddon + StorageAddon) ────────────────────
 
 
@@ -366,7 +473,7 @@ class TestEmbeddedAddonGate:
 
     def test_in_scope_flow_publishes_the_scan_channels(self):
         bus = RecordingHookBus()
-        relay = HookRelayAddon(bus, flow_filter=FlowFilter(ScopeConfig(SCOPE_ON)))
+        relay = HookRelayAddon(bus, flow_filter=_switched_on(FlowFilter(ScopeConfig(SCOPE_ON))))
 
         relay.response(_mitm_flow(IN_SCOPE_URL))
 
@@ -375,7 +482,7 @@ class TestEmbeddedAddonGate:
     def test_env_auto_scan_off_publishes_response_but_not_scan_channels(self, monkeypatch):
         monkeypatch.setenv("PWNPROXY_AUTO_SCAN", "false")
         bus = RecordingHookBus()
-        relay = HookRelayAddon(bus, flow_filter=FlowFilter(ScopeConfig(SCOPE_ON)))
+        relay = HookRelayAddon(bus, flow_filter=_switched_on(FlowFilter(ScopeConfig(SCOPE_ON))))
 
         relay.response(_mitm_flow(IN_SCOPE_URL))
 
@@ -391,7 +498,7 @@ class TestEmbeddedAddonGate:
             addon = StorageAddon(
                 engine,
                 hook_bus=RecordingHookBus(),
-                flow_filter=FlowFilter(ScopeConfig(SCOPE_ON)),
+                flow_filter=_switched_on(FlowFilter(ScopeConfig(SCOPE_ON))),
             )
             try:
                 addon.response(_mitm_flow(IN_SCOPE_URL))
@@ -419,7 +526,7 @@ class TestEmbeddedAddonGate:
             addon = StorageAddon(
                 engine,
                 hook_bus=bus,
-                flow_filter=FlowFilter(ScopeConfig(SCOPE_ON)),
+                flow_filter=_switched_on(FlowFilter(ScopeConfig(SCOPE_ON))),
             )
             try:
                 flow = _mitm_flow(IN_SCOPE_URL)

@@ -15,9 +15,11 @@ the same terms as a flow captured by the proxy
   (WS room relay and anything already reading ``done``).
 
 Both are gated: only when the scope allows active scanning and the crawled URL
-is in scope (``scan_gate``, i.e. ``FlowFilter.allow_active_scan``) and, like
-the proxy path, only when the request body is within
-``AUTO_SCAN_MAX_REQUEST_BODY``. Storage is never gated.
+is in scope (``scan_gate``, asked through
+``FlowFilter.allow_scan_gate`` — the env brake and the target policy, **not**
+the per-session auto-scan switch, because the user asked for this scan by
+ticking ``scan_while_crawl``) and, like the proxy path, only when the request
+body is within ``AUTO_SCAN_MAX_REQUEST_BODY``. Storage is never gated.
 
 :func:`relay_crawler_event` is the single place where a crawler worker event is
 turned into a persistence write or a ``HookBus`` publication, mirroring
@@ -147,9 +149,10 @@ async def persist_crawl_flow(
         hook_bus: Main-process ``HookBus``.
         data: ``crawler.flow`` payload sent by the crawler worker.
         scan_gate: ``FlowFilter`` holding the session scope, asked through
-            ``allow_active_scan``. Defaults to ``None``, which **blocks** the
-            auto-scan delivery: a caller that forgets the gate loses auto-scan
-            (visible, harmless) instead of scanning a host nobody authorised.
+            ``allow_scan_gate`` (env brake + scope, without the auto-scan
+            switch). Defaults to ``None``, which **blocks** the delivery: a
+            caller that forgets the gate loses auto-scan (visible, harmless)
+            instead of scanning a host nobody authorised.
         bus: Optional ``InProcessBus`` the plugin consumers subscribe to.
     """
     try:
@@ -185,7 +188,7 @@ async def persist_crawl_flow(
     if data.get("session_id"):
         flow_stored_payload["session_id"] = data["session_id"]
     hook_bus.publish("flow_stored", flow_stored_payload)
-    scan_allowed = scan_gate is not None and scan_gate.allow_active_scan(
+    scan_allowed = scan_gate is not None and scan_gate.allow_scan_gate(
         data.get("url", "")
     )
     if data.get("_scan_while_crawl") and scan_allowed:

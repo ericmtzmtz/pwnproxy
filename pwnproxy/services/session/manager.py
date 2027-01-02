@@ -327,6 +327,10 @@ class ProxyConfig:
         self.ssl_insecure: bool = d.get("ssl_insecure", True)
         self.upstream: str | None = d.get("upstream", None)
         self.capture_enabled: bool = d.get("capture_enabled", True)
+        #: Per-session switch for the proxy auto-scan. Off by default: only a
+        #: literal JSON ``true`` turns it on, and an old ``proxy.json`` without
+        #: the key reads as off.
+        self.auto_scan_enabled: bool = d.get("auto_scan_enabled", False) is True
 
     def to_dict(self) -> dict:
         return {
@@ -334,6 +338,7 @@ class ProxyConfig:
             "ssl_insecure": self.ssl_insecure,
             "upstream": self.upstream,
             "capture_enabled": self.capture_enabled,
+            "auto_scan_enabled": self.auto_scan_enabled,
         }
 
 
