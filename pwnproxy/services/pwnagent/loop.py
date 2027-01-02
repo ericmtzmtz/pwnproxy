@@ -1062,6 +1062,7 @@ class SpecialistLoop:
         on_self_cleanup: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         self_cleanup: Any = None,
         get_cartographer_map: Callable[[str | None], Awaitable[dict[str, Any] | None]] | None = None,
+        get_past_block: Callable[[str | None], Awaitable[str]] | None = None,
         external_provider: Callable[[], Mapping[str, ToolDefinition]] | None = None,
         llm_settings: Any = None,
         model_catalog: Any = None,
@@ -1093,6 +1094,10 @@ class SpecialistLoop:
         self._on_self_cleanup = on_self_cleanup
         self._self_cleanup = self_cleanup
         self._get_cartographer_map = get_cartographer_map
+        # What earlier runs of the session already tried on the task's host
+        # (session history): a block of the specialist's first prompt, next to
+        # the map. ``None`` (tests, callers without history) adds nothing.
+        self._get_past_block = get_past_block
         # D12/D13: the external surface (web_search + accepted MCP tools) is
         # resolved LIVE on every step when a provider is wired, so an
         # acceptance, a server that finished starting or a config change is
@@ -1420,6 +1425,9 @@ class SpecialistLoop:
         map_text = await self._map_block(task)
         if map_text:
             user_lines.append(map_text)
+        past_text = await self._past_block(task)
+        if past_text:
+            user_lines.append(past_text)
         return [
             LLMMessage(role="system", content="\n\n".join(parts)),
             LLMMessage(role="user", content="\n".join(user_lines)),
@@ -1436,6 +1444,23 @@ class SpecialistLoop:
             logger.warning("could not read the cartographer map for a task", exc_info=True)
             return ""
         return compact_map_block(envelope)
+
+    async def _past_block(self, task: dict[str, Any]) -> str:
+        """What earlier runs tried on the task's host (``""`` when none).
+
+        A provider that raises is logged and adds nothing: the history never
+        takes a task down.
+        """
+        if self._get_past_block is None:
+            return ""
+        host = task.get("host")
+        try:
+            return await self._get_past_block(str(host) if host else None)
+        except Exception:
+            logger.warning(
+                "could not read the session history for a task's host", exc_info=True
+            )
+            return ""
 
     async def _evidence_block(self, task: dict[str, Any]) -> str:
         """Untrusted evidence block for this task's ``evidence_task_ids`` (or ``""``)."""

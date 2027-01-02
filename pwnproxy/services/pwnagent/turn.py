@@ -64,6 +64,11 @@ from pwnproxy.services.pwnagent.review_dispatch import advance_reviews
 from pwnproxy.services.pwnagent.run_limits import MODE_ASK_ME, MODE_YOLO
 from pwnproxy.services.pwnagent.scan_accounting import ledger_for, scan_request_deltas
 from pwnproxy.services.pwnagent.service import PwnAgentService, PwnAgentTaskNotFound
+from pwnproxy.services.pwnagent.session_history import (
+    SessionHistory,
+    past_host_block,
+    read_session_history,
+)
 from pwnproxy.services.pwnagent.tool_contract import AgentLLM, ToolDefinition
 from pwnproxy.services.pwnagent.verification import (
     TASK_KIND_REVIEW,
@@ -892,6 +897,34 @@ async def run_turn(
     semaphore = asyncio.Semaphore(max(1, max_parallel_tasks))
     last_seen: dict[str, int] = {to_run.task_id: 0 for to_run in scan}
 
+    # The session's past (what earlier runs of this session already tried) is
+    # read ONCE per turn and shared by every specialist of the turn, whichever
+    # of them asks first: the read is the same answer for all of them.
+    history_lock = asyncio.Lock()
+    history_read: asyncio.Future[SessionHistory] = asyncio.get_running_loop().create_future()
+
+    async def _session_history() -> SessionHistory:
+        async with history_lock:
+            if not history_read.done():
+                try:
+                    history_read.set_result(
+                        await read_session_history(
+                            hunt=deps.hunt,
+                            pwnagent=deps.pwnagent,
+                            finding_reader=deps.list_finding_evidence,
+                            run_id=run_id,
+                        )
+                    )
+                except Exception:
+                    logger.warning(
+                        "session history could not be read this turn", exc_info=True
+                    )
+                    history_read.set_result(SessionHistory(lines=(), same_app=False))
+            return history_read.result()
+
+    async def _past_block(host: str | None) -> str:
+        return past_host_block(await _session_history(), host=host)
+
     async def _run_one(to_run: TaskToRun) -> tuple[TaskToRun, LoopResult, dict[str, Any]] | None:
         async with semaphore:
             try:
@@ -936,7 +969,7 @@ async def run_turn(
                     to_run.role,
                 )
                 loop_limits = replace(loop_limits, max_cost_usd=cost_cap)
-            loop_kwargs: dict[str, Any] = {}
+            loop_kwargs: dict[str, Any] = {"get_past_block": _past_block}
             if deps.get_cartographer_map is not None:
                 loop_kwargs["get_cartographer_map"] = deps.get_cartographer_map
             from pwnproxy.services.pwnagent.autonomy import is_run_paused
