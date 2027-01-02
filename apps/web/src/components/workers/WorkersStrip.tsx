@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { getWorkers, type WorkersResponse } from "@/api/workers/calls";
+import { autoScanPause } from "./workersStripModel";
 
 function PulsingDot({ color }: { color: string }) {
   return (
@@ -69,8 +70,7 @@ export function WorkersStrip() {
   const proxyBusy = data.proxy.running && data.proxy.capture_enabled;
   // The backend decides: `false` means the auto-scan receives nothing. The
   // strip only shows the verdict and the sentence it publishes.
-  const scanPaused = data.active_scan_allowed === false;
-  const pauseReason = data.active_scan_blocked_reason ?? "";
+  const { paused: scanPaused, reason: pauseReason } = autoScanPause(data);
   const droppedEntries = Object.entries(data.dropped_flows ?? {}).filter(([, count]) => count > 0);
   const droppedTotal = droppedEntries.reduce((sum, [, count]) => sum + count, 0);
   const droppedTitle =
