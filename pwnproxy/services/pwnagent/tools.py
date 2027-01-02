@@ -60,6 +60,7 @@ from pwnproxy.services.pwnagent.tool_contract import (
     ToolResult,
 )
 from pwnproxy.services.repeater.parser import parse_raw_request, resolve_request_url
+from pwnproxy.shared.findings.events import PWNAGENT_FINDING_SOURCE
 from pwnproxy.shared.send_gate import use_send_gate
 
 logger = logging.getLogger(__name__)
@@ -824,6 +825,13 @@ class ProposeTaskArgs(_Args):
 class AddFindingArgs(_Args):
     """Arguments of ``add_finding``: one finding, with its evidence.
 
+    ``scanner`` is optional and only names the class of the finding as the
+    model knows it: the row is always stored with ``scanner="pwnagent"`` (a
+    specialist is not a plugin of the catalog) and the model's own name travels
+    in ``extra["reported_scanner"]``. The class used for the anonymous-control
+    gate is decided from the **original** ``scanner`` and ``technique``, so a
+    model that named itself an access-control scanner keeps the gate.
+
     ``request_data``/``response_data`` are free-form JSON objects and neither
     needs a ``flow_id`` nor a ``FlowRecord`` row: paste the payload
     ``replay_flow`` (or ``repeater_send``) already answered in this same turn
@@ -837,7 +845,15 @@ class AddFindingArgs(_Args):
     request you sent yourself.
     """
 
-    scanner: str = Field(min_length=1, max_length=255, description="Plugin catalog name.")
+    scanner: str | None = Field(
+        default=None,
+        max_length=255,
+        description=(
+            "Optional. Scanner name the model knows the finding by (what the class means "
+            "to you); stored as extra.reported_scanner. Do not choose a plugin for the "
+            "catalog: the class of the finding goes in technique."
+        ),
+    )
     url: str = Field(min_length=1, max_length=8192, description="Finding URL.")
     method: str = Field(min_length=1, max_length=10, description="HTTP method.")
     param_name: str = Field(min_length=1, max_length=255, description="Parameter name.")
@@ -1771,8 +1787,30 @@ def build_tool_registry(
             )
             if not outcome.ok:
                 return _error_text(outcome.message or "anonymous control refused")
+        # The row is always stored as the reserved PwnAgent source: a specialist
+        # is not a plugin of the catalog, so the model's own scanner name is not
+        # a scanner `POST /api/v1/findings` accepts. It travels in
+        # `extra["reported_scanner"]` and the role in `extra["reported_by"]`;
+        # both keys are set here, server-side, and overwrite whatever the model
+        # put in `extra`. The fingerprint (identity of a finding) uses
+        # `extra["dedup_key"]` only, never these two, so two reports of the same
+        # logical finding with a different scanner name still collapse to one
+        # row (same scanner "pwnagent", method, URL, params and technique).
+        extra = dict(args.extra or {})
+        extra["reported_by"] = ctx.role
+        reported_scanner = (args.scanner or "").strip()
+        if reported_scanner:
+            extra["reported_scanner"] = reported_scanner
+        else:
+            extra.pop("reported_scanner", None)
+        # Cited replay task ids ride along in `extra` so a finding can be
+        # audited back to the two replays without a schema change.
+        if args.access_task_id:
+            extra["access_task_id"] = args.access_task_id
+        if args.anonymous_task_id:
+            extra["anonymous_task_id"] = args.anonymous_task_id
         body: dict[str, Any] = {
-            "scanner": args.scanner,
+            "scanner": PWNAGENT_FINDING_SOURCE,
             "url": args.url,
             "method": args.method,
             "param_name": args.param_name,
@@ -1782,20 +1820,10 @@ def build_tool_registry(
             "confidence": args.confidence,
             "payload": args.payload,
             "evidence": args.evidence,
+            "extra": extra,
         }
         if args.timestamp:
             body["timestamp"] = args.timestamp
-        if args.extra:
-            body["extra"] = args.extra
-        if args.access_task_id or args.anonymous_task_id:
-            # Cited replay task ids ride along in `extra` so a finding can be
-            # audited back to the two replays without a schema change.
-            extra = dict(args.extra or {})
-            if args.access_task_id:
-                extra["access_task_id"] = args.access_task_id
-            if args.anonymous_task_id:
-                extra["anonymous_task_id"] = args.anonymous_task_id
-            body["extra"] = extra
         if args.request_data is not None:
             body["request_data"] = args.request_data
         if args.response_data is not None:
@@ -1807,7 +1835,7 @@ def build_tool_registry(
         if "session_id" in data and len(data) <= 4:
             # session_id is dropped on purpose: the model acts on the
             # finding, not on which session stored it.
-            return _ok(_pick(data, ("id", "scanner", "duplicate")))
+            return _ok(_pick(data, ("id", "duplicate")))
         return _ok(_project_finding_row(data, text_cap=160))
 
     async def set_finding_cvss(ctx: ToolContext, model: BaseModel) -> ToolResult:
@@ -2367,7 +2395,10 @@ def build_tool_registry(
         _local(
             "add_finding",
             (
-                "Publish one finding (scanner must be in the plugin catalog). "
+                "Publish one finding. You do not choose a scanner: the row is stored under "
+                "the reserved source 'pwnagent' and the class of the finding goes in "
+                "technique (e.g. 'IDOR / BOLA', 'SQL injection', 'XSS reflected'); "
+                "`scanner` is optional and only kept as the name you know it by. "
                 "request_data/response_data are free-form JSON: paste the payload "
                 "replay_flow or repeater_send already answered in this same turn "
                 "(status_code, headers, body, url_sent, method_sent). No flow_id or "

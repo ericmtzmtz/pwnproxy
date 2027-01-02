@@ -238,6 +238,101 @@ class TestKickAndState:
         assert response.status_code == 201, response.text
         assert response.json()["turn"]["trigger"] == "kickoff"
 
+    def test_kick_stores_and_publishes_same_app_and_ignore_history(self, pwnagent_app):
+        client = pwnagent_app.client
+        kicked = _kick(client, same_app=True, ignore_history=True)
+        run_id = kicked["run"]["id"]
+
+        async def _stored() -> tuple:
+            from sqlalchemy.ext.asyncio import async_sessionmaker
+
+            from pwnproxy.services.hunt.storage import HuntRunORM
+
+            factory = async_sessionmaker(pwnagent_app.engine, expire_on_commit=False)
+            async with factory() as session:
+                row = await session.get(HuntRunORM, run_id)
+                assert row is not None
+                return row.same_app, row.ignore_history
+
+        state = client.get(f"{BASE}/state", params={"run_id": run_id}).json()["run"]
+        assert (
+            kicked["run"]["same_app"],
+            kicked["run"]["ignore_history"],
+            state["same_app"],
+            state["ignore_history"],
+            asyncio.run(_stored()),
+        ) == (True, True, True, True, (True, True))
+
+    def test_kick_defaults_are_false(self, pwnagent_app):
+        kicked = _kick(pwnagent_app.client)
+        assert (
+            kicked["run"]["same_app"],
+            kicked["run"]["ignore_history"],
+        ) == (False, False)
+
+    def test_kick_non_boolean_history_flag_is_422(self, pwnagent_app):
+        response = pwnagent_app.client.post(
+            f"{BASE}/kick", json={"same_app": "yes"}
+        )
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"] == ["body", "same_app"]
+        assert pwnagent_app.client.get(f"{BASE}/turns").status_code == 409
+
+    def test_old_hunt_db_run_reads_both_history_flags_false(self, tmp_path, api_client):
+        """A ``hunt_runs`` table predating the columns migrates and reads false."""
+        from sqlalchemy import text
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        old_engine = create_async_engine(
+            f"sqlite+aiosqlite:///{(tmp_path / 'old-hunt.db').as_posix()}"
+        )
+
+        async def _seed() -> None:
+            async with old_engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "CREATE TABLE hunt_runs ("
+                        "id VARCHAR(36) NOT NULL, origin VARCHAR(20) NOT NULL DEFAULT 'external', "
+                        "status VARCHAR(20) NOT NULL DEFAULT 'running', "
+                        "started_at VARCHAR(40) NOT NULL DEFAULT '', ended_at VARCHAR(40), "
+                        "model_policy TEXT NOT NULL DEFAULT '{}', host_request_budget INTEGER, "
+                        "summary TEXT, pause_by VARCHAR(20), pause_reason VARCHAR(40), "
+                        "pause_since VARCHAR(40), end_reason VARCHAR(40), PRIMARY KEY (id))"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO hunt_runs (id, origin, status, started_at) "
+                        "VALUES ('old-run', 'pwnagent', 'running', '2026-01-01T00:00:00+00:00')"
+                    )
+                )
+
+        async def _migrate() -> None:
+            await HuntStorage(old_engine).create_table()
+            await PwnAgentStorage(old_engine).create_table()
+
+        asyncio.run(_seed())
+        asyncio.run(_migrate())
+        sm = MagicMock()
+        sm.has_active_session = True
+        sm.active_name = "demo"
+        sm.get_hunt_engine.return_value = old_engine
+        sm.scope = ScopeConfig({"enabled": True, "in_scope": ["*"]})
+        app.state.session_manager = sm
+        app.state.hook_bus = HookBus()
+        try:
+            with api_client(app) as client:
+                state = client.get(f"{BASE}/state", params={"run_id": "old-run"}).json()
+        finally:
+            asyncio.run(old_engine.dispose())
+            for attribute in ("session_manager", "hook_bus", "hunt_engine"):
+                if hasattr(app.state, attribute):
+                    delattr(app.state, attribute)
+        assert (
+            state["run"]["same_app"],
+            state["run"]["ignore_history"],
+        ) == (False, False)
+
     def test_second_kick_while_active_is_409(self, pwnagent_app):
         _kick(pwnagent_app.client)
         response = pwnagent_app.client.post(f"{BASE}/kick", json={})

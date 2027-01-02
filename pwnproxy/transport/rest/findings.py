@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
-from pwnproxy.shared.findings.events import publish_stored_finding
+from pwnproxy.shared.findings.events import PWNAGENT_FINDING_SOURCE, publish_stored_finding
 from pwnproxy.shared.findings.storage import FindingORM, public_row_dict
 
 logger = logging.getLogger(__name__)
@@ -170,12 +170,18 @@ class FindingCreateResponse(BaseModel):
 
 
 def _known_scanner_names(request: Request) -> set[str]:
-    """Plugin names the catalog knows (built-in or installed, enabled or not).
+    """Names ``scanner`` may carry: the plugin catalog plus the reserved agent name.
 
     ``scanner`` is the key the UI and the reports filter and group by, so an
     unknown name would create a column nobody can filter (D9). The live loader
     is preferred; a fresh catalog covers the endpoint being hit before the
     loader has discovered anything and the tests that run without one.
+
+    ``pwnagent`` (:data:`PWNAGENT_FINDING_SOURCE`) is accepted as well and is
+    **not** a plugin: a PwnAgent specialist that confirmed a finding is not in
+    the catalog, and refusing its findings lost them. The model's own scanner
+    name rides in ``extra["reported_scanner"]`` and the role in
+    ``extra["reported_by"]`` (the agent tool sets both, server-side).
     """
     loader = getattr(request.app.state, "plugin_loader", None)
     names = {record.name for record in loader.catalog()} if loader is not None else set()
@@ -183,7 +189,7 @@ def _known_scanner_names(request: Request) -> set[str]:
         from pwnproxy.plugins.core.catalog import discover_plugins
 
         names = {record.name for record in discover_plugins()}
-    return names
+    return names | {PWNAGENT_FINDING_SOURCE}
 
 
 @router.post(
@@ -194,7 +200,7 @@ def _known_scanner_names(request: Request) -> set[str]:
     responses={
         200: {"description": "The finding already existed: merged (equal-or-weaker repeat) or upgraded (stronger repeat). Body is the stored row plus 'duplicate': true; no event is published on a plain merge."},
         409: {"description": "No active session"},
-        422: {"description": "Invalid body, or scanner not in the plugin catalog"},
+        422: {"description": "Invalid body, or scanner not in the plugin catalog (or 'pwnagent')"},
         500: {"description": "The finding could not be stored; the body is the fixed detail 'could not save finding' (nothing is published)"},
     },
 )
@@ -216,8 +222,9 @@ async def create_finding(payload: FindingCreate, request: Request):
     with the row, ``"duplicate": true`` and the events carry the same id
     tagged ``"updated": true`` so clients replace instead of append.
 
-    ``scanner`` must be a name in the plugin catalog (``422`` otherwise, with a
-    pointer to ``GET /api/v1/plugins``); no active session is a ``409`` (writing
+    ``scanner`` must be a name in the plugin catalog or the reserved
+    :data:`PWNAGENT_FINDING_SOURCE` used by PwnAgent specialists (``422``
+    otherwise, with a pointer to ``GET /api/v1/plugins``); no active session is a ``409`` (writing
     into the default ``~/.pwnproxy/scanner_results.db`` would leave a file with
     no owner); a storage failure is a ``500`` with a fixed message (the
     exception goes to the log only) and publishes nothing.

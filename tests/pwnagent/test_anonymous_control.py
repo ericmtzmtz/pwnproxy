@@ -761,7 +761,18 @@ class TestAddFindingTool:
         assert result.ok is True
         post = [c for c in api.calls if c[0] == "POST"]
         assert len(post) == 1
-        assert post[0][3]["extra"] == {"access_task_id": "acc", "anonymous_task_id": "anon"}
+        assert (
+            post[0][3]["scanner"],
+            post[0][3]["extra"],
+        ) == (
+            "pwnagent",
+            {
+                "access_task_id": "acc",
+                "anonymous_task_id": "anon",
+                "reported_by": "exploit-validator",
+                "reported_scanner": "manual",
+            },
+        )
 
     def test_missing_ids_is_refused_with_the_instruction(self):
         api = _FakeApi({})

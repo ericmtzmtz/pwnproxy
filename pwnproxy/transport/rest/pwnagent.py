@@ -157,6 +157,14 @@ class KickRequest(BaseModel):
     unknown mode/key or an out-of-range number answers ``422`` with
     ``{"field", "message"}`` (same shape as ``PUT /limits``) and creates no
     run.
+
+    ``same_app`` and ``ignore_history`` are the run's own session-history
+    settings (``pwnproxy.services.pwnagent.session_history``), stored on the
+    run and published back on it: ``same_app`` reads earlier runs of the
+    session matching every host of the same app (``host_shape``), and
+    ``ignore_history`` reads no earlier run at all. Both are strict booleans
+    (a non-boolean such as ``"yes"`` answers ``422``) and default to
+    ``false``.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -165,6 +173,8 @@ class KickRequest(BaseModel):
     title: str | None = Field(default=None, max_length=8192)
     mode: Any = None
     limits: Any = None
+    same_app: bool = Field(default=False, strict=True)
+    ignore_history: bool = Field(default=False, strict=True)
 
 
 class ChatCreateRequest(BaseModel):
@@ -785,12 +795,16 @@ async def kick(
     if any(run["status"] in _ACTIVE_STATUSES for run in listing.item["runs"]):
         raise HTTPException(status_code=409, detail=_ACTIVE_RUN_EXISTS_DETAIL)
     policy, unusable = await _build_model_policy(request)
+    same_app = bool(body.same_app) if body is not None else False
+    ignore_history = bool(body.ignore_history) if body is not None else False
     try:
         run_change = await context.hunt.create_run(
             origin=HuntRunOrigin.PWNAGENT,
             model_policy=policy,
             run_mode=run_mode,
             run_limits=run_limits,
+            same_app=same_app,
+            ignore_history=ignore_history,
         )
     except HuntActiveRunConflict:
         # A concurrent kick won the race between the listing and the insert

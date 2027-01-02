@@ -22,6 +22,14 @@ logger = logging.getLogger(__name__)
 #: HookBus channel that carries persisted finding rows to the WebSocket relays.
 FINDING_STORED_CHANNEL = FINDING_STORED
 
+#: Reserved ``scanner`` name of a finding published by a PwnAgent specialist.
+#: It is NOT a plugin of the catalog: it lives here so the route that validates
+#: ``POST /api/v1/findings`` and the agent tools that write ``extra`` agree on
+#: one name without ``shared/`` importing ``services/`` or ``plugins/``.
+#: ``extra["reported_scanner"]`` keeps the scanner name the model asked for and
+#: ``extra["reported_by"]`` the role that reported it.
+PWNAGENT_FINDING_SOURCE = "pwnagent"
+
 
 def stored_event(row: dict, session_id: str | None = None) -> dict:
     """Return the ``finding.stored`` payload for a persisted finding row.

@@ -87,6 +87,18 @@ class HuntRunORM(HuntBase):
     #: before these columns existed. Additive on old tables.
     run_mode: Mapped[str | None] = mapped_column(String(20), nullable=True, default=None)
     run_limits: Mapped[str | None] = mapped_column(Text, nullable=True, default=None)
+    #: Session history of a kick (``pwnproxy.services.pwnagent.session_history``):
+    #: ``same_app`` treats every host of the same app (``host_shape``) as the
+    #: same host when reading what earlier runs left behind, and
+    #: ``ignore_history`` starts the run without reading them at all. Both are
+    #: decided when the run is launched and never change; ``0`` on old runs
+    #: added additively.
+    same_app: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    ignore_history: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
 
     __table_args__ = (
         # One active pwnagent run at a time, enforced by the database itself
