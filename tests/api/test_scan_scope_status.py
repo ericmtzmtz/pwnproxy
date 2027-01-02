@@ -73,6 +73,7 @@ class TestScopeEndpointPublishesTheVerdict:
             200,
             {
                 "in_scope": ["localhost:3000"],
+                "request_headers": {},
                 "out_of_scope": [],
                 "enabled": False,
                 **OFF,
@@ -86,7 +87,13 @@ class TestScopeEndpointPublishesTheVerdict:
 
         assert (response.status_code, response.json()) == (
             200,
-            {"in_scope": [], "out_of_scope": [], "enabled": True, **ON_WITHOUT_RULES},
+            {
+                "in_scope": [],
+                "out_of_scope": [],
+                "request_headers": {},
+                "enabled": True,
+                **ON_WITHOUT_RULES,
+            },
         )
 
     def test_scope_on_with_a_rule(self, scan_status_client):
@@ -98,6 +105,7 @@ class TestScopeEndpointPublishesTheVerdict:
             200,
             {
                 "in_scope": ["localhost:3000"],
+                "request_headers": {},
                 "out_of_scope": [],
                 "enabled": True,
                 **ON_WITH_RULE,
