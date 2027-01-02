@@ -6,6 +6,13 @@ request tool asks :meth:`HostBudget.reserve` for one request against the host
 it is about to reach, and settles the grant with the number that actually
 went out once the call is over.
 
+The background tools (a scan, a cartographer run, a plugin action) do not
+know their hosts ahead of time: the API sends on their behalf from inside
+the process. :meth:`HostBudget.gate` returns a :data:`SendGate` for that: the
+tool installs it on its context with ``use_send_gate`` and every send the
+background job makes -- redirect hops included -- reserves one request and
+is refused with ``HostRequestLimitReached`` once its host is exhausted.
+
 The cap is the run's own ``requests_per_host`` from ``hunt_runs.run_limits``,
 decoded with the same :func:`_decoded_run_limits` the brake reads
 (``brake._own_cost_limit_usd`` is the same read for another key). A run with
@@ -37,6 +44,7 @@ from pwnproxy.services.pwnagent.host_requests import (
     settle,
 )
 from pwnproxy.services.pwnagent.run_limits import LIMITS_BY_KEY
+from pwnproxy.shared.send_gate import HostRequestLimitReached, SendGate
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +185,27 @@ class HostBudget:
         if granted < 1:
             raise HostBudgetExhausted(host, cap)
         return HostGrant(engine=engine, run_id=run_id, host=host, granted=granted)
+
+    def gate(self, run_id: str) -> SendGate:
+        """A :data:`SendGate` that counts and caps every send of *run_id*.
+
+        The gate is installed on the tool's context with ``use_send_gate``;
+        each request the sender is about to make reserves one request of its
+        URL's host and, with a grant, settles it as sent right there (the
+        request is on its way out). A host whose cap is spent raises
+        :class:`~pwnproxy.shared.send_gate.HostRequestLimitReached` carrying
+        the refusal text the tool answers the model with.
+        """
+
+        async def _gate(url: str) -> None:
+            try:
+                grant = await self.reserve(run_id, url)
+            except HostBudgetExhausted as exc:
+                raise HostRequestLimitReached(exc.text) from exc
+            if grant is not None:
+                await grant.settle(1)
+
+        return _gate
 
 
 __all__ = [

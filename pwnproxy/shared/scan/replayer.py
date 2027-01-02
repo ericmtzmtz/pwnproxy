@@ -14,6 +14,7 @@ from pwnproxy.shared.scan.params import (
     _is_json_content_type,
     _set_header,
 )
+from pwnproxy.shared.send_gate import on_request
 from pwnproxy.shared.tested_routes import record_tested
 
 logger = logging.getLogger(__name__)
@@ -48,7 +49,12 @@ def _build_httpx_request(
 
 class RequestReplayer:
     def __init__(self):
-        self._client = httpx.AsyncClient(verify=False, follow_redirects=False, timeout=httpx.Timeout(30.0))
+        self._client = httpx.AsyncClient(
+            verify=False,
+            follow_redirects=False,
+            timeout=httpx.Timeout(30.0),
+            event_hooks={"request": [on_request]},
+        )
         self._global_semaphore = asyncio.Semaphore(5)
         self._host_semaphores: dict[str, asyncio.Semaphore] = {}
         self._host_lock = asyncio.Lock()
