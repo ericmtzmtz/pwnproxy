@@ -10,6 +10,7 @@ or the network.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -54,8 +55,11 @@ class _Env:
         self.hunt_engine = hunt_engine
         self.agents_engine = agents_engine
         self.deps = OrchestratorDeps(
-            pwnagent=pwnagent, hunt=hunt, agents=agents_store, get_scope=lambda: SCOPE
+            pwnagent=pwnagent, hunt=hunt, agents=agents_store, get_scope=self._scope
         )
+
+    def _scope(self):
+        return SCOPE
 
     async def close(self) -> None:
         await self.hunt_engine.dispose()
@@ -1204,7 +1208,7 @@ class TestInvalidItemsAndLogging:
             messages = await _db_messages(env, run_id)
             expected_names = (
                 "ask_human, close_task, create_task, dispatch_task, finish_run, note, present, "
-                "suggest_stop, update_candidate"
+                "relaunch_task, suggest_stop, update_candidate"
             )
             assert result == _expected_result(
                 reply,
@@ -3393,5 +3397,432 @@ class TestAcceptanceCorrection:
                 ),
                 [(f"task {n}", host) for n, host in enumerate(_CORRECTION_HOSTS)],
             )
+        finally:
+            await env.close()
+
+
+# ── relaunch_task: return a blocked task to proposed and dispatch it again ────
+
+_RELAUNCH_LIMIT_REASON = (
+    "relaunch limit reached (2 per task): close this task with close_task "
+    "or create a different one instead"
+)
+
+
+async def _seed_blocked(env: _Env, run_id: str, *, state: dict | None = None, title: str = "blocked"):
+    """A task of *run_id* in ``blocked`` with an ``agent_state`` checkpoint."""
+    task = (
+        await env.pwnagent.create_task(
+            run_id, title=title, role="api-audit", host="api.example.com", created_by="person-1"
+        )
+    ).item
+    task = (await env.pwnagent.patch_task(task["id"], status="in_progress")).item
+    task = (
+        await env.pwnagent.patch_task(
+            task["id"],
+            status="blocked",
+            agent_state=state if state is not None else {"history": [], "steps": 4, "pending": None},
+        )
+    ).item
+    return task
+
+
+class TestRelaunchTaskAction:
+    @pytest.mark.asyncio
+    async def test_relaunch_keeps_agent_state_and_leaves_the_task_running(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            blocked = await _seed_blocked(env, run_id)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "relaunch_task",
+                        "task_id": blocked["id"][:8],
+                        "reason": "the host is back in scope",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            stored = (await _db_tasks(env, run_id))[0]
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(0, "relaunch_task", blocked["id"]),),
+                dispatched=(blocked["id"],),
+            )
+            assert (
+                stored["status"],
+                stored["agent_state"],
+                stored["summary"],
+            ) == ("in_progress", {"history": [], "steps": 4, "pending": None}, None)
+            assert await _rejection_details(env, run_id) == [
+                f"orchestrator_relaunched: {blocked['id']}: the host is back in scope"
+            ]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_read_failure_on_the_event_log_rejects_and_changes_nothing(
+        self, tmp_path, monkeypatch
+    ):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            blocked = await _seed_blocked(env, run_id)
+
+            async def broken_list_events(*args, **kwargs):
+                raise RuntimeError("event log unavailable")
+
+            monkeypatch.setattr(env.hunt, "list_events", broken_list_events)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "relaunch_task",
+                        "task_id": blocked["id"],
+                        "reason": "transient failure",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(
+                        0,
+                        "relaunch_task",
+                        "could not check the relaunch limit; try again later",
+                    ),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            stored = (await _db_tasks(env, run_id))[0]
+            assert (stored["status"], stored["agent_state"]) == (
+                "blocked",
+                {"history": [], "steps": 4, "pending": None},
+            )
+            monkeypatch.undo()
+            assert await _rejection_details(env, run_id) == [
+                "orchestrator_rejected: relaunch_task: "
+                "could not check the relaunch limit; try again later"
+            ]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_a_refused_dispatch_after_redispatch_still_counts(
+        self, tmp_path, monkeypatch
+    ):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            blocked = await _seed_blocked(env, run_id)
+            # The task's host is excluded from the scope: the dispatch half
+            # refuses it right after redispatch_task made the task proposed.
+            # The attempt already counts because the task left blocked.
+            excluded = ScopeConfig(
+                {"in_scope": ["*.example.com"], "out_of_scope": ["api.example.com"], "enabled": True}
+            )
+            deps = replace(env.deps, get_scope=lambda: excluded)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "relaunch_task",
+                        "task_id": blocked["id"],
+                        "reason": "transient failure",
+                    }
+                ]
+            )
+            result = await run_orchestrator_turn(
+                deps, llm, run_id=run_id, trigger="manual", trigger_ref=None, max_parallel_tasks=3
+            )
+            stored = (await _db_tasks(env, run_id))[0]
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(
+                        0, "relaunch_task", "host out of scope (out_of_scope)"
+                    ),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert stored["status"] == "proposed"
+            assert await _rejection_details(env, run_id) == [
+                f"orchestrator_relaunched: {blocked['id']}: transient failure",
+                "orchestrator_rejected: relaunch_task: host out of scope (out_of_scope)",
+            ]
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_third_relaunch_is_rejected_and_the_task_stays_blocked(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            blocked = await _seed_blocked(env, run_id)
+            action = {
+                "action": "relaunch_task",
+                "task_id": blocked["id"],
+                "reason": "still transient",
+            }
+            # Two relaunches already recorded for this task (the event the
+            # action writes after dispatching): the third is refused by the
+            # cap before any write.
+            for _ in range(2):
+                await env.pwnagent.log_rejected_action(
+                    run_id, detail=f"orchestrator_relaunched: {blocked['id']}: earlier"
+                )
+            llm, reply = _llm_for([action])
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(0, "relaunch_task", _RELAUNCH_LIMIT_REASON),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            stored = (await _db_tasks(env, run_id))[0]
+            assert (stored["status"], stored["agent_state"]) == (
+                "blocked",
+                {"history": [], "steps": 4, "pending": None},
+            )
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_a_persons_relaunch_does_not_count_against_the_cap(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            blocked = await _seed_blocked(env, run_id)
+            # A person relaunch is the board route: it writes no relaunch
+            # event of the kind the cap counts, so the orchestrator still has
+            # its own 2 for this task. The task is blocked again before the
+            # orchestrator sees it (it was in progress and blocked once more).
+            await env.pwnagent.redispatch_task(blocked["id"])
+            await env.pwnagent.patch_task(blocked["id"], status="in_progress")
+            await env.pwnagent.patch_task(blocked["id"], status="blocked")
+            assert await _rejection_details(env, run_id) == []
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "relaunch_task",
+                        "task_id": blocked["id"],
+                        "reason": "transient failure",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            stored = (await _db_tasks(env, run_id))[0]
+            assert result == _expected_result(
+                reply,
+                applied=(AppliedAction(0, "relaunch_task", blocked["id"]),),
+                dispatched=(blocked["id"],),
+            )
+            assert stored["status"] == "in_progress"
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_unknown_task_is_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "relaunch_task",
+                        "task_id": "deadbeef",
+                        "reason": "transient failure",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "relaunch_task", "unknown task"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert await _db_tasks(env, run_id) == []
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_task_of_another_run_is_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            other_run = await env.make_run()
+            other = await _seed_blocked(env, other_run)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "relaunch_task",
+                        "task_id": other["id"],
+                        "reason": "transient failure",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "relaunch_task", "unknown task"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert [(t["id"], t["status"]) for t in await _db_tasks(env, other_run)] == [
+                (other["id"], "blocked")
+            ]
+        finally:
+            await env.close()
+
+    @pytest.mark.parametrize("status", ["proposed", "in_progress", "awaiting_human", "done"])
+    @pytest.mark.asyncio
+    async def test_non_blocked_task_is_rejected_and_unchanged(self, tmp_path, status):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            seeded = await _seed_task(env, run_id, status=status)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "relaunch_task",
+                        "task_id": seeded["id"],
+                        "reason": "transient failure",
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "relaunch_task", "task is not blocked"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (await _db_tasks(env, run_id))[0]["status"] == status
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_missing_reason_is_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            blocked = await _seed_blocked(env, run_id)
+            llm, reply = _llm_for([{"action": "relaunch_task", "task_id": blocked["id"]}])
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(
+                    RejectedAction(0, "relaunch_task", "invalid action: reason is required"),
+                ),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (await _db_tasks(env, run_id))[0]["status"] == "blocked"
+        finally:
+            await env.close()
+
+    @pytest.mark.asyncio
+    async def test_reason_over_two_kilobytes_is_rejected(self, tmp_path):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run()
+            blocked = await _seed_blocked(env, run_id)
+            llm, reply = _llm_for(
+                [
+                    {
+                        "action": "relaunch_task",
+                        "task_id": blocked["id"],
+                        "reason": "r" * (2 * 1024 + 1),
+                    }
+                ]
+            )
+            result = await _turn(env, llm, run_id)
+            assert result == _expected_result(
+                reply,
+                rejected=(RejectedAction(0, "relaunch_task", "field too large: reason"),),
+                failed=True,
+                error="all actions rejected",
+            )
+            assert (await _db_tasks(env, run_id))[0]["status"] == "blocked"
+        finally:
+            await env.close()
+
+
+class TestSuggestStopRefusedWhenNobodyAnswers:
+    """In ``ask_me``/``yolo`` every ``suggest_stop`` (the first one too, whose
+    marker already promises a person) is refused with nothing written: no
+    marker, no question, no brake."""
+
+    @pytest.mark.parametrize("mode", ["yolo", "ask_me"])
+    @pytest.mark.asyncio
+    async def test_suggestion_in_a_supervised_run_posts_nothing(self, tmp_path, mode):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run(run_mode=mode)
+            reply = _actions_payload([{"action": "suggest_stop", "reason": "nothing left"}])
+            # Each turn spends two replies: the suggestion and the correction
+            # call both get the same refused action (the correction never
+            # changes the verdict).
+            results = []
+            for _ in range(2):
+                llm = FakeLLMClient([reply, reply])
+                results.append(await _turn(env, llm, run_id))
+            messages = await _db_messages(env, run_id)
+            expected_turn = (
+                (),
+                (
+                    RejectedAction(
+                        0,
+                        "suggest_stop",
+                        "nobody will answer; close with `finish_run` if nothing is pending, "
+                        "otherwise create, relaunch or close tasks",
+                    ),
+                    RejectedAction(
+                        1,
+                        "suggest_stop",
+                        "nobody will answer; close with `finish_run` if nothing is pending, "
+                        "otherwise create, relaunch or close tasks",
+                    ),
+                ),
+                True,
+                "all actions rejected",
+            )
+            assert [
+                (r.applied, r.rejected, r.failed, r.error) for r in results
+            ] == [expected_turn] * 2
+            assert messages == []
+            status = await brake_status(env.hunt_engine, run_id, PwnAgentConfig())
+            assert (status.engaged, status.question_id) == (False, None)
+        finally:
+            await env.close()
+
+    @pytest.mark.parametrize("mode", ["supervised", None])
+    @pytest.mark.asyncio
+    async def test_supervised_and_null_mode_still_brake(self, tmp_path, mode):
+        env = await _make_env(tmp_path)
+        try:
+            run_id = await env.make_run(run_mode=mode)
+            first = _actions_payload([{"action": "suggest_stop", "reason": "first reason"}])
+            second = _actions_payload([{"action": "suggest_stop", "reason": "second reason"}])
+            llm = FakeLLMClient([first, second])
+            await _turn(env, llm, run_id)
+            result = await _turn(env, llm, run_id)
+            messages = await _db_messages(env, run_id)
+            questions = [m for m in messages if m["kind"] == "question"]
+            assert result.applied == (AppliedAction(0, "suggest_stop", str(questions[0]["id"])),)
+            assert (questions[0]["payload"], questions[0]["body"]) == (
+                {"brake": "suggest_stop"},
+                "Brake: the orchestrator suggested stopping this run twice in a row "
+                'with no other action in between. First suggestion: "first reason". '
+                'Second suggestion: "second reason". '
+                "Reply to this question to continue the run.",
+            )
+            status = await brake_status(env.hunt_engine, run_id, PwnAgentConfig())
+            assert (status.engaged, status.question_id) == (True, questions[0]["id"])
         finally:
             await env.close()

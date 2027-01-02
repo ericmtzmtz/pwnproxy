@@ -45,6 +45,7 @@ from pwnproxy.services.hunt.service import (
     HuntService,
 )
 from pwnproxy.services.hunt.storage import utc_now_iso
+from pwnproxy.services.pwnagent.autonomy import _supervised_mode
 from pwnproxy.services.pwnagent.brake import record_suggest_stop
 from pwnproxy.services.pwnagent.contracts import (
     ACTION_NAMES,
@@ -54,6 +55,7 @@ from pwnproxy.services.pwnagent.contracts import (
 )
 from pwnproxy.services.pwnagent.evidence_handover import MAX_EVIDENCE_TASKS
 from pwnproxy.services.pwnagent.memory import DIGEST_LIMIT, DIGEST_TEXT_CHARS
+from pwnproxy.services.pwnagent.redispatch import NOT_BLOCKED_CODE, RedispatchRefused
 from pwnproxy.services.pwnagent.run_finish import finish_blockers, finish_refusal_text
 from pwnproxy.services.pwnagent.run_limits import MODE_YOLO
 from pwnproxy.services.pwnagent.service import (
@@ -170,8 +172,26 @@ YOLO_NO_DECISION_BODY = "The orchestrator did not decide; the run continues with
 #: Literal rejection reason for a second ``ask_human`` in a YOLO follow-up:
 #: the follow-up exists to decide, never to ask again.
 YOLO_ASK_HUMAN_REJECTED = "no person is available in yolo mode"
+#: Literal rejection reason for any ``suggest_stop`` of a run in a mode the
+#: supervisor drives (``ask_me``/``yolo``): nobody will answer that brake
+#: question, so it is refused before anything is posted.
+SUGGEST_STOP_NO_PERSON_REJECTED = (
+    "nobody will answer; close with `finish_run` if nothing is pending, "
+    "otherwise create, relaunch or close tasks"
+)
 #: Author label of the server's own answer in the chat history.
 YOLO_ANSWER_AUTHOR = "orchestrator-mode"
+
+#: How many times the orchestrator may relaunch the SAME task over the run
+#: (``relaunch_task``). Each relaunch is recorded as one ``hunt_events`` row
+#: through :meth:`PwnAgentService.log_rejected_action` with the detail
+#: :data:`RELAUNCH_MARKER` below, so the count is read back from data already
+#: stored (no new column, no new table). A person's relaunch (the board
+#: route) writes no such row and never counts against this cap.
+_MAX_RELAUNCHES_PER_TASK = 2
+#: Detail prefix of the event that records one orchestrator relaunch; the
+#: stored form is ``orchestrator_relaunched: <task_id>: <reason>``.
+RELAUNCH_MARKER = "orchestrator_relaunched: "
 
 #: Closed field vocabulary per action (D5 table): it records which fields each
 #: action reads. Amendment of 31-dic-2026: a field outside its action's set is
@@ -199,6 +219,7 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
         }
     ),
     "dispatch_task": frozenset({"action", "task_id"}),
+    "relaunch_task": frozenset({"action", "task_id", "reason"}),
     "ask_human": frozenset({"action", "question", "task_id"}),
     "present": frozenset(
         {"action", "type", "title", "body", "candidate_id", "finding_id", "evidence_flow_ids", "next"}
@@ -259,6 +280,13 @@ depends on work another task already did instead of repeating that work; \
 ids must be tasks of this run that exist right now.
 - {"action": "dispatch_task", "task_id": <required>} -- starts a proposed \
 task (full id or the 8-character prefix shown in the digest).
+- {"action": "relaunch_task", "task_id": <required>, "reason": <required, \
+max 2048 bytes>} -- returns a BLOCKED task to proposed keeping its saved \
+progress and dispatches it again in this same turn (full id or the \
+8-character prefix shown in the digest). Relaunch only when the cause of the \
+block is gone or was temporary, and say in "reason" what changed. At most 2 \
+orchestrator relaunches per task: at the cap, close the task with close_task \
+or create a different one instead.
 - {"action": "ask_human", "question": <required>, "task_id": <optional>} -- \
 posts a question to the human; with "task_id" that task starts waiting.
 - {"action": "present", "type": <required: "candidate"|"finding"|"summary">, \
@@ -283,7 +311,10 @@ message from you to the chat.
 - {"action": "suggest_stop", "reason": <required, max 2048 bytes>} -- tells \
 the run you believe it is no longer making progress. One suggestion alone \
 changes nothing: only a SECOND consecutive suggest_stop (no other action of \
-yours in between) asks a human to decide whether the run continues.
+yours in between) asks a human to decide whether the run continues. In a run \
+nobody answers (yolo/ask_me) every suggest_stop is refused: close the \
+run with finish_run if nothing is pending, otherwise create, relaunch or \
+close tasks.
 - {"action": "finish_run", "summary": <required, max 8192 bytes>} -- closes \
 the run as completed when the work is done: the summary is the run's final \
 report. Use it when the work is complete. It is refused while tasks, \
@@ -2349,6 +2380,114 @@ async def _dispatch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) ->
     ctx.dispatched.append(full_id)
 
 
+async def _orchestrator_relaunches(ctx: _TurnContext) -> dict[str, int]:
+    """How many times the orchestrator already relaunched each task of the run.
+
+    Read from the ``hunt_events`` log the relaunch itself writes (see
+    :data:`RELAUNCH_MARKER`): one ``progress`` event per relaunch, detail
+    ``orchestrator_relaunched: <task_id>: <reason>``. The count is keyed by
+    the FULL task id, which is what the event stores.
+
+    A failed read raises :class:`_RejectAction` instead of returning a partial
+    count: a partial count would let an exhausted task be relaunched again.
+    The caller never writes anything on that rejection.
+    """
+    marker = RELAUNCH_MARKER.strip()
+    counts: dict[str, int] = {}
+    after_id = 0
+    try:
+        while True:
+            page = (
+                await ctx.deps.hunt.list_events(
+                    run_id=ctx.run_id, after_id=after_id, limit=_MESSAGE_WALK_PAGE
+                )
+            ).item["events"]
+            if not page:
+                return counts
+            for event in page:
+                payload = event.get("payload")
+                detail = (
+                    payload.get("detail")
+                    if isinstance(payload, dict) and isinstance(payload.get("detail"), str)
+                    else None
+                )
+                if not detail or not detail.startswith(marker):
+                    continue
+                task_ref = detail[len(marker) :].split(": ", 1)[0].strip()
+                if task_ref:
+                    counts[task_ref] = counts.get(task_ref, 0) + 1
+            next_after_id = int(page[-1]["id"])
+            if next_after_id <= after_id:
+                return counts
+            after_id = next_after_id
+    except Exception:
+        logger.warning(
+            "could not read the run %s event log to count relaunches",
+            ctx.run_id,
+            exc_info=True,
+        )
+        raise _RejectAction("could not check the relaunch limit; try again later") from None
+
+
+async def _relaunch_task(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
+    """Return a blocked task to proposed and dispatch it again (one action).
+
+    The ``blocked -> proposed`` move is the board's own rule: it goes through
+    :meth:`PwnAgentService.redispatch_task`, which keeps ``agent_state`` (the
+    specialist resumes from its checkpoint) and refuses with
+    :class:`~pwnproxy.services.pwnagent.redispatch.RedispatchRefused` when the
+    task is not blocked or the run is closed. The dispatch half is the same
+    helper ``dispatch_task`` uses, so the scope verdict, the repeat cutoff and
+    the acceptance derivation for a lead apply identically.
+
+    The relaunch is recorded as one event right after ``redispatch_task``
+    (before the dispatch half): once the task is back to ``proposed`` the
+    attempt already counts, even if the dispatch is then refused (scope, line
+    exhausted). :func:`_orchestrator_relaunches` reads those events to cap the
+    orchestrator at ``_MAX_RELAUNCHES_PER_TASK`` per task.
+    """
+    task_id = _required_string(item, "task_id")
+    reason = _required_string(item, "reason")
+    _check_text_size("reason", reason)
+    task = _resolve_task(ctx.tasks, task_id)
+    if task is None:
+        raise _RejectAction("unknown task")
+    # Only a blocked task can be relaunched (the person-facing rule, read from
+    # the same helper as the board route). The task pool holds this run's
+    # tasks only, so another run's task is "unknown task" above.
+    if str(task.get("status")) != TaskStatus.BLOCKED.value:
+        raise _RejectAction("task is not blocked")
+    full_id = str(task["id"])
+    already = (await _orchestrator_relaunches(ctx)).get(full_id, 0)
+    if already >= _MAX_RELAUNCHES_PER_TASK:
+        raise _RejectAction(
+            f"relaunch limit reached ({_MAX_RELAUNCHES_PER_TASK} per task): "
+            "close this task with close_task or create a different one instead"
+        )
+    try:
+        await ctx.deps.pwnagent.redispatch_task(full_id)
+    except PwnAgentTaskNotFound:
+        raise _RejectAction("unknown task") from None
+    except RedispatchRefused as refused:
+        if refused.code == NOT_BLOCKED_CODE:
+            raise _RejectAction("task is not blocked") from None
+        raise _RunClosed() from None
+    except (PwnAgentRunTerminal, HuntRunTerminal):
+        raise _RunClosed() from None
+    task["status"] = TaskStatus.PROPOSED.value
+    # Recorded right after the blocked -> proposed move, BEFORE the dispatch:
+    # the task is already back to proposed, so the attempt counts even when
+    # the dispatch half is refused below.
+    await ctx.deps.pwnagent.log_rejected_action(
+        ctx.run_id, detail=f"{RELAUNCH_MARKER}{full_id}: {reason}"
+    )
+    await _dispatch_task(ctx, index, {"action": "dispatch_task", "task_id": full_id})
+    # The dispatch helper records its own AppliedAction (the dispatch half is
+    # the same code path); the action the model emitted is this one, so the
+    # last applied record is relabelled.
+    ctx.applied[-1] = AppliedAction(index=index, action="relaunch_task", ref=full_id)
+
+
 async def _ask_human(ctx: _TurnContext, index: int, item: dict[str, Any]) -> None:
     # YOLO (task 2.12a): the follow-up exists to decide, never to ask again.
     # Rejected before anything is posted; it causes no further model call.
@@ -2571,9 +2710,23 @@ async def _suggest_stop(ctx: _TurnContext, index: int, item: dict[str, Any]) -> 
     run's coverage gaps in the question a person reads before deciding. The
     gaps come from the same server-computed coverage as the digest; when the
     session has no map, nothing is added (``"no data"``, never ``0 %``).
+
+    A run in a mode the supervisor drives (``ask_me``/``yolo``) has nobody to
+    answer that brake: every ``suggest_stop`` (the first too, whose marker
+    already promises a person) is refused before anything is written -- no
+    marker, no question, no brake. ``supervised`` and a run without a mode
+    keep the behaviour above exactly. The mode verdict is
+    :func:`...autonomy._supervised_mode`, the one the autonomy object uses.
+    A question already open before the run had this mode is not touched.
     """
     reason = _required_string(item, "reason")
     _check_text_size("reason", reason)
+    if _supervised_mode(ctx.run_mode):
+        # In ``ask_me``/``yolo`` nobody will answer the brake this suggestion
+        # leads to (the first one already promises a person, the second posts
+        # the question): refused before anything is written -- no marker, no
+        # question, no brake.
+        raise _RejectAction(SUGGEST_STOP_NO_PERSON_REJECTED)
     gaps: list[dict[str, str]] | None = None
     if ctx.deps.get_cartographer is not None:
         coverage = await _collect_coverage(
@@ -2732,6 +2885,8 @@ async def _execute_action(ctx: _TurnContext, index: int, item: Any) -> None:
         await _create_task(ctx, index, item)
     elif name == "dispatch_task":
         await _dispatch_task(ctx, index, item)
+    elif name == "relaunch_task":
+        await _relaunch_task(ctx, index, item)
     elif name == "ask_human":
         await _ask_human(ctx, index, item)
     elif name == "present":
