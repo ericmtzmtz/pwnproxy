@@ -93,6 +93,37 @@ import Card from "@/ui/Card.astro";
     </div>
   </div>
 
+  <div class="mt-4">
+    <Card>
+      <div slot="title">Request headers</div>
+      <p class="mb-3 text-xs text-muted-500">
+        Sent on every request pwnproxy makes to an in-scope host. Some programs require one to identify you.
+      </p>
+      <div class="mb-3 flex gap-2">
+        <input
+          id="header-name-input"
+          aria-label="Header name"
+          placeholder="X-Bugcrowd-Username"
+          class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-500"
+        />
+        <input
+          id="header-value-input"
+          aria-label="Header value"
+          placeholder="you@example.com"
+          class="flex-1 rounded-md border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs text-neutral-100 placeholder-muted-500"
+        />
+        <button
+          id="add-header-btn"
+          aria-label="Add header"
+          class="rounded-md bg-solid px-2 py-1.5 text-xs font-medium text-white hover:bg-solid-hover disabled:cursor-not-allowed disabled:bg-primary-800 disabled:text-primary-400"
+        >Add</button>
+      </div>
+      <div id="header-list" class="max-h-100 overflow-y-auto">
+        <div class="py-8 text-center text-sm text-muted-600">Loading…</div>
+      </div>
+    </Card>
+  </div>
+
   <dialog
     id="disable-scope-dialog"
     aria-labelledby="disable-scope-title"
@@ -149,20 +180,27 @@ import Card from "@/ui/Card.astro";
   const errorBox = document.getElementById("scope-error");
   const includeList = document.getElementById("include-list") as HTMLDivElement;
   const excludeList = document.getElementById("exclude-list") as HTMLDivElement;
+  const headerList = document.getElementById("header-list") as HTMLDivElement | null;
   const summaryInclude = document.getElementById("summary-include") as HTMLParagraphElement;
   const summaryExclude = document.getElementById("summary-exclude") as HTMLParagraphElement;
   const inScopeInput = document.getElementById("in-scope-input") as HTMLInputElement;
   const excludeInput = document.getElementById("exclude-input") as HTMLInputElement;
+  const headerNameInput = document.getElementById("header-name-input") as HTMLInputElement | null;
+  const headerValueInput = document.getElementById("header-value-input") as HTMLInputElement | null;
   const addIncludeBtn = document.getElementById("add-in-scope-btn") as HTMLButtonElement | null;
   const addExcludeBtn = document.getElementById("add-exclude-btn") as HTMLButtonElement | null;
+  const addHeaderBtn = document.getElementById("add-header-btn") as HTMLButtonElement | null;
   const fileInput = document.getElementById("burp-file") as HTMLInputElement;
   const importBtn = document.getElementById("import-btn") as HTMLButtonElement;
   const importResult = document.getElementById("import-result") as HTMLDivElement;
   const dialog = document.getElementById("disable-scope-dialog") as HTMLDialogElement | null;
+  /** A header save is in flight: no second click while the first is pending. */
+  let headerSaving = false;
 
   function setControlsEnabled(enabled: boolean): void {
     if (addIncludeBtn) addIncludeBtn.disabled = !enabled;
     if (addExcludeBtn) addExcludeBtn.disabled = !enabled;
+    if (addHeaderBtn) addHeaderBtn.disabled = !enabled || headerSaving;
   }
 
   function clearError(): void {
@@ -203,6 +241,7 @@ import Card from "@/ui/Card.astro";
     document.getElementById("scope-scan-warning")?.replaceChildren();
     includeList.replaceChildren(el("div", "py-8 text-center text-sm text-muted-600", "Unavailable"));
     excludeList.replaceChildren(el("div", "py-8 text-center text-sm text-muted-600", "Unavailable"));
+    headerList?.replaceChildren(el("div", "py-8 text-center text-sm text-muted-600", "Unavailable"));
     summaryInclude.textContent = "—";
     summaryExclude.textContent = "—";
   }
@@ -225,9 +264,9 @@ import Card from "@/ui/Card.astro";
     }
   }
 
-  async function saveScope(action: string): Promise<boolean> {
+  async function saveScope(action: string, requestHeaders?: Record<string, string>): Promise<boolean> {
     try {
-      await updateScope(scope);
+      await updateScope(scope, requestHeaders);
       if (disposed) return false;
       clearError();
       return true;
@@ -314,8 +353,82 @@ import Card from "@/ui/Card.astro";
     renderScanWarning();
     renderList(includeList, scope.in_scope, "in");
     renderList(excludeList, scope.out_of_scope, "out");
+    renderHeaders();
     summaryInclude.textContent = String(scope.in_scope.length);
     summaryExclude.textContent = String(scope.out_of_scope.length);
+  }
+
+  // Request headers sent on every in-scope request. Typed by the user and
+  // echoed by the API, so they reach the DOM as text: never as HTML.
+  function renderHeaders() {
+    if (!headerList) return;
+    const entries = Object.entries(scope.request_headers ?? {});
+    if (entries.length === 0) {
+      headerList.replaceChildren(
+        el("div", "py-8 text-center text-sm text-muted-600", "No headers configured"),
+      );
+      return;
+    }
+    const rows = entries.map(([name, value]) => {
+      const row = el("div", "flex items-center justify-between rounded bg-neutral-950 px-2 py-1.5 mb-1");
+      const label = el("span", "min-w-0 flex items-center gap-2 text-xs font-mono text-neutral-300 break-all");
+      label.append(
+        el("span", "text-success-500", "●"),
+        document.createTextNode(`${name}: ${value}`),
+      );
+      const remove = el(
+        "button",
+        "delete-rule rounded px-1.5 py-0.5 text-xs text-muted-500 hover:text-danger-500 hover:bg-neutral-800",
+        "✕",
+      );
+      remove.type = "button";
+      remove.setAttribute("aria-label", `Remove header ${name}`);
+      remove.title = "Remove header";
+      remove.addEventListener("click", () => void removeHeader(name));
+      row.append(label, remove);
+      return row;
+    });
+    headerList.replaceChildren(...rows);
+  }
+
+  async function addHeader(): Promise<void> {
+    if (!loaded || headerSaving || !headerNameInput || !headerValueInput) return;
+    const name = headerNameInput.value.trim();
+    const value = headerValueInput.value.trim();
+    if (!name || !value) return;
+    const next: Record<string, string> = { ...(scope.request_headers ?? {}) };
+    for (const key of Object.keys(next)) {
+      if (key.toLowerCase() === name.toLowerCase()) delete next[key];
+    }
+    next[name] = value;
+    headerSaving = true;
+    setControlsEnabled(true);
+    const ok = await saveScope("Adding the request header", next);
+    headerSaving = false;
+    if (disposed) return;
+    setControlsEnabled(true);
+    if (ok) {
+      headerNameInput.value = "";
+      headerValueInput.value = "";
+      await loadScope();
+    } else {
+      // Keep what was typed so the user can fix it and try again.
+      headerNameInput.value = name;
+      headerValueInput.value = value;
+    }
+  }
+
+  async function removeHeader(name: string): Promise<void> {
+    if (!loaded || headerSaving) return;
+    const next: Record<string, string> = { ...(scope.request_headers ?? {}) };
+    delete next[name];
+    headerSaving = true;
+    setControlsEnabled(true);
+    const ok = await saveScope("Removing the request header", next);
+    headerSaving = false;
+    if (disposed) return;
+    setControlsEnabled(true);
+    if (ok) await loadScope();
   }
 
   // Why the active scanners are not receiving traffic, in the server's words.
@@ -418,6 +531,16 @@ import Card from "@/ui/Card.astro";
     if (e.key === "Enter") addExcludeBtn?.click();
   });
 
+  // Request headers
+  addHeaderBtn?.addEventListener("click", () => void addHeader());
+
+  headerNameInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") addHeaderBtn?.click();
+  });
+  headerValueInput?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") addHeaderBtn?.click();
+  });
+
   // Burp import
   fileInput.addEventListener("change", () => {
     importBtn.disabled = !fileInput.files || fileInput.files.length === 0;
@@ -435,13 +558,29 @@ import Card from "@/ui/Card.astro";
       const text = await file.text();
       const data = await importBurpConfig(text);
 
+      const skipped = data.skipped ?? [];
       importResult.classList.remove("hidden");
-      if (data.imported > 0) {
+      if (data.imported > 0 && skipped.length === 0) {
         importResult.className = "mt-3 rounded-md border border-green-800 bg-green-900/20 p-3 text-xs text-green-400";
       } else {
         importResult.className = "mt-3 rounded-md border border-yellow-800 bg-yellow-900/20 p-3 text-xs text-yellow-400";
       }
-      importResult.textContent = `Imported ${data.imported} rules (${data.include_count} include, ${data.exclude_count} exclude)`;
+      const summary = el(
+        "p",
+        "",
+        `Imported ${data.imported} rules (${data.include_count} include, ${data.exclude_count} exclude)`,
+      );
+      importResult.replaceChildren(summary);
+      if (skipped.length > 0) {
+        importResult.append(
+          el("p", "mt-2", `${skipped.length} include rule(s) could not be converted:`),
+        );
+        const list = el("ul", "mt-1 max-h-40 list-disc overflow-y-auto pl-4 break-words");
+        for (const text of skipped) {
+          list.append(el("li", "", text));
+        }
+        importResult.append(list);
+      }
 
       window.dispatchEvent(new CustomEvent("pwnproxy-toast", {
         detail: { title: data.imported > 0 ? "Burp config imported" : "No rules found", message: `${data.imported} rules loaded`, severity: data.imported > 0 ? "success" : "warning" },
