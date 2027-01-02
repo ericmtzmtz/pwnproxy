@@ -230,6 +230,13 @@ class PwnAgentWorker:
             turn's write mirrors (D14; e.g. the ``awaiting_approval`` event of
             an approval a specialist asked for). ``None`` (the default)
             publishes nothing.
+        launch_map: Optional map bootstrap of a ``kickoff`` turn: an
+            ``async callable(run_id: str)`` answering a
+            :class:`~pwnproxy.services.pwnagent.map_bootstrap.MapOutcome`.
+            Production binds :func:`~pwnproxy.services.pwnagent.map_bootstrap.
+            ensure_map_before_turn` to the app, the shared task runner and the
+            session's live scope. ``None`` (the default) means a kickoff does
+            no map work at all.
     """
 
     def __init__(
@@ -253,6 +260,7 @@ class PwnAgentWorker:
         list_findings: Callable[[int], Awaitable[tuple[list[dict[str, Any]], int]]] | None = None,
         list_finding_evidence: Callable[[int], Awaitable[list[dict[str, Any]]]] | None = None,
         hook_bus: Any = None,
+        launch_map: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self._service = service
         self._hunt = hunt
@@ -266,6 +274,10 @@ class PwnAgentWorker:
         self._task_store = task_store
         self._session_manager = session_manager
         self._hook_bus = hook_bus
+        #: Optional map bootstrap of a ``kickoff`` turn (see
+        #: :mod:`pwnproxy.services.pwnagent.map_bootstrap`). ``None`` (the
+        #: default) leaves every kickoff exactly as it was.
+        self._launch_map = launch_map
         self._registry = registry
         self._turn_lock: TurnLock = turn_lock if turn_lock is not None else build_turn_lock(config)
         self._turn_lock_ttl_s = turn_lock_ttl_s
@@ -742,6 +754,29 @@ class PwnAgentWorker:
         if status.engaged and trigger != "human_message":
             await self._service.finish_turn(turn_id, state="cancelled")
             return
+
+        if trigger == "kickoff" and self._launch_map is not None:
+            # Code, not the model, makes sure a kickoff has a Cartographer
+            # map: the wait runs BEFORE the turn and under no turn timeout,
+            # and a run that turns paused/closed meanwhile never starts this
+            # turn (the turn still has to be closed, or it would stay
+            # ``running`` forever). A bootstrap that fails (a broken engine
+            # read, a bad scope) never kills the run: the turn runs anyway.
+            try:
+                outcome = await self._launch_map(run_id=run_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("map bootstrap for turn %s failed", turn_id, exc_info=True)
+            else:
+                if outcome.stopped:
+                    await self._finish_safely(turn_id, state="cancelled", error="map wait stopped")
+                    return
+                if self._session_changed(session_name):
+                    # Same close the poll loop gives a claimed turn whose session
+                    # went away while it was claimed: never run it, close it.
+                    await self._finish_safely(turn_id, state="cancelled", error="session changed")
+                    return
 
         result, cut_error, cut_state = await self._execute_turn(
             turn_id=turn_id, run_id=run_id, trigger=trigger, trigger_ref=trigger_ref, session_name=session_name
