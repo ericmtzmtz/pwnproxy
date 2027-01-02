@@ -62,6 +62,7 @@ from pwnproxy.services.session.target_policy import (
     build_target_blocked_message,
 )
 from pwnproxy.shared.send_gate import on_request
+from pwnproxy.shared.session_headers import add_session_headers
 
 ALLOWED_EXTENSIONS = (".js", ".mjs", ".js.map")
 
@@ -216,7 +217,7 @@ class StaticAssetFetcher:
             headers=dict(CLEAN_HEADERS),
             follow_redirects=False,
             timeout=30.0,
-            event_hooks={"request": [on_request]},
+            event_hooks={"request": [on_request, add_session_headers]},
         )
         self._clock = clock
         self._sleep = sleep

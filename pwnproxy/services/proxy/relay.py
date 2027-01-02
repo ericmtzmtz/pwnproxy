@@ -17,7 +17,8 @@ embedded engine's ``HookRelayAddon`` publishes and ``SessionConsumer`` /
 ``/ws/traffic`` consume. ``proxy.done`` (published by the worker's
 ``StorageAddon`` after the row lands) never re-publishes ``response``.
 
-``PWNPROXY_AUTO_SCAN=false`` gates the ``flow``/``done`` delivery exactly
+The rule (``FlowFilter.allow_active_scan``) is the only gate the ``flow``/``done``
+delivery has — env brake, per-session switch and scope. It gates them exactly
 like the scope: the flow is stored and announced, no plugin sees it.
 """
 
@@ -27,7 +28,6 @@ import asyncio
 import logging
 from typing import Any
 
-from pwnproxy.shared.flow_filter import auto_scan_enabled
 from pwnproxy.shared.models import Flow
 
 logger = logging.getLogger(__name__)
@@ -96,9 +96,6 @@ def relay_worker_event(
             # live ``response`` channel (SessionConsumer, /ws/traffic) is
             # published regardless of the auto-scan gate below.
             hook_bus.publish("response", flow)
-        if not auto_scan_enabled():
-            logger.debug("auto-scan disabled for %s (PWNPROXY_AUTO_SCAN=false)", flow.url)
-            return
         if flow_filter is not None and not flow_filter.allow_active_scan(flow.url):
             logger.debug(
                 "auto-scan blocked for %s (%s)",

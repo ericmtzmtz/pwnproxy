@@ -31,7 +31,7 @@ WHITELIST = {
     # mitmproxy's own certificate folder (~/.mitmproxy), not pwnproxy data.
     "pwnproxy/services/proxy/engine.py:68",
     # Expanding a --confdir path the USER passed on the command line.
-    "pwnproxy/services/proxy/proxy_worker.py:443",
+    "pwnproxy/services/proxy/proxy_worker.py:465",
 }
 
 

@@ -72,7 +72,13 @@ class TestCrawlRepublishGate:
 
     @pytest.mark.asyncio
     async def test_in_scope_crawl_flow_is_delivered(self):
-        channels = await self._persist(IN_SCOPE_URL, FlowFilter(ScopeConfig(SCOPE_ON)))
+        # The per-session auto-scan switch (off by default) is deliberately left
+        # off here: ``scan_while_crawl`` was asked for explicitly, so its gate
+        # (``FlowFilter.allow_scan_gate``) must not depend on it.
+        gate = FlowFilter(ScopeConfig(SCOPE_ON))
+        assert gate.auto_scan_enabled is False
+
+        channels = await self._persist(IN_SCOPE_URL, gate)
 
         # ``flow`` is the channel scanner plugins consume (the delivery that was
         # missing); ``done`` stays for its own consumers.

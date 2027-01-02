@@ -107,6 +107,7 @@ class ProxyProcess:
             args.extend(["--upstream", config.upstream])
         if not config.capture_enabled:
             args.append("--no-capture-enabled")
+        args.append("--auto-scan" if config.auto_scan_enabled else "--no-auto-scan")
         if db_path:
             args.extend(["--db-path", db_path])
         return args
@@ -168,6 +169,20 @@ class ProxyProcess:
             return False
         return worker.send("capture.updated", {"enabled": bool(enabled)})
 
+    def send_auto_scan_update(self, enabled: bool) -> bool:
+        """Send a live auto-scan switch order to the worker over stdin.
+
+        Mirror of :meth:`send_capture_update` (the switch is not part of
+        ``_LaunchParams``, so a flip never restarts the worker). Returns
+        ``False`` when there is no live worker to receive it; the state is
+        already in ``proxy_config`` and travels as ``--auto-scan`` /
+        ``--no-auto-scan`` on the next start.
+        """
+        worker = self._worker
+        if worker is None:
+            return False
+        return worker.send("auto_scan.updated", {"enabled": bool(enabled)})
+
     # -- internals (callers hold the lock) ---------------------------------
 
     async def _start_locked(
@@ -186,6 +201,10 @@ class ProxyProcess:
         )
         if self.active and self._last_params == params:
             await self.send_scope_update(scope_json or "{}")
+            # The switch is not a launch parameter: a flip while the worker
+            # runs never restarts it, so the re-send below is how it reaches
+            # the live worker.
+            self.send_auto_scan_update(bool(config.auto_scan_enabled))
             return
 
         generation = self._stop_generation

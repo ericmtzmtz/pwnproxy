@@ -156,6 +156,32 @@ class TestWorkerScopeChannel:
         monkeypatch.setattr(sys, "argv", ["proxy_worker", "--no-capture-enabled"])
         assert _parse_args().capture_enabled is False
 
+    def test_auto_scan_flag_defaults_to_off(self, monkeypatch):
+        monkeypatch.setattr(sys, "argv", ["proxy_worker"])
+        assert _parse_args().auto_scan is False
+        monkeypatch.setattr(sys, "argv", ["proxy_worker", "--auto-scan"])
+        assert _parse_args().auto_scan is True
+        monkeypatch.setattr(sys, "argv", ["proxy_worker", "--no-auto-scan"])
+        assert _parse_args().auto_scan is False
+
+    def test_auto_scan_arg_is_applied_to_the_filter_at_construction(self):
+        ns = _args("/nonexistent/traffic.db")
+        ns.auto_scan = True
+        on = ProxyWorker(ns)
+        off = ProxyWorker(_args("/nonexistent/traffic.db"))  # no attr -> off
+        assert (on._flow_filter.auto_scan_enabled, off._flow_filter.auto_scan_enabled) == (
+            True,
+            False,
+        )
+
+    def test_auto_scan_updated_topic_toggles_the_live_filter(self):
+        worker = ProxyWorker(_args("/nonexistent/traffic.db"))
+        assert worker._flow_filter.auto_scan_enabled is False
+        worker._on_parent_message("auto_scan.updated", {"enabled": True})
+        assert worker._flow_filter.auto_scan_enabled is True
+        worker._on_parent_message("auto_scan.updated", {"enabled": False})
+        assert worker._flow_filter.auto_scan_enabled is False
+
     def test_capture_updated_topic_toggles_the_live_filter(self):
         worker = ProxyWorker(_args("/nonexistent/traffic.db"))
         assert worker._flow_filter.allow("http://anything.com/x")

@@ -9,7 +9,7 @@ class TestScopeConfigSanitization:
         result = cfg.to_dict()
         assert "include_subdomains" not in result
         assert "ports" not in result
-        assert set(result.keys()) == {"in_scope", "out_of_scope", "enabled"}
+        assert set(result.keys()) == {"in_scope", "out_of_scope", "enabled", "request_headers"}
 
     def test_init_with_dead_fields_ignored(self):
         data = {"include_subdomains": True, "ports": [80], "in_scope": ["example.com"]}

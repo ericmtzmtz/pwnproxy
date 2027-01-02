@@ -1,7 +1,8 @@
 import json
 import logging
 import os
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import cast
 
@@ -23,11 +24,16 @@ class ScopeUpdateRequest(BaseModel):
     Structured objects like {"host": ..., "port": ...} are rejected with 422:
     they used to be stored verbatim and later crash ScopeConfig.is_in_scope
     at runtime inside fnmatch().
+
+    ``request_headers`` are the fixed identification headers sent to an
+    in-scope host (bug bounty programs). Omitted or null: unchanged. ``{}``
+    clears them.
     """
 
     in_scope: list[str] = Field(default_factory=list)
     out_of_scope: list[str] = Field(default_factory=list)
     enabled: bool | None = None
+    request_headers: dict[str, str] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -35,6 +41,75 @@ class ScopeUpdateRequest(BaseModel):
         if isinstance(data, dict) and "patterns" in data:
             data = {**data, "in_scope": data.pop("patterns")}
         return data
+
+    @model_validator(mode="after")
+    def _validate_request_headers(self):
+        if self.request_headers is None:
+            return self
+        self.request_headers = validate_request_headers(self.request_headers)
+        return self
+
+
+#: Names the session headers may never use: they belong to the HTTP framing
+#: (``httpx``/h11 owns them) or to the credentials of the request itself.
+_FORBIDDEN_HEADER_NAMES = frozenset(
+    {
+        "host",
+        "cookie",
+        "authorization",
+        "proxy-authorization",
+        "content-length",
+        "content-type",
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+        "te",
+        "trailer",
+    }
+)
+#: RFC 7230 ``token`` characters (header-name grammar). Applied with
+#: ``fullmatch``: ``$`` would also accept a trailing newline.
+_HEADER_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+#: Header value: printable ASCII plus the horizontal tab, nothing else.
+#: ``fullmatch`` too, so no trailing CR/LF slips through.
+_HEADER_VALUE_RE = re.compile(r"[\t\x20-\x7e]+")
+#: Limits (also rejected with 422, never truncated).
+_MAX_SESSION_HEADERS = 10
+_MAX_HEADER_NAME_LEN = 100
+_MAX_HEADER_VALUE_LEN = 500
+
+
+def validate_request_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """Validate the identification headers a session sends to in-scope hosts.
+
+    Raises:
+        ValueError: a name is not an RFC 7230 token, is longer than 100
+            characters, is forbidden (case-insensitive), collides with
+            another name differing only in case, the value is empty, longer
+            than 500 characters or holds a non-printable character (CR/LF
+            included), or there are more than 10 headers.
+    """
+    if len(headers) > _MAX_SESSION_HEADERS:
+        raise ValueError(f"at most {_MAX_SESSION_HEADERS} request headers are allowed")
+    seen: dict[str, str] = {}
+    for name, value in headers.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise ValueError("request header names and values must be strings")
+        if not name or len(name) > _MAX_HEADER_NAME_LEN or not _HEADER_NAME_RE.fullmatch(name):
+            raise ValueError(f"invalid request header name: {name!r}")
+        lowered = name.lower()
+        if lowered in _FORBIDDEN_HEADER_NAMES:
+            raise ValueError(f"forbidden request header name: {name!r}")
+        if lowered in seen:
+            raise ValueError(f"duplicate request header name (case-insensitive): {name!r}")
+        seen[lowered] = name
+        if (
+            not value
+            or len(value) > _MAX_HEADER_VALUE_LEN
+            or not _HEADER_VALUE_RE.fullmatch(value)
+        ):
+            raise ValueError(f"invalid request header value for {name!r}")
+    return dict(headers)
 
 
 class SessionInfo(BaseModel):
@@ -77,6 +152,8 @@ class ScopeResponse(BaseModel):
     in_scope: list[str] = Field(default_factory=list)
     out_of_scope: list[str] = Field(default_factory=list)
     enabled: bool = False
+    #: Fixed identification headers sent on every request to an in-scope host.
+    request_headers: dict[str, str] = Field(default_factory=dict)
     #: Whether automatically captured traffic may reach the active scanners.
     #: The server owns the rule (`ScopeConfig.active_scan_allowed`); the Web UI
     #: only renders the verdict and the sentence below.
@@ -124,7 +201,11 @@ async def push_scope(request: Request) -> None:
                     if callable(get_scope)
                     else None
                 )
-                session_filter = FlowFilter(manager.scope, scope_provider=provider)
+                session_filter = FlowFilter(
+                    manager.scope,
+                    scope_provider=provider,
+                    auto_scan_provider=lambda: manager.proxy_config.auto_scan_enabled,
+                )
             set_scope_filter(session_filter)
 
     # Proxy: the embedded engine hot-swaps its FlowFilter; the subprocess

@@ -2,7 +2,6 @@ import asyncio
 import collections
 import dataclasses
 import logging
-import os
 import sqlite3
 import time
 
@@ -10,12 +9,9 @@ import mitmproxy.http
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from pwnproxy.shared.db import FlowRecord
-from pwnproxy.shared.flow_filter import auto_scan_enabled
 from pwnproxy.shared.models import Flow
 
 logger = logging.getLogger(__name__)
-
-_AUTO_SCAN = os.environ.get("PWNPROXY_AUTO_SCAN", "true").lower() != "false"
 
 # Retry/loss timing. Module-level so tests can monkeypatch them; every use
 # reads the current global value.
@@ -67,8 +63,9 @@ class _PendingFlow:
 class StorageAddon:
     """Mitmproxy addon that persists completed flows to SQLite asynchronously.
 
-    When PWNPROXY_AUTO_SCAN=true (default), also publishes "done" events
-    so scanners automatically process every captured flow.
+    The ``done`` event is published when the auto-scan rule allows it (see
+    :meth:`_active_scan_allowed`); storage and ``flow_stored`` never depend on
+    it.
 
     Persistence goes through a single writer task in arrival order: each flow
     is stored in its own transaction, and a busy database is retried with
@@ -87,7 +84,6 @@ class StorageAddon:
         self._flow_filter = flow_filter
         self._session_name_fn = session_name_fn
         
-        self._auto_scan = auto_scan_enabled()
         self.session_factory = async_sessionmaker(
             self.db_engine, class_=AsyncSession, expire_on_commit=False
         )
@@ -111,10 +107,10 @@ class StorageAddon:
         Only the ``done`` event is gated (see
         :meth:`pwnproxy.shared.flow_filter.FlowFilter.allow_active_scan`); the
         row and the ``flow_stored`` event are always emitted, so History and the
-        live UI are unaffected by the scope being off.
+        live UI are unaffected by the switch or the scope being off. Behind an
+        unwired filter (legacy/unit wiring) the flow is let through, same as
+        :meth:`_in_scope`: the rule lives in the filter, never here.
         """
-        if not auto_scan_enabled():
-            return False
         if self._flow_filter is None:
             return True
         return self._flow_filter.allow_active_scan(url)
@@ -296,7 +292,7 @@ class StorageAddon:
             if sid:
                 flow_stored_payload["session_id"] = sid
             self.hook_bus.publish("flow_stored", flow_stored_payload)
-            if self._auto_scan and self._active_scan_allowed(flow.url):
+            if self._active_scan_allowed(flow.url):
                 # to_dict() decodes the bodies to text and carries the
                 # *_truncated flags; hand-building the payload sent the raw
                 # bytes, which the bridge then str()-ified to "b'...'".

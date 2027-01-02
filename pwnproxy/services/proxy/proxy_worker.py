@@ -3,8 +3,9 @@
 Control arrives on stdin as JSON lines (see
 :class:`~pwnproxy.shared.parent_channel.ParentChannel`): the first line is
 always ``scope.updated`` with the scope in force, read before anything is
-opened; later lines replace the scope or the capture switch
-(``capture.updated``) live, and the end of stdin means
+opened; later lines replace the scope, the capture switch
+(``capture.updated``) or the auto-scan switch (``auto_scan.updated``) live,
+and the end of stdin means
 "finish" (the pending flows are stored by mitmproxy's ``done`` hook before
 this process exits).
 
@@ -29,6 +30,7 @@ from typing import Any
 from mitmproxy.options import Options
 from mitmproxy.tools.dump import DumpMaster
 
+from pwnproxy.services.proxy.addons.session_headers import SessionHeadersAddon
 from pwnproxy.services.proxy.addons.storage import StorageAddon
 from pwnproxy.services.session.manager import ScopeConfig
 from pwnproxy.shared.bus.transports.tcp_bridge import TcpBridgeServer
@@ -36,6 +38,7 @@ from pwnproxy.shared.flow_filter import FlowFilter
 from pwnproxy.shared.models import Flow
 from pwnproxy.shared.parent_channel import ParentChannel
 from pwnproxy.shared.ports import DEFAULT_PROXY_PORT
+from pwnproxy.shared.session_headers import set_session_headers_provider
 
 logger = logging.getLogger("proxy_worker")
 
@@ -51,6 +54,12 @@ def _parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="capture traffic (use --no-capture-enabled to disable)",
+    )
+    p.add_argument(
+        "--auto-scan",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="hand captured flows to the active scanners (off by default)",
     )
     p.add_argument("--db-path", default=None)
     p.add_argument("--confdir", default="~/.mitmproxy")
@@ -120,6 +129,9 @@ class ProxyWorker:
         self._flow_filter.set_capture_enabled(
             bool(getattr(args, "capture_enabled", True))
         )
+        self._flow_filter.set_auto_scan_enabled(
+            bool(getattr(args, "auto_scan", False))
+        )
         self._stop_requested = False
         self._stop_started = False
         self._announced = False
@@ -144,6 +156,9 @@ class ProxyWorker:
         elif topic == "capture.updated":
             if self._flow_filter is not None:
                 self._flow_filter.set_capture_enabled(bool(data.get("enabled", True)))
+        elif topic == "auto_scan.updated":
+            if self._flow_filter is not None:
+                self._flow_filter.set_auto_scan_enabled(bool(data.get("enabled", False)))
         else:
             logger.debug("Ignoring parent message topic %r", topic)
 
@@ -193,6 +208,13 @@ class ProxyWorker:
 
         flow_filter = self._flow_filter
         assert flow_filter is not None
+        # Identification headers must be on the request BEFORE the relay and
+        # the storage capture it, so the stored flow shows what was sent.
+        # The provider reads the live ``_scope_config``: a later
+        # ``scope.updated`` replaces ``_scope_config`` and the next request
+        # picks the new headers without touching the addon list.
+        set_session_headers_provider(lambda: self._scope_config)
+        self._master.addons.add(SessionHeadersAddon())
         self._master.addons.add(BridgeRelay(self._bridge, flow_filter))
 
         db_path = getattr(self._args, "db_path", None)

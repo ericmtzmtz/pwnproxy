@@ -102,9 +102,10 @@ WHITELIST: dict[str, str] = {
     "pwnproxy/shared/scan/stages/sqli_stages.py:458": (
         "VARCHAR(8000) — tipo de columna T-SQL, no un puerto"
     ),
-    "pwnproxy/transport/rest/session.py:21": (
+    "pwnproxy/transport/rest/session.py:22": (
         "docstring con un ejemplo de patrón de scope ('http://host:8080/*') "
-        "sobre un host ajeno, no el puerto de pwnproxy"
+        "sobre un host ajeno, no el puerto de pwnproxy (línea movida por el "
+        "campo request_headers de ScopeUpdateRequest)"
     ),
     "pwnproxy/services/pwnagent/tool_contract.py:258": (
         "max_length=8000 — límite de caracteres del resumen de finish_task, "

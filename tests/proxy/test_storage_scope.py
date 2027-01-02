@@ -102,7 +102,11 @@ class TestStorageAddonScope:
         emits done; mmstat.com is neither persisted nor auto-scanned."""
         bus = FakeHookBus()
         scope = ScopeConfig({"enabled": True, "in_scope": ["localhost:4280"]})
-        addon = StorageAddon(engine_factory, hook_bus=bus, flow_filter=FlowFilter(scope))
+        flow_filter = FlowFilter(scope)
+        # This case expects the ``done`` event, so the per-session auto-scan
+        # switch (off by default) is turned on explicitly in the harness.
+        flow_filter.set_auto_scan_enabled(True)
+        addon = StorageAddon(engine_factory, hook_bus=bus, flow_filter=flow_filter)
 
         addon.response(_flow("http://localhost:4280/vulnerabilities/sqli/?id=1"))
         addon.response(_flow("https://gj.mmstat.com/collect"))
