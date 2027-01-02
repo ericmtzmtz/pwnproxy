@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -70,6 +71,37 @@ _TRUNCATION_MARKER = "…"
 
 #: Prefix an error answer carries (loop-generated refusals and failures use it).
 _ERROR_PREFIX = "error:"
+
+#: Marker left in the saved progress where whole old exchanges were dropped
+#: to fit the checkpoint byte cap. ``{count}`` is the running total of dropped
+#: steps across saves: a resumed task keeps counting up instead of stacking
+#: marks. The loop writes it and this module reads it to keep numbering the
+#: steps where the dropped ones left off.
+DROPPED_STEPS_MARKER = (
+    "[{count} earlier steps were dropped from the saved progress to fit its "
+    "size limit; do not assume they found nothing]"
+)
+
+#: The written mark, anchored to the WHOLE message text: only an exact marker
+#: counts, so a task brief that merely starts like one cannot shift numbering.
+DROPPED_STEPS_RE = re.compile(
+    r"^\[(\d+) earlier steps were dropped from the saved progress to fit its "
+    r"size limit; do not assume they found nothing\]$"
+)
+
+
+def dropped_steps_of(message: Any) -> int | None:
+    """The dropped-step count a saved marker message carries.
+
+    ``None`` unless *message* is a ``user`` message whose content is exactly
+    the marker (full text match). Accepts an ``LLMMessage`` and the dict a
+    stored checkpoint holds.
+    """
+    role, content, _name, _tool_call_id, _calls = _read_message(message)
+    if role != "user":
+        return None
+    match = DROPPED_STEPS_RE.fullmatch(content)
+    return int(match.group(1)) if match is not None else None
 
 
 @dataclass(frozen=True)
@@ -169,6 +201,12 @@ def steps_from_history(history: list[Any]) -> list[StepRecord]:
     user messages are skipped, and so are ``provider_state`` and any reasoning
     the message carries.
 
+    ``step`` counts the assistant messages from 1, except when the message
+    right before the FIRST assistant is the dropped-steps marker: then the
+    count starts after the exchanges it says were dropped (``N + 1``), so a
+    checkpoint saved with old exchanges gone keeps numbering its new steps
+    past the ones already recorded for the attempt instead of repeating them.
+
     Accepts both the live ``LLMMessage`` objects and the dumped dicts a stored
     checkpoint holds (resume writes through the checkpoint path).
     """
@@ -179,10 +217,12 @@ def steps_from_history(history: list[Any]) -> list[StepRecord]:
             answers[tool_call_id] = (content, name)
     records: list[StepRecord] = []
     ordinal = 0
-    for message in history:
+    for index, message in enumerate(history):
         role, content, _name, _tool_call_id, calls = _read_message(message)
         if role != "assistant":
             continue
+        if ordinal == 0 and index > 0:
+            ordinal = dropped_steps_of(history[index - 1]) or 0
         ordinal += 1
         text: str | None = None
         if content.strip():

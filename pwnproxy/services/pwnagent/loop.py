@@ -109,6 +109,8 @@ from pwnproxy.services.pwnagent.step_budget import (
     steps_remaining_message,
 )
 from pwnproxy.services.pwnagent.task_steps import (
+    DROPPED_STEPS_MARKER,
+    dropped_steps_of,
     next_attempt_number,
     record_task_steps,
 )
@@ -405,7 +407,8 @@ class RoleSnapshotMissing:
 
 
 class _StateTooLarge(Exception):
-    """The checkpoint does not fit even after pruning every tool result."""
+    """The checkpoint does not fit even after pruning every tool result and
+    dropping every exchange the saved progress may drop (all but the last)."""
 
 
 class _InvalidLoopState(ValueError):
@@ -948,6 +951,41 @@ def _load_state(raw: Any) -> _LoopState:
 def _state_size(value: Any) -> int:
     """UTF-8 byte length under the same compact dumps ``patch_task`` measures."""
     return len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+
+
+def _dropped_steps_message(count: int) -> dict[str, Any]:
+    """The marker that stands where the dropped exchanges used to be.
+
+    The text and its reader live in :mod:`pwnproxy.services.pwnagent.
+    task_steps` (one definition): the steps of a task are numbered from its
+    count, so both sides must agree on the exact text.
+    """
+    return {"role": "user", "content": DROPPED_STEPS_MARKER.format(count=count)}
+
+
+def _dropped_exchange_spans(history: list[Any]) -> list[tuple[int, int]]:
+    """``(start, end)`` of every whole exchange the saved copy may drop.
+
+    An exchange is one assistant message together with EVERY message that
+    follows it up to the next assistant: the ``tool`` messages answering its
+    calls and any intermediate ``user``/``system`` message. ``start`` is that
+    assistant's index and ``end`` is the index of the next assistant (or the
+    end of the history), so removing ``history[start:end]`` can never strand a
+    tool answer without its call nor a call without its answer. Only spans
+    that end before the last assistant message qualify: the last exchange --
+    the one a ``pending`` pause resumes into -- is never a candidate. Spans
+    are in history order, oldest first.
+    """
+    starts = [
+        index
+        for index, message in enumerate(history)
+        if isinstance(message, dict) and message.get("role") == "assistant"
+    ]
+    if len(starts) < 2:
+        return []
+    bounds = [*starts, len(history)]
+    # Every span but the last one (the last assistant and what follows it).
+    return [(bounds[position], bounds[position + 1]) for position in range(len(starts) - 1)]
 
 
 def _find_call_arguments(history: list[Any], tool_call_id: Any) -> Any:
@@ -1606,12 +1644,26 @@ class SpecialistLoop:
     # -- checkpointing -----------------------------------------------------------
 
     async def _save_state(self, state: _LoopState, task_id: str) -> None:
-        """Write the checkpoint for *state*, pruning oldest tool results in
-        the saved copy only while it exceeds the byte cap.
+        """Write the checkpoint for *state* to the byte cap in the saved copy
+        only, never in ``state.history``.
+
+        Two pruning passes, in order, while the saved copy exceeds
+        :data:`STATE_MAX_BYTES`:
+
+        1. The oldest tool results are replaced by a ``pruned="true"``
+           ``<tool_output>`` block (tool name, arguments, preview).
+        2. Once no tool result is left to prune, the oldest WHOLE exchange is
+           dropped: its assistant message together with the ``tool`` messages
+           that answer its calls, replaced by a single marker ``user`` message
+           carrying the running count of dropped steps. Never dropped: anything
+           before the first assistant message (the system message and the
+           task's own brief), nor the LAST exchange -- the one a ``pending``
+           pause resumes into.
 
         Raises:
-            _StateTooLarge: Even pruned, the checkpoint does not fit; no row
-                is written for this save.
+            _StateTooLarge: Even with tool results pruned and every droppable
+                exchange dropped, the checkpoint does not fit; no row is
+                written for this save.
         """
         serialized = _serialize_state(state)
         # D2: the saved progress holds the conversation only -- never the role
@@ -1643,7 +1695,7 @@ class SpecialistLoop:
                 None,
             )
             if target is None:
-                raise _StateTooLarge(f"agent_state for task {task_id} exceeds {STATE_MAX_BYTES} bytes")
+                break
             message = history[target]
             # The pruned copy is target data too: the preview comes from
             # inside the original <tool_output> block and the JSON payload
@@ -1668,6 +1720,22 @@ class SpecialistLoop:
                 f"{payload}\n</tool_output>"
             )
             pruned.add(target)
+        while _state_size(sanitized) > STATE_MAX_BYTES:
+            history = sanitized["history"]
+            spans = _dropped_exchange_spans(history)
+            if not spans:
+                raise _StateTooLarge(f"agent_state for task {task_id} exceeds {STATE_MAX_BYTES} bytes")
+            start, end = spans[0]
+            history[start:end] = []
+            # One marker where the dropped exchanges were: a marker already
+            # there (from an earlier save or an earlier drop) keeps counting
+            # instead of being preceded by a second one.
+            before = start - 1
+            existing = dropped_steps_of(history[before]) if before >= 0 else None
+            if existing is not None:
+                del history[before]
+                start = before
+            history.insert(start, _dropped_steps_message((existing or 0) + 1))
         await self._service.patch_task(task_id, agent_state=sanitized)
 
     async def _try_save(self, state: _LoopState, task_id: str, ctx: _RunContext) -> LoopResult | None:
