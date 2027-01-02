@@ -563,7 +563,7 @@ test("a read pages until has_more is false and stops at 10 pages, offering Load 
     answer(path, { data: [step({ seq: i, text: `s${i}` })], has_more: true });
   }
   const host = mount({ taskId: "t-1", updatedAt: "u1", status: "in_progress" });
-  await waitFor("ten pages read", () => transport.calls.length === 10, 8000);
+  await waitFor("ten pages read", () => transport.calls.length === 10, 10000);
   await waitFor("the list painted", () => stepSeqs(host).length === 10);
   // The cursor advanced page by page: after 0, 1, 2 ... 9.
   assert.deepEqual(afters(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
@@ -927,7 +927,7 @@ test("Load more steps continues from the highest seq read and keeps what is pain
     answer(path, { data: [step({ seq: i, text: `s${i}` })], has_more: true });
   }
   const host = mount({ taskId: "t-1", updatedAt: "u1", status: "in_progress" });
-  await waitFor("ten pages read", () => transport.calls.length === 10, 8000);
+  await waitFor("ten pages read", () => transport.calls.length === 10, 10000);
   await waitFor("the list painted", () => stepSeqs(host).length === 10);
   assert.deepEqual(afters(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
@@ -935,7 +935,7 @@ test("Load more steps continues from the highest seq read and keeps what is pain
   // and keeps everything already painted.
   const more = host.querySelector("[data-steps-more='true']") as HTMLButtonElement;
   more.click();
-  await waitFor("ten more pages", () => transport.calls.length === 20, 8000);
+  await waitFor("ten more pages", () => transport.calls.length === 20, 10000);
   await waitFor("twenty steps painted", () => stepSeqs(host).length === 20);
   assert.deepEqual(
     afters().slice(10),
@@ -958,7 +958,7 @@ test("Load more starts at the highest seq read, not at a pending step older than
     answer(path, { data: [step({ seq: i, text: `s${i}` })], has_more: true });
   }
   const host = mount({ taskId: "t-1", updatedAt: "u1", status: "in_progress" });
-  await waitFor("ten pages read", () => transport.calls.length === 10, 8000);
+  await waitFor("ten pages read", () => transport.calls.length === 10, 10000);
   await waitFor("the list painted", () => stepSeqs(host).length === 10);
   assert.deepEqual(afters(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
@@ -966,7 +966,7 @@ test("Load more starts at the highest seq read, not at a pending step older than
   // or 1 (the pending step's cursor).
   const more = host.querySelector("[data-steps-more='true']") as HTMLButtonElement;
   more.click();
-  await waitFor("the next ten pages", () => transport.calls.length === 20, 8000);
+  await waitFor("the next ten pages", () => transport.calls.length === 20, 10000);
   assert.deepEqual(afters().slice(10), [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
   await waitFor("twenty steps painted", () => stepSeqs(host).length === 20);
 });

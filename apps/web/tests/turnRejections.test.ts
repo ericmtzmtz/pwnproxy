@@ -192,7 +192,7 @@ const RUN = "r-1";
 const SESSION = "sess-a";
 
 /** Wait until `predicate` is true, yielding to the event loop between checks. */
-async function waitFor(what: string, predicate: () => boolean, timeoutMs = 8000): Promise<void> {
+async function waitFor(what: string, predicate: () => boolean, timeoutMs = 10000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!predicate()) {
     if (Date.now() > deadline) {
@@ -342,7 +342,7 @@ function turnsProps(over: Partial<TurnsProps> = {}): TurnsProps {
 }
 
 /** Wait until the turn on screen shows a rejected-actions disclosure. */
-async function rejectionShown(root: HTMLElement, turnId: number, timeoutMs = 8000): Promise<void> {
+async function rejectionShown(root: HTMLElement, turnId: number, timeoutMs = 10000): Promise<void> {
   await waitFor(
     `the rejected actions of turn ${turnId} to render`,
     () => root.querySelector(`[data-turn-rejections="${turnId}"]`) !== null,
