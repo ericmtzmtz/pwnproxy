@@ -238,7 +238,6 @@ async def install_pwnagent_worker_wiring(
         host_budget=host_budget,
         self_cleanup=self_cleanup,
     )
-    app.state.pwnagent_host_budget = host_budget
     app.state.pwnagent_self_cleanup = self_cleanup
     # The loop resolves the external surface LIVE per step through this
     # provider instead of the boot-time registry snapshot.
