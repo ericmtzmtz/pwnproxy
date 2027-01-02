@@ -2577,7 +2577,7 @@ async def _ask_human(ctx: _TurnContext, index: int, item: dict[str, Any]) -> Non
         # task, so the action is rejected before anything is posted.
         state = task.get("agent_state")
         pending = state.get("pending") if isinstance(state, dict) else None
-        if (isinstance(pending, dict) and pending.get("kind")) or str(task.get("status")) == TaskStatus.AWAITING_HUMAN.value:
+        if (isinstance(pending, dict) and pending.get("kind") not in (None, "sending")) or str(task.get("status")) == TaskStatus.AWAITING_HUMAN.value:
             raise _RejectAction("task is already waiting on a person")
         # Legality is checked BEFORE the question is posted, so an illegal
         # transition never leaves an orphan question behind (D5). In YOLO the

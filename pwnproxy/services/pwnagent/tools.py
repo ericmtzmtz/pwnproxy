@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal
 
@@ -58,6 +59,8 @@ from pwnproxy.services.pwnagent.tool_contract import (
     ToolResult,
 )
 from pwnproxy.services.repeater.parser import parse_raw_request, resolve_request_url
+
+logger = logging.getLogger(__name__)
 
 #: Byte budget for one tool answer (the loop re-cuts at 4096).
 MAX_CONTENT_BYTES = 3800
@@ -1175,6 +1178,7 @@ def build_tool_registry(
     scope_provider: Callable[[], Any] | None = None,
     search_fn: Any = None,
     search_transport: Any = None,
+    host_budget: Any = None,
 ) -> dict[str, ToolDefinition]:
     """Build the specialist tool registry over ``api``.
 
@@ -1190,6 +1194,10 @@ def build_tool_registry(
             refusal scan; required for the external tools to be added.
         search_fn: Injectable web-search call (tests).
         search_transport: Injectable HTTP transport for the search adapter.
+        host_budget: The run's per-host request budget
+            (:class:`~pwnproxy.services.pwnagent.host_budget.HostBudget`);
+            ``None`` leaves ``replay_flow`` and ``repeater_send`` counting
+            nothing, exactly as before.
 
     Returns:
         ``{name: ToolDefinition}`` with the 19 local and 5 request tools of
@@ -1208,6 +1216,66 @@ def build_tool_registry(
         json_body: Any = None,
     ) -> ApiReply:
         return await api.call(method, path, params=params, json=json_body)
+
+    # Design D8: the policy fold reads the stored template flow of a
+    # ``replay_flow`` call through the SAME route ``get_flow`` uses
+    # (``GET /api/v1/flows/{id}``) before judging its method/URL. It is set on
+    # the definition (not a module global), so a registry built with a
+    # names-only API never replaces the real one. It is also how a
+    # ``replay_flow`` without ``url``/``path`` learns the host it reaches,
+    # for the per-host request budget.
+    async def _read_flow_for_policy(flow_id: Any) -> Any:
+        reply = await _call("GET", f"/api/v1/flows/{flow_id}")
+        if _is_error(reply.status):
+            return None
+        return reply.data if isinstance(reply.data, dict) else None
+
+    def _budget_enabled() -> bool:
+        return host_budget is not None
+
+    async def _reserve_host(ctx: ToolContext, url: str) -> Any:
+        """Reserve one request of *url*'s host for the run of *ctx*.
+
+        Returns the grant, ``None`` when the call is uncounted, or the refusal
+        ``ToolResult`` when the host is exhausted.
+        """
+        from pwnproxy.services.pwnagent.host_budget import HostBudgetExhausted
+
+        try:
+            return await host_budget.reserve(ctx.run_id, url)
+        except HostBudgetExhausted as exc:
+            return _error_text(exc.text)
+
+    async def _settle_host(grant: Any, sent: int) -> None:
+        """Settle *grant* with *sent*, shielded from cancellation.
+
+        A failure to settle is a warning: the request already happened, so
+        the answer the caller worked for must not be replaced by the error.
+        """
+        if grant is None:
+            return
+        try:
+            await asyncio.shield(grant.settle(sent))
+        except asyncio.CancelledError:
+            # The settle itself was cancelled a second time; the grant stays
+            # reserved and the restart sweep (release_stale) counts it as sent.
+            raise
+        except Exception:
+            logger.warning(
+                "could not settle the host request grant of run %r host %r",
+                grant.run_id,
+                grant.host,
+                exc_info=True,
+            )
+
+    def _sent_of_reply(reply: ApiReply) -> int:
+        """How many requests went out for *reply*.
+
+        A 4xx from our own API (scope, validation) means nothing left the
+        machine: ``0``. Anything else -- a 2xx that answered, a 5xx that could
+        have died mid-flight -- counts as sent.
+        """
+        return 0 if 400 <= reply.status < 500 else 1
 
     # ── local reads ──
 
@@ -1911,7 +1979,47 @@ def build_tool_registry(
             body["keep_content_length"] = True
         if args.without_session:
             body["without_session"] = True
-        reply = await _call("POST", "/api/v1/repeater/replay-flow", json_body=body)
+        grant: Any = None
+        if _budget_enabled():
+            # The host this replay reaches: the full ``url`` override, the
+            # ``path`` override over the stored flow's origin, or the stored
+            # flow's own URL (``replay_flow_method`` derives the same
+            # destination for the policy fold).
+            from pwnproxy.services.pwnagent.request_method import (
+                read_flow,
+                replay_flow_url_from_flow,
+            )
+
+            if args.url:
+                destination = args.url
+            else:
+                flow = await read_flow(args.flow_id, _read_flow_for_policy)
+                if flow is None:
+                    return _error_text(
+                        f"flow {args.flow_id} could not be read; the host of the replay "
+                        "cannot be determined, so it was not sent"
+                    )
+                destination = replay_flow_url_from_flow(flow.get("url"), args.path)
+            if not destination:
+                return _error_text(
+                    f"flow {args.flow_id} has no URL; the host of the replay cannot be "
+                    "determined, so it was not sent"
+                )
+            reserved = await _reserve_host(ctx, destination)
+            if isinstance(reserved, ToolResult):
+                return reserved
+            grant = reserved
+        sent = 1
+        try:
+            try:
+                reply = await _call("POST", "/api/v1/repeater/replay-flow", json_body=body)
+            except BaseException:
+                # An exception or a cancellation: the request may have left.
+                sent = 1
+                raise
+            sent = _sent_of_reply(reply)
+        finally:
+            await _settle_host(grant, sent)
         if _is_error(reply.status):
             return _error(reply)
         data = reply.data if isinstance(reply.data, dict) else {}
@@ -1955,7 +2063,34 @@ def build_tool_registry(
         body: dict[str, Any] = {"raw_request": args.raw_request}
         if args.keep_content_length:
             body["keep_content_length"] = True
-        reply = await _call("POST", "/api/v1/repeater/send", json_body=body)
+        grant: Any = None
+        if _budget_enabled():
+            # The Repeater's own resolver: the very URL the route and the HTTP
+            # client derive from the raw request.
+            try:
+                destination = resolve_request_url(parse_raw_request(args.raw_request))
+            except Exception:
+                destination = ""
+            if not destination:
+                return _error_text(
+                    "raw_request could not be parsed into a URL; the host of the "
+                    "request cannot be determined, so it was not sent"
+                )
+            reserved = await _reserve_host(ctx, destination)
+            if isinstance(reserved, ToolResult):
+                return reserved
+            grant = reserved
+        sent = 1
+        try:
+            try:
+                reply = await _call("POST", "/api/v1/repeater/send", json_body=body)
+            except BaseException:
+                # An exception or a cancellation: the request may have left.
+                sent = 1
+                raise
+            sent = _sent_of_reply(reply)
+        finally:
+            await _settle_host(grant, sent)
         if _is_error(reply.status):
             return _error(reply)
         data = reply.data if isinstance(reply.data, dict) else {}
@@ -2080,17 +2215,6 @@ def build_tool_registry(
             server_judged=server_judged,
             flow_reader=flow_reader,
         )
-
-    # Design D8: the policy fold reads the stored template flow of a
-    # ``replay_flow`` call through the SAME route ``get_flow`` uses
-    # (``GET /api/v1/flows/{id}``) before judging its method/URL. It is set on
-    # the definition (not a module global), so a registry built with a
-    # names-only API never replaces the real one.
-    async def _read_flow_for_policy(flow_id: Any) -> Any:
-        reply = await _call("GET", f"/api/v1/flows/{flow_id}")
-        if _is_error(reply.status):
-            return None
-        return reply.data if isinstance(reply.data, dict) else None
 
     definitions: list[ToolDefinition] = [
         _local(
